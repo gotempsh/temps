@@ -1286,11 +1286,14 @@ async fn finalize_order(
 
     let domain_name = domain_model.domain.clone();
     let cleanup_order = {
-        match app_state
+        // A setup in progress has not saved its records' IDs yet.
+        let publishing = lock_dns_setup(domain_id).await;
+        let order = app_state
             .repository
             .find_acme_order_by_domain(domain_id)
-            .await?
-        {
+            .await?;
+        drop(publishing);
+        match order {
             Some(order) => match load_dns_cleanup_plan(&order) {
                 Ok(Some(plan)) => Some((order, plan)),
                 Ok(None) => None,
@@ -3151,6 +3154,24 @@ async fn cleanup_dns_txt_records(
     })
 }
 
+/// Wait until no DNS-01 setup of domain `domain_id` is publishing, and keep
+/// others from starting until the guard is dropped.
+///
+/// Setup saves a receipt without record IDs, calls the provider and only then
+/// saves the exact one. Two of them for one order (the background completion
+/// and a `setup-dns` request) must not interleave: the second would keep the
+/// first one's entries without IDs, which cleanup can never remove. A fixed
+/// set of locks keeps memory bounded; two domains that share one only wait
+/// for each other's provider calls, which are bounded.
+async fn lock_dns_setup(domain_id: i32) -> tokio::sync::MutexGuard<'static, ()> {
+    const LOCKS: usize = 64;
+    static SETUP: [tokio::sync::Mutex<()>; LOCKS] =
+        [const { tokio::sync::Mutex::const_new(()) }; LOCKS];
+    SETUP[domain_id.unsigned_abs() as usize % LOCKS]
+        .lock()
+        .await
+}
+
 async fn execute_dns_setup<S>(
     provider: &dyn temps_dns::providers::DnsProvider,
     receipt_store: &S,
@@ -3162,6 +3183,20 @@ async fn execute_dns_setup<S>(
 where
     S: DnsCleanupReceiptStore + ?Sized,
 {
+    let _publishing = lock_dns_setup(order.domain_id).await;
+    // `order` was read before the lock: a setup that just finished saved the
+    // records it created. An order cancelled or replaced meanwhile is found
+    // by the writes below.
+    let current = receipt_store
+        .current_domain_order(order.domain_id)
+        .await
+        .map_err(|source| DnsSetupProgressError::IntentSave {
+            source: source.into(),
+        })?;
+    if let Some(current) = current.filter(|current| current.order_url == order.order_url) {
+        order.authorizations = current.authorizations;
+    }
+
     // What the order's receipt already names (an earlier attempt, or the
     // order it replaced) stays named until cleanup removes it: setup no
     // longer clears the challenge name first, so it may still be in the
@@ -5648,6 +5683,93 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("token-wildcard", "1"), ("token-base", "2")]
         );
+    }
+
+    /// Keeps the order it was last given, as the database does.
+    struct StoredOrder(Mutex<crate::tls::models::AcmeOrder>);
+
+    #[async_trait::async_trait]
+    impl DnsCleanupReceiptStore for StoredOrder {
+        async fn save_cleanup_order(
+            &self,
+            order: crate::tls::models::AcmeOrder,
+            _expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            *self.0.lock().unwrap() = order;
+            // Let a concurrent setup run between this save and the next step.
+            tokio::task::yield_now().await;
+            Ok(())
+        }
+
+        async fn delete_cleanup_order(
+            &self,
+            _order: &crate::tls::models::AcmeOrder,
+            _expected: Option<&serde_json::Value>,
+        ) -> Result<(), ReceiptWriteError> {
+            Ok(())
+        }
+
+        async fn current_domain_order(
+            &self,
+            _domain_id: i32,
+        ) -> Result<Option<crate::tls::models::AcmeOrder>, RepositoryError> {
+            Ok(Some(self.0.lock().unwrap().clone()))
+        }
+    }
+
+    /// The background completion and a `setup-dns` request can publish the
+    /// same order at once, the second having read it before the first saved
+    /// anything. Every record keeps its provider ID, so cleanup removes them
+    /// all instead of asking for manual work after the certificate is issued.
+    #[tokio::test]
+    async fn concurrent_setups_of_one_order_keep_every_record_id() {
+        let records = vec![
+            (
+                "_acme-challenge.example.com".to_string(),
+                "token-wildcard".to_string(),
+            ),
+            (
+                "_acme-challenge.example.com".to_string(),
+                "token-base".to_string(),
+            ),
+        ];
+        for provider in [
+            MockDnsProvider::new(),
+            MockDnsProvider::new().refusing_duplicate_values(),
+        ] {
+            let order = test_acme_order(None);
+            let store = StoredOrder(Mutex::new(order.clone()));
+            let setup = || {
+                execute_dns_setup(
+                    &provider,
+                    &store,
+                    order.clone(),
+                    42,
+                    "example.com",
+                    &records,
+                )
+            };
+            let (first, second) = tokio::join!(setup(), setup());
+            assert_eq!(first.expect("first setup").records_created, 2);
+            assert_eq!(second.expect("second setup").records_created, 2);
+
+            let saved = store.0.lock().unwrap().clone();
+            let plan = load_dns_cleanup_plan(&saved)
+                .expect("decode")
+                .expect("the receipt exists");
+            assert!(
+                plan.records
+                    .iter()
+                    .all(|record| !record.record_id.is_empty()),
+                "{:?}",
+                plan.records
+            );
+            assert!(matches!(
+                execute_dns_cleanup(&provider, &store, saved, plan).await,
+                Ok(DnsCleanupResolution::Complete { .. })
+            ));
+            assert!(provider.record_names().is_empty(), "nothing is left behind");
+        }
     }
 
     /// An order cancelled while its records were being created can keep no

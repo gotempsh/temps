@@ -1019,6 +1019,48 @@ mod tests {
         }
     }
 
+    /// A full backup of the server the tests share. Another test may drop its
+    /// own database while `pg_dumpall` walks them, which fails the dump: only
+    /// that failure is tried again.
+    async fn create_full_backup(
+        backup_service: &BackupService,
+        schedule_id: i32,
+        s3_source_id: i32,
+    ) -> Result<Backup, BackupError> {
+        let mut attempts_left = 10;
+        loop {
+            let result = backup_service
+                .create_backup(Some(schedule_id), s3_source_id, "full", 1)
+                .await;
+            attempts_left -= 1;
+            match result {
+                Err(error) if attempts_left > 0 && dropped_test_database(&error.to_string()) => {
+                    println!("Another test dropped its database during the dump, trying again");
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Whether a dump failed only because a test's database is gone.
+    fn dropped_test_database(error: &str) -> bool {
+        error.contains("database \"temps_test_") && error.contains("does not exist")
+    }
+
+    #[test]
+    fn only_a_dropped_test_database_is_tried_again() {
+        assert!(dropped_test_database(
+            "pg_dumpall failed with exit code 1: FATAL:  database \"temps_test_1a\" does not exist"
+        ));
+        for error in [
+            "FATAL:  database \"customers\" does not exist",
+            "FATAL:  role \"temps_test_1a\" does not exist",
+            "database \"temps_test_1a\" is not accepting connections",
+        ] {
+            assert!(!dropped_test_database(error), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn test_backup_to_rustfs_integration() {
         let docker = match bollard::Docker::connect_with_local_defaults() {
@@ -1179,8 +1221,7 @@ mod tests {
             .expect("Failed to create backup schedule");
 
         // Perform backup (use user ID 1 for test)
-        let backup_result = backup_service
-            .create_backup(Some(schedule.id), s3_source.id, "full", 1)
+        let backup_result = create_full_backup(&backup_service, schedule.id, s3_source.id)
             .await
             .expect("Failed to create backup");
 
@@ -1354,8 +1395,7 @@ mod tests {
         // Retention deletion goes through the same path and publishes the
         // same job. Age a second backup past the schedule's retention period
         // and let the scheduler's sweep delete it.
-        let retained = backup_service
-            .create_backup(Some(schedule.id), s3_source.id, "full", 1)
+        let retained = create_full_backup(&backup_service, schedule.id, s3_source.id)
             .await
             .expect("Failed to create the backup that retention will expire");
         temps_entities::backups::Entity::update_many()
@@ -1390,8 +1430,7 @@ mod tests {
         // Publishing is best effort: a queue that refuses the job must not
         // turn a finished deletion into an error, and must not leave the row
         // or the objects behind.
-        let unannounced = backup_service
-            .create_backup(Some(schedule.id), s3_source.id, "full", 1)
+        let unannounced = create_full_backup(&backup_service, schedule.id, s3_source.id)
             .await
             .expect("Failed to create the backup deleted without a queue");
         published
