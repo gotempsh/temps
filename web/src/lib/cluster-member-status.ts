@@ -37,6 +37,13 @@ export interface MemberPresentation {
   registered: boolean | undefined
   /** The monitor reports this member as the writable primary. */
   isPrimary: boolean
+  /**
+   * A current answer says this member is not the primary: a fresh monitor
+   * report (it is a standby, or the monitor has no record of it) or, before
+   * the monitor is asked, its live state. `false` whenever the role is
+   * unknown, so nothing that must not touch the primary acts on a guess.
+   */
+  confirmedNotPrimary: boolean
 }
 
 /** The cluster health query, as far as this card needs it. */
@@ -131,6 +138,7 @@ export function describeClusterMember(
       status,
       registered: undefined,
       isPrimary: false,
+      confirmedNotPrimary: false,
     }
   }
 
@@ -147,6 +155,7 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: undefined,
       isPrimary: false,
+      confirmedNotPrimary: false,
     }
   }
 
@@ -162,6 +171,7 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: true,
       isPrimary: isPrimaryState(entry.reported_state),
+      confirmedNotPrimary: !isPrimaryState(entry.reported_state),
     }
   }
 
@@ -183,6 +193,7 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: false,
       isPrimary: false,
+      confirmedNotPrimary: true,
     }
   }
 
@@ -193,6 +204,7 @@ export function describeClusterMember(
       status: containerStatus(member.status),
       registered: true,
       isPrimary: isPrimaryState(member.live_state),
+      confirmedNotPrimary: !isPrimaryState(member.live_state),
     }
   }
   return {
@@ -200,5 +212,6 @@ export function describeClusterMember(
     status: containerStatus(member.status),
     registered: undefined,
     isPrimary: false,
+    confirmedNotPrimary: false,
   }
 }

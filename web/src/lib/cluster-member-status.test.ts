@@ -189,3 +189,43 @@ test('a reachable monitor shows the monitor as running', () => {
   expect(view.role.label).toBe('monitor')
   expect(view.status.label).toBe('running')
 })
+
+test('only a member a current answer says is not the primary can be removed', () => {
+  const fresh = report([
+    nodeHealth('postgres-orders-1', { reported_state: 'primary' }),
+    nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+  ])
+  expect(
+    describeClusterMember(dataNode(1), { report: fresh }).confirmedNotPrimary
+  ).toBe(false)
+  expect(
+    describeClusterMember(dataNode(2), { report: fresh }).confirmedNotPrimary
+  ).toBe(true)
+  // The monitor answered without it: never registered, so not the primary.
+  expect(
+    describeClusterMember(dataNode(3), { report: fresh }).confirmedNotPrimary
+  ).toBe(true)
+
+  // Unknown: the refetch failed, the monitor does not answer, or nothing
+  // is known yet.
+  expect(
+    describeClusterMember(dataNode(2), { report: fresh, failed: true })
+      .confirmedNotPrimary
+  ).toBe(false)
+  expect(
+    describeClusterMember(dataNode(2), {
+      report: report([], 'connection refused'),
+    }).confirmedNotPrimary
+  ).toBe(false)
+  expect(describeClusterMember(dataNode(2), {}).confirmedNotPrimary).toBe(false)
+
+  // Before the monitor is asked, the live state decides.
+  expect(
+    describeClusterMember({ ...dataNode(2), live_state: 'secondary' }, {})
+      .confirmedNotPrimary
+  ).toBe(true)
+  expect(
+    describeClusterMember({ ...dataNode(1), live_state: 'primary' }, {})
+      .confirmedNotPrimary
+  ).toBe(false)
+})

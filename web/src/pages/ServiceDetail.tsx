@@ -1252,9 +1252,11 @@ export function ServiceDetail() {
                           clusterHealth
                         )
                         const isLivePrimary = presentation.isPrimary
+                        // Remove: only a member a current answer says is
+                        // not the primary; an unknown role keeps it.
                         const removable =
                           member.role !== 'monitor' &&
-                          !isLivePrimary &&
+                          presentation.confirmedNotPrimary &&
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
                         // Promote: a running data member the monitor
