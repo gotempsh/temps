@@ -1117,7 +1117,16 @@ mod crypto_provider_tests {
         });
         // The listener stops at the hello, so the client's request fails.
         connect(port).await;
-        offered.await.unwrap()
+        // A request that never reached the listener must fail the test, not
+        // leave it waiting in `accept` for ever.
+        let capture = offered.abort_handle();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), offered).await {
+            Ok(groups) => groups.unwrap(),
+            Err(_) => {
+                capture.abort();
+                panic!("no client hello reached the listener on 127.0.0.1:{port}");
+            }
+        }
     }
 
     /// A reqwest client told to use rustls (`use_rustls_tls()`, as the node
@@ -1137,6 +1146,9 @@ mod crypto_provider_tests {
         let groups = groups_offered_by(|port| async move {
             let client = reqwest::Client::builder()
                 .use_rustls_tls()
+                // Straight to the listener, whatever proxy the environment
+                // names.
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
@@ -1167,6 +1179,7 @@ mod crypto_provider_tests {
     ) {
         let groups = groups_offered_by(|port| async move {
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap();
