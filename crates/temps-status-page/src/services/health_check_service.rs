@@ -174,6 +174,30 @@ fn local_proxy_destination(listener: &str) -> Result<SocketAddr, StatusPageError
     })
 }
 
+/// The URL a probe through the local proxy requests: `logical_url` on the
+/// listener's port.
+///
+/// The client pins the hostname to the listener with `resolve`, but reqwest
+/// dials the port written in the URL over the pinned one. A generated address
+/// can carry a port the proxy does not listen on (it copies the port of the
+/// console's external URL), and the probe would then dial a closed port on
+/// loopback and report a running app as down. The hostname, and so the route
+/// the proxy picks, is unchanged.
+fn local_proxy_request_url(logical_url: &str, listener: &str) -> Result<String, StatusPageError> {
+    let destination = local_proxy_destination(listener)?;
+    let mut url = reqwest::Url::parse(logical_url).map_err(|error| {
+        StatusPageError::InvalidRequest(format!(
+            "Generated deployment URL '{logical_url}' is invalid: {error}"
+        ))
+    })?;
+    url.set_port(Some(destination.port())).map_err(|()| {
+        StatusPageError::InvalidRequest(format!(
+            "Generated deployment URL '{logical_url}' cannot take the port of proxy listener '{listener}'"
+        ))
+    })?;
+    Ok(url.into())
+}
+
 /// What a check can look up beyond the database. Each part is empty in a
 /// binary without the plugin that provides it, and the check then behaves
 /// as it did before that plugin existed.
@@ -1538,9 +1562,11 @@ impl HealthCheckService {
             }
         }
 
-        let (probe_client, is_local_probe, local_tls_listener, probe_listener) =
+        // `request_url` is what is sent: `health_url` itself, or for a probe
+        // through the local proxy the same URL on the listener's port.
+        let (probe_client, request_url, is_local_probe, local_tls_listener, probe_listener) =
             if let Some(client) = pinned_public_client {
-                (client, false, None, None)
+                (client, health_url.clone(), false, None, None)
             } else {
                 let server_config = config_service.get_server_config();
                 let Some(listener) = local_listener_for_url(
@@ -1561,16 +1587,20 @@ impl HealthCheckService {
                     .await?;
                     return Ok(());
                 };
-                match local_proxy_client(&health_url, listener) {
-                    Ok(client) => {
+                match local_proxy_client(&health_url, listener).and_then(|client| {
+                    local_proxy_request_url(&health_url, listener).map(|url| (client, url))
+                }) {
+                    Ok((client, request_url)) => {
                         debug!(
                             monitor_id = monitor.id,
                             logical_url = %health_url,
+                            %request_url,
                             proxy_listener = %listener,
                             "Routing managed health check through the configured local proxy"
                         );
                         (
                             client,
+                            request_url,
                             true,
                             server_config.tls_address.clone(),
                             Some(listener.to_string()),
@@ -1626,7 +1656,7 @@ impl HealthCheckService {
                 Duration::from_secs(10),
                 authenticated_probe_request(
                     &probe_client,
-                    &health_url,
+                    &request_url,
                     is_local_probe
                         .then_some(config_service.get_server_config().encryption_key.as_str()),
                 )
@@ -1694,7 +1724,11 @@ impl HealthCheckService {
                             &https_url,
                             tls_listener,
                             &tls_roots,
-                        ) {
+                        )
+                        .and_then(|client| {
+                            local_proxy_request_url(&https_url, tls_listener)
+                                .map(|url| (client, url))
+                        }) {
                             Ok(client) => client,
                             Err(error) => {
                                 return Self::record_check(
@@ -1708,9 +1742,10 @@ impl HealthCheckService {
                                 .await;
                             }
                         };
+                        let (tls_client, https_request_url) = tls_client;
                         let tls_result = send_with_timeout_retries(
                             &tls_client,
-                            &https_url,
+                            &https_request_url,
                             Duration::from_secs(10),
                             Some(&config_service.get_server_config().encryption_key),
                         )
@@ -2722,6 +2757,91 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("\r\nhost: managed-probe.invalid\r\n"),
             "logical environment Host must be preserved: {request}"
+        );
+    }
+
+    #[test]
+    fn local_proxy_request_url_takes_the_listener_port() {
+        // The port a generated address copied from the console's URL is
+        // replaced; a default port is left implicit.
+        assert_eq!(
+            local_proxy_request_url(
+                "https://api-production.localho.st:8443/healthz",
+                "0.0.0.0:443"
+            )
+            .expect("valid URL and listener"),
+            "https://api-production.localho.st/healthz"
+        );
+        assert_eq!(
+            local_proxy_request_url(
+                "http://api-production.localho.st:8443/ready?x=1",
+                "[::]:8087"
+            )
+            .expect("valid URL and listener"),
+            "http://api-production.localho.st:8087/ready?x=1"
+        );
+        // A URL with no port gets the listener's when it is not the default.
+        assert_eq!(
+            local_proxy_request_url("https://app.example.test/", "127.0.0.1:9443")
+                .expect("valid URL and listener"),
+            "https://app.example.test:9443/"
+        );
+    }
+
+    #[test]
+    fn local_proxy_request_url_names_what_it_could_not_use() {
+        let error = local_proxy_request_url("https://app.example.test/", "not-a-listener")
+            .expect_err("a listener must be a socket address");
+        assert!(error.to_string().contains("not-a-listener"), "{error}");
+
+        let error = local_proxy_request_url("not a url", "127.0.0.1:443")
+            .expect_err("the generated URL must parse");
+        assert!(error.to_string().contains("not a url"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn local_probe_reaches_the_listener_when_the_url_names_another_port() {
+        // The reported case: the generated address carries the console's
+        // port (8443 here, closed) while the proxy listens elsewhere. Pinning
+        // the hostname alone dials the URL's port and fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local probe listener");
+        let destination = listener.local_addr().expect("read listener address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept local probe");
+            let mut request = vec![0_u8; 4096];
+            let size = stream.read(&mut request).await.expect("read local probe");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write local probe response");
+            String::from_utf8(request[..size].to_vec()).expect("request is valid HTTP")
+        });
+
+        let logical_url = "http://api-production.localho.st:8443/healthz";
+        let listener_address = destination.to_string();
+        let client =
+            local_proxy_client(logical_url, &listener_address).expect("build pinned local client");
+        let request_url = local_proxy_request_url(logical_url, &listener_address)
+            .expect("request URL on the listener port");
+        let response = authenticated_probe_request(&client, &request_url, None)
+            .send()
+            .await
+            .expect("probe reaches the proxy listener, not the URL's port");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let request = server.await.expect("local probe task completes");
+        assert!(
+            request.starts_with("GET /healthz HTTP/1.1\r\n"),
+            "the health path must reach the proxy: {request}"
+        );
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "\r\nhost: api-production.localho.st:{}\r\n",
+                destination.port()
+            )),
+            "the environment's hostname must reach the proxy so it routes the probe: {request}"
         );
     }
 
