@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { expect, test } from 'bun:test'
+
+import {
+  buildUpdateParameters,
+  envOverridesUnavailableReason,
+  formatParameterValue,
+} from './edit-service-payload'
+
+const POSTGRES_FIELDS = [
+  { name: 'port', type: 'number' },
+  { name: 'max_connections', type: 'number' },
+  { name: 'docker_image', type: 'string' },
+  { name: 'password', type: 'string' },
+]
+const LOADED = {
+  port: '5432',
+  max_connections: '100',
+  docker_image: 'postgres:18',
+  password: '***',
+}
+
+test('object values render as JSON, never [object Object]', () => {
+  expect(formatParameterValue({ TZ: 'Europe/Madrid' })).toBe(
+    '{"TZ":"Europe/Madrid"}'
+  )
+  expect(formatParameterValue({})).toBe('{}')
+  expect(formatParameterValue(['a', 'b'])).toBe('["a","b"]')
+  expect(formatParameterValue(5432)).toBe('5432')
+  expect(formatParameterValue('postgres:18')).toBe('postgres:18')
+  expect(formatParameterValue(null)).toBe('')
+  expect(formatParameterValue(undefined)).toBe('')
+})
+
+test('a cluster cannot take env overrides, and says why', () => {
+  expect(envOverridesUnavailableReason({ topology: 'cluster' })).toContain(
+    "aren't available for PostgreSQL clusters yet"
+  )
+  expect(envOverridesUnavailableReason({ backend: 'minio' })).toContain('MinIO')
+  expect(
+    envOverridesUnavailableReason({ topology: 'standalone' })
+  ).toBeUndefined()
+})
+
+test('a cluster edit never sends env, even with a stored or edited one', () => {
+  // The form passes no env editor for a service whose env is unavailable.
+  const parameters = buildUpdateParameters({
+    parameters: [...POSTGRES_FIELDS, { name: 'env', type: 'string' }],
+    values: { ...LOADED, max_connections: '200', env: '[object Object]' },
+    loaded: { ...LOADED, env: '{}' },
+  })
+  expect(parameters).toEqual({ max_connections: 200 })
+  expect('env' in parameters).toBe(false)
+})
+
+test('an untouched env is not sent for a single-node service', () => {
+  const parameters = buildUpdateParameters({
+    parameters: POSTGRES_FIELDS,
+    values: { ...LOADED, docker_image: 'postgres:18.1' },
+    loaded: LOADED,
+    env: { text: 'TZ=Europe/Madrid', baseline: { TZ: 'Europe/Madrid' } },
+  })
+  expect(parameters).toEqual({ docker_image: 'postgres:18.1' })
+})
+
+test('an edited env is sent as the patch of what changed', () => {
+  const parameters = buildUpdateParameters({
+    parameters: POSTGRES_FIELDS,
+    values: LOADED,
+    loaded: LOADED,
+    env: {
+      text: 'TZ=UTC\nLOG_LEVEL=debug',
+      baseline: { TZ: 'Europe/Madrid', OLD: '1' },
+    },
+  })
+  expect(parameters).toEqual({
+    env: { TZ: 'UTC', LOG_LEVEL: 'debug', OLD: null },
+  })
+})
+
+test('only changed fields are sent; blank and masked secrets are kept', () => {
+  expect(
+    buildUpdateParameters({
+      parameters: POSTGRES_FIELDS,
+      values: LOADED,
+      loaded: LOADED,
+    })
+  ).toEqual({})
+  expect(
+    buildUpdateParameters({
+      parameters: POSTGRES_FIELDS,
+      values: { ...LOADED, password: '', port: '6543' },
+      loaded: LOADED,
+    })
+  ).toEqual({ port: 6543 })
+  expect(
+    buildUpdateParameters({
+      parameters: POSTGRES_FIELDS,
+      values: { ...LOADED, password: 'n3w-secret' },
+      loaded: LOADED,
+    })
+  ).toEqual({ password: 'n3w-secret' })
+})
+
+test('an env editor with invalid text sends no env', () => {
+  expect(
+    buildUpdateParameters({
+      parameters: [],
+      values: {},
+      loaded: {},
+      env: { text: 'not a pair', baseline: {} },
+    })
+  ).toEqual({})
+})
