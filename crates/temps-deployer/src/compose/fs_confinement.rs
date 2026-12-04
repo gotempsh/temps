@@ -250,7 +250,7 @@ impl ComposeExecutor {
         Ok(())
     }
 
-    fn filesystem_check(field: &str, raw_path: &str) -> Option<PolicyCheck> {
+    pub(super) fn filesystem_check(field: &str, raw_path: &str) -> Option<PolicyCheck> {
         match field {
             "configs.file" => Some(PolicyCheck::ConfigPaths),
             "secrets.file" => Some(PolicyCheck::SecretPaths),

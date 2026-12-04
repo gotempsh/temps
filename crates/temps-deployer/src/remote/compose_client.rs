@@ -11,7 +11,9 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use super::{agent_error_detail, AgentResponse, RemoteNodeDeployer};
-use crate::compose::{ComposeDeployFailure, ComposeError, ComposeOutputSink, ComposeServiceResult};
+use crate::compose::{
+    ComposeDeployFailure, ComposeError, ComposeOutputSink, ComposeServiceResult, PreviousStack,
+};
 use crate::compose_protocol::{
     pack_compose_stack, ComposeAck, ComposeGenerationRequest, ComposeHostEvent, ComposePrepareSpec,
     ComposePruneRequest, ComposeRemoveVerifiedRequest, ComposeStackRequest,
@@ -164,6 +166,7 @@ impl RemoteNodeDeployer {
                 containers: Vec::new(),
                 cleanup_containers: Vec::new(),
                 retention_error: None,
+                previous_stack: PreviousStack::Replaced,
             })
         };
         let url = format!("{}/agent/compose/deploy", self.agent_url);
@@ -195,13 +198,22 @@ impl RemoteNodeDeployer {
         }
     }
 
-    /// `docker compose down` on the worker. Volumes are always kept.
+    /// `docker compose down` on the worker, or, for a prepared generation, only
+    /// stop what runs. Volumes are always kept.
     pub async fn compose_teardown(
         &self,
         request: &ComposeStackRequest,
     ) -> Result<(), ComposeError> {
-        self.compose_post("/agent/compose/teardown", "teardown", request)
-            .await
+        let response = self
+            .compose_send("/agent/compose/teardown", "teardown", request)
+            .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err(ComposeError::VolumesInCheckout {
+                project: request.project_name.clone(),
+                details: problem_detail(response).await,
+            });
+        }
+        self.compose_ack("teardown", response).await.map(|_| ())
     }
 
     /// `docker compose stop` on the worker.
@@ -211,21 +223,23 @@ impl RemoteNodeDeployer {
     }
 
     /// Forget a prepared generation that will not be started, removing its
-    /// files and secrets from the worker.
+    /// files and secrets from the worker. When the previous stack was stopped
+    /// for it, the worker starts that again.
     pub async fn compose_discard_generation(
         &self,
         project_name: &str,
         generation: &str,
-    ) -> Result<(), ComposeError> {
-        self.compose_post(
-            "/agent/compose/discard",
-            "discard",
-            &ComposeGenerationRequest {
-                project_name: project_name.to_string(),
-                generation: generation.to_string(),
-            },
-        )
-        .await
+    ) -> Result<PreviousStack, ComposeError> {
+        let request = ComposeGenerationRequest {
+            project_name: project_name.to_string(),
+            generation: generation.to_string(),
+        };
+        let response = self
+            .compose_send("/agent/compose/discard", "discard", &request)
+            .await?;
+        self.compose_ack("discard", response)
+            .await
+            .map(|ack| ack.map(|ack| ack.previous_stack).unwrap_or_default())
     }
 
     /// Remove every secret generation of a project except `keep_generation`.
@@ -265,9 +279,18 @@ impl RemoteNodeDeployer {
         operation: &str,
         body: &B,
     ) -> Result<(), ComposeError> {
+        let response = self.compose_send(path, operation, body).await?;
+        self.compose_ack(operation, response).await.map(|_| ())
+    }
+
+    async fn compose_send<B: Serialize>(
+        &self,
+        path: &str,
+        operation: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, ComposeError> {
         let url = format!("{}{}", self.agent_url, path);
-        let response = self
-            .client
+        self.client
             .post(&url)
             .bearer_auth(&self.token)
             .timeout(COMPOSE_LIFECYCLE_REQUEST_TIMEOUT)
@@ -276,7 +299,15 @@ impl RemoteNodeDeployer {
             .await
             .map_err(|error| {
                 self.compose_transport_error(operation, format!("cannot reach {url}: {error}"))
-            })?;
+            })
+    }
+
+    async fn compose_ack(
+        &self,
+        operation: &str,
+        response: reqwest::Response,
+    ) -> Result<Option<ComposeAck>, ComposeError> {
+        let url = response.url().clone();
         if !response.status().is_success() {
             let status = response.status();
             let detail = agent_error_detail(response).await;
@@ -292,7 +323,7 @@ impl RemoteNodeDeployer {
             self.compose_transport_error(operation, format!("invalid response from {url}: {error}"))
         })?;
         if body.success {
-            Ok(())
+            Ok(body.data)
         } else {
             Err(self.compose_transport_error(operation, body.error.unwrap_or_default()))
         }
@@ -371,6 +402,40 @@ impl RemoteNodeDeployer {
             "the event stream ended without a result; the worker may have restarted".to_string(),
         ))
     }
+}
+
+/// Longest problem detail read from a worker: the commands for every volume of
+/// a stack.
+const MAX_PROBLEM_BYTES: usize = 256 * 1024;
+
+/// The `detail` of a worker's problem response.
+async fn problem_detail(response: reqwest::Response) -> String {
+    #[derive(serde::Deserialize)]
+    struct Problem {
+        detail: String,
+    }
+    let mut chunks = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            Ok(chunk) if body.len() + chunk.len() <= MAX_PROBLEM_BYTES => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(_) => {
+                return format!(
+                    "the worker's explanation is too long to show. It is in {}/<project>/{} in the \
+                     data directory of the worker",
+                    crate::compose::VOLUME_RECORDS_PATH,
+                    crate::compose::VOLUME_INSTRUCTIONS_FILE
+                )
+            }
+            Err(error) => return format!("the worker's explanation is not readable: {error}"),
+        }
+    }
+    serde_json::from_slice::<Problem>(&body).map_or_else(
+        |_| String::from_utf8_lossy(&body).into_owned(),
+        |problem| problem.detail,
+    )
 }
 
 /// An agent that predates Compose support answers its routes with 404.

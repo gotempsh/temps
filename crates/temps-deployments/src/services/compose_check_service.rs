@@ -258,6 +258,7 @@ impl ComposeCheckService {
             Ok(mut status) => *status = Some((support.clone(), Utc::now())),
             Err(poisoned) => *poisoned.into_inner() = Some((support.clone(), Utc::now())),
         }
+        self.executor.warn_about_removed_checkouts().await;
         support
     }
 

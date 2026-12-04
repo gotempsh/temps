@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
+use super::bind_sources::previous::StackState;
 use super::diagnostics::collect_redactable_values;
 use super::exec::isolated_docker_command;
 use super::resolve::ComposeCheckInput;
@@ -271,6 +272,9 @@ impl ComposeExecutor {
         self.write_security_override(&effective_dir, request, &image_owned_init_services)
             .await?;
 
+        self.recheck_old_places(&project_name, generation, &StackState::Running)
+            .await?;
+
         Ok(PreparedComposeDeploy {
             effective_dir,
             project_name,
@@ -302,14 +306,33 @@ impl ComposeExecutor {
             has_materialized_secrets,
         } = prepared;
 
+        // The previous stack has stopped, so its writable volumes can take
+        // this deployment's repository content before anything uses them.
+        let warnings = self
+            .apply_bind_seeds(&project_name, &secret_generation)
+            .await;
+        let warnings = match warnings {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                return Err(self
+                    .failed_before_starting(&project_name, &secret_generation, error)
+                    .await)
+            }
+        };
+        Self::report_bind_warnings(request, &warnings).await;
+
         // Ensure the shared Temps network exists before `up` attaches every
         // service to it (docker-compose.temps-network.yml, written above) —
         // this is the same network Temps-managed external services and
         // single-container app deployments join, so a compose service can
         // reach a Temps-managed database by name.
-        self.ensure_temps_network_exists()
-            .await
-            .map_err(|error| Box::new(ComposeDeployFailure::without_containers(error)))?;
+        if let Err(error) = self.ensure_temps_network_exists().await {
+            return Err(self
+                .failed_before_starting(&project_name, &secret_generation, error)
+                .await);
+        }
+        self.remove_outdated_networks(&effective_dir, &project_name, &compose_file)
+            .await;
 
         // 4. Run docker compose up. Images are already pulled (step 3) or built
         // (step 2), so `--pull never` would also work, but omitting `--pull`
@@ -328,6 +351,16 @@ impl ComposeExecutor {
             )
             .await
         {
+            // Compose may not have got as far as starting anything.
+            let (error, previous_stack) = self
+                .give_back(&project_name, &secret_generation, error)
+                .await;
+            if previous_stack.kept() {
+                return Err(Box::new(ComposeDeployFailure {
+                    previous_stack,
+                    ..ComposeDeployFailure::without_containers(error)
+                }));
+            }
             return Err(Box::new(
                 self.failure_with_discovered_containers(
                     &effective_dir,
@@ -339,6 +372,8 @@ impl ComposeExecutor {
                 .await,
             ));
         }
+        self.remove_rest_of_previous_stack(&project_name, &secret_generation)
+            .await;
 
         // 4b. `up -d` returns as soon as containers are created/started, not
         // once they're actually ready. Wait for every service to reach
@@ -429,6 +464,9 @@ impl ComposeExecutor {
             );
         }
 
+        self.prune_file_generations_or_defer(&project_name, Some(&secret_generation))
+            .await;
+
         info!(
             project = %project_name,
             services = containers.len(),
@@ -436,6 +474,75 @@ impl ComposeExecutor {
         );
 
         Ok(containers)
+    }
+
+    async fn failed_before_starting(
+        &self,
+        project_name: &str,
+        generation: &str,
+        error: ComposeError,
+    ) -> Box<ComposeDeployFailure> {
+        let (error, previous_stack) = self.give_back(project_name, generation, error).await;
+        Box::new(ComposeDeployFailure {
+            previous_stack,
+            ..ComposeDeployFailure::without_containers(error)
+        })
+    }
+
+    /// Networks only follow the Compose file through `docker compose up` when
+    /// Compose recorded their settings. The others, from an older version,
+    /// are removed with the stopped containers that use them.
+    async fn remove_outdated_networks(
+        &self,
+        project_dir: &Path,
+        project_name: &str,
+        compose_file: &str,
+    ) {
+        match self
+            .has_networks_compose_would_not_update(project_name)
+            .await
+        {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                warn!(project = %project_name, %error, "Cannot tell whether a Compose network has to be removed");
+                return;
+            }
+        }
+        if let Err(error) = Self::compose_down(project_dir, project_name, compose_file).await {
+            // `docker compose up` replaces what is left, or says why not.
+            warn!(project = %project_name, %error, "Could not remove the networks of the previous Compose stack");
+        }
+    }
+
+    /// `docker compose down` without `--volumes`: removes containers and
+    /// networks, keeps volumes.
+    async fn compose_down(
+        project_dir: &Path,
+        project_name: &str,
+        compose_file: &str,
+    ) -> Result<(), ComposeError> {
+        let mut command = isolated_docker_command();
+        command.args(["compose", "-p", project_name]);
+        Self::append_compose_input_args(&mut command, project_dir, compose_file);
+        command
+            .args(["down", "--remove-orphans", "--timeout", "30"])
+            .current_dir(project_dir)
+            .kill_on_drop(true);
+        let output = Self::bounded_command_output(
+            command,
+            std::time::Duration::from_secs(35),
+            project_name,
+            "docker compose down",
+        )
+        .await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(ComposeError::CommandFailed {
+            project: project_name.to_string(),
+            reason: format!("docker compose down failed with status {}", output.status),
+        })
     }
 
     /// Deploy a compose stack: write files, pull images, start containers,
@@ -525,7 +632,12 @@ impl ComposeExecutor {
                 return Ok(());
             }
             debug!(project = %project_name, "Project directory does not exist, removing the project's containers by label");
-            return self.remove_labeled_containers(project_name).await;
+            self.remove_labeled_containers(project_name).await?;
+            if remove_secrets {
+                self.prune_file_generations_or_defer(project_name, None)
+                    .await;
+            }
+            return Ok(());
         }
 
         // Fail before spawning `docker compose down` -- a control-plane
@@ -537,27 +649,23 @@ impl ComposeExecutor {
             .map(ToString::to_string)
             .unwrap_or_else(|| self.find_compose_file(&project_dir));
 
-        // down WITHOUT --volumes: removes containers and networks, keeps volumes
-        let mut command = isolated_docker_command();
-        command.args(["compose", "-p", project_name]);
-        Self::append_compose_input_args(&mut command, &project_dir, &compose_file);
-        command
-            .args(["down", "--remove-orphans", "--timeout", "30"])
-            .current_dir(&project_dir)
-            .kill_on_drop(true);
-        let output = Self::bounded_command_output(
-            command,
-            std::time::Duration::from_secs(35),
-            project_name,
-            "docker compose down",
-        )
-        .await?;
+        if repo_dir.is_none() && !project_dir.join(&compose_file).exists() {
+            // The directory is only there for the stack's volumes: a stack
+            // from a checkout never writes its Compose file to it.
+            debug!(project = %project_name, "The project directory has no Compose file, removing the project's containers by label");
+            self.remove_labeled_containers(project_name).await?;
+            if remove_secrets {
+                self.prune_file_generations_or_defer(project_name, None)
+                    .await;
+            }
+            return Ok(());
+        }
 
-        if !output.status.success() {
-            return Err(ComposeError::CommandFailed {
-                project: project_name.to_string(),
-                reason: format!("docker compose down failed with status {}", output.status),
-            });
+        Self::compose_down(&project_dir, project_name, &compose_file).await?;
+
+        if remove_secrets {
+            self.prune_file_generations_or_defer(project_name, None)
+                .await;
         }
 
         info!(project = %project_name, "Compose stack torn down (volumes preserved)");
@@ -619,6 +727,9 @@ impl ComposeExecutor {
         }
 
         self.destroy_labeled_resources(project_name).await?;
+        self.forget_stopped(project_name).await?;
+        self.prune_file_generations_or_defer(project_name, None)
+            .await;
 
         info!(project = %project_name, "Compose stack destroyed (volumes removed)");
         Ok(())

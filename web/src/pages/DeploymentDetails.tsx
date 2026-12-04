@@ -532,7 +532,9 @@ export function CancelledReason({
   const isExpanded =
     expandedByUser ??
     (deployment.failure?.code === 'container_exited' ||
-      deployment.failure?.code === 'out_of_memory')
+      deployment.failure?.code === 'out_of_memory' ||
+      // The error is the commands to run.
+      deployment.failure?.code === 'compose_volumes_in_checkout')
   if (!deployment.cancelled_reason) return null
   const isCancelled = deployment.status === 'cancelled'
   const failureReason = deploymentFailureSummary(deployment.cancelled_reason)
