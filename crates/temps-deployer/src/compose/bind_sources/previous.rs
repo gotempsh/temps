@@ -133,7 +133,7 @@ fn checkouts_dir_len(path: &Path) -> Option<usize> {
                     .is_some_and(|component| component.as_os_str() == "source")
             };
             *name == "temps-deployments"
-                || *name == "deployment-scratch"
+                || *name == crate::SCRATCH_DIR_NAME
                 || (*name == "compose-stacks" && source())
                 || name
                     .to_str()

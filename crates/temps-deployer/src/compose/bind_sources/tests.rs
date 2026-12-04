@@ -583,9 +583,7 @@ async fn links_among_the_volumes_lead_nowhere() {
 
         let checkout = Host::checkout(&[("data/a", "v1")]);
         let refused = match host.prepare(&compose, checkout.path()).await {
-            Ok((_, _, generation)) => {
-                host.executor.apply_bind_seeds(PROJECT, &generation).await
-            }
+            Ok((_, _, generation)) => host.executor.apply_bind_seeds(PROJECT, &generation).await,
             Err(error) => Err(error),
         };
 
@@ -593,7 +591,10 @@ async fn links_among_the_volumes_lead_nowhere() {
         assert!(error.contains("symbolic link"), "{error}");
         assert_eq!(snapshot(outside.path()), before);
         // What Temps knows about them is not there.
-        assert!(!host.executor.volume_records_dir(PROJECT).starts_with(project));
+        assert!(!host
+            .executor
+            .volume_records_dir(PROJECT)
+            .starts_with(project));
     }
 }
 
