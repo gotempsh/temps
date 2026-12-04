@@ -2909,9 +2909,13 @@ impl DeployImageJob {
             }
         };
 
-        // Save image to temp tar file
-        let tar_path =
-            std::env::temp_dir().join(format!("temps-image-transfer-{}.tar", uuid::Uuid::new_v4()));
+        // Removed on every way out of here, cancellation included: an image
+        // can be several gigabytes.
+        let scratch = self
+            .image_transfer_scratch()
+            .create_transient(context.deployment_id)
+            .await?;
+        let tar_path = scratch.path().join("image.tar");
 
         self.log(
             context,
@@ -2935,9 +2939,6 @@ impl DeployImageJob {
             if let Err(reason) =
                 verify_saved_image_id(&tar_path, image_tag, expected_image_id).await
             {
-                if let Err(e) = tokio::fs::remove_file(&tar_path).await {
-                    tracing::warn!("Failed to clean up image tar {:?}: {}", tar_path, e);
-                }
                 let msg = format!(
                     "Failed to transfer image '{}' to node '{}': the exported archive is not \
                      the verified image {} ({})",
@@ -2958,9 +2959,8 @@ impl DeployImageJob {
 
         let import_result = remote.import_image(tar_path.clone(), image_tag).await;
 
-        // Clean up local tar file regardless of result
-        if let Err(e) = tokio::fs::remove_file(&tar_path).await {
-            tracing::warn!("Failed to clean up image tar {:?}: {}", tar_path, e);
+        if let Err(error) = scratch.remove().await {
+            tracing::warn!(%error, "Failed to remove the archive of a transferred image");
         }
 
         if let Err(e) = import_result {
@@ -2983,6 +2983,15 @@ impl DeployImageJob {
 
         self.verify_imported_image_platform(image_tag, remote, node_name, context)
             .await
+    }
+
+    /// Where the archive of an image on its way to another node is written.
+    fn image_transfer_scratch(&self) -> crate::scratch::DeploymentScratchRoot {
+        let data_dir = self
+            .config_service
+            .as_ref()
+            .map_or_else(std::env::temp_dir, |config| config.data_dir());
+        crate::scratch::DeploymentScratchRoot::new(&data_dir)
     }
 
     /// Write log message to both job-specific log file and context log writer

@@ -409,13 +409,15 @@ impl DockerRuntime {
     /// session upload takes it. Refuses a context past
     /// [`MAX_SECRET_MOUNT_CONTEXT_GZIP_BYTES`] rather than exhausting memory.
     async fn create_gzipped_context(
+        &self,
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
         image_name: String,
     ) -> Result<bytes::Bytes, BuilderError> {
-        let tmp = Self::write_tar_context_file(context_path, dockerfile_path).await?;
+        let mut source = self
+            .write_tar_context_file(context_path, dockerfile_path)
+            .await?;
         tokio::task::spawn_blocking(move || {
-            let mut source = tmp.reopen().map_err(BuilderError::IoError)?;
             let mut encoder =
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
             let mut chunk = vec![0u8; 64 * 1024];
@@ -467,12 +469,13 @@ impl DockerRuntime {
         let (secret_dir, secret_sources) = write_build_secret_files(&request.build_secrets)?;
         let default_platform = self.detect_native_platform();
         let options = secret_mount_frontend_options(&request, &default_platform, &secret_sources);
-        let context = Self::create_gzipped_context(
-            request.context_path.clone(),
-            request.dockerfile_path.clone(),
-            request.image_name.clone(),
-        )
-        .await?;
+        let context = self
+            .create_gzipped_context(
+                request.context_path.clone(),
+                request.dockerfile_path.clone(),
+                request.image_name.clone(),
+            )
+            .await?;
 
         let configured_caps = self.build_limits.resource_caps();
         let (memory_bytes, _, _) = Self::resolve_build_resource_caps_for(configured_caps);

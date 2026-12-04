@@ -39,6 +39,9 @@ pub enum WorkflowError {
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
+    #[error(transparent)]
+    Scratch(#[from] crate::scratch::ScratchError),
+
     #[error("Other error: {0}")]
     Other(String),
 
@@ -164,6 +167,7 @@ impl WorkflowError {
             | Self::JobNotFound(_)
             | Self::IoError(_)
             | Self::SerializationError(_)
+            | Self::Scratch(_)
             | Self::Other(_) => false,
         }
     }

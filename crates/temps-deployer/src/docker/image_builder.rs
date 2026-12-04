@@ -371,41 +371,59 @@ impl DockerRuntime {
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
     ) -> Result<ImageImportStream, BuilderError> {
-        let tmp = Self::write_tar_context_file(context_path, dockerfile_path).await?;
+        let file = self
+            .write_tar_context_file(context_path, dockerfile_path)
+            .await?;
         // Read back in bounded chunks rather than a Vec.
-        let file = tokio::fs::File::from_std(tmp.reopen().map_err(BuilderError::IoError)?);
+        let file = tokio::fs::File::from_std(file);
         Ok(Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new()).map(
-                move |result| {
-                    let _owner = &tmp;
-                    result.map(|chunk| chunk.freeze())
-                },
-            ),
+            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
+                .map(|result| result.map(|chunk| chunk.freeze())),
         ))
     }
 
-    /// The build context, as a tar in a temporary file.
+    /// The build context as a tar, in a file without a name: the kernel frees
+    /// its space when the last descriptor closes, even if this process is
+    /// killed. Positioned at its start.
     pub(super) async fn write_tar_context_file(
+        &self,
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
-    ) -> Result<tempfile::NamedTempFile, BuilderError> {
-        let tmp = tempfile::NamedTempFile::new().map_err(BuilderError::IoError)?;
-        // Keep ownership in the blocking task; cancellation must not leave
-        // an orphan archive.
+    ) -> Result<std::fs::File, BuilderError> {
+        let scratch_dir = self.scratch_dir.clone();
         tokio::task::spawn_blocking(move || {
+            let file = Self::context_file(scratch_dir.as_deref())?;
             let dockerfile = dockerfile_path
                 .as_deref()
                 .and_then(|path| path.strip_prefix(&context_path).ok())
                 .unwrap_or_else(|| Path::new("Dockerfile"));
             let filter = crate::remote::load_context_filter(&context_path, dockerfile)?;
-            let file = tmp.reopen().map_err(BuilderError::IoError)?;
             let mut archive = tar::Builder::new(file);
             append_local_build_context(&mut archive, &context_path, Path::new(""), &filter)?;
-            archive.finish().map_err(BuilderError::IoError)?;
-            Ok::<_, BuilderError>(tmp)
+            let mut file = archive.into_inner().map_err(BuilderError::IoError)?;
+            std::io::Seek::rewind(&mut file).map_err(BuilderError::IoError)?;
+            Ok::<_, BuilderError>(file)
         })
         .await
         .map_err(|error| BuilderError::Other(format!("Build context tar task failed: {error}")))?
+    }
+
+    /// The context holds the whole checkout, so it goes to disk with it: the
+    /// OS temp directory is RAM on many distributions.
+    fn context_file(scratch_dir: Option<&Path>) -> Result<std::fs::File, BuilderError> {
+        let Some(directory) = scratch_dir else {
+            return tempfile::tempfile().map_err(BuilderError::IoError);
+        };
+        let scratch_error = |source| BuilderError::ScratchUnavailable {
+            path: directory.display().to_string(),
+            source,
+        };
+        let mut create = std::fs::DirBuilder::new();
+        create.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+        create.create(directory).map_err(scratch_error)?;
+        tempfile::tempfile_in(directory).map_err(scratch_error)
     }
 
     /// Detect the native platform for Docker builds.

@@ -269,7 +269,11 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the working directories under `/tmp/temps-deployments/` after each deployment. Unset it afterwards: with it set, nothing in that directory is ever cleaned up.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed server left behind stays until you remove it. A Docker Compose stack can have its data there, so look inside first and remove none that a container, running or stopped, mounts.
+
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps. The kept directories are then yours to remove.
+
+Older versions of Temps used `/tmp/temps-deployments/` and `/tmp/uploaded-source-*`, which is memory where `/tmp` is a tmpfs. Temps does not remove what they left there. It can be the only copy of a Compose stack's data, so the same applies before you remove any of it. Builds on worker nodes still write their context to the temp directory of the worker, and it is freed when the build ends.
 
 ---
 
