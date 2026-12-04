@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use temps_external_plugins::grants::{GrantError, PluginGrantConfig, PluginGrantService};
+use sea_orm::ConnectionTrait;
+use temps_external_plugins::grants::{
+    GrantError, PluginGrantConfig, PluginGrantService, PluginPermissionScope,
+};
 use temps_plugin_protocol::channel::PluginHostPermission;
 use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
@@ -457,4 +460,152 @@ async fn test_actor_migration_rolls_back_populated_tables_and_reapplies() {
     assert!(!persisted.ai_tools_enabled);
     assert!(recreated.config.permissions.is_empty());
     eprintln!("Actor migration: populated up -> down (all three tables absent, users preserved) -> up passed");
+}
+
+fn scope(permission: &str, project_ids: Option<Vec<i32>>) -> PluginPermissionScope {
+    PluginPermissionScope {
+        permission: permission.into(),
+        project_ids,
+    }
+}
+
+#[tokio::test]
+async fn test_update_permission_scopes_persist_are_edited_and_survive_a_client_without_them() {
+    let Some(database) = boot_database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    for id in [101, 102] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, \
+             preset, created_at, updated_at) \
+             VALUES ({id}, 'demo-{id}', 'demo-{id}', 'demo', 'example', '.', 'main', 'static', \
+             NOW(), NOW())"
+        ))
+        .await
+        .expect("project");
+    }
+    let service = PluginGrantService::new(db.clone());
+    service
+        .ensure_actor("scoped-plugin", "sha256:first", "service:scoped")
+        .await
+        .expect("create plugin actor");
+    let fresh = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(fresh.api_permissions, Some(vec![]), "nothing by default");
+    assert_eq!(fresh.permission_projects, Some(vec![]));
+
+    let save = |api_permissions, permission_projects| {
+        let service = service.clone();
+        async move {
+            service
+                .update(
+                    "scoped-plugin",
+                    PluginGrantConfig {
+                        api_permissions,
+                        permission_projects,
+                        ..configured_grants()
+                    },
+                )
+                .await
+        }
+    };
+    // Different projects for different permissions.
+    let api = vec![
+        scope("vulnerability_scans:read", Some(vec![101])),
+        scope("emails:read", Some(vec![102])),
+        scope("domains:read", None),
+    ];
+    let limits = vec![scope("projects_read", Some(vec![101]))];
+    save(Some(api.clone()), Some(limits.clone()))
+        .await
+        .expect("save scopes");
+
+    // A client that predates scopes sends neither list: both stay.
+    save(None, None).await.expect("save without scopes");
+    let kept = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(kept.api_permissions, Some(api.clone()));
+    assert_eq!(kept.permission_projects, Some(limits));
+
+    // Edited, then taken away.
+    let edited = vec![scope("vulnerability_scans:read", Some(vec![101, 102]))];
+    save(Some(edited.clone()), Some(vec![]))
+        .await
+        .expect("edit scopes");
+    let after = service.get("scoped-plugin").await.expect("grants").config;
+    assert_eq!(after.api_permissions, Some(edited.clone()));
+    assert_eq!(after.permission_projects, Some(vec![]));
+
+    for (what, api_permissions, permission_projects) in [
+        (
+            "a permission no plugin may hold",
+            Some(vec![scope("api_keys:read", None)]),
+            None,
+        ),
+        (
+            "a permission to change",
+            Some(vec![scope("projects:write", None)]),
+            None,
+        ),
+        (
+            "a permission that does not exist",
+            Some(vec![scope("weather:read", None)]),
+            None,
+        ),
+        (
+            "a whole-installation permission limited to a project",
+            Some(vec![scope("settings:read", Some(vec![101]))]),
+            None,
+        ),
+        (
+            "no projects",
+            Some(vec![scope("emails:read", Some(vec![]))]),
+            None,
+        ),
+        (
+            "a project that does not exist",
+            Some(vec![scope("emails:read", Some(vec![999_999]))]),
+            None,
+        ),
+        (
+            "the same project twice",
+            Some(vec![scope("emails:read", Some(vec![101, 101]))]),
+            None,
+        ),
+        (
+            "the same permission twice",
+            Some(vec![
+                scope("emails:read", None),
+                scope("emails:read", Some(vec![101])),
+            ]),
+            None,
+        ),
+        (
+            "a limit on a permission that has none",
+            None,
+            Some(vec![scope("ai_generate", Some(vec![101]))]),
+        ),
+        (
+            "a limit that lists no projects",
+            None,
+            Some(vec![scope("projects_read", None)]),
+        ),
+    ] {
+        assert!(
+            matches!(
+                save(api_permissions, permission_projects).await,
+                Err(GrantError::Invalid { .. })
+            ),
+            "{what} is refused"
+        );
+    }
+    assert_eq!(
+        service
+            .get("scoped-plugin")
+            .await
+            .expect("grants")
+            .config
+            .api_permissions,
+        Some(edited),
+        "a refused change changes nothing"
+    );
 }

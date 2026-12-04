@@ -73,12 +73,109 @@ pub struct PluginGrantsResponse {
     /// The only projects those changes may touch. Absent: every project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_project_ids: Option<Vec<i32>>,
+    /// The platform permissions the plugin asks to read with, what for, and
+    /// what an administrator granted of each.
+    pub api_permissions: Vec<PluginApiPermission>,
+    /// Limits of entries of `permissions` to some projects. One that is not
+    /// listed reaches every project.
+    pub permission_projects: Vec<crate::grants::PluginPermissionScope>,
+    /// The entries of `requested_permissions` that can be limited to some
+    /// projects.
+    pub limitable_permissions: Vec<PluginHostPermission>,
     /// Routes of the plugin that anyone can open without signing in.
     pub public_paths: Vec<String>,
     /// The platform events the plugin asks to receive.
     pub events: Vec<String>,
     /// What the plugin's container may connect to.
     pub outbound_network: PluginOutboundNetwork,
+}
+
+/// Whether a platform permission a plugin asks for can be granted.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginApiPermissionKind {
+    /// Reads project data: for every project or for chosen ones.
+    PerProject,
+    /// Reads data of the whole installation: granted or not.
+    WholeInstallation,
+    /// No plugin can be granted it.
+    Never,
+    /// This Temps has no permission of that name.
+    Unknown,
+}
+
+/// A platform permission a plugin asks for, and what it was given of it.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Eq)]
+pub struct PluginApiPermission {
+    /// The name of the permission, such as `vulnerability_scans:read`.
+    pub permission: String,
+    /// What the plugin says it needs it for.
+    pub reason: String,
+    pub kind: PluginApiPermissionKind,
+    /// Why it cannot be granted, when it cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub granted: bool,
+    /// The only projects it reaches, when it is granted for some. Absent
+    /// while `granted`: every project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<i32>>,
+}
+
+impl PluginApiPermission {
+    /// What `manifest` asks for, with what `config` gives of it.
+    fn all_of(
+        requests: &[temps_plugin_protocol::ApiPermissionRequest],
+        config: &crate::grants::PluginGrantConfig,
+    ) -> Vec<Self> {
+        use temps_auth::permissions::Permission;
+        use temps_auth::PluginReadAccess;
+
+        let mut seen = std::collections::HashSet::new();
+        requests
+            .iter()
+            .take(crate::channel::MAX_API_PERMISSION_REQUESTS)
+            .filter(|request| seen.insert(request.permission.as_str()))
+            .map(|request| {
+                let access = Permission::from_str(&request.permission)
+                    .map(|permission| permission.plugin_read_access());
+                let (kind, unavailable_reason) = match access {
+                    Some(PluginReadAccess::PerProject) => {
+                        (PluginApiPermissionKind::PerProject, None)
+                    }
+                    Some(PluginReadAccess::WholeInstance) => {
+                        (PluginApiPermissionKind::WholeInstallation, None)
+                    }
+                    Some(PluginReadAccess::Never(area)) => (
+                        PluginApiPermissionKind::Never,
+                        Some(format!("Never available to plugins: {area}")),
+                    ),
+                    Some(PluginReadAccess::NotARead) => (
+                        PluginApiPermissionKind::Never,
+                        Some("Only permissions to read can be granted this way".to_string()),
+                    ),
+                    None => (
+                        PluginApiPermissionKind::Unknown,
+                        Some("This version of Temps has no such permission".to_string()),
+                    ),
+                };
+                let grant = config
+                    .api_permissions
+                    .iter()
+                    .flatten()
+                    .find(|scope| scope.permission == request.permission)
+                    .filter(|_| unavailable_reason.is_none());
+                Self {
+                    permission: request.permission.chars().take(100).collect(),
+                    reason: request.reason.chars().take(300).collect(),
+                    kind,
+                    unavailable_reason,
+                    granted: grant.is_some(),
+                    project_ids: grant.and_then(|scope| scope.project_ids.clone()),
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a plugin's container may connect to on the network.
@@ -201,17 +298,22 @@ async fn put_plugin_grants(
     let requested = manifests
         .iter()
         .find(|manifest| manifest.name == name)
-        .map(|manifest| &manifest.host_permissions)
         .ok_or_else(|| {
             temps_core::problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Plugin Not Found")
                 .with_detail(format!("Plugin '{name}' is not running"))
         })?;
-    if config
+    let undeclared = config
         .permissions
         .iter()
-        .any(|permission| !requested.contains(permission))
-    {
+        .any(|permission| !requested.host_permissions.contains(permission))
+        || config.api_permissions.iter().flatten().any(|scope| {
+            !requested
+                .api_permissions
+                .iter()
+                .any(|request| request.permission == scope.permission)
+        });
+    if undeclared {
         return Err(temps_core::problemdetails::new(StatusCode::BAD_REQUEST)
             .with_title("Undeclared Plugin Permission")
             .with_detail(
@@ -272,10 +374,11 @@ async fn plugin_grants_response(
         .await
         .into_iter()
         .find(|manifest| manifest.name == name);
-    let (requested_permissions, public_paths, events) = manifest
+    let (requested_permissions, requested_api, public_paths, events) = manifest
         .map(|manifest| {
             (
                 manifest.host_permissions,
+                manifest.api_permissions,
                 manifest.public_paths,
                 manifest.events,
             )
@@ -288,6 +391,12 @@ async fn plugin_grants_response(
         .map_err(|error| service_problem(&error))?;
     let configured = state.service.manager().ai_available().await;
     Ok(PluginGrantsResponse {
+        api_permissions: PluginApiPermission::all_of(&requested_api, &grants.config),
+        permission_projects: grants.config.permission_projects.unwrap_or_default(),
+        limitable_permissions: crate::grants::LIMITABLE_PERMISSIONS
+            .into_iter()
+            .filter(|permission| requested_permissions.contains(permission))
+            .collect(),
         actor: grants.actor,
         requested_permissions,
         write_areas: grants.config.write_areas,
@@ -980,6 +1089,10 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             services::PluginResourceLimitsResponse,
             crate::manager::ServicePluginState,
             crate::grants::PluginGrantConfig,
+            crate::grants::PluginPermissionScope,
+            PluginApiPermission,
+            PluginApiPermissionKind,
+            temps_plugin_protocol::ApiPermissionRequest,
             PluginActorInfo,
             PluginAiCapability,
             PluginHostPermission,
@@ -1527,6 +1640,81 @@ mod tests {
         .await
         .expect_err("grant discovery must require system administration");
         assert_eq!(error.status_code, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn what_a_plugin_asks_for_is_listed_with_what_can_be_given_of_it() {
+        let ask = |permission: &str| temps_plugin_protocol::ApiPermissionRequest {
+            permission: permission.into(),
+            reason: format!("needs {permission}"),
+        };
+        let listed = PluginApiPermission::all_of(
+            &[
+                ask("vulnerability_scans:read"),
+                // Asked for twice, listed once.
+                ask("vulnerability_scans:read"),
+                ask("domains:read"),
+                ask("api_keys:read"),
+                ask("projects:write"),
+                ask("weather:read"),
+            ],
+            &crate::grants::PluginGrantConfig {
+                api_permissions: Some(
+                    ["vulnerability_scans:read", "api_keys:read", "emails:read"]
+                        .into_iter()
+                        .map(|permission| crate::grants::PluginPermissionScope {
+                            permission: permission.into(),
+                            project_ids: Some(vec![7]),
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .map(|entry| entry.permission.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "vulnerability_scans:read",
+                "domains:read",
+                "api_keys:read",
+                "projects:write",
+                "weather:read",
+            ]
+        );
+        assert_eq!(listed[0].kind, PluginApiPermissionKind::PerProject);
+        assert_eq!(listed[0].reason, "needs vulnerability_scans:read");
+        assert!(listed[0].granted);
+        assert_eq!(listed[0].project_ids, Some(vec![7]));
+        assert!(!listed[1].granted);
+        // One that cannot be given says why, and is never shown as given,
+        // even when a stored grant names it.
+        for (entry, kind, why) in [
+            (
+                &listed[2],
+                PluginApiPermissionKind::Never,
+                "Never available",
+            ),
+            (
+                &listed[3],
+                PluginApiPermissionKind::Never,
+                "Only permissions to read",
+            ),
+            (
+                &listed[4],
+                PluginApiPermissionKind::Unknown,
+                "no such permission",
+            ),
+        ] {
+            assert_eq!(entry.kind, kind, "{}", entry.permission);
+            assert!(!entry.granted && entry.project_ids.is_none());
+            assert!(entry
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(why)));
+        }
     }
 
     #[tokio::test]

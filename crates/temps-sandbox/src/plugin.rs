@@ -504,7 +504,10 @@ impl TempsPlugin for SandboxPlugin {
             ))
             .with_state(app_state)
             .merge(recording_router);
-        Some(PluginRoutes::new(router))
+        Some(PluginRoutes::new(temps_auth::never_for_plugins(
+            router,
+            "Sandboxes",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<utoipa::openapi::OpenApi> {

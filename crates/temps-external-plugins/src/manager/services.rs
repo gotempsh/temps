@@ -451,8 +451,7 @@ impl ExternalPluginManager {
             manifest.name.clone(),
             self.db.clone(),
             self.host_api.clone(),
-            manifest.capabilities.clone(),
-            manifest.host_permissions.clone(),
+            crate::channel::RequestedAccess::of(&manifest),
             manifest.published_events.clone(),
             self.watch_ready.clone(),
             target.build.clone(),
@@ -1081,7 +1080,10 @@ impl ExternalPluginManager {
         Some(
             PluginProxy::for_service(ServiceRoute::new(this), manifest.name.clone())
                 .with_public_paths(manifest.public_paths.clone())
-                .with_actor_minting(self.actor_crypto.clone(), !manifest.capabilities.is_empty()),
+                .with_actor_minting(
+                    self.actor_crypto.clone(),
+                    !manifest.capabilities.is_empty() || !manifest.api_permissions.is_empty(),
+                ),
         )
     }
 
@@ -1146,7 +1148,11 @@ impl ExternalPluginManager {
         Some(EventWaitSlot(waiting.clone()))
     }
 
-    pub(crate) async fn stopped_service_takes_events(&self, plugin_name: &str) -> bool {
+    pub(crate) async fn stopped_service_takes_event(
+        &self,
+        plugin_name: &str,
+        project_id: Option<i32>,
+    ) -> bool {
         use temps_plugin_protocol::channel::PluginHostPermission;
         let asks = self
             .services
@@ -1164,12 +1170,7 @@ impl ExternalPluginManager {
         asks && PluginGrantService::new(self.db.clone())
             .get(plugin_name)
             .await
-            .is_ok_and(|grants| {
-                grants
-                    .config
-                    .permissions
-                    .contains(&PluginHostPermission::EventsRead)
-            })
+            .is_ok_and(|grants| grants.config.delivers_event_of(project_id))
     }
 
     /// Let the next request try a plugin again at once, as if the pause

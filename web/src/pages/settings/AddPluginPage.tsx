@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { PluginAdminOnly } from '@/components/plugins/PluginAdminOnly'
 import { PluginImageForm } from '@/components/plugins/PluginImageForm'
 import { DeployedServiceForm } from '@/components/plugins/ServicePlugins'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { useAuth } from '@/contexts/AuthContext'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
@@ -16,17 +16,16 @@ import {
 } from '@/hooks/usePlugins'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import {
-  ADDED_PLUGIN_URL,
   PLUGINS_URL,
-  addedPluginState,
   offeredImage,
+  pluginPermissionsUrl,
 } from '@/lib/add-plugin-navigation'
 import { canManageExternalPlugins } from '@/lib/plugin-registry'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { PageHeader, SettingsGroup, useUrlState } from '@temps-sdk/ds'
 import { Info } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 
 const PLUGIN_SOURCES = [
   { value: 'image', label: 'From an image' },
@@ -58,15 +57,7 @@ export function AddPluginPage() {
       {canManageExternalPlugins(user?.role) ? (
         <AddPluginForms />
       ) : (
-        <Alert>
-          <Info className="size-4" />
-          <AlertTitle>Only an administrator can add a plugin</AlertTitle>
-          <AlertDescription>
-            <Button asChild variant="outline" size="sm" className="mt-2">
-              <Link to={PLUGINS_URL}>All plugins</Link>
-            </Button>
-          </AlertDescription>
-        </Alert>
+        <PluginAdminOnly title="Only an administrator can add a plugin" />
       )}
     </div>
   )
@@ -98,8 +89,7 @@ function AddPluginForms() {
     }
   }, [])
   const added = (name: string) => {
-    if (shown.current)
-      navigate(ADDED_PLUGIN_URL, { state: addedPluginState(name) })
+    if (shown.current) navigate(pluginPermissionsUrl(name))
   }
   const cancel = () => navigate(PLUGINS_URL)
 

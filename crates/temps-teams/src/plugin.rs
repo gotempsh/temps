@@ -119,7 +119,10 @@ impl TempsPlugin for TeamsPlugin {
             context.get_service::<dyn temps_core::MembershipPermissionResolver>(),
         );
 
-        Some(PluginRoutes::new(router(app_state)))
+        Some(PluginRoutes::new(temps_auth::never_for_plugins(
+            router(app_state),
+            "Teams and their members",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

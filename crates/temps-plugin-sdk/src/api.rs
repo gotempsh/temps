@@ -442,6 +442,47 @@ impl PlatformApi {
         .await
     }
 
+    /// Read any platform endpoint this plugin was granted.
+    ///
+    /// `path` is the one in the API reference, without `/api`. The manifest
+    /// must request the permission the endpoint needs (see
+    /// [`PluginManifestBuilder::api_permission`](crate::manifest::PluginManifestBuilder::api_permission)),
+    /// an administrator must have granted it for the project, and the user
+    /// this plugin acts for must hold it too. A refusal says which of these is
+    /// missing: [`PluginSdkError::denial_reason`].
+    ///
+    /// ```rust,no_run
+    /// # use temps_plugin_sdk::prelude::*;
+    /// # async fn example(api: &PlatformApi) -> Result<(), PluginSdkError> {
+    /// #[derive(serde::Deserialize)]
+    /// struct Scan {
+    ///     id: i32,
+    ///     total_count: i32,
+    /// }
+    /// let scan: Scan = api.get("/deployments/90/vulnerability-scan", &[]).await?;
+    /// # let _ = (scan.id, scan.total_count);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get<Res: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Res, PluginSdkError> {
+        let query = query
+            .iter()
+            .map(|(name, value)| format!("{}={}", urlencode(name), urlencode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.send(
+            HttpMethod::Get,
+            path.to_string(),
+            (!query.is_empty()).then_some(query),
+            None,
+        )
+        .await
+    }
+
     /// Issue a request and decode the response body.
     async fn send<Res: DeserializeOwned>(
         &self,

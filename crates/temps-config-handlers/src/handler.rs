@@ -1608,6 +1608,18 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
         .route("/settings/update/check", post(check_for_update))
         .route("/settings/disk-status", get(get_disk_status))
         .route("/v1/platform/feature-maturity", get(get_feature_maturity))
+        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
+        .route("/settings/routes/refresh", post(refresh_route_table))
+        .route("/settings/public-ingress", get(get_public_ingress_status))
+        .merge(temps_auth::never_for_plugins(
+            token_routes(),
+            "Tokens that let a machine join",
+        ))
+}
+
+/// The tokens a machine joins the cluster with.
+fn token_routes() -> Router<Arc<SettingsState>> {
+    Router::new()
         .route("/settings/join-token/generate", post(generate_join_token))
         .route("/settings/join-token", delete(revoke_join_token))
         .route("/settings/join-token/status", get(get_join_token_status))
@@ -1619,9 +1631,6 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
             "/settings/enrollment-tokens/{id}",
             delete(revoke_enrollment_token),
         )
-        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
-        .route("/settings/routes/refresh", post(refresh_route_table))
-        .route("/settings/public-ingress", get(get_public_ingress_status))
 }
 
 /// Return the build-time compatibility promise for every user-facing feature.
@@ -7906,6 +7915,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A plugin granted every read permission still learns nothing about the
+    /// tokens a machine joins with, while an administrator does.
+    #[tokio::test]
+    async fn join_and_enrollment_tokens_are_never_read_by_a_plugin() {
+        use tower::ServiceExt;
+        for uri in ["/settings/join-token/status", "/settings/enrollment-tokens"] {
+            let admin = guard_principal(temps_auth::Role::Admin);
+            let everything = || temps_auth::permissions::Permission::all();
+            let (plugin, delegation) = admin.delegated_to_plugin(
+                everything(),
+                everything()
+                    .into_iter()
+                    .map(|permission| (permission, temps_auth::GrantedProjects::All)),
+            );
+            for (auth, refused) in [(admin, false), (plugin, true)] {
+                let request = axum::http::Request::builder()
+                    .uri(uri)
+                    .extension(auth)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = unauthenticated_settings_router()
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status() == StatusCode::FORBIDDEN, refused, "{uri}");
+            }
+            assert!(
+                matches!(
+                    delegation.last_denial(),
+                    Some(temps_auth::DelegationDenial::NeverDelegable(_))
+                ),
+                "{uri}"
+            );
+        }
     }
 
     /// #2081: admin A reads the settings, admin B saves a change, then A

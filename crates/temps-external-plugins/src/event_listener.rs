@@ -379,7 +379,10 @@ impl PluginEventListener {
                 // as the service takes to start, so it happens off this loop;
                 // other plugins get the event without waiting for it.
                 if !manager.is_running(&manifest.name).await {
-                    if manager.stopped_service_takes_events(&manifest.name).await {
+                    if manager
+                        .stopped_service_takes_event(&manifest.name, event.project_id)
+                        .await
+                    {
                         // A bounded number wait; see
                         // `MAX_EVENTS_WAITING_FOR_START`.
                         match manager.event_wait_slot() {
@@ -404,7 +407,7 @@ impl PluginEventListener {
                     }
                     continue;
                 }
-                let Some(actor) = manager.event_recipient(&manifest.name, event_type).await else {
+                let Some(actor) = manager.event_recipient(&manifest.name, event).await else {
                     warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
                     continue;
                 };
@@ -440,7 +443,7 @@ impl PluginEventListener {
             );
             return false;
         }
-        let Some(actor) = manager.event_recipient(&plugin, &event.event_type).await else {
+        let Some(actor) = manager.event_recipient(&plugin, &event).await else {
             warn!(plugin = %plugin, event_type = %event.event_type, "Plugin event delivery denied by current host grant");
             return false;
         };

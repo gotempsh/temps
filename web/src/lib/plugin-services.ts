@@ -9,7 +9,10 @@ import type {
   ServicePluginResponse,
 } from '@/api/client/types.gen'
 import type { StatusTone } from '@temps-sdk/ds'
-import { pluginPermissionLabels } from './plugin-grants'
+import {
+  pluginApiPermissionLabel,
+  pluginPermissionLabels,
+} from './plugin-grants'
 
 /** The most plugins the server answers in one page. */
 const SERVICES_PAGE_SIZE = 100
@@ -211,6 +214,14 @@ export function pluginUpdateRequests(
       title: 'New permissions it asks for',
       items: difference.added_permissions.map(
         (permission) => pluginPermissionLabels[permission].label
+      ),
+    },
+    {
+      title: 'New data it asks to read',
+      items: difference.added_api_permissions.map(({ permission, reason }) =>
+        !reason?.trim()
+          ? pluginApiPermissionLabel(permission)
+          : `${pluginApiPermissionLabel(permission)}: ${reason}`
       ),
     },
     {

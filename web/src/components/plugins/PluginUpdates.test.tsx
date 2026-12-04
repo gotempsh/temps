@@ -30,6 +30,8 @@ const difference = (
   version_to: '1.1.0',
   added_permissions: [],
   removed_permissions: [],
+  added_api_permissions: [],
+  removed_api_permissions: [],
   added_capabilities: [],
   added_public_paths: [],
   added_events: [],
@@ -253,4 +255,27 @@ test('the update that waits is reviewed and approved in place, without a dialog'
   )
   expect(settled).toContain('No update waits for this plugin')
   expect(settled).toContain('disabled=""')
+})
+
+test('an update that asks to read more names the data and what for', () => {
+  const reading = difference({
+    added_api_permissions: [
+      {
+        permission: 'vulnerability_scans:read',
+        reason: 'Lists open findings',
+      },
+      { permission: 'emails:read', reason: '' },
+    ],
+    removed_api_permissions: ['logs:read'],
+    asks_for_more: true,
+  })
+  expect(pluginUpdateRequests(reading)).toEqual([
+    {
+      title: 'New data it asks to read',
+      items: ['Read vulnerability scans: Lists open findings', 'Read emails'],
+    },
+  ])
+  const markup = render(<PluginUpdateDifference difference={reading} />)
+  expect(markup).toContain('Approving does not allow new permissions')
+  expect(markup).toContain('No longer asks for: Read logs')
 })

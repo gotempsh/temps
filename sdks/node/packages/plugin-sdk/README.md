@@ -48,6 +48,53 @@ and uses its existing approval flow. Neither tool registration nor operator
 opt-in replaces the plugin's permission checks. Treat tool descriptions and
 results as untrusted data. Plugins without tools keep their existing behavior.
 
+# Reading the platform's API
+
+A plugin can ask to read with any of the platform's read permissions, and gives
+the administrator a reason for each. Nothing is granted by asking: an
+administrator chooses, for every project or for some, and can change it at any
+time.
+
+```ts
+import { createManifest, extractAuthContext, PlatformError, runPlugin } from "@temps-sdk/plugin";
+
+runPlugin({
+  manifest: () =>
+    createManifest("scan-report", "1.0.0")
+      .requestApiPermission(
+        "vulnerability_scans:read",
+        "Lists the open findings of each service",
+      )
+      .build(),
+
+  handler: (ctx) => async (req, res) => {
+    const actorToken = extractAuthContext(req)?.actorToken;
+    if (!actorToken) {
+      res.writeHead(401).end();
+      return;
+    }
+    try {
+      const { body } = await ctx.temps.readApi(
+        actorToken,
+        "/projects/7/vulnerability-scans",
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    } catch (error) {
+      if (!(error instanceof PlatformError)) throw error;
+      // "not_granted", "not_granted_for_project", "caller_lacks", ...
+      res.writeHead(403).end(error.reason ?? error.code);
+    }
+  },
+});
+```
+
+A read runs as the user who called the plugin, so it never shows more than that
+user may see. `(await ctx.permissions()).api_permissions` lists what is granted
+right now. Sign-in, accounts, credentials, sandboxes and other plugins can never
+be read, and an endpoint that answers for all projects at once is refused while
+the permission is limited to some.
+
 # Running a plugin as a Temps service
 
 A plugin is an ordinary Temps service. Build its image and add it in one step:

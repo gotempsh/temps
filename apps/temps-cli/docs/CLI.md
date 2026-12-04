@@ -5129,7 +5129,7 @@ Inspect or replace a plugin's host API permissions and AI limits
 **Subcommands:**
 
 - `get` - Show what a plugin asks for, what it is allowed, and what it can reach
-- `set` - Replace all host grants; --clear revokes all permissions immediately
+- `set` - Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 #### `plugin grants get <name>`
 
@@ -5137,18 +5137,20 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 #### `plugin grants set <name>`
 
-Replace all host grants; --clear revokes all permissions immediately
+Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
+| `--api <permissions...>` | Complete list of platform permissions to read with, each for every service or for some: vulnerability_scans:read=7,9. Omitted: as they are | - | No |
+| `--limit <permissions...>` | Complete list of host permissions limited to some services: deployments_read=7,9. Omitted: as they are | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
 | `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
 | `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
-| `--clear` | Revoke all host permissions | - | No |
+| `--clear` | Revoke everything the plugin was granted | - | No |
 
 ### `plugin services`
 

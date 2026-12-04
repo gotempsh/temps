@@ -109,6 +109,21 @@ pub enum ProjectOrder {
     Created,
 }
 
+/// Which projects a list may contain, applied to its total as well.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectVisibility<'a> {
+    /// Projects the caller may not see.
+    pub hidden: &'a [i32],
+    /// The only projects the list may contain, when it is limited to some.
+    pub only: Option<&'a [i32]>,
+}
+
+impl<'a> ProjectVisibility<'a> {
+    pub fn excluding(hidden: &'a [i32]) -> Self {
+        Self { hidden, only: None }
+    }
+}
+
 /// Optional group membership filter for [`ProjectService::get_projects_paginated_excluding_search`].
 #[derive(Debug, Clone, Copy)]
 pub enum GroupFilter {

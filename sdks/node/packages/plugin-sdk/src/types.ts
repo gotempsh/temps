@@ -47,6 +47,20 @@ export interface PluginManifest {
   events: string[];
   /** Requested host access. The administrator must separately approve each permission. */
   host_permissions?: PluginHostPermission[];
+  /**
+   * Platform permissions the plugin asks to read with. Requests too: nothing
+   * is readable until an administrator grants it, for every project or for
+   * chosen ones.
+   */
+  api_permissions?: ApiPermissionRequest[];
+}
+
+/** A platform permission a plugin asks for, with what it needs it for. */
+export interface ApiPermissionRequest {
+  /** The name of the permission, such as `vulnerability_scans:read`. */
+  permission: string;
+  /** Shown to the administrator who decides. */
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -65,6 +79,7 @@ export interface ManifestMessage {
   health_path: string;
   events: string[];
   host_permissions?: PluginHostPermission[];
+  api_permissions?: ApiPermissionRequest[];
 }
 
 export interface ReadyMessage {
@@ -131,7 +146,22 @@ export interface PluginHostCapabilities {
   actor: PluginActor;
   /** Effective permissions at query time; the host rechecks them on every operation. */
   permissions: PluginHostPermission[];
+  /** Granted platform permissions. Absent from a Temps that predates them. */
+  api_permissions?: ApiPermissionGrant[];
   ai: PluginAiCapabilities;
+}
+
+/** A platform permission an administrator granted this plugin. */
+export interface ApiPermissionGrant {
+  permission: string;
+  /** The only projects it reaches. Absent: every project. */
+  project_ids?: number[];
+}
+
+/** What the platform answered to a read of its API. */
+export interface ApiAnswer<T> {
+  status: number;
+  body: T;
 }
 
 export interface PluginAiRequest {
@@ -148,9 +178,24 @@ export interface PluginAiResponse {
   model: string;
 }
 
+/** Which step of the authorization refused a call. */
+export type DenialReason =
+  /** The manifest does not request the permission. */
+  | "not_requested"
+  /** It is requested, and an administrator has not granted it. */
+  | "not_granted"
+  /** It is granted, but not for the project this call reads. */
+  | "not_granted_for_project"
+  /** No plugin can be granted this. */
+  | "never_delegable"
+  /** The user the plugin acts for may not read it either. */
+  | "caller_lacks";
+
 export interface ChannelError {
   code: ChannelErrorCode;
   message: string;
+  /** Absent from a Temps that predates it. May be one this SDK does not list. */
+  reason?: DenialReason | (string & {});
 }
 
 export interface ChannelRequest {
@@ -239,6 +284,12 @@ export interface TempsUserContext {
   userEmail?: string;
   role: string;
   requestId: string;
+  /**
+   * Lets the plugin act for the caller for a short while. Present when its
+   * manifest asks for API access and the caller is signed in. Never log or
+   * store it.
+   */
+  actorToken?: string;
 }
 
 // ---------------------------------------------------------------------------

@@ -187,3 +187,67 @@ it.each([
     client.close();
   },
 );
+
+describe("reading the platform's API", () => {
+  it("sends one read as the user who called the plugin", async () => {
+    const socket = new TestSocket();
+    const client = new TempsClient(socket);
+    const pending = client.readApi<{ id: number }>(
+      "actor-token",
+      "/projects/7/vulnerability-scans",
+      { page: 2, search: "a b", missing: undefined },
+    );
+    expect(JSON.parse(socket.sent[0]!).call).toEqual({
+      method: "api_call",
+      params: {
+        method: "GET",
+        path: "/projects/7/vulnerability-scans",
+        query: "page=2&search=a+b",
+        actor: "actor-token",
+      },
+    });
+    socket.reply(1, { status: 200, body: '{"id":4}' });
+    expect(await pending).toEqual({ status: 200, body: { id: 4 } });
+    client.close();
+  });
+
+  it("says which step refused a read", async () => {
+    const socket = new TestSocket();
+    const client = new TempsClient(socket);
+    const pending = client.readApi("actor-token", "/vulnerability-scans/4");
+    socket.callbacks.get("message")?.(
+      JSON.stringify({
+        type: "response",
+        id: 1,
+        outcome: {
+          err: {
+            code: "permission_denied",
+            message: "why",
+            reason: "not_granted_for_project",
+          },
+        },
+      }),
+    );
+    await expect(pending).rejects.toMatchObject({
+      code: "permission_denied",
+      reason: "not_granted_for_project",
+    });
+    client.close();
+  });
+
+  it("asks for a platform permission once, with its reason", () => {
+    const manifest = createManifest("example", "1.0.0")
+      .requestApiPermission("vulnerability_scans:read", "Lists open findings")
+      .requestApiPermission("vulnerability_scans:read", "Again")
+      .build();
+    expect(manifest.api_permissions).toEqual([
+      {
+        permission: "vulnerability_scans:read",
+        reason: "Lists open findings",
+      },
+    ]);
+    expect(
+      "api_permissions" in createManifest("example", "1.0.0").build(),
+    ).toBe(false);
+  });
+});

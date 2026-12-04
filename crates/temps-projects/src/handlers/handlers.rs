@@ -34,7 +34,7 @@ use super::types::{
     UpdateDeploymentConfigRequest, UpdateGitSettingsRequest, UpdateProjectSettingsRequest,
     UpdateServiceTemplateRuntimeRequest, UpgradeServiceTemplateRequest,
 };
-use crate::services::project::{GroupFilter, ProjectOrder};
+use crate::services::project::{GroupFilter, ProjectOrder, ProjectVisibility};
 use crate::template_creation::{
     canonicalize_template_upgrade_environment_variables, missing_required_template_configuration,
     require_template_creation_permissions, resolve_image_template_runtime,
@@ -1397,10 +1397,7 @@ pub(crate) async fn hidden_project_ids_for_caller(
     project_access_checker: Option<&Arc<dyn temps_core::ProjectAccessChecker>>,
     auth: &temps_auth::context::AuthContext,
 ) -> Result<Vec<i32>, Problem> {
-    if auth.is_deployment_token()
-        || auth.is_admin()
-        || auth.has_role(&temps_auth::permissions::Role::PlatformAdmin)
-    {
+    if auth.is_deployment_token() || auth.bypasses_project_membership() {
         return Ok(Vec::new());
     }
     let Some(checker) = project_access_checker else {
@@ -1505,13 +1502,18 @@ pub async fn get_projects(
     // keeps its name out of the list in the first place. Instance
     // administrators are exempt, matching `project_access_guard!`.
     let hidden = resolve_hidden_projects(&state, &auth).await?;
+    // A plugin granted some projects sees those and counts only those.
+    let only = auth.delegated_project_filter(&Permission::ProjectsRead);
 
     let (projects, total) = state
         .project_service
         .get_projects_paginated_filtered(
             page,
             per_page,
-            &hidden,
+            ProjectVisibility {
+                hidden: &hidden,
+                only: only.as_deref(),
+            },
             search,
             group_filter,
             params.sort.unwrap_or_default(),

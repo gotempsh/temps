@@ -115,7 +115,8 @@ pub mod prelude {
     pub use crate::context::PluginContext;
     pub use crate::error::PluginSdkError;
     pub use crate::manifest::{
-        NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest, UiManifest, UiRoute,
+        ApiPermissionRequest, NavEntry, NavSection, PluginCapability, PluginEvent, PluginManifest,
+        UiManifest, UiRoute,
     };
     pub use crate::ExternalPlugin;
     pub use crate::{PublishWatchEvent, WatchEventAck};

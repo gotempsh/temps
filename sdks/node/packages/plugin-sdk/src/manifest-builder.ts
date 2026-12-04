@@ -7,7 +7,14 @@
  * Mirrors the Rust `PluginManifest::builder()` pattern.
  */
 
-import type { NavEntry, NavSection, PluginManifest, PluginHostPermission, UiManifest } from "./types.js";
+import type {
+  ApiPermissionRequest,
+  NavEntry,
+  NavSection,
+  PluginHostPermission,
+  PluginManifest,
+  UiManifest,
+} from "./types.js";
 
 export class ManifestBuilder {
   private _name: string;
@@ -20,6 +27,7 @@ export class ManifestBuilder {
   private _healthPath = "/health";
   private _events: string[] = [];
   private _hostPermissions: PluginHostPermission[] = [];
+  private _apiPermissions: ApiPermissionRequest[] = [];
 
   constructor(name: string, version: string) {
     this._name = name;
@@ -91,6 +99,19 @@ export class ManifestBuilder {
     return this;
   }
 
+  /**
+   * Ask to read with a platform permission, such as
+   * `vulnerability_scans:read`, and say what for. This does not grant it: an
+   * administrator chooses, for every project or for some. Asking twice keeps
+   * the first reason.
+   */
+  requestApiPermission(permission: string, reason: string): this {
+    if (!this._apiPermissions.some((asked) => asked.permission === permission)) {
+      this._apiPermissions.push({ permission, reason });
+    }
+    return this;
+  }
+
   build(): PluginManifest {
     return {
       name: this._name,
@@ -103,6 +124,11 @@ export class ManifestBuilder {
       health_path: this._healthPath,
       events: this._events,
       host_permissions: [...this._hostPermissions],
+      // Left out when empty, so a plugin that asks for none sends what it
+      // always sent.
+      ...(this._apiPermissions.length > 0
+        ? { api_permissions: [...this._apiPermissions] }
+        : {}),
     };
   }
 }

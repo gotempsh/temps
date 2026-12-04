@@ -42,7 +42,7 @@ A plugin's own database is a managed database linked to the plugin's service, ex
 
 The plugin channel checks both before it delegates a mutating call, in addition to the permission itself and to the acting user's own permissions, which the real handler still enforces. The service a call targets is read from the record it names (`/projects/{id}`, or the owning project of an environment or deployment), from the project the path is below (`/projects/{id}/environments` to create an environment, `/projects/{id}/environments/{id}/deploy/image` to deploy an image, which are the routes the platform serves for those two) or, for a collection, from `project_id` in the body. A plugin limited to some services cannot create a service, and a call whose target service cannot be determined is refused. A refusal says which area or service was outside the limit, and is audited like any other denied host operation.
 
-Reads are not narrowed by this decision: `api_read` and the `*_read` permissions keep their instance-wide meaning.
+Reads are not narrowed by this decision: `api_read` and the `*_read` permissions keep their instance-wide meaning. ([ADR-125](./125-plugins-read-any-api-data-by-permission-and-project.md) lets an administrator limit them, and adds reads by permission and project.)
 
 ### D4. What a plugin asks for is shown before it is allowed
 

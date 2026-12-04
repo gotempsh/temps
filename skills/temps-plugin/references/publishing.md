@@ -181,8 +181,9 @@ bunx --bun @temps-sdk/cli plugin services
 bunx --bun @temps-sdk/cli plugin grants get route-checker
 ```
 
-`plugin grants set` replaces the whole list: it revokes every permission it does not
-repeat. Show the administrator what `get` prints and the complete list you propose.
+`plugin grants set --grant` replaces the whole list: it revokes every permission it does
+not repeat. `--api` and `--limit` replace what the plugin may read through the API and
+where, and given alone they keep the rest. Show the administrator what `get` prints and the complete list you propose.
 
 **The person runs:**
 
@@ -197,7 +198,11 @@ a database to the service. A manifest that asks for the control-plane database o
 instance data directory is refused.
 
 A newly added plugin has no permissions. Grant only permissions declared and used by the
-plugin. A declaration does not self-approve a grant. An update is a new deployment of the
+plugin. For data beyond projects, environments and deployments, the manifest requests the
+platform permission the endpoint needs with a reason (`api_permission` in Rust,
+`requestApiPermission` in TypeScript), and an administrator allows each for every service
+or for chosen ones; read it with `PlatformApi::get` or `ctx.temps.readApi`, and treat a
+refusal as a normal state. A declaration does not self-approve a grant. An update is a new deployment of the
 service. Temps does not follow it: the plugin is pinned to the build an administrator
 approved, the new build waits with what it asks for beyond the approved one, and it runs
 as the plugin only once an administrator approves that deployment. Approving allows no

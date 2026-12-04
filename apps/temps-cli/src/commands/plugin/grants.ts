@@ -34,6 +34,12 @@ const WRITE_AREAS = ["projects", "environments", "deployments"] as const;
 /** How many services a permission to change can be limited to. */
 const MAX_WRITE_PROJECTS = 100;
 
+/** How many services one permission to read can be limited to. */
+const MAX_READ_PROJECTS = 1000;
+
+/** A permission and the services it reaches; `null` is every service. */
+type PermissionScope = { permission: string; project_ids: number[] | null };
+
 type GrantConfig = {
   permissions: (typeof HOST_PERMISSIONS)[number][];
   ai_daily_call_limit: number;
@@ -42,16 +48,59 @@ type GrantConfig = {
   write_areas: (typeof WRITE_AREAS)[number][];
   /** The services its changes are limited to; `null` is every service. */
   write_project_ids: number[] | null;
+  /** Platform permissions to read with. Left out: as they are. */
+  api_permissions?: PermissionScope[];
+  /** Limits of `permissions` to some services. Left out: as they are. */
+  permission_projects?: PermissionScope[];
 };
 
 export type GrantOptions = {
   grant?: readonly string[];
+  api?: readonly string[];
+  limit?: readonly string[];
   aiDailyCalls?: string;
   aiMaxTokens?: string;
   write?: readonly string[];
   writeProject?: readonly string[];
   clear?: boolean;
 };
+
+/**
+ * The permissions of `--api` or `--limit`, each with the services it is
+ * limited to: `vulnerability_scans:read=7,9`. The word `none` alone is an
+ * empty list.
+ */
+function permissionScopes(
+  flag: "--api" | "--limit",
+  values: readonly string[],
+): PermissionScope[] {
+  if (values.length === 1 && values[0] === "none") return [];
+  const scopes = values.map((value): PermissionScope => {
+    const [permission = "", ids, ...rest] = value.split("=");
+    const projects = ids === undefined ? null : [...new Set(ids.split(","))];
+    if (
+      rest.length > 0 ||
+      !/^[a-z][a-z0-9_]*(:[a-z_]+)?$/.test(permission) ||
+      (projects !== null &&
+        (projects.length > MAX_READ_PROJECTS ||
+          projects.some((id) => !/^[1-9]\d{0,9}$/.test(id))))
+    )
+      throw new PluginCommandError(
+        `${flag} takes a permission, or a permission and at most ${MAX_READ_PROJECTS} service ids: vulnerability_scans:read=7,9. Use "${flag} none" for none.`,
+      );
+    if (flag === "--limit" && projects === null)
+      throw new PluginCommandError(
+        `--limit ${permission} needs the service ids it is limited to: ${permission}=7,9. Leave it out to allow every service.`,
+      );
+    return {
+      permission,
+      project_ids: projects === null ? null : projects.map(Number),
+    };
+  });
+  if (new Set(scopes.map((scope) => scope.permission)).size !== scopes.length)
+    throw new PluginCommandError(`${flag} names a permission more than once.`);
+  return scopes;
+}
 
 /** Where a permission to change reaches, from `--write` and `--write-project`. */
 function writeScope(
@@ -157,8 +206,49 @@ export function requestedGrants(options: GrantOptions): GrantConfig | undefined 
       "--ai-max-tokens",
     ),
     ...writeScope(options, permissions),
+    ...readScopes(options),
   };
 }
+
+/** What `--api` and `--limit` ask for. One that was not given is left out. */
+function readScopes(
+  options: GrantOptions,
+): Pick<GrantConfig, "api_permissions" | "permission_projects"> {
+  return {
+    ...(options.api
+      ? { api_permissions: permissionScopes("--api", options.api) }
+      : {}),
+    ...(options.limit
+      ? { permission_projects: permissionScopes("--limit", options.limit) }
+      : {}),
+  };
+}
+
+/**
+ * What to send when only `--api` or `--limit` was given: the rest stays as it
+ * is. Without this, a change of what a plugin may read would take away what
+ * else it was allowed.
+ */
+export function readScopesOver(
+  options: GrantOptions,
+  current: PluginGrantsResponse,
+): GrantConfig {
+  return {
+    permissions: current.permissions as GrantConfig["permissions"],
+    ai_daily_call_limit: current.ai.daily_call_limit,
+    ai_max_output_tokens: current.ai.max_output_tokens,
+    write_areas: current.write_areas as GrantConfig["write_areas"],
+    write_project_ids: current.write_project_ids ?? null,
+    ...readScopes(options),
+  };
+}
+
+/** Whether only what a plugin may read, or where, was given. */
+const onlyReadScopes = (options: GrantOptions) =>
+  (options.api !== undefined || options.limit !== undefined) &&
+  !options.clear &&
+  requestedGrants({ ...options, api: undefined, limit: undefined }) ===
+    undefined;
 
 // Plugin APIs intentionally use local interfaces, outside the canonical core SDK.
 interface PluginGrantsResponse {
@@ -175,6 +265,17 @@ interface PluginGrantsResponse {
   requested_permissions: string[];
   write_areas: string[];
   write_project_ids?: number[] | null;
+  /** Absent from a Temps that predates them. */
+  api_permissions?: Array<{
+    permission: string;
+    reason: string;
+    kind: string;
+    unavailable_reason?: string | null;
+    granted: boolean;
+    project_ids?: number[] | null;
+  }>;
+  permission_projects?: PermissionScope[];
+  limitable_permissions?: string[];
   public_paths: string[];
   events: string[];
   outbound_network: { profile: string; detail: string; settings_path: string };
@@ -188,7 +289,9 @@ export function grantReplacement(options: GrantOptions) {
       options.aiDailyCalls ||
       options.aiMaxTokens ||
       options.write ||
-      options.writeProject
+      options.writeProject ||
+      options.api ||
+      options.limit
     )
       throw new PluginCommandError(
         "Use --clear by itself to revoke all host permissions.",
@@ -199,12 +302,14 @@ export function grantReplacement(options: GrantOptions) {
       ai_max_output_tokens: 1024,
       write_areas: [],
       write_project_ids: null,
+      api_permissions: [],
+      permission_projects: [],
     };
   }
   const grants = requestedGrants(options);
   if (!grants)
     throw new PluginCommandError(
-      "Specify --grant or --clear. Grants replace the complete permission list.",
+      "Specify --grant, --api, --limit or --clear. Grants replace the complete permission list.",
     );
   return grants;
 }
@@ -241,9 +346,17 @@ export function registerPluginGrantCommands(plugin: Command) {
   grants
     .command("set <name>")
     .description(
-      "Replace all host grants; --clear revokes all permissions immediately",
+      "Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately",
     )
     .option("--grant <permissions...>", "Complete list of permissions to grant")
+    .option(
+      "--api <permissions...>",
+      "Complete list of platform permissions to read with, each for every service or for some: vulnerability_scans:read=7,9. Omitted: as they are",
+    )
+    .option(
+      "--limit <permissions...>",
+      "Complete list of host permissions limited to some services: deployments_read=7,9. Omitted: as they are",
+    )
     .option("--ai-daily-calls <count>", "Daily AI call limit (0–10000)")
     .option(
       "--ai-max-tokens <count>",
@@ -257,13 +370,26 @@ export function registerPluginGrantCommands(plugin: Command) {
       "--write-project <ids...>",
       "With api_write: the only services that may change. Omitted: every service",
     )
-    .option("--clear", "Revoke all host permissions")
+    .option("--clear", "Revoke everything the plugin was granted")
     .action(async (name: string, options: GrantOptions) => {
       pluginName(name);
-      const body = grantReplacement(options);
+      const partial = onlyReadScopes(options);
+      // Refuses what is not valid before anything is sent.
+      const replacement = partial
+        ? readScopes(options)
+        : grantReplacement(options);
       await requireAuth();
       await setupClient();
       try {
+        let body: object = replacement;
+        if (partial) {
+          const current = await client.get<
+            { 200: PluginGrantsResponse },
+            unknown,
+            true
+          >({ url: `/x/plugins/${name}/grants`, throwOnError: true });
+          body = readScopesOver(options, current.data);
+        }
         const result = await client.put<
           { 200: PluginGrantsResponse },
           unknown,

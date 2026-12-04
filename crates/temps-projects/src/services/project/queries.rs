@@ -274,7 +274,7 @@ impl ProjectService {
         self.get_projects_paginated_filtered(
             page,
             per_page,
-            hidden,
+            super::ProjectVisibility::excluding(hidden),
             search,
             None,
             super::ProjectOrder::default(),
@@ -293,7 +293,7 @@ impl ProjectService {
         &self,
         page: i64,
         per_page: i64,
-        hidden: &[i32],
+        visibility: super::ProjectVisibility<'_>,
         search: Option<&str>,
         group_filter: Option<GroupFilter>,
         order: super::ProjectOrder,
@@ -343,8 +343,12 @@ impl ProjectService {
 
         let filtered = || {
             let mut query = Self::live_projects();
-            if !hidden.is_empty() {
-                query = query.filter(projects::Column::Id.is_not_in(hidden.iter().copied()));
+            if !visibility.hidden.is_empty() {
+                query =
+                    query.filter(projects::Column::Id.is_not_in(visibility.hidden.iter().copied()));
+            }
+            if let Some(only) = visibility.only {
+                query = query.filter(projects::Column::Id.is_in(only.iter().copied()));
             }
             if let Some(search) = search {
                 let pattern = format!("%{}%", escape_like(search));

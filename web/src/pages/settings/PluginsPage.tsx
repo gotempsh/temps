@@ -52,16 +52,16 @@ import {
 } from 'lucide-react'
 import { createElement, useEffect, useState } from 'react'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
-import { Link, useLocation, useNavigate } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import {
   ADD_PLUGIN_URL,
-  addedPlugin,
   offeredImageState,
+  pluginPermissionsUrl,
+  pluginUpdateUrl,
 } from '@/lib/add-plugin-navigation'
 import { RepositoryCatalog } from '@/components/plugins/RepositoryCatalog'
 import { PluginNavigationHint } from '@/components/plugins/PluginNavigationHint'
-import { PluginPermissionsDialog } from '@/components/plugins/PluginPermissionsDialog'
 import {
   PluginDisabledNote,
   PluginEnableButton,
@@ -69,7 +69,6 @@ import {
 } from '@/components/plugins/PluginControls'
 import {
   PluginPinnedBuild,
-  PluginUpdateDialog,
   PluginUpdateNotice,
 } from '@/components/plugins/PluginUpdates'
 import {
@@ -96,19 +95,6 @@ export function PluginsPage() {
     services.data?.plugins.find((plugin) => plugin.name === name)
   const [uninstallName, setUninstallName] = useState<string | null>(null)
   const navigate = useNavigate()
-  const location = useLocation()
-  // A plugin just added on its own page: what it asks for is shown first.
-  const [permissionsName, setPermissionsName] = useState<string | null>(() =>
-    addedPlugin(location.state)
-  )
-  const closePermissions = () => {
-    setPermissionsName(null)
-    // Seen: Back or a reload does not open it again.
-    if (addedPlugin(location.state) !== null)
-      navigate({ search: location.search }, { replace: true, state: null })
-  }
-  // The plugin whose waiting update is being reviewed.
-  const [updateName, setUpdateName] = useState<string | null>(null)
   const [reloadFailures, setReloadFailures] = useState<ReloadFailureResponse[]>(
     []
   )
@@ -191,26 +177,6 @@ export function PluginsPage() {
 
   return (
     <div className="w-full min-w-0 space-y-6">
-      <PluginPermissionsDialog
-        name={permissionsName}
-        open={canManagePlugins && permissionsName !== null}
-        onOpenChange={(open) => {
-          if (!open) closePermissions()
-        }}
-        onSensitiveError={handleSensitiveActionError}
-      />
-      <PluginUpdateDialog
-        plugin={updateName === null ? undefined : serviceOf(updateName)}
-        open={canManagePlugins && updateName !== null}
-        onOpenChange={(open) => {
-          if (!open) setUpdateName(null)
-        }}
-        onSensitiveError={handleSensitiveActionError}
-        // What an update newly asks for is off until it is chosen.
-        onApproved={(name, asksForMore) => {
-          if (asksForMore) setPermissionsName(name)
-        }}
-      />
       {canManagePlugins && verificationDialog}
       <ConfirmDeleteDialog
         open={canManagePlugins && uninstallName !== null}
@@ -255,7 +221,7 @@ export function PluginsPage() {
         <PluginUpdateNotice
           services={services.data}
           disabled={managementPending}
-          onReview={setUpdateName}
+          onReview={(name) => navigate(pluginUpdateUrl(name))}
         />
       )}
       <Tabs value={tab} onValueChange={setTab} className="space-y-6">
@@ -434,13 +400,17 @@ export function PluginsPage() {
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
                             <DropdownMenuItem
-                              onSelect={() => setPermissionsName(plugin.name)}
+                              onSelect={() =>
+                                navigate(pluginPermissionsUrl(plugin.name))
+                              }
                             >
                               <Shield className="mr-2 size-4" /> Permissions
                             </DropdownMenuItem>
                             {serviceOf(plugin.name)?.pending_update && (
                               <DropdownMenuItem
-                                onSelect={() => setUpdateName(plugin.name)}
+                                onSelect={() =>
+                                  navigate(pluginUpdateUrl(plugin.name))
+                                }
                               >
                                 <GitCompareArrows className="mr-2 size-4" />{' '}
                                 Review update

@@ -96,6 +96,12 @@ pub struct ChannelError {
     pub code: ChannelErrorCode,
     /// Human-readable description.
     pub message: String,
+    /// Which step of the authorization refused the call, when one did.
+    ///
+    /// Absent from a platform that predates it, and for errors that are not
+    /// about authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DenialReason>,
 }
 
 impl ChannelError {
@@ -103,8 +109,39 @@ impl ChannelError {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
     }
+
+    /// A refusal that names the step that refused it.
+    pub fn denied(reason: DenialReason, message: impl Into<String>) -> Self {
+        Self {
+            code: ChannelErrorCode::PermissionDenied,
+            message: message.into(),
+            reason: Some(reason),
+        }
+    }
+}
+
+/// Why a call was refused, so a plugin can tell its user what to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenialReason {
+    /// The manifest of the plugin does not request the permission. Only a new
+    /// version of the plugin can change that.
+    NotRequested,
+    /// The manifest requests it and an administrator has not granted it.
+    NotGranted,
+    /// It is granted, but not for the project this call reads.
+    NotGrantedForProject,
+    /// No plugin can be granted this.
+    NeverDelegable,
+    /// The user the plugin acts for lacks the permission, or access to the
+    /// project.
+    CallerLacks,
+    /// A reason this build of the SDK does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl std::fmt::Display for ChannelError {
@@ -554,7 +591,21 @@ pub struct PluginAiCapability {
 pub struct HostCapabilities {
     pub actor: PluginActorInfo,
     pub permissions: Vec<PluginHostPermission>,
+    /// The platform permissions granted to this plugin. Empty from a platform
+    /// that predates them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_permissions: Vec<ApiPermissionGrant>,
     pub ai: PluginAiCapability,
+}
+
+/// A platform permission an administrator granted a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiPermissionGrant {
+    /// The name of the permission, such as `vulnerability_scans:read`.
+    pub permission: String,
+    /// The only projects it reaches. Absent: every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

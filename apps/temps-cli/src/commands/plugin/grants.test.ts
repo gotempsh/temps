@@ -87,7 +87,48 @@ test("explicit clear revokes all permissions and disables AI quota", () => {
     ai_max_output_tokens: 1024,
     write_areas: [],
     write_project_ids: null,
+    api_permissions: [],
+    permission_projects: [],
   });
+});
+
+test("what a plugin may read is named per permission, for every service or for some", () => {
+  expect(
+    requestedGrants({
+      grant: ["deployments_read"],
+      api: ["vulnerability_scans:read=7,9,7", "emails:read"],
+      limit: ["deployments_read=7"],
+    }),
+  ).toMatchObject({
+    api_permissions: [
+      { permission: "vulnerability_scans:read", project_ids: [7, 9] },
+      { permission: "emails:read", project_ids: null },
+    ],
+    permission_projects: [
+      { permission: "deployments_read", project_ids: [7] },
+    ],
+  });
+  expect(
+    requestedGrants({ grant: ["api_read"], api: ["none"], limit: ["none"] }),
+  ).toMatchObject({ api_permissions: [], permission_projects: [] });
+  // Not named: left out of the request, so the server keeps them.
+  const untouched = requestedGrants({ grant: ["api_read"] });
+  expect(untouched).not.toHaveProperty("api_permissions");
+  expect(untouched).not.toHaveProperty("permission_projects");
+});
+test.each([
+  { api: ["vulnerability_scans:read="] },
+  { api: ["vulnerability_scans:read=0"] },
+  { api: ["vulnerability_scans:read=web"] },
+  { api: ["vulnerability_scans:read=7=9"] },
+  { api: ["../x"] },
+  { api: ["none", "emails:read=x"] },
+  { api: ["emails:read", "emails:read=7"] },
+  { limit: ["deployments_read"] },
+])("rejects a permission to read that is not valid %j", (options) => {
+  expect(() =>
+    requestedGrants({ grant: ["deployments_read"], ...options }),
+  ).toThrow(/--api|--limit/);
 });
 test("replacement requires explicit authority and rejects ambiguous clearing", () => {
   for (const options of [
@@ -96,6 +137,8 @@ test("replacement requires explicit authority and rejects ambiguous clearing", (
     { clear: true, aiDailyCalls: "0" },
     { clear: true, write: ["deployments"] },
     { clear: true, writeProject: ["7"] },
+    { clear: true, api: ["emails:read"] },
+    { clear: true, limit: ["none"] },
     { grant: ["system_admin"] },
   ])
     expect(() => grantReplacement(options)).toThrow();
@@ -124,6 +167,8 @@ test("grant inspection and replacement are discoverable CLI commands", () => {
   ]);
   const help = command.commands[0]?.commands[1]?.helpInformation();
   expect(help).toContain("--clear");
+  expect(help).toContain("--api <permissions...>");
+  expect(help).toContain("--limit <permissions...>");
   expect(help).toContain("--write <areas...>");
   expect(help).toContain("--write-project <ids...>");
 });
@@ -159,9 +204,10 @@ test("grant commands use the shared authenticated client for GET and PUT", async
         max_prompt_bytes: 0,
         setup_path: "",
       },
-      permissions: [],
+      permissions: ["api_write"],
       requested_permissions: [],
-      write_areas: [],
+      write_areas: ["deployments"],
+      write_project_ids: [7],
       public_paths: [],
       events: [],
       outbound_network: {
@@ -194,12 +240,30 @@ test("grant commands use the shared authenticated client for GET and PUT", async
       { from: "user" },
     );
 
-    expect(requests).toHaveLength(3);
+    await command.parseAsync(
+      ["grants", "set", "sample", "--api", "vulnerability_scans:read=7"],
+      { from: "user" },
+    );
+
+    expect(requests).toHaveLength(5);
     expect(requests.map(({ url, method }) => [method, url])).toEqual([
       ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
+      ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
+      ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
     ]);
+    // Only what it may read changes; what else it was allowed is sent back.
+    expect(requests[4]?.body).toEqual({
+      permissions: ["api_write"],
+      ai_daily_call_limit: 0,
+      ai_max_output_tokens: 1024,
+      write_areas: ["deployments"],
+      write_project_ids: [7],
+      api_permissions: [
+        { permission: "vulnerability_scans:read", project_ids: [7] },
+      ],
+    });
     expect(requests[2]?.body).toEqual({
       permissions: ["api_write"],
       ai_daily_call_limit: 100,
@@ -218,6 +282,8 @@ test("grant commands use the shared authenticated client for GET and PUT", async
       ai_max_output_tokens: 1024,
       write_areas: [],
       write_project_ids: null,
+      api_permissions: [],
+      permission_projects: [],
     });
   } finally {
     log.mockRestore();

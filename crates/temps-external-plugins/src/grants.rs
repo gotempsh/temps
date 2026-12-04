@@ -10,11 +10,45 @@ use temps_plugin_protocol::channel::{PluginActorInfo, PluginHostPermission};
 
 use crate::scope::{PluginWriteArea, MAX_WRITE_PROJECTS};
 use crate::service_runtime::ServiceBinding;
+use temps_auth::permissions::Permission;
+use temps_auth::{GrantedProjects, PluginReadAccess};
 use thiserror::Error;
 
 pub const MAX_PROMPT_BYTES: u32 = 65_536;
 pub const MAX_SYSTEM_BYTES: usize = 16_384;
 pub const MAX_OUTPUT_TOKENS: u32 = 4_096;
+/// Most projects one read permission may be limited to.
+pub const MAX_READ_PROJECTS: usize = 1_000;
+
+/// The host permissions that read project data, and so can be limited to some
+/// projects.
+pub const LIMITABLE_PERMISSIONS: [PluginHostPermission; 5] = [
+    PluginHostPermission::ProjectsRead,
+    PluginHostPermission::EnvironmentsRead,
+    PluginHostPermission::DeploymentsRead,
+    PluginHostPermission::ApiRead,
+    PluginHostPermission::EventsRead,
+];
+
+/// The projects a permission reaches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PluginPermissionScope {
+    /// The permission: a platform permission such as
+    /// `vulnerability_scans:read`, or a host permission such as
+    /// `projects_read`.
+    pub permission: String,
+    /// The only projects it reaches. Null: every project.
+    pub project_ids: Option<Vec<i32>>,
+}
+
+impl PluginPermissionScope {
+    pub fn projects(&self) -> GrantedProjects {
+        match &self.project_ids {
+            None => GrantedProjects::All,
+            Some(ids) => GrantedProjects::Only(ids.iter().copied().collect()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PluginGrantConfig {
@@ -27,6 +61,55 @@ pub struct PluginGrantConfig {
     /// The only projects those changes may touch. Absent: every project.
     #[serde(default)]
     pub write_project_ids: Option<Vec<i32>>,
+    /// The platform read permissions granted, each with the projects it
+    /// reaches. Absent in a request: keep what is granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_permissions: Option<Vec<PluginPermissionScope>>,
+    /// Limits for entries of `permissions` that read project data. One that
+    /// is not listed reaches every project. Absent in a request: keep the
+    /// limits that are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_projects: Option<Vec<PluginPermissionScope>>,
+}
+
+impl PluginGrantConfig {
+    /// The platform permissions granted, without those no plugin may hold and
+    /// those this build does not know.
+    pub fn granted_api_permissions(&self) -> Vec<(Permission, GrantedProjects)> {
+        self.api_permissions
+            .iter()
+            .flatten()
+            .filter_map(|scope| {
+                let permission = Permission::from_str(&scope.permission)?;
+                matches!(
+                    permission.plugin_read_access(),
+                    PluginReadAccess::PerProject | PluginReadAccess::WholeInstance
+                )
+                .then(|| (permission, scope.projects()))
+            })
+            .collect()
+    }
+
+    /// Whether an event of `project_id` may be delivered. One that belongs to
+    /// no project is not delivered to a plugin limited to some.
+    pub fn delivers_event_of(&self, project_id: Option<i32>) -> bool {
+        let events = PluginHostPermission::EventsRead;
+        self.permissions.contains(&events)
+            && match (self.projects_of(events), project_id) {
+                (GrantedProjects::All, _) => true,
+                (projects, Some(project_id)) => projects.contains(project_id),
+                (GrantedProjects::Only(_), None) => false,
+            }
+    }
+
+    /// The projects a host permission reaches, whether or not it is granted.
+    pub fn projects_of(&self, permission: PluginHostPermission) -> GrantedProjects {
+        self.permission_projects
+            .iter()
+            .flatten()
+            .find(|scope| scope.permission == permission.as_str())
+            .map_or(GrantedProjects::All, PluginPermissionScope::projects)
+    }
 }
 
 impl Default for PluginGrantConfig {
@@ -37,6 +120,8 @@ impl Default for PluginGrantConfig {
             ai_max_output_tokens: 1_024,
             write_areas: Vec::new(),
             write_project_ids: None,
+            api_permissions: None,
+            permission_projects: None,
         }
     }
 }
@@ -270,6 +355,11 @@ impl PluginGrantService {
             .iter()
             .map(|permission| permission.as_str().to_string())
             .collect::<Vec<_>>();
+        let requested_api = manifest
+            .api_permissions
+            .iter()
+            .map(|request| request.permission.clone())
+            .collect::<Vec<_>>();
         let manifest = serde_json::to_value(manifest).map_err(|error| GrantError::Invalid {
             plugin_name: plugin_name.into(),
             reason: format!("its manifest cannot be stored: {error}"),
@@ -289,8 +379,8 @@ impl PluginGrantService {
         transaction
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
-                [plugin_name.into(), requested.into()],
+                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])),api_permissions=COALESCE((SELECT jsonb_agg(p) FROM jsonb_array_elements(g.api_permissions) AS p WHERE p->>'permission' = ANY($3::text[])),'[]'::jsonb) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
+                [plugin_name.into(), requested.into(), requested_api.into()],
             ))
             .await
             .map_err(|source| GrantError::Database {
@@ -442,7 +532,7 @@ impl PluginGrantService {
 
     pub async fn get(&self, plugin_name: &str) -> Result<PluginGrants, GrantError> {
         let row = self.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "SELECT a.id::text AS id,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens,COALESCE(g.write_areas,ARRAY[]::text[]) AS write_areas,g.write_project_ids FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE",
+            "SELECT a.id::text AS id,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens,COALESCE(g.write_areas,ARRAY[]::text[]) AS write_areas,g.write_project_ids,COALESCE(g.api_permissions,'[]'::jsonb) AS api_permissions,COALESCE(g.permission_projects,'[]'::jsonb) AS permission_projects FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE",
             [plugin_name.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "read grants", source })?
             .ok_or_else(|| GrantError::NotFound { plugin_name: plugin_name.into() })?;
@@ -495,6 +585,21 @@ impl PluginGrantService {
         let write_project_ids: Option<Vec<i32>> = row
             .try_get("", "write_project_ids")
             .map_err(decode("decode write projects"))?;
+        // A stored scope this build cannot read must not be mistaken for "no
+        // limit", so it fails the read, and with it the call it was for.
+        let scopes = |column: &'static str| {
+            let stored: serde_json::Value = row
+                .try_get("", column)
+                .map_err(decode("decode permission scopes"))?;
+            serde_json::from_value::<Vec<PluginPermissionScope>>(stored).map_err(|error| {
+                GrantError::Invalid {
+                    plugin_name: plugin_name.into(),
+                    reason: format!("stored {column} cannot be read: {error}"),
+                }
+            })
+        };
+        let api_permissions = scopes("api_permissions")?;
+        let permission_projects = scopes("permission_projects")?;
         Ok(PluginGrants {
             actor: PluginActorInfo {
                 id: row
@@ -513,6 +618,8 @@ impl PluginGrantService {
                 ai_max_output_tokens: output.max(0) as u32,
                 write_areas,
                 write_project_ids,
+                api_permissions: Some(api_permissions),
+                permission_projects: Some(permission_projects),
             },
         })
     }
@@ -536,6 +643,18 @@ impl PluginGrantService {
     ) -> Result<PluginGrants, GrantError> {
         validate(plugin_name, &config)?;
         self.ensure_projects_exist(plugin_name, &config).await?;
+        let encode = |scopes: &Option<Vec<PluginPermissionScope>>| {
+            scopes
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| GrantError::Invalid {
+                    plugin_name: plugin_name.into(),
+                    reason: format!("the permission scopes cannot be stored: {error}"),
+                })
+        };
+        let api_permissions = encode(&config.api_permissions)?;
+        let permission_projects = encode(&config.permission_projects)?;
         let values = config
             .permissions
             .iter()
@@ -547,8 +666,8 @@ impl PluginGrantService {
             .map(|area| area.as_str().to_string())
             .collect::<Vec<_>>();
         let result = self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens,write_areas,write_project_ids) SELECT id,$3,$4,$5,$6,$7 FROM external_plugin_actors WHERE plugin_name=$1 AND id=$2::uuid AND active=TRUE ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,write_areas=EXCLUDED.write_areas,write_project_ids=EXCLUDED.write_project_ids,updated_at=NOW()",
-            [plugin_name.into(), actor_id.into(), values.into(), (config.ai_daily_call_limit as i32).into(), (config.ai_max_output_tokens as i32).into(), areas.into(), config.write_project_ids.clone().into()])).await
+            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens,write_areas,write_project_ids,api_permissions,permission_projects) SELECT id,$3,$4,$5,$6,$7,COALESCE($8::jsonb,'[]'::jsonb),COALESCE($9::jsonb,'[]'::jsonb) FROM external_plugin_actors WHERE plugin_name=$1 AND id=$2::uuid AND active=TRUE ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,write_areas=EXCLUDED.write_areas,write_project_ids=EXCLUDED.write_project_ids,api_permissions=COALESCE($8::jsonb,external_plugin_grants.api_permissions),permission_projects=COALESCE($9::jsonb,external_plugin_grants.permission_projects),updated_at=NOW()",
+            [plugin_name.into(), actor_id.into(), values.into(), (config.ai_daily_call_limit as i32).into(), (config.ai_max_output_tokens as i32).into(), areas.into(), config.write_project_ids.clone().into(), api_permissions.into(), permission_projects.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "update grants", source })?;
         if result.rows_affected() != 1 {
             return Err(GrantError::ActorChanged {
@@ -566,9 +685,25 @@ impl PluginGrantService {
         plugin_name: &str,
         config: &PluginGrantConfig,
     ) -> Result<(), GrantError> {
-        let Some(projects) = &config.write_project_ids else {
+        let scoped = config
+            .api_permissions
+            .iter()
+            .chain(&config.permission_projects)
+            .flatten()
+            .filter_map(|scope| scope.project_ids.as_ref())
+            .flatten();
+        let mut projects = config
+            .write_project_ids
+            .iter()
+            .flatten()
+            .chain(scoped)
+            .copied()
+            .collect::<Vec<_>>();
+        if projects.is_empty() {
             return Ok(());
-        };
+        }
+        projects.sort_unstable();
+        projects.dedup();
         let database = |source| GrantError::Database {
             plugin_name: plugin_name.into(),
             operation: "check the projects a plugin is limited to",
@@ -591,9 +726,7 @@ impl PluginGrantService {
             None => Ok(()),
             Some(missing) => Err(GrantError::Invalid {
                 plugin_name: plugin_name.into(),
-                reason: format!(
-                    "project {missing} does not exist, so changes cannot be limited to it"
-                ),
+                reason: format!("project {missing} does not exist, so a permission or a change cannot be limited to it"),
             }),
         }
     }
@@ -744,6 +877,84 @@ fn validate(plugin_name: &str, config: &PluginGrantConfig) -> Result<(), GrantEr
         if unique.len() != projects.len() || projects.iter().any(|id| *id <= 0) {
             return Err(invalid(
                 "the projects to limit changes to must be distinct positive ids".to_string(),
+            ));
+        }
+    }
+    validate_scopes(config).map_err(invalid)
+}
+
+/// What is wrong with the scopes of a grant, when something is.
+fn validate_scopes(config: &PluginGrantConfig) -> Result<(), String> {
+    let api = config.api_permissions.as_deref().unwrap_or_default();
+    let limits = config.permission_projects.as_deref().unwrap_or_default();
+    for scopes in [api, limits] {
+        let mut names = scopes
+            .iter()
+            .map(|scope| scope.permission.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        if let Some(twice) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(format!("the permission '{}' is listed twice", twice[0]));
+        }
+    }
+    for scope in api {
+        let name = &scope.permission;
+        match Permission::from_str(name).map(|permission| permission.plugin_read_access()) {
+            None => return Err(format!("this Temps has no permission '{name}'")),
+            Some(PluginReadAccess::Never(area)) => {
+                return Err(format!(
+                    "'{name}' can never be granted to a plugin ({area})"
+                ))
+            }
+            Some(PluginReadAccess::NotARead) => {
+                return Err(format!(
+                    "'{name}' does not only read, so it cannot be granted to a plugin"
+                ))
+            }
+            Some(PluginReadAccess::WholeInstance) => {
+                if scope.project_ids.is_some() {
+                    return Err(format!(
+                        "'{name}' reads data of the whole installation, so it cannot be limited to some projects"
+                    ));
+                }
+            }
+            Some(PluginReadAccess::PerProject) => {}
+        }
+    }
+    for scope in limits {
+        let name = &scope.permission;
+        if !parse_permission(name)
+            .is_some_and(|permission| LIMITABLE_PERMISSIONS.contains(&permission))
+        {
+            return Err(format!("'{name}' cannot be limited to some projects"));
+        }
+        if scope.project_ids.is_none() {
+            return Err(format!(
+                "a limit of '{name}' must list projects; leave it out to allow every project"
+            ));
+        }
+    }
+    for scope in api.iter().chain(limits) {
+        let Some(projects) = &scope.project_ids else {
+            continue;
+        };
+        let name = &scope.permission;
+        if projects.is_empty() {
+            return Err(format!(
+                "'{name}' is limited to some projects but lists none; list at least one, or do not grant it"
+            ));
+        }
+        if projects.len() > MAX_READ_PROJECTS {
+            return Err(format!(
+                "'{name}' can be limited to at most {MAX_READ_PROJECTS} projects"
+            ));
+        }
+        let mut unique = projects.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != projects.len() || projects.iter().any(|id| *id <= 0) {
+            return Err(format!(
+                "the projects of '{name}' must be distinct positive ids"
             ));
         }
     }

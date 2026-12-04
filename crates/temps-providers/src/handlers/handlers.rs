@@ -684,7 +684,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/external-services/{id}/log-ingestion",
             get(get_service_log_ingestion).put(update_service_log_ingestion),
         )
-        .merge(super::query_handlers::configure_query_routes())
+        .merge(temps_auth::never_for_plugins(
+            super::query_handlers::configure_query_routes(),
+            "The contents of a database or bucket",
+        ))
         .merge(super::metrics_handlers::configure_metrics_routes())
 }
 
