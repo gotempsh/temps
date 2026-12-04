@@ -604,8 +604,11 @@ down together.
 <Note>
   Members on different hosts reach each other by their cluster DNS names over
   the private overlay, so every host involved needs the [cross-node overlay](/docs/features/multi-node)
-  ready and its DNS resolver running. When a host lacks either, the cluster
-  falls back to host addresses and logs which host is missing what.
+  ready and its DNS resolver running. A cluster is refused outright on a node
+  that reports its overlay unavailable. On a host that has not reported its
+  overlay ready yet, or whose DNS resolver is not running, the cluster falls
+  back to host addresses and logs which host is missing what. A cluster created
+  on one host adds its first member on another host by host addresses too.
 </Note>
 
 - The service page lists every member with the role and health the monitor

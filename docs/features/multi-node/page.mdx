@@ -112,10 +112,12 @@ Go to **Settings > Worker Nodes** in the Temps dashboard and click **Generate Jo
 **2. Install the control plane's version of Temps on the worker machine:**
 
 A worker must run the same release as the control plane. Run `temps --version`
-on the control plane, then install that exact release on the worker:
+on the control plane and take the tag it starts with (`temps v0.1.0-beta.67
+(abc1234) built …` is `v0.1.0-beta.67`), then install that exact release on the
+worker:
 
 ```bash
-curl -fsSL https://temps.sh/install.sh | bash -s -- <control-plane-version>
+curl -fsSL https://temps.sh/install.sh | bash -s -- <control-plane-tag>
 ```
 
 The install command shown in **Settings > Worker Nodes** already pins it. A
