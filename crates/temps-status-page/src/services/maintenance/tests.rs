@@ -32,7 +32,7 @@ use crate::routes::maintenance::{
     cancel_maintenance, create_maintenance, create_maintenance_router, MaintenanceRoutesState,
 };
 use crate::services::public_pages::{
-    CreateStatusPageRequest, PublicComponentStatus, PublicMaintenanceStatus,
+    CreateStatusPageRequest, PublicComponentStatus, PublicMaintenanceStatus, PublicStatusComponent,
     PublicStatusPageResponse, PublicStatusPageService, StatusPageMonitorInput, StatusSnapshotCache,
     UpdateStatusPageRequest,
 };
@@ -357,6 +357,11 @@ async fn a_window_in_progress_marks_its_components_and_drops_its_checks_from_upt
     check(&fx, fx.api_monitor, "down", Duration::minutes(2)).await;
     check(&fx, fx.api_monitor, "down", Duration::minutes(1)).await;
     check(&fx, fx.web_monitor, "down", Duration::minutes(1)).await;
+    // Just after midnight UTC some of these checks are yesterday's: start from
+    // a cold history and count over every day.
+    fx.cache
+        .forget_history(&[fx.api_monitor, fx.web_monitor])
+        .await;
     fx.cache.refresh_page(fx.page_id).await.expect("refresh");
 
     let page = published(&fx);
@@ -375,19 +380,17 @@ async fn a_window_in_progress_marks_its_components_and_drops_its_checks_from_upt
         page.maintenances[0].status,
         PublicMaintenanceStatus::InProgress
     );
-    let api_today = api.days.last().expect("today");
-    assert_eq!(
-        api_today.total_checks,
-        Some(2),
-        "checks in the window are left out"
-    );
-    assert_eq!(api_today.failed_checks, Some(1));
-    let web_today = web.days.last().expect("today");
-    assert_eq!(
-        web_today.total_checks,
-        Some(3),
-        "an uncovered monitor counts everything"
-    );
+    let total = |component: &PublicStatusComponent| -> u32 {
+        component
+            .days
+            .iter()
+            .filter_map(|day| day.total_checks)
+            .sum()
+    };
+    assert_eq!(total(api), 2, "checks in the window are left out");
+    let failed: u32 = api.days.iter().filter_map(|day| day.failed_checks).sum();
+    assert_eq!(failed, 1);
+    assert_eq!(total(web), 3, "an uncovered monitor counts everything");
     assert_ne!(web.status, PublicComponentStatus::Maintenance);
 }
 
