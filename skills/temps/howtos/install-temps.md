@@ -52,9 +52,9 @@ your multiple-choice question tool if you have one:
    existing Linux server** they can SSH into (ask for `user@host` or an SSH
    alias), or **a new server**, which you help them create at a cloud provider
    (Hetzner, DigitalOcean, OVHcloud, AWS, Google Cloud, Azure or another), and
-   which that provider bills. A server can be reachable from the internet, or
-   only from their devices on Tailscale with no port open to the internet; ask
-   which only at its go-ahead, unless they already said.
+   which that provider bills. Who may reach a server (anyone on the internet,
+   only their devices on Tailscale, only a private network they have, or what
+   they describe) is asked at its go-ahead; keep what they already said.
 2. The email of their Temps admin account. Never invent one.
 
 Everything else waits for the step that needs it: the server's address (its one
@@ -107,7 +107,7 @@ bunx @temps-sdk/cli@beta context list --json
 | Neither | The user signs in under your name. |
 
 Give them this, with the console URL and the name filled in (`http://` on a
-private or tailnet install), to run in a
+private install or a private network), to run in a
 [terminal window of their own](#rules), in the same message as the password
 command when they need both:
 
