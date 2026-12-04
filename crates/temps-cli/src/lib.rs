@@ -1098,7 +1098,9 @@ mod crypto_provider_tests {
     use rustls::NamedGroup;
 
     /// The key exchange groups a client offers, in its order of preference,
-    /// read from the first message it sends to a listener on loopback.
+    /// read from the first message it sends to a listener on 127.0.0.1. The
+    /// client is given that address, not `localhost`, which a host may
+    /// resolve to an address the listener is not on.
     async fn groups_offered_by<F, Fut>(connect: F) -> Vec<NamedGroup>
     where
         F: FnOnce(u16) -> Fut,
@@ -1153,7 +1155,7 @@ mod crypto_provider_tests {
                 .build()
                 .unwrap();
             let _ = client
-                .get(format!("https://localhost:{port}/"))
+                .get(format!("https://127.0.0.1:{port}/"))
                 .send()
                 .await;
         })
@@ -1184,7 +1186,7 @@ mod crypto_provider_tests {
                 .build()
                 .unwrap();
             let _ = client
-                .get(format!("https://localhost:{port}/"))
+                .get(format!("https://127.0.0.1:{port}/"))
                 .send()
                 .await;
         })
