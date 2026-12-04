@@ -250,4 +250,16 @@ describe("reading the platform's API", () => {
       "api_permissions" in createManifest("example", "1.0.0").build(),
     ).toBe(false);
   });
+
+  it("gives each manifest its own copy of the requests", () => {
+    const builder = createManifest("example", "1.0.0").requestApiPermission(
+      "emails:read",
+      "Counts bounces",
+    );
+    const first = builder.build();
+    first.api_permissions![0].permission = "secrets:read";
+    expect(builder.build().api_permissions).toEqual([
+      { permission: "emails:read", reason: "Counts bounces" },
+    ]);
+  });
 });

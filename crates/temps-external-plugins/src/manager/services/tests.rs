@@ -2138,6 +2138,10 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
         .to_vec();
     second.api_permissions = vec![first.api_permissions[1].clone()];
     grants
+        .bind_service("reports", binding, &first, "build-1", deployment_id)
+        .await
+        .expect("bind the build that asks for both");
+    grants
         .update(
             "reports",
             PluginGrantConfig {
@@ -2182,7 +2186,10 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
         vec![PluginHostPermission::EventsRead],
         "a binding that was not saved takes no permission away"
     );
-    assert_eq!(granted_reads().await.len(), 2);
+    assert_eq!(
+        granted_reads().await,
+        [api("vulnerability_scans:read"), api("emails:read")]
+    );
     grants
         .bind_service("reports", binding, &second, "build-2", deployment_id)
         .await
@@ -2198,6 +2205,19 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
         "the grant goes with the build that stopped asking for it"
     );
     assert_eq!(granted_reads().await, [api("emails:read")]);
+
+    // A change checked against the first build and saved only now puts the
+    // dropped permission back into the stored grant.
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                api_permissions: Some(vec![api("vulnerability_scans:read"), api("emails:read")]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a late save");
 
     // A later build asks again: it is approved, and still not allowed.
     grants

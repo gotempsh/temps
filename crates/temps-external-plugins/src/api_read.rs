@@ -247,14 +247,12 @@ pub(crate) fn judge(
         return refuse(&why_forbidden(marker, delegation));
     }
     let verified = delegation.verify();
-    if status.is_client_error() || status.is_server_error() {
-        return match verified {
-            Ok(()) => Verdict::Answer,
-            Err(_) => Verdict::StatusOnly,
-        };
-    }
-    if let Err(denial) = verified {
-        return refuse(&denial);
+    match verified {
+        Ok(()) => {}
+        Err(_) if status.is_client_error() || status.is_server_error() => {
+            return Verdict::StatusOnly
+        }
+        Err(denial) => return refuse(&denial),
     }
     let holds = |name: header::HeaderName, text: &str| {
         headers

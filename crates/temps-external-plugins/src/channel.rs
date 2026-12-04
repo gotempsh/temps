@@ -734,6 +734,8 @@ pub(crate) async fn dispatch_request(
             request_id: req.id,
             permission: required_permission.map(|permission| permission.as_str().to_string()),
             outcome: match &outcome {
+                // The plugin is shown the status, and nothing was read.
+                Ok(_) if narrowed && delegated.is_some_and(|(_, status)| status >= 500) => "failed",
                 Ok(_) => "succeeded",
                 // Reached the platform and was refused there.
                 Err(error) if narrowed && error.reason.is_some() => "denied",
@@ -901,12 +903,19 @@ struct ApiReadAudit {
 
 impl ApiReadAudit {
     /// The entry for `call`, when it reads the API. Without the query, which
-    /// may hold what somebody searched for.
+    /// may hold what somebody searched for, also when it was put in the path.
     fn of(call: &PlatformCallRequest) -> Option<Self> {
         match call {
             PlatformCallRequest::ApiCall(call) if !call.method.is_mutating() => Some(Self {
                 method: call.method.as_str(),
-                path: call.path.chars().take(512).collect(),
+                path: call
+                    .path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(512)
+                    .collect(),
                 acting_user_id: None,
                 permissions: Vec::new(),
                 project_ids: Vec::new(),

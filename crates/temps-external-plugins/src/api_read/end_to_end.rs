@@ -168,6 +168,23 @@ fn other_routes() -> Router {
             Json("credential"),
         ))
     }
+    async fn credential_error(
+        RequireAuth(auth): RequireAuth,
+    ) -> Result<impl IntoResponse, Problem> {
+        permission_guard!(auth, VulnerabilityScansRead);
+        Ok((
+            axum::http::StatusCode::CONFLICT,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json("credential"),
+        ))
+    }
+    async fn broken(RequireAuth(auth): RequireAuth) -> Result<impl IntoResponse, Problem> {
+        permission_guard!(auth, VulnerabilityScansRead);
+        Ok((
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json("broken"),
+        ))
+    }
     async fn stream(RequireAuth(auth): RequireAuth) -> Result<impl IntoResponse, Problem> {
         permission_guard!(auth, VulnerabilityScansRead);
         Ok((
@@ -198,6 +215,8 @@ fn other_routes() -> Router {
         .route("/missing", get(missing))
         .route("/needs/{permission}", get(needs))
         .route("/credential", get(credential))
+        .route("/credential-error", get(credential_error))
+        .route("/broken", get(broken))
         .route("/stream", get(stream))
         .route("/confirmed", get(confirmed).with_state(authorizer))
         .merge(never_for_plugins(
@@ -638,6 +657,7 @@ async fn protected_areas_stay_out_of_reach_with_every_permission_granted() {
         "/unguarded",
         // Marked by the platform as carrying a credential.
         "/credential",
+        "/credential-error",
         // Needs a person to confirm.
         "/confirmed",
         // Other plugins, in any spelling.
@@ -735,6 +755,32 @@ async fn reads_are_recorded_with_what_they_used_and_why_they_were_refused() {
     // Refused before it reached the platform.
     assert_eq!(denied[1].1["api_read"]["path"], "/x/plugins");
     assert_eq!(denied[1].1["api_read"]["reason"], "never_delegable");
+
+    // What somebody searched for is not recorded, also when it was put where
+    // a path belongs.
+    for path in ["/all-scans?search=private", "/all-scans#private"] {
+        world.refused(ADMIN, path).await;
+    }
+    let denied = world.audit.of("EXTERNAL_PLUGIN_HOST_OPERATION_DENIED");
+    assert_eq!(denied.len(), 4, "{denied:?}");
+    for (_, entry) in &denied[2..] {
+        assert_eq!(entry["api_read"]["path"], "/all-scans");
+    }
+
+    // A read the platform failed to answer is not recorded as one it answered.
+    world.grant(vec![scope(SCANS, None)]).await;
+    let (status, _) = world.read(ADMIN, "/broken").await.expect("broken");
+    assert_eq!(status, 500);
+    assert_eq!(
+        world
+            .audit
+            .of("EXTERNAL_PLUGIN_HOST_OPERATION_SUCCEEDED")
+            .len(),
+        1
+    );
+    let failed = world.audit.of("EXTERNAL_PLUGIN_HOST_OPERATION_FAILED");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].1["api_read"]["path"], "/broken");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

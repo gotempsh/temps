@@ -267,3 +267,11 @@ test("reads of the platform's API answer from fixtures, for what the manifest as
   });
   expect(() => parseFixtures({ api: [{ path: "x" }] })).toThrow(/Fixture api/);
 });
+
+test("a request without a reason is accepted, as the platform accepts it", () => {
+  const asked = { name: "hello", version: "1.0.0", events: [], health_path: "/health", host_permissions: [] };
+  expect(manifest({ ...asked, api_permissions: [{ permission: "emails:read" }] }).api_permissions)
+    .toEqual([{ permission: "emails:read", reason: "" }]);
+  expect(() => manifest({ ...asked, api_permissions: [{ permission: "emails:read", reason: 7 }] }))
+    .toThrow(/invalid api_permissions/);
+});

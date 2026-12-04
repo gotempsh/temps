@@ -127,7 +127,7 @@ export class ManifestBuilder {
       // Left out when empty, so a plugin that asks for none sends what it
       // always sent.
       ...(this._apiPermissions.length > 0
-        ? { api_permissions: [...this._apiPermissions] }
+        ? { api_permissions: this._apiPermissions.map((asked) => ({ ...asked })) }
         : {}),
     };
   }

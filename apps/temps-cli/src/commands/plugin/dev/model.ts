@@ -81,13 +81,24 @@ export function manifest(value: unknown): PluginManifest {
       (entry) =>
         !record(entry) ||
         typeof entry.permission !== "string" ||
-        typeof entry.reason !== "string",
+        !["string", "undefined"].includes(typeof entry.reason),
     )
   )
     throw new DevError(
-      "Plugin hello has invalid api_permissions: each needs a permission and a reason.",
+      "Plugin hello has invalid api_permissions: each needs a permission, and a reason that is text.",
     );
-  return value as unknown as PluginManifest;
+  // A missing reason is an empty one, as the platform reads it.
+  return {
+    ...value,
+    ...(value.api_permissions === undefined
+      ? {}
+      : {
+          api_permissions: asked.map((entry: Record<string, unknown>) => ({
+            permission: entry.permission,
+            reason: entry.reason ?? "",
+          })),
+        }),
+  } as unknown as PluginManifest;
 }
 export async function readJsonFile(path: string): Promise<unknown> {
   const file = Bun.file(path);

@@ -92,8 +92,9 @@ runPlugin({
 A read runs as the user who called the plugin, so it never shows more than that
 user may see. `(await ctx.permissions()).api_permissions` lists what is granted
 right now. Sign-in, accounts, credentials, sandboxes and other plugins can never
-be read, and an endpoint that answers for all projects at once is refused while
-the permission is limited to some.
+be read. While a permission is limited to some projects, an endpoint that answers
+for all of them at once is refused unless it filters its list by the grant, as
+`GET /projects` does.
 
 # Running a plugin as a Temps service
 

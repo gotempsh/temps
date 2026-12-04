@@ -181,8 +181,8 @@ bunx --bun @temps-sdk/cli plugin services
 bunx --bun @temps-sdk/cli plugin grants get route-checker
 ```
 
-`plugin grants set --grant` replaces the whole list: it revokes every permission it does
-not repeat. `--api` and `--limit` replace what the plugin may read through the API and
+`plugin grants set --grant` replaces the list of host permissions: it revokes every one it
+does not repeat, and leaves what the plugin may read through the API as it is. `--api` and `--limit` replace what the plugin may read through the API and
 where, and given alone they keep the rest. Show the administrator what `get` prints and the complete list you propose.
 
 **The person runs:**

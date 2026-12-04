@@ -349,7 +349,10 @@ impl PluginGrantService {
         // What an earlier build was allowed and this build no longer asks
         // for is taken away with it. Otherwise a later build that asks for
         // it again would have it at once, without anyone choosing to allow
-        // it, although its review says the permission is new.
+        // it, although its review says the permission is new. A platform
+        // permission must have been asked for by the build before as well: a
+        // change of grants that was saved while that build was bound may have
+        // put back one it dropped.
         let requested = manifest
             .host_permissions
             .iter()
@@ -379,7 +382,7 @@ impl PluginGrantService {
         transaction
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])),api_permissions=COALESCE((SELECT jsonb_agg(p) FROM jsonb_array_elements(g.api_permissions) AS p WHERE p->>'permission' = ANY($3::text[])),'[]'::jsonb) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
+                "UPDATE external_plugin_grants g SET permissions=ARRAY(SELECT p FROM unnest(g.permissions) AS p WHERE p = ANY($2::text[])),api_permissions=COALESCE((SELECT jsonb_agg(p) FROM jsonb_array_elements(g.api_permissions) AS p WHERE p->>'permission' = ANY($3::text[]) AND (a.manifest IS NULL OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(a.manifest->'api_permissions','[]'::jsonb)) AS asked WHERE asked->>'permission' = p->>'permission'))),'[]'::jsonb) FROM external_plugin_actors a WHERE g.actor_id=a.id AND a.plugin_name=$1 AND a.active=TRUE",
                 [plugin_name.into(), requested.into(), requested_api.into()],
             ))
             .await

@@ -64,9 +64,14 @@ export function PluginServicePicker({
         name: picked[service] ?? serviceNames[service] ?? `Service #${service}`,
       })),
   ]
+  // While the list cannot be loaded, what is chosen still shows and can be
+  // removed.
+  const shown = servicesFailed
+    ? all.filter((service) => chosen.includes(service.id))
+    : all
   const listed = [
-    ...all.filter((service) => chosenBefore.has(service.id)),
-    ...all.filter((service) => !chosenBefore.has(service.id)),
+    ...shown.filter((service) => chosenBefore.has(service.id)),
+    ...shown.filter((service) => !chosenBefore.has(service.id)),
   ]
   return (
     <>
@@ -80,18 +85,19 @@ export function PluginServicePicker({
           onChange={(event) => onServicesSearch(event.target.value)}
         />
       )}
+      {servicesFailed && (
+        <p role="alert" className="text-sm text-destructive">
+          Services could not be listed, so no other can be chosen. Reload the
+          page to try again.
+        </p>
+      )}
       {servicesLoading ? (
         <div role="status" aria-label="Loading services" className="space-y-2">
           {[0, 1, 2].map((row) => (
             <Skeleton key={row} className="h-5 w-48" />
           ))}
         </div>
-      ) : servicesFailed ? (
-        <p role="alert" className="text-sm text-destructive">
-          Services could not be listed, so none can be chosen. Reload the page
-          to try again.
-        </p>
-      ) : listed.length === 0 ? (
+      ) : listed.length === 0 && servicesFailed ? null : listed.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           {servicesSearch.trim() === ''
             ? 'There are no services yet.'
