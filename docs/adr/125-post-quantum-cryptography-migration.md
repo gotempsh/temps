@@ -180,24 +180,42 @@ the two, otherwise the member with the lower WireGuard public key, the order
    encapsulation key (1,184 bytes) with its mesh registration
    (`POST …/network/wireguard`).
 2. The leader reads it in its peer list, encapsulates, and posts the
-   ciphertext (1,088 bytes) for the pair. The control plane stores it on the
-   pair's row under a generation number one above the pair's last.
+   ciphertext (1,088 bytes) for the pair, with a tag (see Confirmation,
+   below). The control plane stores it on the pair's row under a generation
+   number one above the pair's last.
 3. The follower reads the ciphertext in its peer list and decapsulates. Both
-   ends derive
+   ends derive two keys from the same input:
 
    ```text
-   pair key = HKDF-SHA256(
-       secret ‖ previous pair key,
-       "temps-mesh-pair-key-v1" ‖ leader public key ‖ follower public key
-           ‖ generation ‖ SHA-256(encapsulation key) ‖ SHA-256(ciphertext))
+   input   = secret ‖ previous pair key
+   context = leader public key ‖ follower public key ‖ generation
+                 ‖ SHA-256(encapsulation key) ‖ SHA-256(ciphertext)
+
+   pair key         = HKDF-SHA256(input, "temps-mesh-pair-key-v1" ‖ context)
+   confirmation key = HKDF-SHA256(input, "temps-mesh-pair-tag-v1" ‖ context)
    ```
 
-The exchange needs an authentic channel, not a confidential one: everything
-the control plane relays could be published. ML-KEM is `aws-lc-rs`'s
-`kem::ML_KEM_768`, already linked into `temps`, which is also the agent.
-Mixing in the previous key gives continuity: whoever did not hold generation
-*n* cannot take part in generation *n+1*. The one way around it is a reset,
-which has its own rule under [Activation](#activation).
+Nothing the control plane relays is secret: all of it could be published.
+ML-KEM is `aws-lc-rs`'s `kem::ML_KEM_768`, already linked into `temps`, which
+is also the agent. Mixing in the previous key gives continuity: whoever did
+not hold generation *n* cannot take part in generation *n+1*. The one way
+around it is a reset, which has its own rule under [Activation](#activation).
+
+**Confirmation.** Deriving a key is not agreeing on one. Each end derives
+from the values that reached it, and ML-KEM does not refuse a ciphertext that
+was altered on the way: decapsulation returns a different secret and no
+error. A relay that changes one byte, or reports a step that never happened,
+would otherwise leave the two ends holding different keys with neither aware
+of it. So every step after the first carries a *tag*,
+`HMAC-SHA256(confirmation key, step)` with the step's name (`offer`, `ready`
+or `applied`), and the end that receives it checks it against its own
+derivation before it acts. A tag that matches proves its sender derived the
+same pair key from the same exchange. A tag says nothing about the pair key,
+so the control plane can relay and store it, and computing one takes the
+previous pair key, which the control plane never had. A pair's first exchange
+has no previous key: there the tags catch an altered or invented message, not
+a control plane that runs the whole exchange itself (see
+[What this does not cover](#what-this-does-not-cover)).
 
 Each end keeps its pair keys in a `0600` file beside its WireGuard private
 key and writes a key there before telling anyone it holds it. The private key
@@ -215,30 +233,52 @@ the kernel implementation, measured for this ADR, make a switch safe:
 - Changing a peer's key does not touch the session in progress. It carried
   traffic for its full 180 seconds with the two ends on different keys.
 - While the ends disagree no handshake completes and neither end's
-  last-handshake time moves. A handshake newer than the moment an end applied
-  a key therefore proves the other end holds it.
+  last-handshake time moves. A tunnel that keeps completing handshakes
+  therefore has both ends on one key.
 - Once they agree, a handshake completes within seconds. With one end
   switched 30 seconds after the other, across the two-minute rekey, not one
   probe in 92 was lost.
 
 The rules:
 
-- The follower reports *ready* only after it has derived the key and written
-  it to disk.
-- The leader applies a key only after it has seen *ready*, and never goes
-  back from a key it applied.
-- The follower applies the key when it learns the leader has (it polls every
-  few seconds while an exchange is open) and keeps the previous key until a
-  handshake completes under the new one. If the tunnel has completed no
-  handshake for longer than a session lives, the follower tries the keys it
-  holds in turn, newest first, 90 seconds each.
+- The follower acts on a ciphertext only when its *offer* tag matches what
+  the follower derived from it. It then writes the key to disk as a
+  candidate, wipes the ML-KEM private key, and reports *ready* with its tag.
+  A candidate replaces an earlier one that was never applied.
+- The leader holds one derivation at a time, in memory, and encapsulating
+  again discards the earlier one. It applies a key only after a *ready* whose
+  tag matches that derivation. It then wipes the previous key and reports
+  *applied* with its tag, which it keeps beside the key so that it can repeat
+  it after a restart. It never goes back from a key it applied.
+- The follower applies its candidate and wipes the previous key when it sees
+  an *applied* whose tag matches (it polls every few seconds while an
+  exchange is open). If the tunnel has completed no handshake for longer than
+  a session lives, the follower does not wait for the relay: it tries the
+  keys it holds in turn, newest first, 90 seconds each, and stays on the one
+  a handshake completes under. A handshake does not wipe the previous key,
+  because one begun before a switch can complete just after it. Only the tag
+  does.
+
+A tag that does not match is ignored, the node that checked it logs it, and
+the pair shows that its exchange did not complete. An exchange that is not
+confirmed by the next period is dropped and starts again with a fresh
+encapsulation key.
+
+Together the rules keep one thing true: the leader is never on a key the
+follower does not hold. A *ready* tag that matches can only come from a
+follower that has that key on disk. The follower gives a candidate up only
+for one whose *offer* tag matches, which the leader derived later, having
+discarded the earlier derivation. So a relay that loses, delays, repeats,
+alters or invents messages can keep a pair on the key it has, and can do no
+more than that.
 
 No message has to arrive in time for these to converge:
 
 | What goes wrong | What happens |
 |---|---|
 | A relayed message is lost or late | Its sender repeats it at the next poll. Either nothing was applied yet, or the old session is still carrying traffic |
-| The follower stops between *ready* and applying | The leader is on the new key and the old session ends within 180 seconds. The follower finds the new key by trying it |
+| A relayed value is altered, or a step is reported that did not happen | Its tag does not match, so the end that checks it does nothing. Both ends stay on the key they have and the exchange is repeated |
+| The follower stops between *ready* and applying, or never sees *applied* | The leader is on the new key and the old session ends within 180 seconds. The follower finds the new key by trying it |
 | The leader never sees *ready* | Both ends stay on the previous key and the exchange is repeated |
 | The path between the two is down throughout | Nothing changes until it is back. The leader's key is fixed, and the follower finds it within two tries |
 | An agent restarts, or the host reboots | Keys are read from the file and set before the interface comes up |
@@ -248,21 +288,24 @@ No message has to arrive in time for these to converge:
 needs an exchange that starts from nothing, and such an exchange is what
 continuity exists to prevent. It is therefore not the control plane's to
 order. The end that still holds the key accepts a reset only when its own
-interface shows the tunnel dead: no handshake with that peer for longer than
-a session lives. A control plane that reports the two ends on different
-generations while the tunnel is completing handshakes under the key this end
-holds is refused, and the node logs the refusal. A reset that does happen is
-logged by both nodes, written to the control plane's audit log and shown on
-the pair.
+interface shows the tunnel dead for longer than the rules above take to
+revive it: no handshake with that peer for six minutes, which is a session's
+life and then a 90-second try of each of the two keys a follower can hold. A
+control plane that reports the two ends on different generations while the
+tunnel is completing handshakes under the key this end holds is refused, and
+the node logs the refusal. A reset that does happen is logged by both nodes,
+written to the control plane's audit log and shown on the pair.
 
-That rule narrows what a reset can be used for. It does not close it. A
-control plane compromised later that can also cut the path between two nodes
-for three minutes can force a reset and then answer each end itself. From
-then on it knows that pair's key, which leaves the pair's new traffic resting
-on Curve25519, as all of it does today. Traffic recorded before the reset
-stays closed: the keys that protected it were never the control plane's to
-see. Closing this takes a reset authorized by something the control plane
-cannot forge, which is post-quantum authentication between nodes, D4 and D5.
+That rule narrows what a reset can be used for. It does not close it.
+Relaying alone does not get there, because no relayed message leaves a pair
+without a key both ends hold. A control plane compromised later that can also
+cut the path between two nodes for six minutes can force a reset and then
+answer each end itself. From then on it knows that pair's key, which leaves
+the pair's new traffic resting on Curve25519, as all of it does today.
+Traffic recorded before the reset stays closed: the keys that protected it
+were never the control plane's to see. Closing this takes a reset authorized
+by something the control plane cannot forge, which is post-quantum
+authentication between nodes, D4 and D5.
 
 A reset works whenever both ends reach the control plane by a path other
 than the broken tunnel. A node whose only path to the control plane is that
@@ -275,24 +318,33 @@ Every pair repeats the exchange on a period,
 `network_config.mesh_pair_key_rotation_secs`, one hour by default, with an
 offset per pair so that pairs do not all rotate together. An exchange opens
 only when both ends report the same generation, so both mix in the same
-previous key. The leader wipes the previous key when it applies the new one,
-the follower when a handshake completes under it. Compromising a node therefore exposes the recorded
-traffic of the generation in use, not the history. The period has a floor of
-ten minutes: one exchange takes up to four, three relayed steps at the
-agents' poll interval and then WireGuard's own rekey.
+previous key; if they did not, the tags would not match and nothing would
+change. The leader wipes the previous key when it applies the new one, the
+follower when the leader's *applied* tag confirms it. In between, a follower
+holds two keys: the one in use and its candidate. That lasts a few polls
+when the relay works, and until the tag arrives when it does not.
+Compromising a node therefore exposes the recorded traffic of the generation
+in use, or of two consecutive generations when it is a follower in that
+interval, not the history. The period has a floor of ten minutes: one
+exchange takes up to four, three relayed steps at the agents' poll interval
+and then WireGuard's own rekey.
 
 Wiping reaches the node's disk, not copies of it. A snapshot or backup of a
-node's disk holds the pair keys of the moment it was taken, beside the
-WireGuard private key. Whoever obtains that copy and later breaks Curve25519
-can open what those pairs carried during that one generation: an hour of
-traffic per copy at the default period. Nothing after it, because the next
-key also needs an ML-KEM secret the copy does not contain. Two requirements
-on D2 follow:
+node's disk holds the pair keys that were in the file when it was taken,
+beside the WireGuard private key: for each pair the key in use, and on a
+follower with an exchange open the candidate too. Whoever obtains that copy
+and later breaks Curve25519 can open what those pairs carried under those
+keys. At the default period that is an hour of traffic per pair and copy, and
+two hours for a pair the copy caught with both keys. Nothing after them,
+because every later key also needs an ML-KEM secret the copy does not
+contain. A copy that includes the node's memory can catch the next key on
+either end, which is the same bound of two. Two requirements on D2 follow:
 
 - The pair-key file stays out of everything Temps itself copies off a node,
   backups and diagnostics included, and a test holds that.
-- The operator documentation says what a host-level snapshot captures, so
-  the period can be shortened where nodes are imaged often.
+- The operator documentation says what a host-level snapshot captures, the
+  two-key interval included, so the period can be shortened where nodes are
+  imaged often.
 
 Keeping pair keys in memory only would take them out of disk images
 altogether. It would also turn every reboot into a reset, the one exchange
@@ -323,7 +375,8 @@ purpose. The older agent leaves the kernel's key in place (reconfiguring a
 peer without naming a key keeps it) but will not set it again after a reboot
 or an interface rebuild, and its peers refuse it without. The node page
 therefore offers "Turn pair keys off for this node", an audit-logged write
-that takes each of its pairs to no key through the same three rules, and the
+that takes each of its pairs to no key in the same three steps, tagged under
+the key being retired, and the
 upgrade notes say to use it before rolling back. It is the only way a pair
 returns to no key.
 
@@ -334,8 +387,9 @@ plane gives a node only the peers it shares a key with, refuses a join that
 cannot produce a keyed tunnel and says why, and refuses "Turn pair keys off".
 It can be turned on once the mesh page shows every pair keyed.
 
-The mesh page lists every pair with its state: keyed (generation and age),
-agreeing, not keyed and why, or keys disagree. Each end's generation rides in
+The mesh page lists every pair with its state: keyed (generation and age,
+and whether its last exchange failed to confirm), agreeing, not keyed and
+why, or keys disagree. Each end's generation rides in
 the handshake report it already sends, and a typed capability endpoint backs
 the page.
 
@@ -358,10 +412,13 @@ readable at the hub, as today.
   rules.
 - **An actively malicious control plane.** One that interferes from a pair's
   first exchange can run the exchange with each end separately and know the
-  key, which leaves that pair where every pair is today. Later it has to
-  force a reset first, which also takes cutting the path between the two
-  nodes (see Resets under [Activation](#activation)). It learns nothing from
-  what it stores. Authentication is D4 and D5.
+  key: with no previous key mixed in, it can compute the tags as well. That
+  leaves the pair where every pair is today. Later it has to force a reset
+  first, which also takes cutting the path between the two nodes (see Resets
+  under [Activation](#activation)), or order a node's pair keys off (see
+  [Compatibility](#compatibility)), which leaves the pair with no key rather
+  than with one it knows. It learns nothing from what it stores.
+  Authentication is D4 and D5.
 
 #### Cost
 
@@ -375,8 +432,10 @@ ciphertext only for a pair with an exchange open.
 #### Tests it ships with
 
 - The three rules as a pure state machine, enumerating every interleaving of
-  lost messages and stops at each step and asserting both ends finish on the
-  same key.
+  lost, repeated, reordered, altered and invented messages and of stops at
+  each step. It asserts that the leader is never on a key the follower does
+  not hold, and that both ends finish on the same key once messages get
+  through.
 - The kernel behaviours above, beside the existing kernel tests in
   `temps-network/tests/it_kernel.rs`.
 - A pair with one end that does not support pair keys stays without one and
