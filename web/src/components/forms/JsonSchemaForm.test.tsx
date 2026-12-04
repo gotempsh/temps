@@ -198,4 +198,33 @@ describe('JsonSchemaForm with container environment overrides', () => {
     await waitFor(() => expect(submitted).toHaveLength(1))
     expect(submitted[0]).toEqual({ database: 'app' })
   })
+
+  test('invalid text typed before the env became unavailable does not block the submit', async () => {
+    const submitted: Record<string, unknown>[] = []
+    const onSubmit = (values: Record<string, unknown>) => {
+      submitted.push(values)
+    }
+    const view = render(
+      <JsonSchemaForm
+        schema={ENV_SCHEMA}
+        onSubmit={onSubmit}
+        submitText="Create"
+      />
+    )
+    fireEvent.change(view.getByLabelText('Env'), {
+      target: { value: 'not a pair' },
+    })
+    // Switching the topology to a cluster makes env unavailable.
+    view.rerender(
+      <JsonSchemaForm
+        schema={ENV_SCHEMA}
+        onSubmit={onSubmit}
+        unavailableFields={{ env: 'Not available for clusters yet.' }}
+        submitText="Create"
+      />
+    )
+    fireEvent.click(view.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(submitted).toHaveLength(1))
+    expect(submitted[0]).toEqual({ database: 'app' })
+  })
 })

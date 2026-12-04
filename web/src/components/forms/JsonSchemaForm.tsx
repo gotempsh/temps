@@ -303,10 +303,21 @@ export function JsonSchemaForm({
     [schema.properties, effectiveHiddenFields]
   )
 
+  // A stable key: callers may pass a new object on every render.
+  const unavailableKey = Object.keys(unavailableFields).sort().join('\n')
   const formSchema = useMemo(() => {
     const zodFields: Record<string, z.ZodTypeAny> = {}
+    const unavailable = new Set(
+      unavailableKey ? unavailableKey.split('\n') : []
+    )
 
     Object.entries(schema.properties).forEach(([key, prop]) => {
+      // Never submitted, so never validated: text typed before the field
+      // became unavailable (e.g. switching to a cluster) must not block.
+      if (unavailable.has(key)) {
+        zodFields[key] = z.string().optional()
+        return
+      }
       const isRequired = schema.required?.includes(key)
       const types = Array.isArray(prop.type) ? prop.type : [prop.type]
       const isNullable = types.includes('null')
@@ -348,7 +359,7 @@ export function JsonSchemaForm({
     })
 
     return z.object(zodFields)
-  }, [schema])
+  }, [schema, unavailableKey])
 
   type FormValues = z.infer<typeof formSchema>
 
