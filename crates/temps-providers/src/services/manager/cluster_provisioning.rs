@@ -39,6 +39,31 @@ fn member_container_ready(running: bool, health: Option<&str>) -> bool {
 
 /// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
 /// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
+/// The host address control-plane members publish on for members on
+/// workers, from `lookup` (`control_plane_member_address`). Members that
+/// reach each other by overlay names only fall back to it, so without one
+/// they are not published on a host address rather than refused; with host
+/// addressing it is required and its error stands.
+pub(super) fn control_plane_address_for_members(
+    cluster_name: &str,
+    lookup: Result<std::net::IpAddr, ExternalServiceError>,
+    overlay_names: bool,
+) -> Result<Option<std::net::IpAddr>, ExternalServiceError> {
+    match lookup {
+        Ok(address) => Ok(Some(address)),
+        Err(error) if overlay_names => {
+            debug!(
+                cluster = cluster_name,
+                %error,
+                "Not publishing control-plane cluster members on a host address; \
+                 members use their overlay names"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
     format!("{service_name}-{ordinal}.{service_name}.temps.local")
 }
@@ -492,25 +517,12 @@ impl ExternalServiceManager {
         let control_plane_address: Option<std::net::IpAddr> =
             if !Self::cluster_spans_control_plane_and_workers(member_requests) {
                 None
-            } else if addressing == MemberAddressing::OverlayNames {
-                // Members reach each other over the overlay, so publishing the
-                // control-plane members on a host address is only a fallback:
-                // not having one is no reason to refuse the cluster.
-                match self.control_plane_member_address(&service.name).await {
-                    Ok(address) => Some(address),
-                    Err(error) => {
-                        debug!(
-                            service_id,
-                            cluster = %service.name,
-                            %error,
-                            "Not publishing control-plane cluster members on a host address; \
-                             members use their overlay names"
-                        );
-                        None
-                    }
-                }
             } else {
-                Some(self.control_plane_member_address(&service.name).await?)
+                control_plane_address_for_members(
+                    &service.name,
+                    self.control_plane_member_address(&service.name).await,
+                    addressing == MemberAddressing::OverlayNames,
+                )?
             };
         let local_private_ip = control_plane_address.map(|ip| ip.to_string());
         match &addressing {

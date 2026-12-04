@@ -714,6 +714,34 @@ fn overlay_node(id: i32, overlay: Option<&str>, resolver: Option<bool>) -> nodes
     }
 }
 
+/// Creating a cluster and adding a member to one both go through this: with
+/// overlay names a missing control-plane host address must not refuse them.
+#[test]
+fn a_missing_control_plane_address_only_matters_without_overlay_names() {
+    let missing = || {
+        Err(ExternalServiceError::ControlPlaneAddressRequired {
+            name: "orders-db".to_string(),
+            reason: "no private address is configured".to_string(),
+        })
+    };
+    assert!(matches!(
+        control_plane_address_for_members("orders-db", missing(), true),
+        Ok(None)
+    ));
+    assert!(matches!(
+        control_plane_address_for_members("orders-db", missing(), false),
+        Err(ExternalServiceError::ControlPlaneAddressRequired { .. })
+    ));
+    let address: std::net::IpAddr = "10.0.0.5".parse().expect("ip");
+    for overlay_names in [true, false] {
+        assert_eq!(
+            control_plane_address_for_members("orders-db", Ok(address), overlay_names)
+                .expect("an address"),
+            Some(address)
+        );
+    }
+}
+
 #[test]
 fn cluster_member_fqdn_puts_the_monitor_at_ordinal_zero() {
     assert_eq!(

@@ -4,7 +4,9 @@
 //! Cluster membership: member queries, primary lookup, and adding, removing and
 //! promoting members.
 
-use super::cluster_provisioning::{cluster_member_fqdn, MemberAddressing};
+use super::cluster_provisioning::{
+    cluster_member_fqdn, control_plane_address_for_members, MemberAddressing,
+};
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -783,10 +785,16 @@ impl ExternalServiceManager {
             existing_members.iter().any(|m| m.node_id.is_some()) || node_id.is_some();
         let has_any_local =
             existing_members.iter().any(|m| m.node_id.is_none()) || node_id.is_none();
-        let control_plane_address: Option<std::net::IpAddr> = if has_any_remote && has_any_local {
-            Some(self.control_plane_member_address(&service.name).await?)
-        } else {
+        let control_plane_address: Option<std::net::IpAddr> = if !(has_any_remote && has_any_local)
+        {
             None
+        } else {
+            // As at creation: over the overlay a host address is only a fallback.
+            control_plane_address_for_members(
+                &service.name,
+                self.control_plane_member_address(&service.name).await,
+                use_overlay_names,
+            )?
         };
 
         // A worker member must be able to reach every control-plane member
