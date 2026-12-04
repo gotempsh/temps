@@ -117,8 +117,9 @@ Offer the private choices when they ask for no open ports, a private instance
 or a VPN, or name one. Say what each means:
 
 - **The internet**: inbound TCP 80 and 443 must be open in the provider's
-  firewall. On a private install (`address_kind=private`) this choice does not
-  exist: Let's Encrypt cannot reach the server.
+  firewall. On a private install (step 1 found no public address, not even
+  through cloud NAT) this choice does not exist: Let's Encrypt cannot reach the
+  server.
 - **A private network**: only devices on it open Temps, everything uses plain
   `http://` (the network encrypts the traffic, or it is their LAN), Temps
   listens only on that address, and at the end they can close every public port
@@ -136,8 +137,10 @@ first.
 Only when the user chose Tailscale or another private network at the go-ahead;
 otherwise go on with step 2. Temps then listens only on the server's address on
 that network, `<private ip>`, and the user can close every public port at the
-end. On a server with no public address (`address_kind=private`) there is none
-to close: skip [Close the public ports](#close-the-public-ports).
+end. Only on a private install (step 1 found no public address, not even
+through cloud NAT) is there none to close: skip
+[Close the public ports](#close-the-public-ports) there. Behind cloud NAT the
+public address still reaches SSH: close it as on any other server.
 
 First see what SSH really connects to, which an SSH alias can change (with
 `-p <port>` only if the user gave it; this reads their config and changes
@@ -465,7 +468,11 @@ network:
 case "$private" in "" | *[!0-9.]*) echo "private=failed not an IPv4 address"; exit 1 ;; esac
 ss -ltunpH | awk -v ts="$private:" '{ a = $5; if (a ~ /^127\./ || a ~ /^\[::1\]:/ || a ~ /%lo:/ || a ~ /^\[fd7a:115c:a1e0:/ || index(a, ts) == 1) next; print "listening=" $1, a, $7 }'
 echo "interface=$(ip -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
-echo "private_interface=$(ip -4 -o addr show to "$private" | awk '{print $2}' | head -n 1)"
+iface=$(ip -4 -o addr show to "$private" | awk '{print $2}' | head -n 1)
+if [ "$iface" = tailscale0 ]; then range=100.64.0.0/10
+else range=$(ip -4 route show dev "${iface:-lo}" scope link proto kernel | awk -v ip="$private" '$0 ~ ("src " ip "( |$)") {print $1}' | head -n 1)
+fi
+echo "private_range=${range:-unknown}"
 echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
 ```
 
@@ -499,24 +506,25 @@ private network works:
 | The server has | They do |
 |---|---|
 | A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these). Tailscale needs no inbound port; another private network may need its own (WireGuard's UDP port), which stays. |
-| None | Block SSH on the public interface on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`, which keeps their rules and lets the private network in. |
+| None | Block SSH on the public interface on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`, which keeps their rules. Both first let in everything from `<private range>`, so SSH over the private network still works when it shares the public interface. With `private_range=unknown`, stop and ask the user for their network's range. |
 
 **The user runs:**
 
 ```bash person-runs
 # ufw=inactive
-ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw default allow incoming && ufw deny in on <interface> to any port <port> proto tcp && ufw enable'"
+ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw default allow incoming && ufw allow in from <private range> && ufw deny in on <interface> to any port <port> proto tcp && ufw enable'"
 # ufw=active
-ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw prepend deny in on <interface> to any port <port> proto tcp && ufw allow in on <private interface>'"
+ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw prepend deny in on <interface> to any port <port> proto tcp && ufw prepend allow in from <private range>'"
 ```
 
-`<interface>` and `<private interface>` are the ones printed above. `default allow incoming` keeps the
-traffic between Docker's networks and the server, which a default deny would
-block; nothing else listens publicly. When they say it is done, run the same
+`<interface>` and `<private range>` are the ones printed above. ufw applies the
+first rule that matches, so the allow must come before the deny. `default allow
+incoming` keeps the traffic between Docker's networks and the server, which a
+default deny would block; nothing else listens publicly. When they say it is done, run the same
 check again. Expect every port `closed` and `private=reachable`. Tell the user
 that every device on that network can open Temps (on Tailscale they can narrow
-it with its access controls), and that to make an app public later without opening a port
-there are [tunnels](../references/commands/tunnels.md), which need a DNS zone
+it with its access controls), and that to make an app public later without
+opening a port there are [tunnels](../references/commands/tunnels.md), which need a DNS zone
 Temps manages.
 
 ## Then
