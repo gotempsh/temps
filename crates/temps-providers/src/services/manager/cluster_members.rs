@@ -42,22 +42,50 @@ struct AddMemberPlan {
     use_overlay_names: bool,
 }
 
-/// Whether a member added to a cluster reaches the others by overlay names:
-/// every host involved can (see `select_member_addressing`), the monitor is
-/// on the overlay, and the existing members already span hosts. A cluster
-/// created on one host registered its members under container names, which
-/// no other host resolves, so its first member on another host keeps host
-/// addressing and its reachability check.
+/// Whether a member added to a cluster reaches the others by overlay names,
+/// or why it cannot be added.
+///
+/// What the cluster already uses decides, never the current host layout
+/// (removing a cluster's only worker member does not change how the rest
+/// registered). `registered_hosts` is the `nodehost` the monitor holds for
+/// each data member, `None` when the monitor did not answer:
+/// - members registered under overlay names: the new member must use them
+///   too, so every host involved must support them (`addressing`);
+///   otherwise the add is refused with the reason, since a member on host
+///   addresses cannot resolve the names the others advertise;
+/// - members registered under container names or host addresses: host
+///   addressing, with its reachability checks;
+/// - nothing registered, or the monitor did not answer: overlay names when
+///   the existing members already span hosts with the monitor on the
+///   overlay and every host can, host addressing otherwise.
 fn add_uses_overlay_names(
     addressing: &MemberAddressing,
     existing_members: &[service_members::Model],
-) -> bool {
-    let monitor_on_overlay = existing_members
-        .iter()
-        .any(|m| is_role_monitor(&m.role) && m.compute_ip.is_some());
-    let hosts: std::collections::BTreeSet<Option<i32>> =
-        existing_members.iter().map(|m| m.node_id).collect();
-    *addressing == MemberAddressing::OverlayNames && monitor_on_overlay && hosts.len() > 1
+    registered_hosts: Option<&[String]>,
+) -> Result<bool, String> {
+    let overlay_ready = *addressing == MemberAddressing::OverlayNames;
+    match registered_hosts {
+        Some(hosts) if !hosts.is_empty() => {
+            if !hosts.iter().any(|host| host.ends_with(".temps.local")) {
+                return Ok(false);
+            }
+            match addressing {
+                MemberAddressing::HostAddresses { reason } => Err(format!(
+                    "the cluster's members reach each other by their overlay names, and a \
+                     member added now could not: {reason}"
+                )),
+                _ => Ok(true),
+            }
+        }
+        _ => {
+            let monitor_on_overlay = existing_members
+                .iter()
+                .any(|m| is_role_monitor(&m.role) && m.compute_ip.is_some());
+            let hosts: std::collections::BTreeSet<Option<i32>> =
+                existing_members.iter().map(|m| m.node_id).collect();
+            Ok(overlay_ready && monitor_on_overlay && hosts.len() > 1)
+        }
+    }
 }
 
 impl ExternalServiceManager {
@@ -757,7 +785,18 @@ impl ExternalServiceManager {
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
         let addressing = self.member_addressing(&placements).await?;
-        let use_overlay_names = add_uses_overlay_names(&addressing, &existing_members);
+        // How the existing members registered, as the monitor holds it.
+        let report = self.cluster_health(&service).await;
+        let registered_hosts: Option<Vec<String>> = report
+            .monitor_error
+            .is_none()
+            .then(|| report.members.iter().map(|m| m.nodehost.clone()).collect());
+        let use_overlay_names =
+            add_uses_overlay_names(&addressing, &existing_members, registered_hosts.as_deref())
+                .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason,
+                })?;
         if let MemberAddressing::HostAddresses { reason } = &addressing {
             warn!(
                 service_id,
