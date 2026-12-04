@@ -37,6 +37,27 @@ struct AddMemberPlan {
     /// Where a control-plane member publishes its port for worker members,
     /// in addition to loopback. `None` while the cluster is single-host.
     control_plane_address: Option<std::net::IpAddr>,
+    /// The other members reach this one by its overlay name only, so it
+    /// needs an overlay address and its DNS record.
+    use_overlay_names: bool,
+}
+
+/// Whether a member added to a cluster reaches the others by overlay names:
+/// every host involved can (see `select_member_addressing`), the monitor is
+/// on the overlay, and the existing members already span hosts. A cluster
+/// created on one host registered its members under container names, which
+/// no other host resolves, so its first member on another host keeps host
+/// addressing and its reachability check.
+fn add_uses_overlay_names(
+    addressing: &MemberAddressing,
+    existing_members: &[service_members::Model],
+) -> bool {
+    let monitor_on_overlay = existing_members
+        .iter()
+        .any(|m| is_role_monitor(&m.role) && m.compute_ip.is_some());
+    let hosts: std::collections::BTreeSet<Option<i32>> =
+        existing_members.iter().map(|m| m.node_id).collect();
+    *addressing == MemberAddressing::OverlayNames && monitor_on_overlay && hosts.len() > 1
 }
 
 impl ExternalServiceManager {
@@ -735,13 +756,8 @@ impl ExternalServiceManager {
             .await?;
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
-        // A cluster that spans hosts once this member joins uses overlay
-        // names when every host involved can (see `select_member_addressing`)
-        // and the monitor is on the overlay itself, so its name resolves to
-        // an address the new member's container can reach.
         let addressing = self.member_addressing(&placements).await?;
-        let use_overlay_names =
-            addressing == MemberAddressing::OverlayNames && monitor.compute_ip.is_some();
+        let use_overlay_names = add_uses_overlay_names(&addressing, &existing_members);
         if let MemberAddressing::HostAddresses { reason } = &addressing {
             warn!(
                 service_id,
@@ -916,6 +932,7 @@ impl ExternalServiceManager {
             member_port,
             member_params,
             control_plane_address: node_id.is_none().then_some(control_plane_address).flatten(),
+            use_overlay_names,
         })
     }
 
@@ -1083,6 +1100,22 @@ impl ExternalServiceManager {
             }
         }
 
+        // Over the overlay the other members reach this one by its name only:
+        // without an overlay address or its record it would never be reached.
+        if plan.use_overlay_names && compute_ip.is_none() {
+            self.discard_member_container(&plan).await;
+            self.fail_member(
+                member_id,
+                format!(
+                    "cluster member '{}' did not get an address on the cross-node overlay, \
+                     so the other members cannot reach it by its name {}",
+                    plan.container_name, plan.member_fqdn
+                ),
+            )
+            .await;
+            return;
+        }
+
         // Register Tier-2 DNS A record using the same topology-aware
         // selection as initial cluster creation.
         let (record_ip, record_port) = self
@@ -1116,6 +1149,18 @@ impl ExternalServiceManager {
                 )
                 .await
             {
+                if plan.use_overlay_names {
+                    self.discard_member_container(&plan).await;
+                    self.fail_member(
+                        member_id,
+                        format!(
+                            "could not publish the DNS name {} of cluster member '{}': {}",
+                            plan.member_fqdn, plan.container_name, e
+                        ),
+                    )
+                    .await;
+                    return;
+                }
                 warn!(
                     service_id,
                     member_id,

@@ -666,6 +666,9 @@ impl ExternalServiceManager {
             node_id: Option<i32>,
         }
         let mut created_members: Vec<CreatedMember> = Vec::new();
+        // Members whose DNS records were published, removed again on rollback
+        // so a name never outlives the container it points at.
+        let mut published_dns_members: Vec<i32> = Vec::new();
         // The member being worked on, so a failure is recorded on its row.
         let mut current_member_id: Option<i32> = None;
 
@@ -862,6 +865,19 @@ impl ExternalServiceManager {
                 // port is intentionally *not* reachable through the node's
                 // underlay address. Remote members still prefer their overlay
                 // IP and otherwise use the underlay/host-port fallback.
+                // Members that reach each other by overlay names need this one
+                // on the overlay: any other address is unreachable from the
+                // other hosts' containers.
+                if addressing == MemberAddressing::OverlayNames && compute_ip.is_none() {
+                    return Err(ExternalServiceError::InitializationFailed {
+                        id: service_id,
+                        reason: format!(
+                            "cluster member '{}' did not get an address on the cross-node \
+                             overlay, so members on other hosts cannot reach it by its name {}",
+                            result.container_name, member_fqdn
+                        ),
+                    });
+                }
                 let (record_ip, record_port) = self
                     .resolve_member_dns_endpoint(
                         spec.node_id,
@@ -894,6 +910,18 @@ impl ExternalServiceManager {
                         )
                         .await
                     {
+                        // Over the overlay the other members find this one by
+                        // its name only, so without the record it is
+                        // unreachable: fail it rather than mark it running.
+                        if addressing == MemberAddressing::OverlayNames {
+                            return Err(ExternalServiceError::InitializationFailed {
+                                id: service_id,
+                                reason: format!(
+                                    "could not publish the DNS name {} of cluster member '{}': {}",
+                                    member_fqdn, result.container_name, e
+                                ),
+                            });
+                        }
                         warn!(
                             service_id,
                             member_id = member_model.id,
@@ -903,6 +931,7 @@ impl ExternalServiceManager {
                             "Failed to register DNS record for cluster member"
                         );
                     } else {
+                        published_dns_members.push(member_model.id);
                         info!(
                             service_id,
                             member_id = member_model.id,
@@ -988,6 +1017,24 @@ impl ExternalServiceManager {
                         member_id,
                         "Failed to record the cluster member's provisioning error: {}",
                         db_err
+                    );
+                }
+            }
+
+            for member_id in &published_dns_members {
+                if let Err(dns_err) = self
+                    .dns_registry
+                    .delete_by_owner(
+                        temps_dns::InternalOwnerKind::ServiceMember,
+                        *member_id as i64,
+                    )
+                    .await
+                {
+                    warn!(
+                        service_id,
+                        member_id,
+                        error = %dns_err,
+                        "Rollback: failed to delete the cluster member's DNS record"
                     );
                 }
             }

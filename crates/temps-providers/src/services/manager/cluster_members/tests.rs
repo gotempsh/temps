@@ -104,7 +104,42 @@ fn local_member_plan(container_name: &str) -> AddMemberPlan {
             resource_limits: Default::default(),
         },
         control_plane_address: None,
+        use_overlay_names: false,
     }
+}
+
+/// A cluster created on one host registered its members under container
+/// names: its first member on a worker must not rely on overlay names.
+#[test]
+fn only_a_cluster_already_across_hosts_adds_members_by_overlay_name() {
+    let member = |role: &str, node_id: Option<i32>, overlay: bool| {
+        let mut model = service_member_model(1, 7, role);
+        model.node_id = node_id;
+        model.compute_ip = overlay.then(|| "10.202.255.2".to_string());
+        model
+    };
+    let across_hosts = [
+        member("monitor", None, true),
+        member("replica", Some(3), true),
+        member("replica", Some(4), true),
+    ];
+    let one_host = [
+        member("monitor", None, true),
+        member("replica", None, true),
+        member("replica", None, true),
+    ];
+    let overlay = MemberAddressing::OverlayNames;
+    assert!(add_uses_overlay_names(&overlay, &across_hosts));
+    assert!(!add_uses_overlay_names(&overlay, &one_host));
+    let mut monitor_off_overlay = across_hosts.clone();
+    monitor_off_overlay[0].compute_ip = None;
+    assert!(!add_uses_overlay_names(&overlay, &monitor_off_overlay));
+    assert!(!add_uses_overlay_names(
+        &MemberAddressing::HostAddresses {
+            reason: "node 'worker-2' has not reported its overlay ready".to_string()
+        },
+        &across_hosts
+    ));
 }
 
 /// #1385: the provisioning task claims each irreversible step on the
