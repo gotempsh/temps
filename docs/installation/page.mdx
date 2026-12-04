@@ -327,28 +327,32 @@ brew upgrade temps
 <CodeGroup>
 
 ```bash {{ title: 'Linux AMD64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-amd64.tar.gz
+TAG=v0.1.0  # on a worker: `v` + the version `temps --version` prints on the control plane
+curl -LO https://github.com/gotempsh/temps/releases/download/$TAG/temps-linux-amd64.tar.gz
 tar -xzf temps-linux-amd64.tar.gz
 sudo mv temps /usr/local/bin/temps
 temps --version
 ```
 
 ```bash {{ title: 'Linux ARM64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-arm64.tar.gz
+TAG=v0.1.0  # on a worker: `v` + the version `temps --version` prints on the control plane
+curl -LO https://github.com/gotempsh/temps/releases/download/$TAG/temps-linux-arm64.tar.gz
 tar -xzf temps-linux-arm64.tar.gz
 sudo mv temps /usr/local/bin/temps
 temps --version
 ```
 
 ```bash {{ title: 'macOS Intel' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-amd64.tar.gz
+TAG=v0.1.0  # on a worker: `v` + the version `temps --version` prints on the control plane
+curl -LO https://github.com/gotempsh/temps/releases/download/$TAG/temps-darwin-amd64.tar.gz
 tar -xzf temps-darwin-amd64.tar.gz
 sudo mv temps /usr/local/bin/temps
 temps --version
 ```
 
 ```bash {{ title: 'macOS Apple Silicon' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-arm64.tar.gz
+TAG=v0.1.0  # on a worker: `v` + the version `temps --version` prints on the control plane
+curl -LO https://github.com/gotempsh/temps/releases/download/$TAG/temps-darwin-arm64.tar.gz
 tar -xzf temps-darwin-arm64.tar.gz
 sudo mv temps /usr/local/bin/temps
 temps --version
@@ -356,10 +360,11 @@ temps --version
 
 </CodeGroup>
 
-`releases/latest` is the newest stable release. To install a specific release,
-replace `latest/download` with `download/<tag>` (for example
-`download/v0.1.0`), and [verify the archive](#verify-release-downloads) before
-extracting it.
+Set `TAG` to the release you want, and [verify the archive](#verify-release-downloads)
+before extracting it. A worker node must run the same release as its control
+plane, so build the tag from `temps --version` there. Avoid
+`releases/latest/download/...`: it only ever serves the newest **stable**
+release, which can be far older than a beta or release-candidate control plane.
 
 ### Build from Source
 

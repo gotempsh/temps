@@ -71,7 +71,7 @@ Temps provides fully managed database and storage services that you can provisio
 
 ### Creating a PostgreSQL Instance
 
-Provision a production-ready PostgreSQL database with automatic backups and high availability:
+Provision a PostgreSQL database with automatic backups. A standard PostgreSQL service is a single container on one host; for automatic failover, see the [cluster topology](#postgresql-cluster) below.
 
 <Row>
   <Col>
@@ -577,7 +577,45 @@ temps services upgrade --id 12 --version <newer-image>
 
 For PostgreSQL the server only accepts images on its allowlist, and it rejects an upgrade to the image the service already runs; the error message gives the reason.
 
-Managed services run as a single container. Changing storage size, memory limits or replica counts from the CLI is not supported.
+A managed service runs as a single container unless it was created with the PostgreSQL [cluster topology](#postgresql-cluster). Changing storage size, memory limits or replica counts from the CLI is not supported.
+
+### PostgreSQL cluster (automatic failover) {{ anchor: true, id: 'postgresql-cluster' }}
+
+The cluster topology is an **Experimental** feature: its behaviour and API may
+change between releases. See [Feature maturity](/docs/feature-maturity).
+
+A cluster runs PostgreSQL with [pg_auto_failover](https://github.com/hapostgres/pg_auto_failover):
+one **monitor** that watches the data nodes, one **primary** and one or more
+**replicas**. When the primary stops answering, the monitor promotes a replica.
+Pick **Cluster** as the topology on the create page, or from the CLI:
+
+```bash {{ title: 'Create a three-member cluster' }}
+temps services create -t postgres -n orders-db --topology cluster \
+  --member monitor \
+  --member primary@<node-id> \
+  --member replica@<node-id>
+```
+
+`--member role@<node-id>` places a member on a worker node (`temps nodes list`
+shows the ids); without `@<node-id>` it runs on the control plane. Put the
+primary and the replicas on different hosts, or a host failure takes them all
+down together.
+
+<Note>
+  Members on different hosts reach each other by their cluster DNS names over
+  the private overlay, so every host involved needs the [cross-node overlay](/docs/features/multi-node)
+  ready and its DNS resolver running. When a host lacks either, the cluster
+  falls back to host addresses and logs which host is missing what.
+</Note>
+
+- The service page lists every member with the role and health the monitor
+  reports. A member the monitor has never heard of shows **Not registered**
+  instead of a role.
+- The connection URL names every data node, or a single `*.temps.local` name
+  when all members use cluster DNS, with `target_session_attrs=read-write`, so
+  clients connect to whichever member is primary.
+- Environment overrides are not available for clusters yet: the console shows
+  the field read-only, and the API rejects `env` for a cluster.
 
 ---
 

@@ -109,11 +109,19 @@ Direct mode is the simplest option when nodes can reach each other over a privat
 
 Go to **Settings > Worker Nodes** in the Temps dashboard and click **Generate Join Token**. The token is shown once — copy and save it securely. The control plane only stores a SHA-256 hash.
 
-**2. Install Temps on the worker machine:**
+**2. Install the control plane's version of Temps on the worker machine:**
+
+A worker must run the same release as the control plane. Run `temps --version`
+on the control plane, then install that exact release on the worker:
 
 ```bash
-curl -fsSL https://temps.sh/install.sh | bash
+curl -fsSL https://temps.sh/install.sh | bash -s -- <control-plane-version>
 ```
+
+The install command shown in **Settings > Worker Nodes** already pins it. A
+plain `curl -fsSL https://temps.sh/install.sh | bash` installs the newest
+**stable** release, which can be far older than a control plane installed from
+the beta channel.
 
 **3. Join the cluster:**
 
