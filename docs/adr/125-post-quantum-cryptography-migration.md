@@ -156,12 +156,17 @@ properties:
 
 1. **Harvest now, decrypt later is closed.** Opening a recorded tunnel takes
    a break of Curve25519 and of ML-KEM-768.
-2. **The control plane never learns a pair key.** It carries public values
-   only, so its database, its backups and its logs hold nothing that opens
-   recorded traffic.
-3. **Nothing long-lived opens past traffic.** The ML-KEM private key exists in
-   one agent's memory for one exchange; pair keys are replaced on a schedule
-   and the replaced key is wiped.
+2. **The control plane holds no pair key.** It relays public values only, so
+   its database, its backups and its logs contain nothing that opens recorded
+   traffic, and reading them, then or later, gains an attacker nothing. What
+   a control plane that actively interferes can do is under
+   [What this does not cover](#what-this-does-not-cover).
+3. **Past traffic does not hang on one long-lived secret.** The ML-KEM private
+   key exists in one agent's memory for one exchange. Pair keys are replaced
+   on a schedule and the replaced key is wiped from the node, so a key that
+   leaks opens one rotation period of recorded traffic, not the history.
+   Copies of a node's disk are the limit of that; see
+   [Rotation](#rotation).
 4. **A pair never returns to no key by itself**, and an operator can require
    a key on every pair.
 
@@ -191,7 +196,8 @@ The exchange needs an authentic channel, not a confidential one: everything
 the control plane relays could be published. ML-KEM is `aws-lc-rs`'s
 `kem::ML_KEM_768`, already linked into `temps`, which is also the agent.
 Mixing in the previous key gives continuity: whoever did not hold generation
-*n* cannot take part in generation *n+1*, whatever they control later.
+*n* cannot take part in generation *n+1*. The one way around it is a reset,
+which has its own rule under [Activation](#activation).
 
 Each end keeps its pair keys in a `0600` file beside its WireGuard private
 key and writes a key there before telling anyone it holds it. The private key
@@ -236,11 +242,31 @@ No message has to arrive in time for these to converge:
 | The leader never sees *ready* | Both ends stay on the previous key and the exchange is repeated |
 | The path between the two is down throughout | Nothing changes until it is back. The leader's key is fixed, and the follower finds it within two tries |
 | An agent restarts, or the host reboots | Keys are read from the file and set before the interface comes up |
-| A node loses its key file or is restored from an older disk image | It reports the generation it holds, the control plane sees the two ends disagree and opens a new exchange with no previous key mixed in. That is written to the audit log and shown on the pair, because it is the one moment continuity does not cover |
+| A node loses its key file or is restored from an older disk image | The pair needs a reset, below |
 
-The last row works whenever both ends reach the control plane by a path
-other than the broken tunnel. A node whose only path to the control plane is
-that tunnel runs `temps join` again, as it does when it loses its WireGuard
+**Resets.** An end that lost a pair's key cannot mix it in, so that pair
+needs an exchange that starts from nothing, and such an exchange is what
+continuity exists to prevent. It is therefore not the control plane's to
+order. The end that still holds the key accepts a reset only when its own
+interface shows the tunnel dead: no handshake with that peer for longer than
+a session lives. A control plane that reports the two ends on different
+generations while the tunnel is completing handshakes under the key this end
+holds is refused, and the node logs the refusal. A reset that does happen is
+logged by both nodes, written to the control plane's audit log and shown on
+the pair.
+
+That rule narrows what a reset can be used for. It does not close it. A
+control plane compromised later that can also cut the path between two nodes
+for three minutes can force a reset and then answer each end itself. From
+then on it knows that pair's key, which leaves the pair's new traffic resting
+on Curve25519, as all of it does today. Traffic recorded before the reset
+stays closed: the keys that protected it were never the control plane's to
+see. Closing this takes a reset authorized by something the control plane
+cannot forge, which is post-quantum authentication between nodes, D4 and D5.
+
+A reset works whenever both ends reach the control plane by a path other
+than the broken tunnel. A node whose only path to the control plane is that
+tunnel runs `temps join` again, as it does when it loses its WireGuard
 private key.
 
 #### Rotation
@@ -249,12 +275,28 @@ Every pair repeats the exchange on a period,
 `network_config.mesh_pair_key_rotation_secs`, one hour by default, with an
 offset per pair so that pairs do not all rotate together. An exchange opens
 only when both ends report the same generation, so both mix in the same
-previous key. The leader wipes
-the previous key when it applies the new one, the follower when a handshake
-completes under it. Compromising a node therefore exposes the recorded
+previous key. The leader wipes the previous key when it applies the new one,
+the follower when a handshake completes under it. Compromising a node therefore exposes the recorded
 traffic of the generation in use, not the history. The period has a floor of
 ten minutes: one exchange takes up to four, three relayed steps at the
 agents' poll interval and then WireGuard's own rekey.
+
+Wiping reaches the node's disk, not copies of it. A snapshot or backup of a
+node's disk holds the pair keys of the moment it was taken, beside the
+WireGuard private key. Whoever obtains that copy and later breaks Curve25519
+can open what those pairs carried during that one generation: an hour of
+traffic per copy at the default period. Nothing after it, because the next
+key also needs an ML-KEM secret the copy does not contain. Two requirements
+on D2 follow:
+
+- The pair-key file stays out of everything Temps itself copies off a node,
+  backups and diagnostics included, and a test holds that.
+- The operator documentation says what a host-level snapshot captures, so
+  the period can be shortened where nodes are imaged often.
+
+Keeping pair keys in memory only would take them out of disk images
+altogether. It would also turn every reboot into a reset, the one exchange
+continuity does not cover, so the file is the smaller exposure.
 
 #### New pairs, and joining
 
@@ -316,9 +358,10 @@ readable at the hub, as today.
   rules.
 - **An actively malicious control plane.** One that interferes from a pair's
   first exchange can run the exchange with each end separately and know the
-  key, which leaves that pair where every pair is today. It cannot do so
-  later, because of continuity, and it learns nothing from what it stores.
-  Authentication is D4 and D5.
+  key, which leaves that pair where every pair is today. Later it has to
+  force a reset first, which also takes cutting the path between the two
+  nodes (see Resets under [Activation](#activation)). It learns nothing from
+  what it stores. Authentication is D4 and D5.
 
 #### Cost
 
