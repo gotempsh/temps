@@ -46,6 +46,8 @@ x25519-dalek = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }
+# The client side of the listener's key exchange tests (ADR-125).
+rustls = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 

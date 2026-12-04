@@ -574,7 +574,7 @@ async fn presented_chain_named(
 
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(temps_core::tls_provider::crypto_provider);
     let capture = Arc::new(Capture {
         chain: Mutex::new(Vec::new()),
         provider,
@@ -2520,7 +2520,7 @@ mod tests {
     /// A TLS server on 127.0.0.1 presenting `chain`, for handshakes only.
     async fn tls_server(pki: &TestPki, chain: Vec<Vec<u8>>) -> std::net::SocketAddr {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let chain = chain.into_iter().map(CertificateDer::from).collect();
         let key: PrivateKeyDer<'static> =
             rustls_pemfile::private_key(&mut pki.leaf_key_pem.as_bytes())

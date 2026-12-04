@@ -65,7 +65,11 @@ impl WorkloadTls {
             "Temps private proxy",
             rcgen::ExtendedKeyUsagePurpose::ServerAuth,
         )?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // The provider the rest of the workspace takes from
+        // `temps_core::tls_provider` (ADR-125), named directly because this
+        // crate does not depend on `temps-core`. The workspace's
+        // `prefer-post-quantum` rustls feature puts X25519MLKEM768 first.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca.der().clone()).map_err(tls_error)?;
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -166,6 +170,29 @@ mod tests {
         let mut bytes = [0; 7];
         server.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"allowed");
+    }
+
+    #[tokio::test]
+    async fn a_workload_and_its_proxy_agree_on_the_hybrid_key_exchange() {
+        let identity = WorkloadTls::new("sandbox:one-incarnation").unwrap();
+        let (client, server) = tokio::io::duplex(16384);
+        let (client, server) = tokio::join!(
+            identity
+                .connector
+                .connect(WorkloadTls::server_name(), client),
+            identity.accept(server)
+        );
+        let group = |group: Option<&'static dyn rustls::crypto::SupportedKxGroup>| {
+            group.map(|group| group.name())
+        };
+        assert_eq!(
+            group(client.unwrap().get_ref().1.negotiated_key_exchange_group()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            group(server.unwrap().get_ref().1.negotiated_key_exchange_group()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 
     #[tokio::test]

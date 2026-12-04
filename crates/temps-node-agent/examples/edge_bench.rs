@@ -956,7 +956,7 @@ async fn wait_for_prewarm(expected: u64) -> Result<Duration> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse()?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
     let pki = pki()?;
     let link = |rtt: u64| Link {
         rtt: Duration::from_millis(rtt),

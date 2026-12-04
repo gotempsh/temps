@@ -226,7 +226,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        temps_core::tls_provider::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -978,8 +978,7 @@ fn ip_is_private(ip: std::net::IpAddr) -> bool {
 async fn connect_with_verified_tls(
     config: &tokio_postgres::Config,
 ) -> std::result::Result<Client, tokio_postgres::Error> {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    temps_core::tls_provider::install_default();
 
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -1006,12 +1005,10 @@ pub async fn connect_with_self_signed_tls_config(
     // `ClientConfig::builder()` panics when no process-wide CryptoProvider
     // is installed AND the rustls features can't auto-pick one (e.g. both
     // `aws-lc-rs` and `ring` enabled, or neither). The main binary
-    // installs ring's provider during setup, but tests and short-lived
-    // tools that exercise this code path without going through setup
-    // would crash. Install lazily here — `install_default` returns Err if
-    // a provider is already installed, which we deliberately ignore.
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    // installs the workspace's provider at startup, but tests and
+    // short-lived tools that exercise this code path without going through
+    // it would crash. Install lazily here; a second install changes nothing.
+    temps_core::tls_provider::install_default();
 
     let rustls_config = rustls::ClientConfig::builder()
         .dangerous()

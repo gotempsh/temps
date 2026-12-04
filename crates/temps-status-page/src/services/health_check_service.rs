@@ -2613,7 +2613,7 @@ mod tests {
     /// A TLS acceptor with a self-signed certificate for `hostname`, and the
     /// root a client needs to trust it.
     fn test_tls_acceptor(hostname: &str) -> (tokio_rustls::TlsAcceptor, reqwest::Certificate) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![hostname.to_string()])
                 .expect("generate test TLS certificate");

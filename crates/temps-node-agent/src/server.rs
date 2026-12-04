@@ -2808,3 +2808,6 @@ pub(crate) mod tests {
         assert_eq!(state.access_permits.available_permits(), 2);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod key_exchange_tests;

@@ -375,7 +375,7 @@ fn server_config(
     // Name the provider rather than rely on a process-wide default, which
     // only `temps serve` installs and which rustls cannot infer when more
     // than one provider is compiled in.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = temps_core::tls_provider::crypto_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
@@ -712,7 +712,7 @@ mod tests {
 
         // `temps` installs this at startup; a test process has to do it itself,
         // since rustls cannot pick one when both ring and aws-lc-rs are linked.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
@@ -730,9 +730,9 @@ mod tests {
             .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca_der.clone()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let client = rustls::ClientConfig::builder_with_provider(
+            temps_core::tls_provider::crypto_provider(),
+        )
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -776,7 +776,7 @@ mod tests {
     async fn nodes_verify_the_node_api_by_the_reserved_name() {
         use rustls::pki_types::ServerName;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
         let address: IpAddr = "127.0.0.1".parse().unwrap();
         let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
@@ -796,6 +796,83 @@ mod tests {
             .await
             .expect("the node API's leaf carries the reserved control-plane name");
         server.await.unwrap();
+    }
+
+    /// Connect `client` to the node API's own TLS configuration and return
+    /// the key exchange group each end reports, client first.
+    async fn node_api_key_exchange(
+        ca: &temps_core::node_pki::ClusterCa,
+        client: rustls::ClientConfig,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        use rustls::pki_types::ServerName;
+
+        let address: IpAddr = "127.0.0.1".parse().unwrap();
+        let config = server_config(&ca.cert_pem, &ca.key_pem, address).unwrap();
+        let listener = tokio::net::TcpListener::bind((address, 0)).await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let group = tls.get_ref().1.negotiated_key_exchange_group();
+            group.expect("a finished handshake has a group").name()
+        });
+        let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(ServerName::IpAddress(address.into()), stream)
+            .await
+            .expect("the node API accepts the connection");
+        let group = tls.get_ref().1.negotiated_key_exchange_group();
+        (
+            group.expect("a finished handshake has a group").name(),
+            server.await.unwrap(),
+        )
+    }
+
+    /// A node and the node API, both on this release, exchange keys with the
+    /// post-quantum hybrid (ADR-125).
+    #[tokio::test]
+    async fn a_node_and_the_node_api_agree_on_the_hybrid_key_exchange() {
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let client =
+            temps_core::node_pki::control_plane_client_config(ca.cert_pem.as_bytes()).unwrap();
+        assert_eq!(
+            node_api_key_exchange(&ca, client).await,
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+    }
+
+    /// The hybrid is preferred, not required: a node on a release from before
+    /// the switch offers classical groups only and must still get through,
+    /// which is what a cluster looks like while it is being upgraded.
+    #[tokio::test]
+    async fn a_node_on_the_previous_release_still_reaches_the_node_api() {
+        use rustls::pki_types::CertificateDer;
+
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let ca_der: CertificateDer<'static> = rustls_pemfile::certs(&mut ca.cert_pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the stand-in for a node on a release that still used ring"
+        )]
+        let previous_release = Arc::new(rustls::crypto::ring::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(previous_release)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        assert_eq!(
+            node_api_key_exchange(&ca, client).await,
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519)
+        );
     }
 
     #[test]

@@ -739,7 +739,7 @@ mod tests {
     #[tokio::test]
     async fn test_tick_once_unchanged_generation_applies_public_snapshot_and_renews_lease() {
         let _health_guard = health_test_lock().lock().await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let replacement_snapshot = valid_tls_snapshot("app.example.test");
         let body = serde_json::json!({
             "generation": 7,
@@ -786,7 +786,7 @@ mod tests {
     #[tokio::test]
     async fn test_tick_once_revocation_status_clears_routes_and_prepared_certificates() {
         let _health_guard = health_test_lock().lock().await;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         for status in [
             StatusCode::UNAUTHORIZED,
             StatusCode::FORBIDDEN,

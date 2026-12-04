@@ -342,13 +342,14 @@ pub fn dispatch_with_request_policy_gate(
 
 /// Install the process-wide rustls crypto provider exactly once.
 ///
-/// Several dependencies (e.g. `temps-domains`) construct rustls clients and
-/// expect a default `CryptoProvider` to be present. `install_default`
-/// returns `Err` if one is already installed, which is the normal outcome on
-/// the second and later calls — so the error is intentionally ignored,
-/// giving the same idempotent behaviour the old library helper provided.
+/// Several dependencies (e.g. `temps-domains`, lettre, tonic, and reqwest
+/// clients built with `use_rustls_tls()`) construct rustls clients and expect
+/// a default `CryptoProvider` to be present. The provider is the workspace's
+/// (`temps_core::tls_provider`, ADR-125), which prefers the X25519MLKEM768
+/// hybrid key exchange and still accepts classical-only peers. Installing it
+/// again changes nothing, so every entry point may call this.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
 }
 
 /// Scrub sensitive flag values from the process argv so they don't appear in
@@ -1088,5 +1089,114 @@ mod default_log_filter_tests {
             },
         );
         assert_eq!(logged, ["temps_proxy", "example_app"]);
+    }
+}
+
+#[cfg(test)]
+mod crypto_provider_tests {
+    use super::install_crypto_provider;
+    use rustls::NamedGroup;
+
+    /// The key exchange groups a client offers, in its order of preference,
+    /// read from the first message it sends to a listener on 127.0.0.1. The
+    /// client is given that address, not `localhost`, which a host may
+    /// resolve to an address the listener is not on.
+    async fn groups_offered_by<F, Fut>(connect: F) -> Vec<NamedGroup>
+    where
+        F: FnOnce(u16) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let offered = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let hello =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                    .await
+                    .expect("the client sends a hello");
+            let groups = hello.client_hello().named_groups().map(<[_]>::to_vec);
+            groups.expect("the hello lists its groups")
+        });
+        // The listener stops at the hello, so the client's request fails.
+        connect(port).await;
+        // A request that never reached the listener must fail the test, not
+        // leave it waiting in `accept` for ever.
+        let capture = offered.abort_handle();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), offered).await {
+            Ok(groups) => groups.unwrap(),
+            Err(_) => {
+                capture.abort();
+                panic!("no client hello reached the listener on 127.0.0.1:{port}");
+            }
+        }
+    }
+
+    /// A reqwest client told to use rustls (`use_rustls_tls()`, as the node
+    /// and remote-service clients are) builds its configuration from the
+    /// process default, like lettre, bollard, tonic, tungstenite and
+    /// instant-acme. With the provider `temps` installs at startup, such a
+    /// request offers the post-quantum hybrid first and the classical groups
+    /// after it (ADR-125).
+    ///
+    /// A reqwest client built without `use_rustls_tls()` does not go through
+    /// rustls at all: it uses the platform's TLS library, which this provider
+    /// does not configure (ADR-125, D8).
+    #[tokio::test]
+    async fn outbound_https_over_rustls_offers_the_hybrid_first_and_the_classical_groups_after_it()
+    {
+        install_crypto_provider();
+        let groups = groups_offered_by(|port| async move {
+            let client = reqwest::Client::builder()
+                .use_rustls_tls()
+                // Straight to the listener, whatever proxy the environment
+                // names.
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let _ = client
+                .get(format!("https://127.0.0.1:{port}/"))
+                .send()
+                .await;
+        })
+        .await;
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+        assert!(groups.contains(&NamedGroup::secp256r1), "{groups:?}");
+    }
+
+    /// A reqwest client built without `use_rustls_tls()`, which is most of
+    /// them, uses the platform's TLS library rather than rustls. On Linux
+    /// that is the OpenSSL compiled into the binary, the same one the public
+    /// listener uses, and its default group list also starts with the
+    /// hybrid. Elsewhere it is the operating system's library, which Temps
+    /// does not configure, so only Linux is asserted (ADR-125, D8).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn outbound_https_over_the_bundled_openssl_offers_the_hybrid_first_and_the_classical_groups_after_it(
+    ) {
+        let groups = groups_offered_by(|port| async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let _ = client
+                .get(format!("https://127.0.0.1:{port}/"))
+                .send()
+                .await;
+        })
+        .await;
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
+        assert!(groups.contains(&NamedGroup::secp256r1), "{groups:?}");
     }
 }
