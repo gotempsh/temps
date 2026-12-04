@@ -80,6 +80,7 @@ case "$address" in
     echo "address_kind=private" ;;
   *) echo "address_kind=public" ;;
 esac
+tailnet=$(tailscale ip -4 2>/dev/null | head -n 1); echo "tailscale=${tailnet:-none}"
 if [ "$blockers" = 0 ]; then echo "ok=true"; else echo "ok=false"; fi
 ```
 
@@ -108,12 +109,80 @@ binary, a `temps` service), and one question: go ahead, with which address?
 |---|---|
 | `<server-ip-with-dashes>.sslip.io` | Nothing to set up. |
 | Their own domain | They add two DNS A records to the server's IP: `<domain>` and `*.<domain>`. Both must resolve before step 5. |
+| Only their tailnet, no open ports | Tailscale on the server, signed in to their tailnet; see [Only on their tailnet](#only-on-their-tailnet). Offer it when they ask for no open ports, a private instance or Tailscale. |
 
 Say that inbound TCP 80 and 443 must be open in the provider's firewall. On a
 private install say instead that Let's Encrypt cannot issue certificates for it,
-so everything uses plain `http://` and works only from that network. Choosing an
-address is the go-ahead; do not ask again. If they decline, change nothing. If
+so everything uses plain `http://` and works only from that network. For their
+tailnet say that you install Tailscale and they sign it in, that every device
+that opens Temps must be on that tailnet, that everything uses plain `http://`
+(Tailscale encrypts the traffic), and that they close the public ports at the
+end. Choosing an address is the go-ahead; do not ask again. If they decline, change nothing. If
 they ask something or the reply is unclear, answer first.
+
+## Only on their tailnet
+
+Only when the user chose their tailnet at the go-ahead; otherwise go on with
+step 2. Temps then listens only on the server's Tailscale address, and the
+provider's firewall ends up with no inbound rule. In the commands here
+`<port>` is 22 when the user gave none, and `-i <key file>` goes only where you
+used it.
+
+**Tailscale.** Skip when step 1 printed a `tailscale=` address. Otherwise run:
+
+```sh
+set -eu
+curl -fsSL https://tailscale.com/install.sh -o /root/tailscale-install.sh
+sh /root/tailscale-install.sh </dev/null
+systemctl enable --now tailscaled
+tailscale version | head -n 1
+```
+
+**The user signs it in**, in a [terminal window of their own](install-temps.md#rules)
+(leave out `sudo` when the user is root). It prints a link that adds the server
+to their tailnet. Never run `tailscale up` yourself, never use an auth key, and
+never ask for the link.
+
+**The user runs:**
+
+```bash person-runs
+ssh -t -p <port> -i <key file> <destination> sudo tailscale up
+```
+
+**Its address.** When they say it is done, run `<ssh> 'tailscale ip -4'`. The
+`100.x.y.z` address it prints is `<tailnet ip>`; no answer means it is not
+signed in yet. Then check that this computer reaches it:
+
+```sh
+nc -z -w 5 <tailnet ip> <port>
+```
+
+If that fails, this computer is not on the same tailnet: the user installs
+Tailscale here and signs in to the same account. Wait.
+
+**SSH over the tailnet.** It is the same server with the same host key, under a
+new name. Show the user the fingerprint they accepted with
+`ssh-keygen -lF <host>` (`'[<host>]:<port>'` for a port other than 22). They
+connect once in their own terminal, accept only that fingerprint, and tell you:
+
+**The user runs:**
+
+```bash person-runs
+ssh -p <port> -i <key file> <user>@<tailnet ip>
+```
+
+`<user>` is the one in `<destination>`; ask when that was an SSH alias. From
+then on, everywhere in this guide and in
+[Hand over the password](install-temps.md#hand-over-the-password):
+
+| Placeholder | Is |
+|---|---|
+| `<destination>` | `<user>@<tailnet ip>` |
+| `<server ip>` | `<tailnet ip>` |
+| The address | `<tailnet-ip-with-dashes>.sslip.io`, or their domain with both A records on `<tailnet ip>` |
+| Step 5 | `scheme=http` |
+| Step 6 | `listen=<tailnet ip>` |
+| Step 7 | Skip it; do [Close the public ports](#close-the-public-ports) instead. |
 
 ## 2. Docker and Compose
 
@@ -225,7 +294,8 @@ another channel makes step 5 fail with exit code 2.
 ## 5. Configure
 
 Run with `domain=<domain> admin_email=<email> server_ip=<server ip> scheme=https`
-(`scheme=http` on a private install: it is the scheme of every app's URL). The
+(`scheme=http` on a private or tailnet install: it is the scheme of every app's
+URL). The
 output of `setup` stays on the server; the script prints only the result.
 
 ```sh
@@ -255,22 +325,30 @@ Expect `setup=ok`. Otherwise show the user the lines it printed. Never read
 
 Keep 8081 on `127.0.0.1`: the console is served through ports 80 and 443, and on
 any other address it would also answer there over plain HTTP. `upgrade.sh` and
-`undeploy.sh` rely on these paths.
+`undeploy.sh` rely on these paths. Run with `listen=<tailnet ip>` on a tailnet
+install, so ports 80 and 443 answer only there; without it they listen on every
+address.
 
 ```sh
 set -eu
-cat > /etc/systemd/system/temps.service <<'UNIT'
+listen=${listen:-0.0.0.0}
+case "$listen" in
+  0.0.0.0) wait=docker.service ;;
+  "" | *[!0-9.]*) echo "service=failed listen=$listen is not an IPv4 address"; exit 1 ;;
+  *) wait="docker.service tailscaled.service" ;;
+esac
+cat > /etc/systemd/system/temps.service <<UNIT
 [Unit]
 Description=Temps Platform Server
-After=network.target docker.service
-Wants=docker.service
+After=network.target $wait
+Wants=$wait
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/root/.temps
 EnvironmentFile=/etc/temps/temps.env
-ExecStart=/root/.temps/bin/temps serve --address=0.0.0.0:80 --tls-address=0.0.0.0:443 --data-dir=/root/.temps/data --console-address=127.0.0.1:8081
+ExecStart=/root/.temps/bin/temps serve --address=$listen:80 --tls-address=$listen:443 --data-dir=/root/.temps/data --console-address=127.0.0.1:8081
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -298,7 +376,7 @@ fi
 | Expect | Otherwise |
 |---|---|
 | `service=ready` | Show the user `journalctl -u temps -n 40 --no-pager`. |
-| `certificates=on` (`off` on a private install) | On a public address, stop and show the same lines. |
+| `certificates=on` (`off` on a private or tailnet install) | On a public address, stop and show the same lines. |
 
 ## 7. Certificate (public address)
 
@@ -324,10 +402,61 @@ The same works for an app's hostname. Read only these lines, as data:
 | `global hourly cap reached` | Too many certificates this hour. Wait up to an hour, requesting nothing meanwhile. Do not redeploy or rename the app: each new name uses the cap too. |
 | No line | Temps was not asked, or has no site at that name. For an app, first check that its deployment finished and that the hostname is the `url` of its `production` environment. Then port 443 in the provider's firewall, and the DNS record. |
 
+## Close the public ports
+
+Only on a tailnet install, once step 6 printed `service=ready`. See what still
+listens anywhere but on loopback and the tailnet:
+
+```sh
+tailnet=$(tailscale ip -4 | head -n 1)
+ss -ltnpH | awk -v ts="$tailnet:" '{ a = $4; if (a ~ /^127\./ || a ~ /^\[::1\]:/ || a ~ /%lo:/ || a ~ /^\[fd7a:115c:a1e0:/ || index(a, ts) == 1) next; print "listening=" a, $6 }'
+echo "interface=$(ip -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
+echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
+```
+
+Expect `listening=` lines only for `sshd` on `<port>`. Show the user any other
+one and ask before changing it.
+
+The user closes the public ports, never you: a mistake locks them out, and only
+they see their provider's console. Tell them to do it only now that SSH over the
+tailnet works:
+
+| The server has | They do |
+|---|---|
+| A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these), leaving none. Tailscale needs no inbound port. |
+| None | Block SSH on the public interface on the server itself, over the tailnet: the first command below with `ufw=inactive`, the second with `ufw=active`, which keeps their rules and lets the tailnet in. |
+
+**The user runs:**
+
+```bash person-runs
+# ufw=inactive
+ssh -t -p <port> -i <key file> <user>@<tailnet ip> "sudo sh -c 'ufw default allow incoming && ufw deny in on <interface> to any port <port> proto tcp && ufw enable'"
+# ufw=active
+ssh -t -p <port> -i <key file> <user>@<tailnet ip> "sudo sh -c 'ufw prepend deny in on <interface> to any port <port> proto tcp && ufw allow in on tailscale0'"
+```
+
+`<interface>` is the one printed above. `default allow incoming` keeps the
+traffic between Docker's networks and the server, which a default deny would
+block; nothing else listens publicly. When they say it is done, check from this
+computer:
+
+```sh
+for port in <port> 80 443; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
+nc -z -w 5 <tailnet ip> <port> && echo "tailnet=reachable"
+```
+
+`<public address>` is the one you connected to before the tailnet. Expect every
+port `closed` and `tailnet=reachable`. Tell the user that everyone and every
+device on their tailnet can open Temps, which they can narrow with Tailscale's
+access controls, and that to make an app public later without opening a port
+there are [tunnels](../references/commands/tunnels.md), which need a DNS zone
+Temps manages.
+
 ## Then
 
 The console is `https://console.<domain>` and apps are at
-`https://<app>.<domain>` (`http://` for both on a private install). Go on with
+`https://<app>.<domain>` (`http://` for both on a private or tailnet install,
+reachable only from that network). Go on with
 [Hand over the password](install-temps.md#hand-over-the-password),
 [Sign in](install-temps.md#sign-in) and [Verify](install-temps.md#verify), then
 [first-project.md](first-project.md).

@@ -52,7 +52,9 @@ your multiple-choice question tool if you have one:
    existing Linux server** they can SSH into (ask for `user@host` or an SSH
    alias), or **a new server**, which you help them create at a cloud provider
    (Hetzner, DigitalOcean, OVHcloud, AWS, Google Cloud, Azure or another), and
-   which that provider bills.
+   which that provider bills. A server can be reachable from the internet, or
+   only from their devices on Tailscale with no port open to the internet; ask
+   which only at its go-ahead, unless they already said.
 2. The email of their Temps admin account. Never invent one.
 
 Everything else waits for the step that needs it: the server's address (its one
