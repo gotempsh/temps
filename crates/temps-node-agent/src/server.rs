@@ -1669,6 +1669,12 @@ pub(crate) fn build_tls_server_config(
 /// axum router over hyper with WebSocket-upgrade support (the agent exposes a
 /// terminal WS route, so `serve_connection_with_upgrades` is required). Mirrors
 /// the pattern in `temps-plugin-sdk/src/runtime.rs`.
+/// Whether a failed TLS accept is a peer that closed the connection before
+/// sending anything, rather than a handshake that went wrong.
+fn closed_before_handshake(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+}
+
 pub(crate) async fn serve_mtls(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -1692,6 +1698,13 @@ pub(crate) async fn serve_mtls(
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
+                Err(e) if closed_before_handshake(&e) => {
+                    // A connection opened and closed without sending a byte:
+                    // the control plane's reachability probe (mesh status)
+                    // or a port scan, not a rejected client.
+                    tracing::debug!("agent: connection closed before the TLS handshake: {}", e);
+                    return;
+                }
                 Err(e) => {
                     // Rejected client (missing/invalid cert) or handshake error.
                     tracing::warn!("agent: TLS handshake rejected: {}", e);
@@ -1720,6 +1733,46 @@ pub(crate) async fn serve_mtls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// What a TLS accept fails with when the peer sends `bytes` and closes.
+    async fn accept_error_after(bytes: &[u8]) -> std::io::Error {
+        use tokio::io::AsyncWriteExt;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["agent.test".to_string()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bytes = bytes.to_vec();
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let Err(error) = acceptor.accept(stream).await else {
+            panic!("the handshake cannot succeed");
+        };
+        client.await.unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn a_bare_connect_is_not_reported_as_a_rejected_handshake() {
+        // The control plane's mesh status opens and closes a connection to
+        // check the agent is reachable: logged at debug, not as a warning.
+        assert!(closed_before_handshake(&accept_error_after(b"").await));
+        // A client that sent something that is not TLS still warns.
+        let garbage = accept_error_after(b"GET / HTTP/1.1\r\n\r\n").await;
+        assert!(!closed_before_handshake(&garbage), "{garbage:?}");
+    }
 
     #[test]
     fn labels_wait_for_approval_only_when_the_server_says_so() {
