@@ -235,8 +235,16 @@ impl ComposeExecutor {
             Ok(Some(stack)) if stack.generation == generation => stack,
             Ok(_) => return PreviousStack::Replaced,
             Err(error) => {
+                // It may have been stopped for this deployment: nothing of it
+                // may be removed on a guess.
                 warn!(project = %project_name, %error, "Cannot tell whether a stack was stopped for this deployment");
-                return PreviousStack::Replaced;
+                return PreviousStack::Stopped {
+                    reason: format!(
+                        "Temps cannot tell whether it was stopped, because its record cannot be \
+                         read: {error}"
+                    ),
+                    command: format!("docker compose -p {project_name} start"),
+                };
             }
         };
         let restored = self.try_restore(project_name, &stack).await;
@@ -645,6 +653,33 @@ async fn why_not_running(docker: &bollard::Docker, container: &StoppedContainer)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record that cannot be read does not let anything remove the stack.
+    #[tokio::test]
+    async fn an_unreadable_record_keeps_the_previous_stack() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let handle = temps_core::docker_handle::DockerHandle::disabled("test", "no Docker here");
+        let executor = ComposeExecutor::new_with_handle(
+            std::sync::Arc::new(handle),
+            data_dir.path().to_path_buf(),
+        );
+        let record = executor.stopped_path("temps-1-2");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"{ not json").unwrap();
+
+        let previous = executor
+            .restore_previous_stack("temps-1-2", "generation")
+            .await;
+
+        assert!(previous.kept(), "{previous:?}");
+        match previous {
+            PreviousStack::Stopped { reason, command } => {
+                assert!(reason.contains("cannot be read"), "{reason}");
+                assert_eq!(command, "docker compose -p temps-1-2 start");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn container(service: &str, state: State, depends_on: &str) -> ContainerSummary {
         ContainerSummary {
