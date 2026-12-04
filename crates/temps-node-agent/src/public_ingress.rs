@@ -1175,7 +1175,7 @@ mod tests {
             .expect("protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        crate::server::tests::key_exchange(
+        crate::server::key_exchange_tests::key_exchange(
             rustls::ClientConnection::new(
                 Arc::new(client),
                 ServerName::try_from("app.example.test").expect("name"),
