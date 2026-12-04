@@ -652,6 +652,7 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
         (Step::MovedIn, false),
         (Step::RecordedNew, false),
         (Step::Discarding, false),
+        (Step::Discarded, false),
         (Step::Staged, true),
         (Step::Recorded, true),
         (Step::MovedAside, true),
@@ -661,7 +662,7 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
         let containers = stack.containers("app");
         crash::at(&binds, step);
         let candidate = stack.prepare(&compose, &files("v2")).await;
-        if step == Step::Discarding {
+        if matches!(step, Step::Discarding | Step::Discarded) {
             // What was moved aside goes first of all.
             assert!(candidate.is_err() && running(&containers[0]));
         } else {
@@ -699,15 +700,21 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
                 format!("{version}v1rows"),
                 "{step:?}"
             );
-            assert_eq!(warnings.len(), usize::from(version == "v3"), "{warnings:?}");
+            // About `data`, and once about what was not removed.
+            let expected =
+                usize::from(version == "v3") * (1 + usize::from(step == Step::Discarding));
+            assert_eq!(warnings.len(), expected, "{step:?}: {warnings:?}");
         }
         // What `settings` was before, until the next deployment.
         let aside: Vec<_> = std::fs::read_dir(binds.join(".temps-swap"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(aside.len(), 1, "{step:?}: {aside:?}");
-        assert!(aside[0].ends_with(".old"), "{step:?}: {aside:?}");
+        // What an earlier round kept stays.
+        let (old, kept): (Vec<_>, Vec<_>) = aside.iter().partition(|name| name.ends_with(".old"));
+        assert_eq!(old.len(), 1, "{step:?}: {aside:?}");
+        assert!(kept.iter().all(|name| name.contains(".kept-")), "{aside:?}");
+        assert!(kept.len() <= 1, "{step:?}: {aside:?}");
     }
 }
 

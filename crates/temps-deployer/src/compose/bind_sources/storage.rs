@@ -18,7 +18,8 @@
 //! | 3 | `<name>` renamed to `.temps-swap/<name>.old` | `.old` is renamed back |
 //! | 4 | `.new-*` renamed to `<name>` | the rest is completed |
 //! | 5 | record says what is there | nothing is left to do |
-//! | 6 | in the next deployment, `.old` read again, renamed to `<name>.trash-*`, read once more | it is removed |
+//! | 6 | in the next deployment, `.old` read again, renamed to `<name>.checked-*`, read once more | it is kept for good |
+//! | 7 | `.checked-*` renamed to `<name>.trash-*` | it is removed |
 //!
 //! Whether a container uses the volume is asked right before step 3 and again
 //! after step 4: one that was started in between is found by the second look,
@@ -30,8 +31,8 @@
 //! what Temps put there by then is kept for good. When the deployment fails
 //! before it started anything it comes back ([`Volumes::undo`]). What is
 //! removed is only ever what no container could reach (`.new-*`), or
-//! what was read and found to be Temps' own immediately before being given the
-//! name that marks it (`.trash-*`). [`Volumes::recover`] does what the last
+//! what was read and found to be Temps' own, under a name nothing else uses,
+//! immediately before being given the name that marks it (`.trash-*`). [`Volumes::recover`] does what the last
 //! column says, before anything else looks at the storage.
 
 use std::collections::BTreeMap;
@@ -83,6 +84,7 @@ pub(super) enum Step {
     MovedIn,
     RecordedNew,
     Discarding,
+    Discarded,
 }
 
 /// Where tests make an update stop as if the process had died: nothing after
@@ -187,6 +189,14 @@ impl Volumes {
                 warnings.extend(self.recover_old(name)?);
             } else if file.contains(".new-") || file.contains(".trash-") {
                 discard(&swap.join(file));
+            } else if let Some((name, _)) = file.rsplit_once(".checked-") {
+                // What it was read to be is not known any more.
+                let kept = self.keep(name, &swap.join(file))?;
+                warnings.push(format!(
+                    "Temps was interrupted while it removed files volume '{name}' held before it \
+                     was replaced, and kept them in {}",
+                    kept.display()
+                ));
             }
         }
         Ok(warnings)
@@ -489,20 +499,25 @@ impl Volumes {
     }
 
     /// Remove what is at `path`, which was read and is `placed`. It is given
-    /// the name that marks it first, so that nothing finds it by the old one,
-    /// and read again: what changed in between is kept, at the path returned.
+    /// another name first, so that nothing finds it by the old one, and read
+    /// again: what changed in between is kept, at the path returned. Only what
+    /// did not is marked to be removed, so being interrupted loses nothing.
     fn trash(
         &self,
         name: &str,
         path: &Path,
         placed: &Fingerprint,
     ) -> Result<Option<PathBuf>, ComposeError> {
-        let trash = self.swap(name, &format!("trash-{}", uuid::Uuid::new_v4().simple()));
-        rename(path, &trash)?;
+        let id = uuid::Uuid::new_v4().simple();
+        let checked = self.swap(name, &format!("checked-{id}"));
+        rename(path, &checked)?;
         crash_point(&self.binds, Step::Discarding)?;
-        if !same(&trash, placed) {
-            return self.keep(name, &trash).map(Some);
+        if !same(&checked, placed) {
+            return self.keep(name, &checked).map(Some);
         }
+        let trash = self.swap(name, &format!("trash-{id}"));
+        rename(&checked, &trash)?;
+        crash_point(&self.binds, Step::Discarded)?;
         discard(&trash);
         Ok(None)
     }
