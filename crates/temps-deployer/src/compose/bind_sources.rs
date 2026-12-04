@@ -37,7 +37,7 @@ mod crash;
 mod fingerprint;
 mod generations;
 mod nofollow;
-mod previous;
+pub(super) mod previous;
 mod storage;
 
 use std::collections::BTreeMap;
@@ -155,10 +155,26 @@ struct SeedPlan {
     old_places: Vec<OldPlace>,
 }
 
-fn storage_error(path: &Path, reason: impl std::fmt::Display) -> ComposeError {
+pub(super) fn storage_error(path: &Path, reason: impl std::fmt::Display) -> ComposeError {
     ComposeError::FileWriteFailed {
         path: path.display().to_string(),
         reason: reason.to_string(),
+    }
+}
+
+/// Volumes a failed deployment changed and could not put back.
+pub(super) struct NotUndone {
+    pub error: ComposeError,
+    /// The command that does, where there is one.
+    pub put_back: Option<String>,
+}
+
+impl From<ComposeError> for NotUndone {
+    fn from(error: ComposeError) -> Self {
+        Self {
+            error,
+            put_back: None,
+        }
     }
 }
 
@@ -488,24 +504,48 @@ impl ComposeExecutor {
             .await
             .map_err(|error| storage_error(&marker, error))?;
         let volumes = self.volumes(project_name);
-        // Looked at before the stack was taken down. This only finds something
-        // when it was not.
-        let stopped = StackState::Stopped("it was replaced by this deployment".to_string());
-        refuse_old_places(project_name, &plan.old_places, &volumes, &stopped)?;
+        // Looked at when the stack was stopped. This only finds something when
+        // it was not.
+        refuse_old_places(
+            project_name,
+            &plan.old_places,
+            &volumes,
+            &StackState::StoppedToLookAgain,
+        )?;
         let in_use = if plan.seeds.is_empty() {
             Vec::new()
         } else {
             self.volumes_in_use(project_name, &plan.seeds).await
         };
         let staged_root = generation_dir.join(SEEDS_DIR);
+        if plan.seeds.is_empty() {
+            remove_tree_if_present(&staged_root).await?;
+            return Ok(Vec::new());
+        }
+        // Only once nothing of an earlier deployment is aside any more can what
+        // is aside later be told to be this one's.
+        let (warnings, new) = blocking(&generation_dir, {
+            let (volumes, seeds) = (volumes.clone(), plan.seeds.clone());
+            move || {
+                let _lock = volumes.lock()?;
+                let warnings = volumes.recover()?;
+                let mut new = Vec::new();
+                for seed in &seeds {
+                    if !volumes.exists(&seed.storage)? {
+                        new.push(seed.storage.clone());
+                    }
+                }
+                Ok((warnings, new))
+            }
+        })
+        .await?;
+        self.record_volume_changes(project_name, generation, new)
+            .await?;
         let warnings = blocking(&generation_dir, {
             let staged_root = staged_root.clone();
             move || {
-                if plan.seeds.is_empty() {
-                    return Ok(Vec::new());
-                }
                 let _lock = volumes.lock()?;
-                let mut warnings = volumes.recover()?;
+                let mut warnings = warnings;
                 for (seed, in_use) in plan.seeds.iter().zip(in_use) {
                     let staged = seed.staged.then(|| staged_root.join(&seed.storage));
                     warnings.extend(volumes.apply(
@@ -571,12 +611,13 @@ impl ComposeExecutor {
         }
     }
 
-    /// Look once more for files in earlier checkouts, after building and
-    /// pulling and right before the running stack is stopped.
+    /// Look once more for files in earlier checkouts: after building and
+    /// pulling, and once the stack that could write there has stopped.
     pub(super) async fn recheck_old_places(
         &self,
         project_name: &str,
         generation: &str,
+        stack: &StackState,
     ) -> Result<(), ComposeError> {
         let generation_dir = self.file_generation_dir(project_name, generation);
         let Some(plan) = read_plan(&generation_dir).await? else {
@@ -586,24 +627,51 @@ impl ComposeExecutor {
             project_name,
             &plan.old_places,
             &self.volumes(project_name),
-            &StackState::Running,
+            stack,
         )
     }
 
-    /// And once the containers that could write there have stopped. A refusal
-    /// starts them again.
-    pub(super) async fn stop_writers_to_old_places(
+    /// Take back what [`Self::apply_bind_seeds`] did, for a deployment that has
+    /// started nothing. `new` are the volumes that did not exist before.
+    pub(super) async fn undo_bind_seeds(
         &self,
         project_name: &str,
         generation: &str,
-    ) -> Result<(), ComposeError> {
-        Self::validate_service_dir_name(generation)?;
+        new: &[String],
+    ) -> Result<(), NotUndone> {
         let generation_dir = self.file_generation_dir(project_name, generation);
-        let Some(plan) = read_plan(&generation_dir).await? else {
-            return Ok(());
+        let plan = match read_plan(&generation_dir).await {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                let error = storage_error(&generation_dir, "the plan for its volumes is missing");
+                return Err(NotUndone::from(error));
+            }
+            Err(error) => return Err(NotUndone::from(error)),
         };
-        self.stop_and_look_again(project_name, &plan.old_places, &self.volumes(project_name))
-            .await
+        let volumes = self.volumes(project_name);
+        let new = new.to_vec();
+        let failed = blocking(&generation_dir, move || {
+            let _lock = volumes.lock()?;
+            let mut failed: Option<NotUndone> = None;
+            for seed in plan.seeds.iter().rev() {
+                let Err(error) = volumes.undo(&seed.storage, new.contains(&seed.storage)) else {
+                    continue;
+                };
+                // Whatever else can be put back still is.
+                let put_back = volumes.put_back_command(&seed.storage);
+                let earlier = failed.take().and_then(|failed| failed.put_back);
+                failed = Some(NotUndone {
+                    error,
+                    put_back: match (earlier, put_back) {
+                        (Some(earlier), Some(next)) => Some(format!("{earlier} && {next}")),
+                        (earlier, next) => earlier.or(next),
+                    },
+                });
+            }
+            Ok(failed)
+        })
+        .await?;
+        failed.map_or(Ok(()), Err)
     }
 
     async fn create_private_generation_dir(

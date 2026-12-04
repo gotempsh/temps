@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::{ComposeError, ComposeExecutor, CONTAINER_SECRETS_DIR};
+use super::{ComposeError, ComposeExecutor, PreviousStack, CONTAINER_SECRETS_DIR};
 use tracing::warn;
 use yaml_serde::Value as YamlValue;
 use yaml_serde::{Mapping, Value};
@@ -432,6 +432,23 @@ impl ComposeExecutor {
                     "Failed to remove materialized secrets directory"
                 );
             }
+        }
+    }
+
+    /// Give up a candidate generation that will not start. When the previous
+    /// stack was stopped for it, that is started again first.
+    pub async fn discard_generation(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<PreviousStack, ComposeError> {
+        let previous = self.restore_previous_stack(project_name, generation).await;
+        match self
+            .cleanup_secret_generation(project_name, generation)
+            .await
+        {
+            Ok(()) => Ok(previous),
+            Err(error) => Err(error.with_previous_stack(&previous)),
         }
     }
 

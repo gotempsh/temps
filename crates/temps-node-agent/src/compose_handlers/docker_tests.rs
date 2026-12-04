@@ -9,6 +9,7 @@
 use super::*;
 use temps_core::sealed_request::NodeSealing;
 use temps_deployer::remote::RemoteNodeDeployer;
+use temps_docker_capture::{FaultyDocker, INJECTED_MESSAGE};
 
 const IMAGE: &str = "alpine:3.22";
 const PROJECT_LABEL: &str = "com.docker.compose.project";
@@ -20,11 +21,16 @@ struct Worker {
     client: RemoteNodeDeployer,
     server: tokio::task::JoinHandle<()>,
     deployments: std::cell::Cell<u32>,
+    /// What became of the stack the last failed deployment was to replace.
+    previous: std::cell::RefCell<PreviousStack>,
 }
 
 impl Worker {
     async fn new(name: &str) -> Option<Self> {
-        let docker = bollard::Docker::connect_with_defaults().ok()?;
+        Self::with_docker(name, bollard::Docker::connect_with_defaults().ok()?).await
+    }
+
+    async fn with_docker(name: &str, docker: bollard::Docker) -> Option<Self> {
         let compose = tokio::process::Command::new("docker")
             .args(["compose", "version"])
             .output()
@@ -67,6 +73,7 @@ impl Worker {
             client,
             server,
             deployments: std::cell::Cell::new(0),
+            previous: Default::default(),
         })
     }
 
@@ -131,16 +138,21 @@ impl Worker {
             })
             .await;
         if let Err(error) = stopped {
-            self.client
+            let previous = self
+                .client
                 .compose_discard_generation(&self.project, &generation)
                 .await
                 .expect("discard");
+            self.previous.replace(previous);
             return Err(error);
         }
         self.client
             .compose_deploy(&self.project, &generation, output)
             .await
-            .map_err(|failure| failure.error)?;
+            .map_err(|failure| {
+                self.previous.replace(failure.previous_stack);
+                failure.error
+            })?;
         let lines = lines.lock().unwrap();
         Ok(lines
             .iter()
@@ -382,4 +394,213 @@ async fn data_written_after_preparation_is_refused_by_the_worker() {
     }
     worker.deploy(&compose(), &files).await;
     assert_eq!(worker.exec("cat /config/f /data/database"), "c2\nrows");
+}
+
+/// Runs from the checkout an earlier agent kept, after the operator copied what
+/// it stores: what the deployments below must give back.
+async fn earlier_stack_with_copied_data(worker: &Worker) -> (PathBuf, String) {
+    let source = start_earlier_stack(worker, &[("config/f", "c1\n"), ("data/seed", "s1\n")]);
+    worker.exec("echo rows > /data/database");
+    let error = worker
+        .try_deploy(&compose(), &[("config/f", "c2\n")], || ())
+        .await
+        .unwrap_err()
+        .to_string();
+    let container = worker.container();
+    for command in commands(&error) {
+        run(&command);
+    }
+    docker(&["start", &container]);
+    (source, container)
+}
+
+fn assert_runs_as_before(worker: &Worker, source: &Path, container: &str) {
+    assert_eq!(worker.container(), container);
+    assert_eq!(worker.exec(READ), "c1\ns1\nrows");
+    assert_data_untouched(source);
+    let written = format!("more-{}", uuid::Uuid::new_v4().simple());
+    worker.exec(&format!("touch /data/{written}"));
+    // A daemon in a virtual machine shares its files with a delay.
+    let written = source.join("data").join(written);
+    let removed = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::remove_file(&written).is_ok()
+    });
+    assert!(removed, "it writes to its own checkout");
+    // And it is what stopping or removing the stack acts on.
+    let current = worker.generation_dir("current");
+    assert_eq!(
+        std::fs::read_to_string(current).unwrap(),
+        "deployment-0-old"
+    );
+}
+
+fn assert_data_untouched(source: &Path) {
+    for (file, content) in [("database", "rows\n"), ("seed", "s1\n")] {
+        let path = source.join("data").join(file);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+    }
+}
+
+/// One more volume, with a copy of its content that is lost before the start.
+fn compose_with_lost_volume() -> (String, [(&'static str, &'static str); 3]) {
+    let compose = compose().replace(
+        "      - ./data:/data\n",
+        "      - ./data:/data\n      - ./one:/one\n      - ./two:/two\n",
+    );
+    (
+        compose,
+        [("config/f", "c2\n"), ("one/f", "v2"), ("two/f", "v2")],
+    )
+}
+
+impl Worker {
+    fn lose_staged_content(&self, volume: &str) {
+        let generation = format!("deployment-{}-a", self.deployments.get());
+        let seeds = self
+            .data_dir
+            .path()
+            .join("compose-files")
+            .join(&self.project)
+            .join(generation)
+            .join("seeds");
+        let staged = std::fs::read_dir(&seeds)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                name.starts_with(volume)
+            })
+            .unwrap_or_else(|| panic!("no staged '{volume}' in {}", seeds.display()));
+        std::fs::remove_dir_all(staged).unwrap();
+    }
+
+    /// The storage the failed deployment made for it is gone again.
+    fn has_storage(&self, volume: &str) -> bool {
+        let binds = self
+            .data_dir
+            .path()
+            .join("compose")
+            .join(&self.project)
+            .join("binds");
+        std::fs::read_dir(binds).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_str().unwrap().starts_with(volume)
+        })
+    }
+}
+
+/// Docker does not stop the stack: it runs, and the control plane is told so.
+#[tokio::test]
+async fn a_stack_the_worker_cannot_stop_runs_again() {
+    let Some(faults) = FaultyDocker::start().await else {
+        return;
+    };
+    let Some(worker) = Worker::with_docker("worker-half-stopped", faults.docker()).await else {
+        return;
+    };
+    let (source, container) = earlier_stack_with_copied_data(&worker).await;
+    // The second of two is the one that does not stop.
+    let second = format!("{}-second", worker.project);
+    docker(&[
+        "run",
+        "--detach",
+        "--init",
+        "--name",
+        &second,
+        "--label",
+        &format!("{PROJECT_LABEL}={}", worker.project),
+        "--label",
+        "com.docker.compose.service=second",
+        "--label",
+        "com.docker.compose.depends_on=app:service_started:false",
+        IMAGE,
+        "sleep",
+        "600",
+    ]);
+    let files = [("config/f", "c2\n"), ("data/seed", "s2\n")];
+
+    faults.fail("/stop", 1);
+    let error = worker
+        .try_deploy(&compose(), &files, || ())
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains(INJECTED_MESSAGE), "{error}");
+    assert!(error.contains("started again, with its data"), "{error}");
+    assert!(error.contains("worker-a"), "{error}");
+    assert_eq!(*worker.previous.borrow(), PreviousStack::StartedAgain);
+    let state = docker(&["inspect", "--format", "{{.State.Running}}", &second]);
+    assert_eq!(state, "true");
+    docker(&["rm", "--force", &second]);
+    assert_runs_as_before(&worker, &source, &container);
+
+    faults.heal();
+    worker.deploy(&compose(), &files).await;
+    assert_eq!(worker.exec(READ), "c2\ns1\nrows");
+}
+
+/// The stack was stopped, and an error keeps the new one from its volumes.
+#[tokio::test]
+async fn a_volume_the_worker_cannot_fill_gives_the_stack_back() {
+    let Some(worker) = Worker::new("worker-no-content").await else {
+        return;
+    };
+    let (source, container) = earlier_stack_with_copied_data(&worker).await;
+    let (compose, files) = compose_with_lost_volume();
+    for lost in ["two", "one"] {
+        let error = worker
+            .try_deploy(&compose, &files, || worker.lose_staged_content(lost))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("started again, with its data"), "{error}");
+        assert_eq!(*worker.previous.borrow(), PreviousStack::StartedAgain);
+        assert_runs_as_before(&worker, &source, &container);
+        assert!(!worker.has_storage("one") && !worker.has_storage("two"));
+    }
+
+    worker.deploy(&compose, &files).await;
+    assert_eq!(
+        worker.exec("cat /config/f /data/database /one/f /two/f"),
+        "c2\nrows\nv2v2"
+    );
+}
+
+/// And then Docker does not start it either.
+#[tokio::test]
+async fn a_stack_the_worker_cannot_start_again_comes_with_the_command_that_does() {
+    let Some(faults) = FaultyDocker::start().await else {
+        return;
+    };
+    let Some(worker) = Worker::with_docker("worker-stays-down", faults.docker()).await else {
+        return;
+    };
+    let (source, container) = earlier_stack_with_copied_data(&worker).await;
+    let (compose, files) = compose_with_lost_volume();
+
+    faults.fail("/start", 0);
+    let error = worker
+        .try_deploy(&compose, &files, || worker.lose_staged_content("one"))
+        .await
+        .unwrap_err()
+        .to_string();
+    faults.heal();
+
+    assert!(error.contains("The application is STOPPED"), "{error}");
+    assert!(error.contains(INJECTED_MESSAGE), "{error}");
+    assert!(error.contains("worker-a"), "{error}");
+    assert!(matches!(
+        *worker.previous.borrow(),
+        PreviousStack::Stopped { .. }
+    ));
+    assert_data_untouched(&source);
+    assert!(!worker.has_storage("one") && !worker.has_storage("two"));
+    // Exactly what it prints.
+    let printed = commands(&error);
+    assert_eq!(printed, [format!("docker start {}-app-1", worker.project)]);
+    run(&printed[0]);
+    assert_runs_as_before(&worker, &source, &container);
 }

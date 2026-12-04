@@ -1,0 +1,661 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Making way for a new stack without giving up the running one.
+//!
+//! Its containers are stopped, not removed: Compose removes them itself when it
+//! puts the new ones in their place. Until then a deployment that fails starts
+//! exactly those containers again, which needs neither the checkout nor the
+//! Compose files they came from, with the volumes as they were. Once a new
+//! container has started it may have changed the data, so nothing is started
+//! again from then on.
+//!
+//! What was stopped is recorded on disk, outside anything a container mounts,
+//! so it can be started again whoever notices the failure.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum as State};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use super::bind_sources::previous::{StackState, CONTAINER_LIST_TIMEOUT};
+use super::bind_sources::{storage_error, COMPOSE_FILES_DIR};
+use super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
+
+/// How long a container gets to stop, as `docker compose down` gives it.
+const STOP_TIMEOUT_SECONDS: i32 = 30;
+
+const RECORDS_DIR: &str = ".stopped";
+
+/// What became of the stack a deployment was to replace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum PreviousStack {
+    /// There is none any more, or that is not known.
+    #[default]
+    Replaced,
+    /// Its containers are as they were: nothing of it was running.
+    NotRunning,
+    /// It was stopped, and its containers run again.
+    StartedAgain,
+    /// It was stopped and could not be started again. Its containers are kept.
+    Stopped { reason: String, command: String },
+}
+
+impl PreviousStack {
+    /// Whether its containers are still there, so nothing may remove them.
+    pub fn kept(&self) -> bool {
+        *self != Self::Replaced
+    }
+
+    /// What to tell the operator.
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            Self::Replaced | Self::NotRunning => None,
+            Self::StartedAgain => {
+                Some("The previous stack was started again, with its data as it was".to_string())
+            }
+            Self::Stopped { reason, command } => Some(format!(
+                "The application is STOPPED: its previous stack was stopped for this deployment \
+                 and could not be started again ({reason}). Its containers were kept and no data \
+                 was deleted. To start it, run this on the machine that runs the stack:\n\n  \
+                 {command}\n"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoppedContainer {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoppedStack {
+    /// What it made way for.
+    generation: String,
+    /// Every container the project had, running or not, with its networks.
+    containers: BTreeMap<String, BTreeMap<String, String>>,
+    /// The running ones, in the order they are stopped: dependents first.
+    running: Vec<Vec<StoppedContainer>>,
+    /// Once the volumes are about to be changed: those that did not exist.
+    new_volumes: Option<Vec<String>>,
+}
+
+impl ComposeExecutor {
+    /// The project's containers, running or not, in the order they were
+    /// created.
+    pub(super) async fn project_containers(
+        &self,
+        project_name: &str,
+    ) -> Result<Vec<ContainerSummary>, ComposeError> {
+        let docker = self.require_docker()?;
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{COMPOSE_PROJECT_LABEL}={project_name}")],
+        )]);
+        let options = bollard::query_parameters::ListContainersOptions {
+            all: true,
+            filters: Some(filters),
+            ..Default::default()
+        };
+        let mut containers = tokio::time::timeout(
+            CONTAINER_LIST_TIMEOUT,
+            docker.list_containers(Some(options)),
+        )
+        .await
+        .map_err(|_| {
+            ComposeError::Docker(format!(
+                "listing the containers of '{project_name}' took longer than {}s",
+                CONTAINER_LIST_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|error| {
+            ComposeError::Docker(format!("list_containers for '{project_name}': {error}"))
+        })?;
+        containers.sort_by_key(|container| container.created);
+        Ok(containers)
+    }
+
+    /// Stop the running stack so that `generation`, which was prepared on this
+    /// host, can take its place. Volumes and containers are kept. When this
+    /// fails, or the stack wrote files in the meantime that the new one would
+    /// start without ([`ComposeError::VolumesInCheckout`]), the stack is
+    /// started again.
+    pub async fn stop_for_generation(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<(), ComposeError> {
+        Self::validate_service_dir_name(generation)?;
+        let containers = self.project_containers(project_name).await?;
+        let stack = StoppedStack {
+            generation: generation.to_string(),
+            containers: containers
+                .iter()
+                .filter_map(|container| Some((container.id.clone()?, networks(container))))
+                .collect(),
+            running: stop_order(&containers),
+            new_volumes: None,
+        };
+        self.write_stopped(project_name, &stack).await?;
+        let stopped = match self.stop_containers(project_name, &stack.running).await {
+            Ok(()) => {
+                // Now that nothing writes there.
+                self.recheck_old_places(project_name, generation, &StackState::StoppedToLookAgain)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match stopped {
+            Ok(()) => {
+                info!(project = %project_name, "Compose stack stopped (containers and volumes kept)");
+                Ok(())
+            }
+            Err(error) => Err(self.give_back(project_name, generation, error).await.0),
+        }
+    }
+
+    async fn stop_containers(
+        &self,
+        project_name: &str,
+        levels: &[Vec<StoppedContainer>],
+    ) -> Result<(), ComposeError> {
+        let docker = self.require_docker()?;
+        for level in levels {
+            let stops = level.iter().map(|container| {
+                let docker = docker.clone();
+                async move {
+                    let options = bollard::query_parameters::StopContainerOptions {
+                        t: Some(STOP_TIMEOUT_SECONDS),
+                        signal: None,
+                    };
+                    docker
+                        .stop_container(&container.id, Some(options))
+                        .await
+                        .map_err(|error| {
+                            ComposeError::Docker(format!(
+                                "stop_container '{}' of '{project_name}': {error}",
+                                container.name
+                            ))
+                        })
+                }
+            });
+            // All of them end before the stack may be started again.
+            for stopped in futures::future::join_all(stops).await {
+                stopped?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `error` ends a deployment that stopped the previous stack: start that
+    /// again if it still can be, and say in the error what became of it.
+    pub(super) async fn give_back(
+        &self,
+        project_name: &str,
+        generation: &str,
+        error: ComposeError,
+    ) -> (ComposeError, PreviousStack) {
+        let previous = self.restore_previous_stack(project_name, generation).await;
+        (error.with_previous_stack(&previous), previous)
+    }
+
+    /// Undo what a deployment did to the volumes and start the containers it
+    /// stopped. Does nothing once a container of the new stack has started, and
+    /// may be repeated.
+    pub async fn restore_previous_stack(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> PreviousStack {
+        let stack = match self.read_stopped(project_name).await {
+            Ok(Some(stack)) if stack.generation == generation => stack,
+            Ok(_) => return PreviousStack::Replaced,
+            Err(error) => {
+                warn!(project = %project_name, %error, "Cannot tell whether a stack was stopped for this deployment");
+                return PreviousStack::Replaced;
+            }
+        };
+        let restored = self.try_restore(project_name, &stack).await;
+        match &restored {
+            PreviousStack::StartedAgain => {
+                info!(project = %project_name, generation = %generation, "The previous Compose stack was started again")
+            }
+            PreviousStack::Stopped { reason, .. } => {
+                tracing::error!(project = %project_name, generation = %generation, %reason, "The previous Compose stack could not be started again")
+            }
+            PreviousStack::Replaced | PreviousStack::NotRunning => {}
+        }
+        restored
+    }
+
+    async fn try_restore(&self, project_name: &str, stack: &StoppedStack) -> PreviousStack {
+        if stack.containers.is_empty() {
+            return PreviousStack::Replaced;
+        }
+        // Dependencies first.
+        let order = || stack.running.iter().rev().flatten();
+        let command = format!(
+            "docker start {}",
+            order()
+                .map(|container| container.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let stopped = |reason: String, command: String| PreviousStack::Stopped { reason, command };
+        let nothing_ran = stack.running.is_empty();
+        let candidates = match self.candidates_if_restorable(project_name, stack).await {
+            Ok(Some(candidates)) => candidates,
+            Ok(None) => return PreviousStack::Replaced,
+            Err(error) => return stopped(error.to_string(), command),
+        };
+        let docker = match self.require_docker() {
+            Ok(docker) => docker,
+            Err(error) => return stopped(error.to_string(), command),
+        };
+        for id in candidates {
+            // Never started, so it holds nothing. Not forced: if it runs after
+            // all, it stays.
+            let options = bollard::query_parameters::RemoveContainerOptions::default();
+            if let Err(error) = docker.remove_container(&id, Some(options)).await {
+                let reason =
+                    format!("removing the new container '{id}' that never started: {error}");
+                return stopped(reason, command);
+            }
+        }
+        if let Some(new_volumes) = &stack.new_volumes {
+            if let Err(undone) = self
+                .undo_bind_seeds(project_name, &stack.generation, new_volumes)
+                .await
+            {
+                let command = match undone.put_back {
+                    Some(put_back) => format!("{put_back} && {command}"),
+                    None => command,
+                };
+                return stopped(undone.error.to_string(), command);
+            }
+            let undone = StoppedStack {
+                new_volumes: None,
+                ..stack.clone()
+            };
+            if let Err(error) = self.write_stopped(project_name, &undone).await {
+                // Undoing it again would find nothing to do.
+                warn!(project = %project_name, %error, "Could not record that volumes were put back");
+            }
+        }
+        if nothing_ran {
+            return PreviousStack::NotRunning;
+        }
+        let mut failures = Vec::new();
+        for container in order() {
+            if let Err(error) = docker.start_container(&container.id, None).await {
+                failures.push(format!("starting '{}': {error}", container.name));
+            }
+        }
+        if failures.is_empty() {
+            PreviousStack::StartedAgain
+        } else {
+            stopped(failures.join("; "), command)
+        }
+    }
+
+    /// The containers of the new stack, if they can be given up for the old
+    /// ones: none of them has started, and the old ones are all there and on
+    /// the networks they were on.
+    async fn candidates_if_restorable(
+        &self,
+        project_name: &str,
+        stack: &StoppedStack,
+    ) -> Result<Option<Vec<String>>, ComposeError> {
+        let mut candidates = Vec::new();
+        let mut found = BTreeSet::new();
+        for container in self.project_containers(project_name).await? {
+            let Some(id) = container.id.clone() else {
+                continue;
+            };
+            match stack.containers.get(&id) {
+                Some(before) if *before == networks(&container) => {
+                    found.insert(id);
+                }
+                Some(_) => return Ok(None),
+                None if container.state == Some(State::CREATED) => candidates.push(id),
+                None => return Ok(None),
+            }
+        }
+        Ok((found.len() == stack.containers.len()).then_some(candidates))
+    }
+
+    /// The volumes are about to be changed for `generation`: from here on
+    /// starting the previous stack again takes undoing that first.
+    pub(super) async fn record_volume_changes(
+        &self,
+        project_name: &str,
+        generation: &str,
+        new_volumes: Vec<String>,
+    ) -> Result<(), ComposeError> {
+        match self.read_stopped(project_name).await? {
+            Some(mut stack) if stack.generation == generation => {
+                stack.new_volumes = Some(new_volumes);
+                self.write_stopped(project_name, &stack).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The new stack is up: remove what Compose left of the previous one, such
+    /// as services that are no longer enabled.
+    pub(super) async fn remove_rest_of_previous_stack(&self, project_name: &str, generation: &str) {
+        let removed = async {
+            let Some(stack) = self.read_stopped(project_name).await? else {
+                return Ok(());
+            };
+            if stack.generation != generation {
+                return Ok(());
+            }
+            let docker = self.require_docker()?;
+            for container in self.project_containers(project_name).await? {
+                let Some(id) = container.id else { continue };
+                if !stack.containers.contains_key(&id) {
+                    continue;
+                }
+                let options = bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                };
+                docker
+                    .remove_container(&id, Some(options))
+                    .await
+                    .map_err(|error| {
+                        ComposeError::Docker(format!(
+                            "remove_container '{id}' of '{project_name}': {error}"
+                        ))
+                    })?;
+            }
+            self.forget_stopped(project_name).await
+        };
+        let removed: Result<(), ComposeError> = removed.await;
+        if let Err(error) = removed {
+            warn!(project = %project_name, %error, "Could not remove what is left of the previous Compose stack");
+        }
+    }
+
+    /// Networks from a Compose version that does not record their settings are
+    /// not brought up to date by `docker compose up`.
+    pub(super) async fn has_networks_compose_would_not_update(
+        &self,
+        project_name: &str,
+    ) -> Result<bool, ComposeError> {
+        let filters = HashMap::from([(
+            "label".to_string(),
+            vec![format!("{COMPOSE_PROJECT_LABEL}={project_name}")],
+        )]);
+        let options = bollard::query_parameters::ListNetworksOptions {
+            filters: Some(filters),
+        };
+        let networks = self
+            .require_docker()?
+            .list_networks(Some(options))
+            .await
+            .map_err(|error| {
+                ComposeError::Docker(format!("list_networks for '{project_name}': {error}"))
+            })?;
+        Ok(networks.iter().any(|network| {
+            !network
+                .labels
+                .as_ref()
+                .is_some_and(|labels| labels.contains_key("com.docker.compose.config-hash"))
+        }))
+    }
+
+    /// The TCP ports a container publishes now, as `(container port, host
+    /// port)`. Docker may choose others each time it is started.
+    pub async fn published_ports(
+        &self,
+        container_id: &str,
+    ) -> Result<Vec<(u16, u16)>, ComposeError> {
+        let container = self
+            .require_docker()?
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|error| {
+                ComposeError::Docker(format!("inspect_container '{container_id}': {error}"))
+            })?;
+        let ports = container
+            .network_settings
+            .and_then(|settings| settings.ports)
+            .unwrap_or_default();
+        Ok(ports
+            .into_iter()
+            .filter_map(|(port, bindings)| {
+                let container_port = port.strip_suffix("/tcp")?.parse().ok()?;
+                let host_port = bindings?.first()?.host_port.as_ref()?.parse().ok()?;
+                Some((container_port, host_port))
+            })
+            .collect())
+    }
+
+    fn stopped_path(&self, project_name: &str) -> PathBuf {
+        self.data_dir
+            .join(COMPOSE_FILES_DIR)
+            .join(RECORDS_DIR)
+            .join(format!("{project_name}.json"))
+    }
+
+    async fn read_stopped(&self, project_name: &str) -> Result<Option<StoppedStack>, ComposeError> {
+        let path = self.stopped_path(project_name);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| storage_error(&path, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(storage_error(&path, error)),
+        }
+    }
+
+    async fn write_stopped(
+        &self,
+        project_name: &str,
+        stack: &StoppedStack,
+    ) -> Result<(), ComposeError> {
+        let path = self.stopped_path(project_name);
+        let bytes = serde_json::to_vec(stack).map_err(|error| storage_error(&path, error))?;
+        let temporary = path.with_extension("json.new");
+        let write = async {
+            tokio::fs::create_dir_all(self.data_dir.join(COMPOSE_FILES_DIR).join(RECORDS_DIR))
+                .await?;
+            tokio::fs::write(&temporary, &bytes).await?;
+            tokio::fs::rename(&temporary, &path).await
+        };
+        write.await.map_err(|error| storage_error(&path, error))?;
+        Self::set_mode(&self.data_dir.join(COMPOSE_FILES_DIR), 0o700).await
+    }
+
+    /// Nothing can be started again any more.
+    pub(super) async fn forget_stopped(&self, project_name: &str) -> Result<(), ComposeError> {
+        let path = self.stopped_path(project_name);
+        match tokio::fs::remove_file(&path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(storage_error(&path, error))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn networks(container: &ContainerSummary) -> BTreeMap<String, String> {
+    container
+        .network_settings
+        .iter()
+        .flat_map(|settings| settings.networks.iter().flatten())
+        .map(|(name, endpoint)| {
+            (
+                name.clone(),
+                endpoint.network_id.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// The running containers, those that depend on others before them.
+fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
+    let label = |container: &ContainerSummary, name: &str| {
+        container
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(name))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut left: Vec<(StoppedContainer, String, BTreeSet<String>)> = containers
+        .iter()
+        .filter(|container| {
+            // A state that is not known may be running.
+            !matches!(
+                container.state,
+                Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
+            )
+        })
+        .filter_map(|container| {
+            let id = container.id.clone()?;
+            let name = container
+                .names
+                .iter()
+                .flatten()
+                .next()
+                .map_or(id.clone(), |name| name.trim_start_matches('/').to_string());
+            // "db:service_healthy:true,cache:service_started:false"
+            let needs = label(container, "com.docker.compose.depends_on")
+                .split(',')
+                .filter_map(|entry| entry.split(':').next())
+                .map(str::to_string)
+                .collect();
+            let service = label(container, "com.docker.compose.service");
+            Some((StoppedContainer { id, name }, service, needs))
+        })
+        .collect();
+    let mut levels = Vec::new();
+    while !left.is_empty() {
+        let needed: BTreeSet<String> = left
+            .iter()
+            .flat_map(|(_, service, needs)| needs.iter().filter(move |need| *need != service))
+            .cloned()
+            .collect();
+        let (mut later, mut now): (Vec<_>, Vec<_>) = left
+            .into_iter()
+            .partition(|(_, service, _)| needed.contains(service));
+        if now.is_empty() {
+            // Compose refuses cycles; whatever wrote these labels did not.
+            now = std::mem::take(&mut later);
+        }
+        levels.push(now.into_iter().map(|(container, ..)| container).collect());
+        left = later;
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(service: &str, state: State, depends_on: &str) -> ContainerSummary {
+        ContainerSummary {
+            id: Some(format!("{service}-id")),
+            names: Some(vec![format!("/{service}-1")]),
+            state: Some(state),
+            labels: Some(HashMap::from([
+                (
+                    "com.docker.compose.service".to_string(),
+                    service.to_string(),
+                ),
+                (
+                    "com.docker.compose.depends_on".to_string(),
+                    depends_on.to_string(),
+                ),
+            ])),
+            ..Default::default()
+        }
+    }
+
+    fn names(containers: &[ContainerSummary]) -> Vec<Vec<String>> {
+        stop_order(containers)
+            .into_iter()
+            .map(|level| level.into_iter().map(|container| container.name).collect())
+            .collect()
+    }
+
+    #[test]
+    fn what_depends_on_others_stops_before_them_and_only_what_runs() {
+        assert_eq!(
+            names(&[
+                container("db", State::RUNNING, ""),
+                container("migrate", State::EXITED, "db:service_started:false"),
+                container("cache", State::PAUSED, ""),
+                container(
+                    "web",
+                    State::RESTARTING,
+                    "db:service_healthy:true,cache:service_started:false"
+                ),
+                container("proxy", State::RUNNING, "web:service_started:false"),
+            ]),
+            [vec!["proxy-1"], vec!["web-1"], vec!["db-1", "cache-1"]]
+        );
+    }
+
+    #[test]
+    fn a_cycle_of_dependencies_still_stops() {
+        assert_eq!(
+            names(&[
+                container("a", State::RUNNING, "b:service_started:false"),
+                container("b", State::RUNNING, "a:service_started:false"),
+            ]),
+            [vec!["a-1", "b-1"]]
+        );
+        assert!(names(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_a_stack_that_could_not_be_started_again_comes_with_a_command() {
+        let stopped = PreviousStack::Stopped {
+            reason: "starting 'db-1': no space left".to_string(),
+            command: "docker start db-1 web-1".to_string(),
+        };
+        let text = stopped.describe().unwrap();
+        assert!(text.contains("STOPPED"), "{text}");
+        assert!(text.contains("no space left"), "{text}");
+        assert!(text.contains("\n  docker start db-1 web-1\n"), "{text}");
+        assert!(stopped.kept());
+        assert!(PreviousStack::NotRunning.kept() && PreviousStack::StartedAgain.kept());
+        assert!(!PreviousStack::Replaced.kept());
+        assert_eq!(PreviousStack::Replaced.describe(), None);
+        assert!(!PreviousStack::StartedAgain
+            .describe()
+            .unwrap()
+            .contains("docker start"));
+    }
+
+    /// A worker from before this says nothing about it.
+    #[test]
+    fn an_answer_without_it_means_replaced() {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            previous_stack: PreviousStack,
+        }
+        let answer: Answer = serde_json::from_str("{}").unwrap();
+        assert_eq!(answer.previous_stack, PreviousStack::Replaced);
+        let stopped = PreviousStack::Stopped {
+            reason: "r".to_string(),
+            command: "c".to_string(),
+        };
+        let json = serde_json::to_string(&stopped).unwrap();
+        assert_eq!(json, r#"{"state":"stopped","reason":"r","command":"c"}"#);
+        assert_eq!(
+            serde_json::from_str::<PreviousStack>(&json).unwrap(),
+            stopped
+        );
+    }
+}

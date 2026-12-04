@@ -28,11 +28,7 @@ use super::nofollow::{Dir, Entry, Kind};
 use super::storage::Volumes;
 
 /// How long listing containers may take before it is treated as failed.
-pub(super) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long a container of the previous stack gets to stop, as `docker compose
-/// down` does.
-const STOP_TIMEOUT_SECONDS: i32 = 30;
+pub(in crate::compose) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How much is said about volumes before only their number is. The rest is
 /// said once these are copied.
@@ -42,8 +38,6 @@ const MAX_DESCRIBED: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub(super) struct PreviousMount {
     container: String,
-    /// Whether the container is running, or will be again.
-    running: bool,
     service: String,
     target: String,
     /// The source as written in the Compose file it came from, when the
@@ -90,13 +84,11 @@ enum Found {
 
 /// What became of the running stack by the time a deployment was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum StackState {
+pub(in crate::compose) enum StackState {
     /// It was never touched.
     Running,
-    /// It was stopped to look again, and started again.
-    StartedAgain,
-    /// It is stopped, for the reason given.
-    Stopped(String),
+    /// It was stopped. What became of it is said elsewhere.
+    StoppedToLookAgain,
 }
 
 impl PreviousMount {
@@ -235,7 +227,7 @@ fn is_link_error(error: &io::Error) -> bool {
 }
 
 /// Quote for a POSIX shell.
-fn quoted(path: &Path) -> String {
+pub(super) fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
@@ -393,13 +385,10 @@ pub(super) fn refuse_old_places(
         ));
     }
     let state = match stack {
-        StackState::Running => "The running stack was left as it is".to_string(),
-        StackState::StartedAgain => {
-            "It wrote them after this deployment was prepared. The stack was stopped to look again, \
-             and then started again as it was"
-                .to_string()
+        StackState::Running => "The running stack was left as it is",
+        StackState::StoppedToLookAgain => {
+            "It wrote them after this deployment was prepared, and was stopped to look again"
         }
-        StackState::Stopped(reason) => format!("The stack is stopped: {reason}"),
     };
     Err(ComposeError::VolumesInCheckout {
         project: project_name.to_string(),
@@ -459,35 +448,10 @@ impl ComposeExecutor {
         &self,
         project_name: &str,
     ) -> Result<Vec<PreviousMount>, ComposeError> {
-        let Ok(docker) = self.require_docker() else {
+        if self.require_docker().is_err() {
             return Ok(Vec::new());
-        };
-        let filters = HashMap::from([(
-            "label".to_string(),
-            vec![format!("{COMPOSE_PROJECT_LABEL}={project_name}")],
-        )]);
-        let options = bollard::query_parameters::ListContainersOptions {
-            all: true,
-            filters: Some(filters),
-            ..Default::default()
-        };
-        let mut containers = tokio::time::timeout(
-            CONTAINER_LIST_TIMEOUT,
-            docker.list_containers(Some(options)),
-        )
-        .await
-        .map_err(|_| {
-            ComposeError::Docker(format!(
-                "listing the containers of '{project_name}' took longer than {}s",
-                CONTAINER_LIST_TIMEOUT.as_secs()
-            ))
-        })?
-        .map_err(|error| {
-            ComposeError::Docker(format!("list_containers for '{project_name}': {error}"))
-        })?;
-        // In the order Compose created them, which is that of their
-        // dependencies.
-        containers.sort_by_key(|container| container.created);
+        }
+        let containers = self.project_containers(project_name).await?;
         let all: Vec<MountPoint> = containers
             .iter()
             .flat_map(|container| container.mounts.iter().flatten().cloned())
@@ -511,11 +475,6 @@ impl ComposeExecutor {
             let Some(name) = name else {
                 continue;
             };
-            use bollard::models::ContainerSummaryStateEnum as State;
-            let running = !matches!(
-                container.state,
-                Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
-            );
             let service = label("com.docker.compose.service").unwrap_or_else(|| name.clone());
             let working_dir =
                 label("com.docker.compose.project.working_dir").map(|dir| host_path(&dir));
@@ -534,7 +493,6 @@ impl ComposeExecutor {
                         });
                     mounts.push(PreviousMount {
                         container: name.clone(),
-                        running,
                         service: service.clone(),
                         target: super::normalize_target(target),
                         relative,
@@ -619,68 +577,6 @@ impl ComposeExecutor {
             places.into_values().collect(),
             warnings.into_iter().collect(),
         ))
-    }
-
-    /// Stop the containers that can write to the places a deployment was
-    /// prepared without, and look at them once more. When files appeared in the
-    /// meantime the containers are started again and the deployment is refused.
-    pub(super) async fn stop_and_look_again(
-        &self,
-        project_name: &str,
-        places: &[OldPlace],
-        volumes: &Volumes,
-    ) -> Result<(), ComposeError> {
-        if places.is_empty() {
-            return Ok(());
-        }
-        let docker = self.require_docker()?;
-        let mut writers: Vec<String> = Vec::new();
-        for mount in self.previous_checkout_mounts(project_name).await? {
-            let writes = mount.running
-                && mount.writable
-                && places.iter().any(|place| overlap(&place.path, &mount.path));
-            if writes && !writers.contains(&mount.container) {
-                writers.push(mount.container);
-            }
-        }
-        let mut outcome = Ok(());
-        for container in &writers {
-            let options = bollard::query_parameters::StopContainerOptions {
-                t: Some(STOP_TIMEOUT_SECONDS),
-                signal: None,
-            };
-            if let Err(error) = docker.stop_container(container, Some(options)).await {
-                outcome = Err(ComposeError::Docker(format!(
-                    "stop_container '{container}' of '{project_name}': {error}"
-                )));
-                break;
-            }
-        }
-        if outcome.is_ok() {
-            outcome = refuse_old_places(project_name, places, volumes, &StackState::StartedAgain);
-        }
-        let Err(error) = outcome else {
-            return Ok(());
-        };
-        let mut failures = Vec::new();
-        for container in &writers {
-            if let Err(error) = docker.start_container(container, None).await {
-                failures.push(format!("starting '{container}' again failed: {error}"));
-            }
-        }
-        if failures.is_empty() || !matches!(error, ComposeError::VolumesInCheckout { .. }) {
-            if !failures.is_empty() {
-                warn!(project = %project_name, ?failures, "Could not start a stopped stack again");
-            }
-            return Err(error);
-        }
-        refuse_old_places(
-            project_name,
-            places,
-            volumes,
-            &StackState::Stopped(failures.join("; ")),
-        )?;
-        Err(error)
     }
 
     /// Docker never changes the device of a named volume that exists, and

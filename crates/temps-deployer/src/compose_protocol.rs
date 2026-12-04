@@ -36,7 +36,7 @@ use temps_presets::compose_check::ComposeCheckErrorClass;
 
 use crate::compose::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeOutputSink,
-    ComposeServiceResult,
+    ComposeServiceResult, PreviousStack,
 };
 
 /// Bumped whenever a request or event changes shape incompatibly. A worker
@@ -207,7 +207,8 @@ pub struct ComposeGenerationRequest {
 }
 
 /// `docker compose down` (volumes are always kept) or `docker compose stop`
-/// for a project. The worker runs it from `generation`'s files when that
+/// for a project. A teardown that names a prepared generation makes way for
+/// it: the running containers are stopped and kept until it has started. The worker runs it from `generation`'s files when that
 /// generation is still on disk, otherwise from the stack that last started.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ComposeStackRequest {
@@ -237,6 +238,9 @@ pub struct ComposeRemoveVerifiedRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ComposeAck {
     pub project_name: String,
+    /// What became of the stack that had made way for a discarded generation.
+    #[serde(default)]
+    pub previous_stack: PreviousStack,
 }
 
 /// An error raised on the worker, carried back with its class so the
@@ -277,6 +281,9 @@ pub struct ComposeHostFailure {
     pub cleanup_containers: Vec<ComposeServiceResult>,
     #[serde(default)]
     pub retention_error: Option<RemoteComposeError>,
+    /// A worker that says nothing about it removed the previous stack first.
+    #[serde(default)]
+    pub previous_stack: PreviousStack,
 }
 
 impl From<&ComposeDeployFailure> for ComposeHostFailure {
@@ -289,6 +296,7 @@ impl From<&ComposeDeployFailure> for ComposeHostFailure {
                 .retention_error
                 .as_ref()
                 .map(RemoteComposeError::from),
+            previous_stack: failure.previous_stack.clone(),
         }
     }
 }
@@ -302,6 +310,7 @@ impl ComposeHostFailure {
             retention_error: self
                 .retention_error
                 .map(|error| error.into_compose_error(node_name)),
+            previous_stack: self.previous_stack,
         }
     }
 }

@@ -967,6 +967,74 @@ async fn content_moved_aside_is_never_discarded_for_something_else() {
     }
 }
 
+/// A deployment that started nothing is undone, and only what is exactly as
+/// Temps put it there is removed by that.
+#[test]
+fn undoing_an_update_removes_nothing_but_what_it_put_there() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let binds = dir.path().join("binds");
+        let volumes = Volumes::new(binds.clone(), dir.path().join("records"));
+        fs::create_dir(&binds).unwrap();
+        let apply = |name: &str, version: &str| {
+            let staged = dir.path().join("staged");
+            fs::create_dir_all(&staged).unwrap();
+            fs::write(staged.join("a"), version).unwrap();
+            volumes.apply(name, "./data", Some(&staged), None).unwrap()
+        };
+        let kept = || -> Vec<PathBuf> {
+            fs::read_dir(binds.join(".temps-swap"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        apply("old-0", "v1");
+        apply("old-0", "v2");
+        apply("new-0", "v2");
+        volumes.apply("empty-0", "./empty", None, None).unwrap();
+        if changed {
+            fs::write(volumes.path("old-0").join("b"), "rows").unwrap();
+            fs::write(volumes.path("new-0").join("b"), "rows").unwrap();
+        }
+
+        for _ in 0..2 {
+            volumes.undo("old-0", false).unwrap();
+            volumes.undo("new-0", true).unwrap();
+            volumes.undo("empty-0", true).unwrap();
+            assert_eq!(read(volumes.path("old-0").join("a")), "v1");
+            assert!(!volumes.path("old-0").join("b").exists());
+            assert!(!volumes.exists("new-0").unwrap());
+            assert!(!volumes.exists("empty-0").unwrap());
+            let kept = kept();
+            assert_eq!(kept.len(), if changed { 2 } else { 0 }, "{kept:?}");
+            for kept in kept {
+                assert!(kept.to_str().unwrap().contains(".kept-"), "{kept:?}");
+                assert_eq!(read(kept.join("b")), "rows");
+            }
+        }
+
+        // As if it had never been: both follow the repository.
+        volumes.recover().unwrap();
+        assert_eq!(apply("old-0", "v3"), None);
+        assert_eq!(apply("new-0", "v3"), None);
+        assert_eq!(read(volumes.path("old-0").join("a")), "v3");
+        assert_eq!(read(volumes.path("new-0").join("a")), "v3");
+    }
+}
+
+/// Where undoing cannot rename it back, the operator can.
+#[test]
+fn a_volume_that_stays_aside_comes_with_the_command_that_puts_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let binds = dir.path().join("it's binds");
+    let volumes = Volumes::new(binds.clone(), dir.path().join("records"));
+    fs::create_dir_all(binds.join(".temps-swap/data-0.old")).unwrap();
+    fs::write(binds.join(".temps-swap/data-0.old/a"), "v1").unwrap();
+    run(&volumes.put_back_command("data-0").unwrap());
+    assert_eq!(read(volumes.path("data-0").join("a")), "v1");
+    assert_eq!(volumes.put_back_command("data-0"), None);
+}
+
 /// A container that was not stopped.
 #[test]
 fn a_volume_in_use_is_not_replaced() {
@@ -1760,7 +1828,10 @@ async fn files_that_appear_while_preparing_refuse_before_the_stack_stops() {
     let mut plan = read_plan(&dir).await.unwrap().unwrap();
     plan.old_places = vec![old_place("data", &old.join("data"))];
     write_plan(&dir, &plan).await.unwrap();
-    let recheck = || host.executor.recheck_old_places(PROJECT, &generation);
+    let recheck = || {
+        host.executor
+            .recheck_old_places(PROJECT, &generation, &StackState::Running)
+    };
     recheck().await.unwrap();
 
     fs::write(old.join("data/database"), "rows").unwrap();

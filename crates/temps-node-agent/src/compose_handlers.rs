@@ -43,6 +43,7 @@ use temps_authz::permission_guard;
 use temps_core::problemdetails::{self, Problem};
 use temps_deployer::compose::{
     ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
+    PreviousStack,
 };
 use temps_deployer::compose_protocol::{
     unpack_compose_stack, validate_stack_name, ComposeAck, ComposeGenerationRequest,
@@ -456,19 +457,30 @@ impl ComposeHostState {
         }
     }
 
-    /// Record `generation` as the one that runs, and remove every other
-    /// generation's checkout except those still prepared.
-    async fn promote(&self, project: &str, generation: &str) -> Result<(), AgentComposeError> {
+    /// Record `generation` as the one that runs, or that none does.
+    async fn mark_current(
+        &self,
+        project: &str,
+        generation: Option<&str>,
+    ) -> Result<(), AgentComposeError> {
+        let marker = self.current_marker(project);
+        let marked = match generation {
+            Some(generation) => tokio::fs::write(&marker, generation).await,
+            None => tokio::fs::remove_file(&marker).await,
+        };
+        marked.map_err(|error| {
+            AgentComposeError::Storage(format!(
+                "Cannot record the current generation ({}) of project '{project}' at {}: {error}",
+                generation.unwrap_or("none"),
+                marker.display()
+            ))
+        })
+    }
+
+    /// `generation` took the place of what ran: remove every other generation's
+    /// checkout except those still prepared.
+    async fn prune_superseded(&self, project: &str, generation: &str) {
         let stacks = self.stacks_dir(project);
-        tokio::fs::write(self.current_marker(project), generation)
-            .await
-            .map_err(|error| {
-                AgentComposeError::Storage(format!(
-                    "Cannot record generation '{generation}' as current for project '{project}' \
-                     at {}: {error}",
-                    stacks.display()
-                ))
-            })?;
         let still_prepared: Vec<String> = self
             .prepared
             .lock()
@@ -478,7 +490,7 @@ impl ComposeHostState {
             .map(|(_, generation)| generation.clone())
             .collect();
         let Ok(mut entries) = tokio::fs::read_dir(&stacks).await else {
-            return Ok(());
+            return;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
@@ -503,7 +515,6 @@ impl ComposeHostState {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -551,6 +562,7 @@ fn failed(error: &temps_deployer::compose::ComposeError) -> ComposeHostEvent {
         containers: Vec::new(),
         cleanup_containers: Vec::new(),
         retention_error: None,
+        previous_stack: Default::default(),
     })
 }
 
@@ -862,10 +874,17 @@ pub async fn deploy(
     let entry = state
         .take_prepared_to_start(&request.project_name, &request.generation)
         .await?;
-    // The control plane tore the previous stack down before asking for this
-    // start, so this generation's files are now the ones that matter.
+    // Before answering, so that giving this start up comes after it.
+    let lock = entry
+        .executor
+        .acquire_project_lifecycle_lock(&request.project_name)
+        .await;
+    // The control plane stopped the previous stack before asking for this
+    // start, so this generation's files are now the ones that matter, unless
+    // it has to be given up for that stack.
+    let previous_generation = state.current_generation(&request.project_name).await;
     state
-        .promote(&request.project_name, &request.generation)
+        .mark_current(&request.project_name, Some(&request.generation))
         .await?;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<ComposeHostEvent>(64);
@@ -881,11 +900,20 @@ pub async fn deploy(
     let project = request.project_name;
     let generation = request.generation;
     tokio::spawn(async move {
-        let _lock = executor.acquire_project_lifecycle_lock(&project).await;
+        let _lock = lock;
         // Not cancelled on disconnect: stopping `docker compose up` half way
         // would leave a stack nobody records. The executor bounds it with the
         // project's startup timeout.
         let result = executor.deploy_prepared(prepared, &compose_request).await;
+        let previous_kept = matches!(&result, Err(failure) if failure.previous_stack.kept());
+        if !previous_kept {
+            state.prune_superseded(&project, &generation).await;
+        } else if let Err(error) = state
+            .mark_current(&project, previous_generation.as_deref())
+            .await
+        {
+            tracing::warn!(project = %project, %error, "The previous Compose stack was kept, but not recorded as the current one");
+        }
         // Checked on failure too: a stack whose readiness failed still
         // created containers, and those are kept for diagnosis.
         let event = match (
@@ -894,6 +922,11 @@ pub async fn deploy(
         ) {
             (Ok(services), None) => ComposeHostEvent::Deployed(services),
             (Err(failure), None) => {
+                ComposeHostEvent::Failed(ComposeHostFailure::from(failure.as_ref()))
+            }
+            // Nothing of this generation started, and what runs is the previous
+            // stack, where it was.
+            (Err(failure), Some(_)) if previous_kept => {
                 ComposeHostEvent::Failed(ComposeHostFailure::from(failure.as_ref()))
             }
             (result, Some(current)) => {
@@ -966,10 +999,21 @@ async fn stop_stack_on_moved_bind_address(
 }
 
 fn ack(project_name: String) -> Json<AgentResponse<ComposeAck>> {
-    AgentResponse::ok(ComposeAck { project_name })
+    ack_about(project_name, Default::default())
 }
 
-/// `docker compose down` for a project on this node. Volumes are kept.
+fn ack_about(
+    project_name: String,
+    previous_stack: PreviousStack,
+) -> Json<AgentResponse<ComposeAck>> {
+    AgentResponse::ok(ComposeAck {
+        project_name,
+        previous_stack,
+    })
+}
+
+/// `docker compose down` for a project on this node, or, to make way for a
+/// prepared generation, only stopping its containers. Volumes are kept.
 #[utoipa::path(
     tag = "Compose",
     post,
@@ -1008,13 +1052,7 @@ pub async fn teardown(
                 .into());
             }
             executor
-                .teardown_for_generation(
-                    &request.project_name,
-                    source.as_deref(),
-                    request.compose_path.as_deref(),
-                    request.remove_secrets,
-                    generation,
-                )
+                .stop_for_generation(&request.project_name, generation)
                 .await
         }
         None => {
@@ -1119,8 +1157,12 @@ pub async fn discard(
         .await
         .remove(&(request.project_name.clone(), request.generation.clone()));
     let executor = state.executor()?;
-    executor
-        .cleanup_secret_generation(&request.project_name, &request.generation)
+    // After a start whose answer was lost, only once that has ended.
+    let _lock = executor
+        .acquire_project_lifecycle_lock(&request.project_name)
+        .await;
+    let previous_stack = executor
+        .discard_generation(&request.project_name, &request.generation)
         .await
         .map_err(|error| AgentComposeError::Operation {
             project: request.project_name.clone(),
@@ -1129,7 +1171,7 @@ pub async fn discard(
     state
         .remove_unused_generation(&request.project_name, &request.generation)
         .await;
-    Ok(ack(request.project_name))
+    Ok(ack_about(request.project_name, previous_stack))
 }
 
 /// Remove every secret generation except the one named.
@@ -1217,6 +1259,15 @@ mod tests {
 
     /// Lifecycle commands run from a generation's files while it is on disk,
     /// then from the generation that last started; an inline stack has none.
+    /// What a start does once it replaced what ran.
+    async fn promote(state: &ComposeHostState, generation: &str) {
+        state
+            .mark_current("temps-1-2", Some(generation))
+            .await
+            .unwrap();
+        state.prune_superseded("temps-1-2", generation).await;
+    }
+
     #[tokio::test]
     async fn lifecycle_commands_find_the_right_checkout() {
         let data = tempfile::tempdir().unwrap();
@@ -1227,7 +1278,7 @@ mod tests {
             .generation_dir("temps-1-2", "deployment-1-a")
             .join("source");
         std::fs::create_dir_all(&first).unwrap();
-        state.promote("temps-1-2", "deployment-1-a").await.unwrap();
+        promote(&state, "deployment-1-a").await;
         assert_eq!(
             state.source_dir_for("temps-1-2", None).await,
             Some(first.clone())
@@ -1263,7 +1314,7 @@ mod tests {
             std::fs::create_dir_all(dir.join("source")).unwrap();
             std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
         }
-        state.promote("temps-1-2", "deployment-2-b").await.unwrap();
+        promote(&state, "deployment-2-b").await;
         assert!(!state.generation_dir("temps-1-2", "deployment-1-a").exists());
         assert!(state.generation_dir("temps-1-2", "deployment-2-b").exists());
         assert_eq!(
@@ -1293,13 +1344,13 @@ mod tests {
             .join("source/data/written-by-the-app");
         std::fs::create_dir_all(written.parent().unwrap()).unwrap();
         std::fs::write(&written, "kept").unwrap();
-        state.promote("temps-1-2", "deployment-1-a").await.unwrap();
+        promote(&state, "deployment-1-a").await;
 
         for generation in ["deployment-2-b", "deployment-3-c"] {
             let dir = state.generation_dir("temps-1-2", generation);
             std::fs::create_dir_all(dir.join("source")).unwrap();
             std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
-            state.promote("temps-1-2", generation).await.unwrap();
+            promote(&state, generation).await;
         }
 
         // Nor when it is named in a discard.

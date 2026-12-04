@@ -13,10 +13,11 @@ use super::crash;
 use super::storage::Step;
 use crate::compose::test_support::secrets_test_request;
 use crate::compose::{
-    ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
-    COMPOSE_PROJECT_LABEL,
+    ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink,
+    PreparedComposeDeploy, PreviousStack, COMPOSE_PROJECT_LABEL,
 };
 use bollard::Docker;
+use temps_docker_capture::{FaultyDocker, INJECTED_MESSAGE};
 use temps_entities::compose_security::{
     ComposeSecurityCheck as PolicyCheck, ComposeSecurityPolicy,
 };
@@ -40,6 +41,8 @@ struct Stack {
     project: String,
     data_dir: tempfile::TempDir,
     disabled_checks: Vec<PolicyCheck>,
+    /// Where the daemon is made to fail.
+    faults: Option<FaultyDocker>,
 }
 
 impl Stack {
@@ -52,17 +55,19 @@ impl Stack {
             project: format!("temps-it-{name}-{}", uuid::Uuid::new_v4().simple()),
             data_dir: tempfile::tempdir().unwrap(),
             disabled_checks: Vec::new(),
+            faults: None,
         })
     }
 
     fn executor(&self) -> ComposeExecutor {
-        ComposeExecutor::new(
-            Arc::new(Docker::connect_with_defaults().unwrap()),
-            self.data_dir.path().to_path_buf(),
-        )
-        .with_security_policy(ComposeSecurityPolicy {
-            disabled_checks: self.disabled_checks.iter().copied().collect(),
-        })
+        let docker = match &self.faults {
+            Some(faults) => faults.docker(),
+            None => Docker::connect_with_defaults().unwrap(),
+        };
+        ComposeExecutor::new(Arc::new(docker), self.data_dir.path().to_path_buf())
+            .with_security_policy(ComposeSecurityPolicy {
+                disabled_checks: self.disabled_checks.iter().copied().collect(),
+            })
     }
 
     /// Deploy a checkout holding `files` exactly as the deployment job does:
@@ -197,7 +202,6 @@ impl Stack {
 struct Candidate {
     checkout: tempfile::TempDir,
     generation: String,
-    compose_file: String,
     request: ComposeDeployRequest,
     lines: Arc<Mutex<Vec<String>>>,
     prepared: PreparedComposeDeploy,
@@ -230,7 +234,6 @@ impl Stack {
         Ok(Candidate {
             checkout,
             generation,
-            compose_file: compose_file.to_string(),
             request,
             lines,
             prepared,
@@ -239,24 +242,26 @@ impl Stack {
 
     async fn stop_for(&self, candidate: &Candidate) -> Result<(), ComposeError> {
         self.executor()
-            .teardown_for_generation(
-                &self.project,
-                Some(candidate.checkout.path()),
-                Some(&candidate.compose_file),
-                false,
-                &candidate.generation,
-            )
+            .stop_for_generation(&self.project, &candidate.generation)
             .await
     }
 
     /// Start a candidate whose way was made, and remove its checkout. Returns
     /// the warnings shown in the deployment log.
     async fn start(&self, candidate: Candidate) -> Result<Vec<String>, ComposeError> {
+        self.try_start(candidate)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn try_start(
+        &self,
+        candidate: Candidate,
+    ) -> Result<Vec<String>, Box<ComposeDeployFailure>> {
         let started = self
             .executor()
             .deploy_prepared(candidate.prepared, &candidate.request)
-            .await
-            .map_err(|failure| failure.error);
+            .await;
         candidate.checkout.close().expect("remove the checkout");
         started?;
         let lines = candidate.lines.lock().unwrap();
@@ -266,6 +271,14 @@ impl Stack {
             .filter(|line| line.contains("volume") || line.contains("checkout"))
             .map(str::to_string)
             .collect())
+    }
+
+    /// What cleaning up after a deployment that started nothing does.
+    async fn give_up(&self, candidate: &Candidate) -> PreviousStack {
+        self.executor()
+            .discard_generation(&self.project, &candidate.generation)
+            .await
+            .unwrap()
     }
 
     /// The whole deployment, as the deployment job does it.
@@ -632,20 +645,48 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
     let binds = stack.executor().binds_dir(&stack.project);
     stack.deploy(&compose, &files("v1")).await;
     stack.exec("app", "echo rows > /data/database");
-    for step in [
-        Step::Staged,
-        Step::Recorded,
-        Step::MovedAside,
-        Step::MovedIn,
-        Step::RecordedNew,
-        Step::Discarding,
+    for (step, restored) in [
+        (Step::Staged, false),
+        (Step::Recorded, false),
+        (Step::MovedAside, false),
+        (Step::MovedIn, false),
+        (Step::RecordedNew, false),
+        (Step::Discarding, false),
+        (Step::Staged, true),
+        (Step::Recorded, true),
+        (Step::MovedAside, true),
+        (Step::MovedIn, true),
+        (Step::RecordedNew, true),
     ] {
-        // It has stopped the old stack by then.
+        let containers = stack.containers("app");
         crash::at(&binds, step);
-        let error = stack.try_deploy(&compose, &files("v2")).await.unwrap_err();
-        assert!(error.to_string().contains("injected crash"), "{error}");
-        // Except that what was moved aside goes first of all.
-        assert_eq!(stack.containers("app").is_empty(), step != Step::Discarding);
+        let candidate = stack.prepare(&compose, &files("v2")).await;
+        if step == Step::Discarding {
+            // What was moved aside goes first of all.
+            assert!(candidate.is_err() && running(&containers[0]));
+        } else {
+            let candidate = candidate.unwrap();
+            stack.stop_for(&candidate).await.unwrap();
+            let died = stack
+                .executor()
+                .apply_bind_seeds(&stack.project, &candidate.generation)
+                .await
+                .unwrap_err();
+            assert!(died.to_string().contains("injected crash"), "{died}");
+            assert!(!running(&containers[0]));
+            if restored {
+                // Whoever comes next gives the stack back as it was.
+                for _ in 0..2 {
+                    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
+                }
+                assert_eq!(stack.containers("app"), containers);
+                assert_eq!(
+                    stack.exec("app", "cat /settings/f /data/f; cat /data/database"),
+                    "v1v1rows",
+                    "{step:?}"
+                );
+            }
+        }
         assert_eq!(
             std::fs::read_to_string(stack.storage("data").join("database")).unwrap(),
             "rows\n"
@@ -667,6 +708,416 @@ async fn a_deployment_killed_while_it_replaces_a_volume_loses_nothing() {
             .collect();
         assert_eq!(aside.len(), 1, "{step:?}: {aside:?}");
         assert!(aside[0].ends_with(".old"), "{step:?}: {aside:?}");
+    }
+}
+
+/// Two services that still run from the checkout of an earlier deployment, as
+/// older versions started them, after the operator copied what they store.
+async fn stack_from_a_checkout(stack: &Stack, checkout: &Path) -> (String, Vec<String>) {
+    let volume = "    volumes:\n      - ./data:/data\n";
+    let compose = format!(
+        "services:\n  db:\n{}  app:\n{}    depends_on: [db]\n",
+        definition(volume),
+        definition(volume)
+    );
+    write_files(
+        checkout,
+        &[("docker-compose.yml", &compose), ("data/seed", "v1")],
+    );
+    stack.start_from_checkout(checkout);
+    stack.exec("app", "echo rows > /data/database");
+    let error = refusal(stack.prepare(&compose, &[]).await.map(|_| ()));
+    for command in commands(&error) {
+        run(&command);
+    }
+    let containers = [stack.containers("db"), stack.containers("app")].concat();
+    run(&format!("docker start {}", containers.join(" ")));
+    (compose, containers)
+}
+
+/// The very same containers, with the data they had in their own checkout.
+fn assert_runs_as_before(stack: &Stack, checkout: &Path, containers: &[String]) {
+    assert_eq!(
+        [stack.containers("db"), stack.containers("app")].concat(),
+        containers
+    );
+    assert!(containers.iter().all(|container| running(container)));
+    assert_eq!(stack.exec("app", "cat /data/database"), "rows");
+    assert_data_untouched(checkout);
+    // From the old checkout, where what is written goes.
+    for container in containers {
+        let output = std::process::Command::new("docker")
+            .args(["inspect", "--format", "{{range .Mounts}}{{.Source}}{{end}}"])
+            .arg(container)
+            .output()
+            .unwrap();
+        let mounted = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+        let mounted = super::previous::host_path(&mounted.to_string_lossy());
+        assert_eq!(mounted, checkout.join("data"));
+    }
+    let written = format!("more-{}", uuid::Uuid::new_v4().simple());
+    stack.exec("app", &format!("touch /data/{written}"));
+    let written = checkout.join("data").join(written);
+    // A daemon in a virtual machine shares its files with a delay.
+    let appeared = (0..50).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        written.exists()
+    });
+    assert!(appeared, "{}", written.display());
+    std::fs::remove_file(written).unwrap();
+}
+
+fn assert_data_untouched(checkout: &Path) {
+    for (file, content) in [("database", "rows\n"), ("seed", "v1")] {
+        let path = checkout.join("data").join(file);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+    }
+}
+
+fn old_checkout(scratch: &tempfile::TempDir) -> PathBuf {
+    scratch
+        .path()
+        .join("deployment-scratch/deployment-1/repository")
+}
+
+/// Make the first content of `volume` impossible to put in its place.
+fn lose_staged_content(stack: &Stack, candidate: &Candidate, volume: &str) {
+    let staged = stack
+        .executor()
+        .file_generation_dir(&stack.project, &candidate.generation)
+        .join("seeds")
+        .join(ComposeExecutor::stable_bind_name(volume));
+    std::fs::remove_dir_all(staged).unwrap();
+}
+
+/// The second of two containers does not stop.
+#[tokio::test]
+async fn a_stack_that_stops_only_in_part_runs_again() {
+    let Some(mut stack) = Stack::new("half-stopped").await else {
+        return;
+    };
+    stack.faults = FaultyDocker::start().await;
+    let Some(faults) = &stack.faults else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = old_checkout(&scratch);
+    let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+    let files = [("data/seed", "v2")];
+    let candidate = stack.prepare(&compose, &files).await.unwrap();
+
+    faults.fail("/stop", 1);
+    let error = stack.stop_for(&candidate).await.unwrap_err().to_string();
+
+    assert!(error.contains(INJECTED_MESSAGE), "{error}");
+    assert!(error.contains("started again, with its data"), "{error}");
+    assert!(!error.contains("docker start"), "{error}");
+    assert_runs_as_before(&stack, &old, &containers);
+    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
+    assert_runs_as_before(&stack, &old, &containers);
+
+    faults.heal();
+    stack.try_deploy(&compose, &files).await.unwrap();
+    assert_eq!(
+        stack.exec("app", "cat /data/database /data/seed"),
+        "rows\nv1"
+    );
+}
+
+/// The old stack is stopped when an error keeps the new one from its volumes.
+#[tokio::test]
+async fn a_volume_that_cannot_get_its_first_content_gives_the_stack_back() {
+    let Some(stack) = Stack::new("no-first-content").await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = old_checkout(&scratch);
+    let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+    let next = compose.replace(
+        "    volumes:\n",
+        "    volumes:\n      - ./one:/one\n      - ./two:/two\n      - ./empty:/empty\n",
+    );
+    let files = [("one/f", "v2"), ("two/f", "v2"), ("data/seed", "v2")];
+    // Whichever is first is in place already when the other one fails.
+    for lost in ["two", "one"] {
+        let candidate = stack.prepare(&next, &files).await.unwrap();
+        lose_staged_content(&stack, &candidate, lost);
+        stack.stop_for(&candidate).await.unwrap();
+        assert!(!containers.iter().any(|container| running(container)));
+        let copied = stack.storage("data").join("database");
+
+        let failure = stack.try_start(candidate).await.unwrap_err();
+
+        assert_eq!(failure.previous_stack, PreviousStack::StartedAgain);
+        let error = failure.error.to_string();
+        assert!(error.contains("started again, with its data"), "{error}");
+        assert_runs_as_before(&stack, &old, &containers);
+        // Left behind, they would be what the next deployment starts with,
+        // whatever the old stack writes to its own in the meantime.
+        for volume in ["one", "two", "empty"] {
+            assert!(!stack.storage(volume).exists(), "{volume}");
+        }
+        assert_eq!(std::fs::read_to_string(copied).unwrap(), "rows\n");
+    }
+
+    stack.try_deploy(&next, &files).await.unwrap();
+    assert_eq!(
+        stack.exec("app", "cat /data/database /one/f /two/f"),
+        "rows\nv2v2"
+    );
+}
+
+/// The same when a volume was replaced by then.
+#[tokio::test]
+async fn a_volume_that_was_replaced_comes_back_with_the_stack() {
+    let Some(stack) = Stack::new("replaced-back").await else {
+        return;
+    };
+    let compose = |more: &str| {
+        service(&format!(
+            "    volumes:\n      - ./data:/data\n      - ./settings:/settings\n{more}"
+        ))
+    };
+    stack
+        .deploy(&compose(""), &[("data/f", "v1"), ("settings/f", "v1")])
+        .await;
+    stack.exec("app", "echo rows > /data/database");
+    let containers = stack.containers("app");
+    let next = compose("      - ./more:/more\n");
+    let files = [("data/f", "v2"), ("settings/f", "v2"), ("more/f", "v2")];
+    let read = "cat /settings/f /data/f /data/database";
+
+    let candidate = stack.prepare(&next, &files).await.unwrap();
+    lose_staged_content(&stack, &candidate, "more");
+    stack.stop_for(&candidate).await.unwrap();
+    let failure = stack.try_start(candidate).await.unwrap_err();
+
+    assert_eq!(failure.previous_stack, PreviousStack::StartedAgain);
+    assert_eq!(stack.containers("app"), containers);
+    assert_eq!(stack.exec("app", read), "v1v1rows");
+    stack.restart("app").unwrap();
+    assert_eq!(stack.exec("app", read), "v1v1rows");
+    assert!(!stack.storage("more").exists());
+    // It still is what Temps put there, so it follows the repository.
+    let warnings = stack.try_deploy(&next, &files).await.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("'./data'"), "{warnings:?}");
+    assert_eq!(
+        stack.exec("app", "cat /settings/f /data/f /more/f"),
+        "v2v1v2"
+    );
+}
+
+/// Compose fails before it has started anything, and after.
+#[tokio::test]
+async fn a_stack_compose_could_not_create_gives_the_old_one_back() {
+    let Some(stack) = Stack::new("no-create").await else {
+        return;
+    };
+    let compose = service("    volumes:\n      - ./data:/data\n      - ./settings:/settings\n");
+    let files = |version: &'static str| [("data/f", version), ("settings/f", version)];
+    stack.deploy(&compose, &files("v1")).await;
+    stack.exec("app", "echo rows > /data/database");
+    let containers = stack.containers("app");
+
+    // Docker does not create a container with more CPUs than there are.
+    let refused = format!("{compose}    cpus: 9999\n");
+    let candidate = stack.prepare(&refused, &files("v2")).await.unwrap();
+    stack.stop_for(&candidate).await.unwrap();
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_eq!(
+        failure.previous_stack,
+        PreviousStack::StartedAgain,
+        "{failure}"
+    );
+    assert!(failure.containers.is_empty());
+    assert_eq!(stack.containers("app"), containers);
+    assert_eq!(
+        stack.exec("app", "cat /settings/f /data/f /data/database"),
+        "v1v1rows"
+    );
+
+    // Here Compose has removed the old container by then.
+    let broken = compose.replace("[\"sleep\", \"600\"]", "[\"/nonexistent\"]");
+    let candidate = stack.prepare(&broken, &files("v2")).await.unwrap();
+    let generation = candidate.generation.clone();
+    stack.stop_for(&candidate).await.unwrap();
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_eq!(failure.previous_stack, PreviousStack::Replaced, "{failure}");
+    assert!(!failure.to_string().contains("started again"), "{failure}");
+    assert_ne!(stack.containers("app"), containers);
+    // Nor is anything undone under the new one.
+    let given_up = stack
+        .executor()
+        .discard_generation(&stack.project, &generation)
+        .await
+        .unwrap();
+    assert_eq!(given_up, PreviousStack::Replaced);
+    let settings = stack.storage("settings").join("f");
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), "v2");
+    stack.deploy(&compose, &files("v3")).await;
+    assert_eq!(
+        stack.exec("app", "cat /settings/f /data/f /data/database"),
+        "v3v1rows"
+    );
+}
+
+/// Once something of the new stack ran, or something of the old one is gone,
+/// what is left of the old one is not started over it.
+#[tokio::test]
+async fn a_stack_compose_began_to_replace_is_not_put_back() {
+    let Some(stack) = Stack::new("half-way").await else {
+        return;
+    };
+    let app = service("    volumes: [\"./data:/data\", \"./settings:/settings\"]\n");
+    let files = |version: &'static str| [("data/f", version), ("settings/f", version)];
+    let settings = stack.storage("settings").join("f");
+    let other = definition("    depends_on: [app]\n");
+    let both = format!("{app}  other:\n{other}");
+
+    // The old `other` is there, but `app` was replaced.
+    stack.deploy(&both, &files("v1")).await;
+    stack.exec("app", "echo rows > /data/database");
+    let (apps, others) = (stack.containers("app"), stack.containers("other"));
+    let candidate = stack
+        .prepare(&format!("{both}    cpus: 9999\n"), &files("v2"))
+        .await
+        .unwrap();
+    stack.stop_for(&candidate).await.unwrap();
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_ne!(stack.containers("app"), apps, "{failure}");
+    assert_eq!(failure.previous_stack, PreviousStack::Replaced, "{failure}");
+    assert!(!running(&others[0]));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "v2");
+
+    // All old ones are there, but a new one runs.
+    stack.deploy(&app, &files("v3")).await;
+    let apps = stack.containers("app");
+    let broken = definition("    depends_on: [other]\n")
+        .replace("[\"sleep\", \"600\"]", "[\"/nonexistent\"]")
+        .replace("init: true", "init: false");
+    let next = format!(
+        "{app}    profiles: [\"never\"]\n  other:\n{}  broken:\n{broken}",
+        definition("    volumes: [\"./settings:/settings\"]\n")
+    );
+    let candidate = stack.prepare(&next, &files("v4")).await.unwrap();
+    stack.stop_for(&candidate).await.unwrap();
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_eq!(stack.containers("app"), apps, "{failure}");
+    assert_eq!(failure.previous_stack, PreviousStack::Replaced, "{failure}");
+    assert!(!running(&apps[0]));
+    assert_eq!(stack.exec("other", "cat /settings/f"), "v4");
+
+    stack.deploy(&app, &files("v5")).await;
+    assert_eq!(
+        stack.exec("app", "cat /settings/f /data/f /data/database"),
+        "v5v1rows"
+    );
+}
+
+/// The old stack is replaced, not removed first. What replacing it leaves is
+/// removed, too.
+#[tokio::test]
+async fn nothing_of_the_replaced_stack_is_left() {
+    let Some(stack) = Stack::new("replaced").await else {
+        return;
+    };
+    // A network as Compose versions that do not update one made it.
+    let network = format!("{}_default", stack.project);
+    run(&format!(
+        "docker network create --label {COMPOSE_PROJECT_LABEL}={} --label com.docker.compose.network=default {network}",
+        stack.project
+    ));
+    let internal = || {
+        let output = std::process::Command::new("docker")
+            .args(["network", "inspect", "--format", "{{.Internal}}", &network])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let compose = |more: &str, networks: &str| {
+        let other = definition(more);
+        format!(
+            "{}    volumes: [\"/image\"]\n  other:\n{other}{networks}",
+            service("")
+        )
+    };
+    stack.deploy(&compose("", ""), &[]).await;
+    run(&format!(
+        "docker exec --user 0 {} touch /image/old",
+        stack.containers("app")[0]
+    ));
+    let first = stack.containers("other");
+    assert_eq!((first.len(), internal().as_str()), (1, "false"));
+
+    // One service is not enabled any more.
+    let internal_network = "networks:\n  default:\n    internal: true\n";
+    let next = compose("    profiles: [\"never\"]\n", internal_network);
+    for _ in 0..2 {
+        stack.deploy(&next, &[]).await;
+        assert_eq!(stack.containers("other"), Vec::<String>::new());
+        assert_eq!(stack.containers("app").len(), 1);
+        assert_eq!(internal(), "true");
+        // A volume only the image declares is renewed, as before.
+        assert_eq!(stack.exec("app", "ls /image"), "");
+    }
+}
+
+/// Whatever failed, and then Docker does not start it either.
+#[tokio::test]
+async fn a_stack_that_does_not_start_again_comes_with_the_command_that_does() {
+    let Some(mut stack) = Stack::new("stays-down").await else {
+        return;
+    };
+    stack.faults = FaultyDocker::start().await;
+    let Some(faults) = &stack.faults else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = old_checkout(&scratch);
+    let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+    let next = compose.replace("    volumes:\n", "    volumes:\n      - ./one:/one\n");
+    let files = [("one/f", "v2"), ("data/seed", "v2")];
+    for stop_fails in [true, false] {
+        let candidate = stack.prepare(&next, &files).await.unwrap();
+        faults.fail("/start", 0);
+        let (error, previous) = if stop_fails {
+            faults.fail("/stop", 1);
+            let error = stack.stop_for(&candidate).await.unwrap_err();
+            (error, stack.give_up(&candidate).await)
+        } else {
+            lose_staged_content(&stack, &candidate, "one");
+            stack.stop_for(&candidate).await.unwrap();
+            let failure = stack.try_start(candidate).await.unwrap_err();
+            (failure.error, failure.previous_stack)
+        };
+        faults.heal();
+
+        let error = error.to_string();
+        assert!(error.contains("The application is STOPPED"), "{error}");
+        assert!(error.contains(INJECTED_MESSAGE), "{error}");
+        assert!(matches!(previous, PreviousStack::Stopped { .. }));
+        // Nothing of it is gone.
+        assert_eq!(
+            [stack.containers("db"), stack.containers("app")].concat(),
+            containers
+        );
+        assert!(!running(&containers[1]));
+        assert_data_untouched(&old);
+        assert!(!stack.storage("one").exists());
+
+        // Exactly what it prints.
+        let printed: Vec<&str> = error
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .collect();
+        let expected = format!(
+            "docker start {project}-db-1 {project}-app-1",
+            project = stack.project
+        );
+        assert_eq!(printed, [expected.as_str()]);
+        run(printed[0]);
+        assert_runs_as_before(&stack, &old, &containers);
     }
 }
 
@@ -935,7 +1386,7 @@ async fn an_inline_stack_does_not_hide_data_in_a_previous_checkout() {
 
     let prepared = prepare("deployment-3-a").await.unwrap();
     executor
-        .teardown_for_generation(&stack.project, None, None, false, "deployment-3-a")
+        .stop_for_generation(&stack.project, "deployment-3-a")
         .await
         .unwrap();
     executor
@@ -1000,17 +1451,8 @@ async fn data_written_after_preparation_refuses_and_the_stack_runs_again() {
         );
         let error = refusal(stack.stop_for(&candidate).await);
         assert!(error.contains("started again"), "{error}");
-        // Nor does cleaning up after a stop whose answer was lost.
-        let cleanup = stack
-            .executor()
-            .teardown_for_generation(&stack.project, None, None, true, &candidate.generation)
-            .await;
-        refusal(cleanup);
-        stack
-            .executor()
-            .cleanup_secret_generation(&stack.project, &candidate.generation)
-            .await
-            .unwrap();
+        // Cleaning up after a stop whose answer was lost finds it running.
+        assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
 
         // The same containers, with their data, and nothing in its new place.
         assert_eq!(stack.containers("app"), containers);

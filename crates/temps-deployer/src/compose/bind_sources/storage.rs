@@ -22,7 +22,9 @@
 //!
 //! The old content waits for the next deployment so that nothing that had it
 //! open, or was started while it was moved, loses a write: content that is not
-//! what Temps put there by then is kept for good. What is removed is only ever what no container could reach (`.new-*`), or
+//! what Temps put there by then is kept for good. When the deployment fails
+//! before it started anything it comes back ([`Volumes::undo`]). What is
+//! removed is only ever what no container could reach (`.new-*`), or
 //! what was read and found to be Temps' own immediately before being given the
 //! name that marks it (`.trash-*`). [`Volumes::recover`] does what the last
 //! column says, before anything else looks at the storage.
@@ -38,6 +40,7 @@ use tracing::warn;
 use super::super::ComposeError;
 use super::capture::{copy_checkout_content, CaptureBudget};
 use super::fingerprint::{self, Fingerprint, Limit, Sync};
+use super::previous::quoted;
 use super::storage_error;
 
 /// Holds what is being swapped. Next to the volumes, so that a rename stays on
@@ -369,6 +372,89 @@ impl Volumes {
         }
         crash_point(&self.binds, Step::RecordedNew)?;
         Ok(Ok(()))
+    }
+
+    /// Take back what [`Self::apply`] did to a volume that nothing has used
+    /// since. `was_new` says that it did not exist before. Nothing is removed
+    /// but what is exactly as Temps put it there.
+    pub fn undo(&self, name: &str, was_new: bool) -> Result<(), ComposeError> {
+        let (path, old) = (self.path(name), self.swap(name, "old"));
+        if exists(&old).map_err(|error| storage_error(&old, error))? {
+            let (current, next) = match self.read_record(name) {
+                Ok(Some(Record {
+                    placed,
+                    next: Some(next),
+                    ..
+                })) => (Some(placed), Some(next)),
+                Ok(Some(Record {
+                    placed,
+                    replaced: Some(replaced),
+                    ..
+                })) => (Some(replaced), Some(placed)),
+                Ok(_) | Err(_) => (None, None),
+            };
+            if self.exists(name)? {
+                if let (Some(current), Some(_)) = (&current, &next) {
+                    // So that recovery, if this is interrupted, brings the old
+                    // content back as well.
+                    self.write_record(
+                        name,
+                        &Record {
+                            next: next.clone(),
+                            ..Record::of(current.clone())
+                        },
+                    )?;
+                }
+                self.put_away(name, next.as_ref())?;
+            }
+            rename(&old, &path)?;
+            if let Some(current) = current {
+                if let Err(error) = self.write_record(name, &Record::of(current)) {
+                    warn!(volume = %name, %error, "Could not restore the record of a volume");
+                }
+            }
+            return Ok(());
+        }
+        if !was_new {
+            return Ok(());
+        }
+        // An empty directory needs nothing more.
+        if self.exists(name)? && fs::remove_dir(&path).is_err() {
+            let placed = self.read_record(name).ok().flatten();
+            self.put_away(name, placed.as_ref().map(|record| &record.placed))?;
+        }
+        let record = self.record_path(name);
+        match fs::remove_file(&record) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(storage_error(&record, error))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Move what is in a volume's place out of the way: for good, or, when it
+    /// is exactly `placed`, to be removed.
+    fn put_away(&self, name: &str, placed: Option<&Fingerprint>) -> Result<(), ComposeError> {
+        let path = self.path(name);
+        let state = match placed {
+            Some(placed) if same(&path, placed) => "trash",
+            _ => "kept",
+        };
+        let away = self.swap(name, &format!("{state}-{}", uuid::Uuid::new_v4().simple()));
+        rename(&path, &away)?;
+        if state == "trash" {
+            discard(&away);
+        } else {
+            warn!(volume = %name, path = %away.display(), "Kept what was in the place of a volume");
+        }
+        Ok(())
+    }
+
+    /// How to put a volume back by hand, when it is still aside.
+    pub fn put_back_command(&self, name: &str) -> Option<String> {
+        let (path, old) = (self.path(name), self.swap(name, "old"));
+        let aside = matches!((exists(&path), exists(&old)), (Ok(false), Ok(true)));
+        aside.then(|| format!("mv -- {} {}", quoted(&old), quoted(&path)))
     }
 
     /// Remove the content a volume had before it was replaced, if it still is

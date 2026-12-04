@@ -35,6 +35,7 @@ mod fs_confinement;
 mod lifecycle;
 mod normalize;
 mod overrides;
+mod previous_stack;
 mod readiness;
 mod resolve;
 mod secrets;
@@ -47,6 +48,7 @@ pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
+pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
@@ -152,6 +154,14 @@ pub enum ComposeError {
     /// unless it says otherwise.
     #[error("Compose volumes of project '{project}' must be copied first: {details}")]
     VolumesInCheckout { project: String, details: String },
+
+    /// A deployment failed after it stopped the previous stack, and this is
+    /// what became of that.
+    #[error("{error}. {previous_stack}")]
+    AfterStopping {
+        error: Box<ComposeError>,
+        previous_stack: String,
+    },
 
     #[error("Failed to discover containers for project '{project}': {reason}")]
     DiscoveryFailed { project: String, reason: String },
@@ -286,6 +296,24 @@ impl ComposeError {
             | Self::InvalidPublishedHostAddress { .. }
             | Self::Io(_) => ComposeCheckErrorClass::Internal,
             Self::Remote { class, .. } => *class,
+            Self::AfterStopping { error, .. } => error.class(),
+        }
+    }
+
+    /// Say what became of the stack a failed deployment had stopped.
+    fn with_previous_stack(self, previous: &PreviousStack) -> Self {
+        let Some(previous_stack) = previous.describe() else {
+            return self;
+        };
+        match self {
+            Self::VolumesInCheckout { project, details } => Self::VolumesInCheckout {
+                project,
+                details: format!("{details}. {previous_stack}"),
+            },
+            error => Self::AfterStopping {
+                error: Box::new(error),
+                previous_stack,
+            },
         }
     }
 }
@@ -364,6 +392,9 @@ pub struct ComposeDeployFailure {
     /// primary deployment error remains in `error`; this secondary reason is
     /// for operator diagnostics and forces the caller to tear the stack down.
     pub retention_error: Option<ComposeError>,
+    /// What became of the stack this one was to replace. While that is kept,
+    /// its containers must not be removed.
+    pub previous_stack: PreviousStack,
 }
 
 impl std::fmt::Display for ComposeDeployFailure {
@@ -385,6 +416,7 @@ impl ComposeDeployFailure {
             containers: Vec::new(),
             cleanup_containers: Vec::new(),
             retention_error: None,
+            previous_stack: PreviousStack::Replaced,
         }
     }
 }

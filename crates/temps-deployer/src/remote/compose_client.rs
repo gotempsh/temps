@@ -11,7 +11,9 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use super::{agent_error_detail, AgentResponse, RemoteNodeDeployer};
-use crate::compose::{ComposeDeployFailure, ComposeError, ComposeOutputSink, ComposeServiceResult};
+use crate::compose::{
+    ComposeDeployFailure, ComposeError, ComposeOutputSink, ComposeServiceResult, PreviousStack,
+};
 use crate::compose_protocol::{
     pack_compose_stack, ComposeAck, ComposeGenerationRequest, ComposeHostEvent, ComposePrepareSpec,
     ComposePruneRequest, ComposeRemoveVerifiedRequest, ComposeStackRequest,
@@ -164,6 +166,7 @@ impl RemoteNodeDeployer {
                 containers: Vec::new(),
                 cleanup_containers: Vec::new(),
                 retention_error: None,
+                previous_stack: PreviousStack::Replaced,
             })
         };
         let url = format!("{}/agent/compose/deploy", self.agent_url);
@@ -195,7 +198,8 @@ impl RemoteNodeDeployer {
         }
     }
 
-    /// `docker compose down` on the worker. Volumes are always kept.
+    /// `docker compose down` on the worker, or, for a prepared generation, only
+    /// stop what runs. Volumes are always kept.
     pub async fn compose_teardown(
         &self,
         request: &ComposeStackRequest,
@@ -209,7 +213,7 @@ impl RemoteNodeDeployer {
                 details: problem_detail(response).await,
             });
         }
-        self.compose_ack("teardown", response).await
+        self.compose_ack("teardown", response).await.map(|_| ())
     }
 
     /// `docker compose stop` on the worker.
@@ -219,21 +223,23 @@ impl RemoteNodeDeployer {
     }
 
     /// Forget a prepared generation that will not be started, removing its
-    /// files and secrets from the worker.
+    /// files and secrets from the worker. When the previous stack was stopped
+    /// for it, the worker starts that again.
     pub async fn compose_discard_generation(
         &self,
         project_name: &str,
         generation: &str,
-    ) -> Result<(), ComposeError> {
-        self.compose_post(
-            "/agent/compose/discard",
-            "discard",
-            &ComposeGenerationRequest {
-                project_name: project_name.to_string(),
-                generation: generation.to_string(),
-            },
-        )
-        .await
+    ) -> Result<PreviousStack, ComposeError> {
+        let request = ComposeGenerationRequest {
+            project_name: project_name.to_string(),
+            generation: generation.to_string(),
+        };
+        let response = self
+            .compose_send("/agent/compose/discard", "discard", &request)
+            .await?;
+        self.compose_ack("discard", response)
+            .await
+            .map(|ack| ack.map(|ack| ack.previous_stack).unwrap_or_default())
     }
 
     /// Remove every secret generation of a project except `keep_generation`.
@@ -274,7 +280,7 @@ impl RemoteNodeDeployer {
         body: &B,
     ) -> Result<(), ComposeError> {
         let response = self.compose_send(path, operation, body).await?;
-        self.compose_ack(operation, response).await
+        self.compose_ack(operation, response).await.map(|_| ())
     }
 
     async fn compose_send<B: Serialize>(
@@ -300,7 +306,7 @@ impl RemoteNodeDeployer {
         &self,
         operation: &str,
         response: reqwest::Response,
-    ) -> Result<(), ComposeError> {
+    ) -> Result<Option<ComposeAck>, ComposeError> {
         let url = response.url().clone();
         if !response.status().is_success() {
             let status = response.status();
@@ -317,7 +323,7 @@ impl RemoteNodeDeployer {
             self.compose_transport_error(operation, format!("invalid response from {url}: {error}"))
         })?;
         if body.success {
-            Ok(())
+            Ok(body.data)
         } else {
             Err(self.compose_transport_error(operation, body.error.unwrap_or_default()))
         }
