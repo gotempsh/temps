@@ -124,9 +124,20 @@ change nothing. If they ask something or the reply is unclear, answer first.
 
 Only when the user chose their tailnet at the go-ahead; otherwise go on with
 step 2. Temps then listens only on the server's Tailscale address, and the
-provider's firewall ends up with no inbound rule. In the commands here
-`<port>` is 22 when the user gave none, and `-i <key file>` goes only where you
-used it.
+provider's firewall ends up with no inbound rule.
+
+First see what SSH really connects to, which an SSH alias can change (with
+`-p <port>` only if the user gave it; this reads their config and changes
+nothing):
+
+```sh
+ssh -G -p <port> <destination> | grep -E '^(user|hostname|port|identityfile) '
+```
+
+In this section and in [Close the public ports](#close-the-public-ports),
+`user` is `<user>`, `hostname` is `<public address>` and `port` is `<port>`. Use
+`-i <key file>` where you used it; for an alias, with the `identityfile` it
+prints when that is not one of SSH's defaults (`~/.ssh/id_*`).
 
 **Tailscale.** Skip when step 1 printed a `tailscale=` address. Otherwise add
 Tailscale's package repository (Debian and Ubuntu) and install it from there. On
@@ -184,8 +195,7 @@ connect once in their own terminal, accept only that fingerprint, and tell you:
 ssh -p <port> -i <key file> <user>@<tailnet ip>
 ```
 
-`<user>` is the one in `<destination>`; ask when that was an SSH alias. From
-then on, everywhere in this guide and in
+From then on, everywhere in this guide and in
 [Hand over the password](install-temps.md#hand-over-the-password):
 
 | Placeholder | Is |
@@ -340,7 +350,8 @@ Keep 8081 on `127.0.0.1`: the console is served through ports 80 and 443, and on
 any other address it would also answer there over plain HTTP. `upgrade.sh` and
 `undeploy.sh` rely on these paths. Run with `listen=<tailnet ip>` on a tailnet
 install, so ports 80 and 443 answer only there; without it they listen on every
-address.
+address. Ready means the console answers and both ports accept connections on
+that address.
 
 ```sh
 set -eu
@@ -373,9 +384,13 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now temps
+probe=$listen; [ "$probe" != 0.0.0.0 ] || probe=127.0.0.1
 for i in $(seq 1 45); do
   # Any other path on this port returns the console's page, so it proves nothing.
-  if curl -sf -m 3 http://127.0.0.1:8081/readyz >/dev/null; then ready=1; break; fi
+  if curl -sf -m 3 http://127.0.0.1:8081/readyz >/dev/null &&
+    (exec 3<>"/dev/tcp/$probe/80") 2>/dev/null && (exec 3<>"/dev/tcp/$probe/443") 2>/dev/null; then
+    ready=1; break
+  fi
   sleep 2
 done
 echo "service=$([ -n "${ready:-}" ] && echo ready || echo failed)"
@@ -427,12 +442,27 @@ echo "interface=$(ip -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
 echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
 ```
 
+With `ufw=` empty, ufw is not installed: install it with `apt-get install -y ufw`
+(it stays off until the user turns it on), then go on as for `ufw=inactive`.
+
 Expect `listening=` lines only for `sshd` (tcp, on `<port>`), `tailscaled`
 (udp) and a DHCP client (udp, port 68). Any other one answers from the internet
 unless a firewall blocks it, and the outside check below cannot see UDP: show
 the user each one, and ask whether to stop that service or block its port with
 the same `ufw deny` rule as SSH, its port and protocol in place of `<port>` and
 `tcp`.
+
+Then check from this computer, before anything is closed:
+
+```sh
+for port in <port> 80 443; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
+nc -z -w 5 <tailnet ip> <port> && echo "tailnet=reachable"
+```
+
+Expect `port_<port>=open`: it proves this computer reaches the public address,
+so a `closed` afterwards means closed, not unreachable. If it says `closed`
+already, say that the check below cannot tell the user anything, and let them
+check from another network.
 
 The user closes the public ports, never you: a mistake locks them out, and only
 they see their provider's console. Tell them to do it only now that SSH over the
@@ -454,16 +484,8 @@ ssh -t -p <port> -i <key file> <user>@<tailnet ip> "sudo sh -c 'ufw prepend deny
 
 `<interface>` is the one printed above. `default allow incoming` keeps the
 traffic between Docker's networks and the server, which a default deny would
-block; nothing else listens publicly. When they say it is done, check from this
-computer:
-
-```sh
-for port in <port> 80 443; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
-nc -z -w 5 <tailnet ip> <port> && echo "tailnet=reachable"
-```
-
-`<public address>` is the one you connected to before the tailnet. Expect every
-port `closed` and `tailnet=reachable`. Tell the user that everyone and every
+block; nothing else listens publicly. When they say it is done, run the same
+check again. Expect every port `closed` and `tailnet=reachable`. Tell the user that everyone and every
 device on their tailnet can open Temps, which they can narrow with Tailscale's
 access controls, and that to make an app public later without opening a port
 there are [tunnels](../references/commands/tunnels.md), which need a DNS zone

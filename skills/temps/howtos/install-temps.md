@@ -106,7 +106,8 @@ bunx @temps-sdk/cli@beta context list --json
 | With your name, but another `url` | Signing in would replace it. Pick another name. Never remove, rename or switch their contexts. |
 | Neither | The user signs in under your name. |
 
-Give them this, with the address and the name filled in, to run in a
+Give them this, with the console URL and the name filled in (`http://` on a
+private or tailnet install), to run in a
 [terminal window of their own](#rules), in the same message as the password
 command when they need both:
 
