@@ -15,6 +15,10 @@
 //!    ([`crate::internal_redirect`]), which also renews its liveness;
 //! 3. when either failed, binds the bridge's port 80 directly, as agents did
 //!    before ADR-098, and releases it again once the redirect is installed.
+//!    Never where the caller's own public proxy holds that port
+//!    ([`DirectFallback::Reserved`]): the control plane's listens on
+//!    `0.0.0.0:80`, and taking the bridge's port 80 first would keep it from
+//!    binding at all.
 //!
 //! A listener that exits on its own (it is not expected to) wakes the
 //! supervisor at once and is started again; while the proxy's cannot be,
@@ -153,6 +157,22 @@ fn record_status(status: InternalRoutingStatus) {
     *STATUS.write() = Some(status);
 }
 
+/// Whether a pass may bind the bridge's port 80 itself while the redirect is
+/// missing (step 3 of the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectFallback {
+    /// Bind it, as agents did before ADR-098: a worker agent, whose public
+    /// ingress names one interface, never `0.0.0.0` or `::`.
+    Allowed,
+    /// Never bind it: a listener of the calling process already serves port
+    /// 80 of the bridge address, such as the control plane's public proxy on
+    /// `0.0.0.0:80`. On Linux a wildcard listener cannot bind while another
+    /// socket listens on one address of that port, so a fallback started
+    /// before the public proxy would take the host's port 80 from it.
+    /// `holder` is that listener's address, as configured, for the operator.
+    Reserved { holder: String },
+}
+
 /// Which listener a bind error is about; the advice differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerRole {
@@ -268,6 +288,7 @@ pub(crate) struct Routing<L, N> {
     redirect: Result<Redirect, String>,
     listeners: L,
     nft: N,
+    fallback: DirectFallback,
     proxy: Option<Running>,
     direct: Option<Running>,
     redirect_installed: bool,
@@ -304,6 +325,7 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
             redirect,
             listeners,
             nft,
+            fallback: DirectFallback::Allowed,
             proxy: None,
             direct: None,
             redirect_installed: false,
@@ -315,6 +337,12 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
             failures: 0,
             last_logged: None,
         }
+    }
+
+    /// Keep off the bridge's port 80 when `fallback` says it is taken.
+    pub(crate) fn with_fallback(mut self, fallback: DirectFallback) -> Self {
+        self.fallback = fallback;
+        self
     }
 
     fn supported(&self) -> bool {
@@ -356,6 +384,13 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
                 );
             }
             self.direct_error = None;
+        } else if let DirectFallback::Reserved { holder } = &self.fallback {
+            // Not even tried: binding would take the port from `holder`.
+            self.direct_error = Some(format!(
+                "port {CONTAINER_HTTP_PORT} of {} belongs to this process's public proxy on \
+                 {holder}, so the internal proxy does not fall back to it",
+                self.bridge_ip
+            ));
         } else if self.direct.is_none() {
             let addr = self.direct_addr();
             let role = if self.supported() {
@@ -527,6 +562,9 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
         let first = self
             .redirect_reason()
             .unwrap_or_else(|| "the redirect is not installed".to_string());
+        if matches!(self.fallback, DirectFallback::Reserved { .. }) {
+            return format!("{first}. Until it is, internal names are not served: {direct}");
+        }
         format!(
             "{first}. Until it is, the agent tried to listen on {} directly: {direct}",
             self.direct_addr()
@@ -620,18 +658,23 @@ fn redirect_missing(bridge_ip: IpAddr, error: &RedirectError) -> String {
 /// The redirect is left in place on shutdown: its liveness element expires
 /// on its own (ADR-098 D3), and until then calls are refused rather than
 /// delivered to whatever holds port 80.
+///
+/// `fallback` says whether the bridge's port 80 may be bound while the
+/// redirect is missing; see [`DirectFallback`].
 pub async fn supervise(
     bridge_ip: IpAddr,
     store: SharedRouteStore,
     docker: bollard::Docker,
     shutdown: Arc<Notify>,
+    fallback: DirectFallback,
 ) {
     let routing = Routing::new(
         bridge_ip,
         cfg!(target_os = "linux"),
         ProxyListeners { store, docker },
         NftCommand::default(),
-    );
+    )
+    .with_fallback(fallback);
     run(routing, shutdown).await;
 }
 
@@ -844,6 +887,55 @@ mod tests {
         let status = routing.pass().await;
         assert_eq!(status.mode, RoutingMode::Redirect);
         assert_eq!(status.redirect_error, None);
+        assert_eq!(listeners.serving(), vec![INTERNAL_PROXY_PORT]);
+    }
+
+    /// The control plane's public proxy listens on `0.0.0.0:80`. A process
+    /// without CAP_NET_ADMIN cannot install the redirect, and binding the
+    /// bridge's port 80 as a fallback would keep the public proxy from
+    /// binding the host's port 80 at all (EADDRINUSE).
+    #[tokio::test]
+    async fn a_reserved_port_80_is_never_bound_when_the_redirect_cannot_be_installed() {
+        let listeners = FakeListeners::default();
+        let nft = FakeNft::default();
+        nft.fail_with(Some(RedirectError::Rejected {
+            operation: "install the internal proxy's redirect",
+            exit_code: 1,
+            reason: "netlink: Error: cache initialization failed: Operation not permitted".into(),
+        }));
+        let mut routing = routing(&listeners, &nft).with_fallback(DirectFallback::Reserved {
+            holder: "0.0.0.0:80".to_string(),
+        });
+
+        let status = routing.pass().await;
+        assert_eq!(
+            listeners.serving(),
+            vec![INTERNAL_PROXY_PORT],
+            "port 80 of the bridge address must stay free for the public proxy"
+        );
+        assert_eq!(status.mode, RoutingMode::Down);
+        assert!(
+            !status.listening,
+            "nothing serves the bridge's port 80 here"
+        );
+        assert_eq!(status.serving_address(), None);
+        assert_eq!(status.redirect, RedirectState::Missing);
+        let error = status.error.expect("why internal names are not served");
+        assert!(error.contains("Operation not permitted"), "{error}");
+        assert!(error.contains("public proxy on 0.0.0.0:80"), "{error}");
+        assert!(!error.contains("tried to listen"), "{error}");
+        assert!(routing.next_delay() < REFRESH_INTERVAL, "it keeps retrying");
+
+        // Later passes keep off port 80 too.
+        routing.pass().await;
+        assert_eq!(listeners.serving(), vec![INTERNAL_PROXY_PORT]);
+
+        // Once the redirect can be installed, the proxy serves through it.
+        nft.fail_with(None);
+        let status = routing.pass().await;
+        assert_eq!(status.mode, RoutingMode::Redirect);
+        assert!(status.listening);
+        assert_eq!(status.error, None);
         assert_eq!(listeners.serving(), vec![INTERNAL_PROXY_PORT]);
     }
 

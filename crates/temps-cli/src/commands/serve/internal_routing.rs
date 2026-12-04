@@ -10,7 +10,9 @@
 //! - [`temps_node_agent::internal_routing::supervise`] binds the internal
 //!   proxy on port 591 of the app network's gateway, redirects containers'
 //!   port-80 calls to it with nftables, and falls back to the gateway's port
-//!   80 when it cannot (ADR-098). It never listens on `0.0.0.0`.
+//!   80 when it cannot (ADR-098). It never listens on `0.0.0.0`, and never
+//!   falls back to port 80 when this process's public proxy listens there
+//!   ([`direct_fallback`]).
 //! - Its routes are a [`RouteStore`] fed from this process's route table by
 //!   [`temps_routes::route_sync::internal_route_entries`], the function that
 //!   builds a worker's snapshot, grants included (ADR 101 D5). The proxy
@@ -27,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use temps_node_agent::internal_redirect::CONTAINER_HTTP_PORT;
+use temps_node_agent::internal_routing::DirectFallback;
 use temps_node_agent::route_store::{RouteBackend, RouteEntry, RouteStore};
 use temps_routes::route_sync::RouteEntryDto;
 use temps_routes::CachedPeerTable;
@@ -47,6 +51,39 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// routes before the first rebuild.
 pub(crate) fn snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join("internal-routing").join("routes.json")
+}
+
+/// Whether the internal proxy may bind `gateway`'s port 80 while the redirect
+/// is missing, given the addresses this process's public proxy listens on.
+///
+/// The public proxy owns that port when it listens on port 80 of every
+/// address (`0.0.0.0:80`, `[::]:80`) or of the gateway itself. The fallback
+/// must then stay off it: on Linux a wildcard listener cannot bind while
+/// another socket listens on one address of its port, so a fallback that
+/// starts first leaves the host without its public port 80 (issue #2251).
+/// An address that is not an IP literal is assumed to cover the gateway when
+/// its port is 80: what it resolves to is not known here, and losing the
+/// fallback costs far less than losing the public proxy.
+pub(crate) fn direct_fallback(gateway: IpAddr, public_addresses: &[String]) -> DirectFallback {
+    let covers_gateway = |address: &str| match address.parse::<std::net::SocketAddr>() {
+        Ok(addr) => {
+            addr.port() == CONTAINER_HTTP_PORT
+                && (addr.ip().is_unspecified() || addr.ip() == gateway)
+        }
+        Err(_) => address
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .is_some_and(|port| port == CONTAINER_HTTP_PORT),
+    };
+    match public_addresses
+        .iter()
+        .find(|address| covers_gateway(address.trim()))
+    {
+        Some(holder) => DirectFallback::Reserved {
+            holder: holder.trim().to_string(),
+        },
+        None => DirectFallback::Allowed,
+    }
 }
 
 /// A worker's route entry from the snapshot DTO: the same fields, by name, so
@@ -151,6 +188,7 @@ impl ControlPlaneRouting {
         db: Arc<sea_orm::DatabaseConnection>,
         docker: bollard::Docker,
         data_dir: &Path,
+        fallback: DirectFallback,
     ) -> Self {
         let path = snapshot_path(data_dir);
         if let Some(parent) = path.parent() {
@@ -169,8 +207,9 @@ impl ControlPlaneRouting {
             store,
             docker,
             shutdown.clone(),
+            fallback.clone(),
         ));
-        info!(%gateway, "control-plane internal routing started (*.temps.local served to local containers)");
+        info!(%gateway, fallback = ?fallback, "control-plane internal routing started (*.temps.local served to local containers)");
         Self {
             gateway,
             shutdown,
