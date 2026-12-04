@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""Run the server install guide's scripts, as the guide prints them, against stubs.
+
+The agent copies these blocks verbatim onto a user's server, so the text in
+install-server.md is what is tested: the unit step 6 writes, what the port check
+before closing the public ports reports, and the order of the ufw rules the user
+is given.
+"""
+
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+GUIDE = Path(__file__).resolve().parents[1] / "howtos" / "install-server.md"
+FENCE = re.compile(r"^```([^\n]*)\n(.*?)^```", re.MULTILINE | re.DOTALL)
+UNIT_PATH = "/etc/systemd/system/temps.service"
+
+
+def section(title: str) -> str:
+    text = GUIDE.read_text()
+    start = text.index(f"\n## {title}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start : end if end != -1 else len(text)]
+
+
+def blocks(text: str, info: str) -> list[str]:
+    return [m.group(2) for m in FENCE.finditer(text) if m.group(1).strip() == info]
+
+
+def write_stub(directory: Path, name: str, body: str) -> None:
+    path = directory / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class Sandbox:
+    """A temporary directory with stub commands first on PATH."""
+
+    def __init__(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.root = Path(self._directory.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+
+    def close(self) -> None:
+        self._directory.cleanup()
+
+    def file(self, name: str, content: str) -> Path:
+        path = self.root / name
+        path.write_text(content)
+        return path
+
+    def run(self, script: str, **env: str) -> subprocess.CompletedProcess:
+        environment = {"PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+        environment.update(env)
+        return subprocess.run(
+            ["bash", "-c", script],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+
+class ServiceUnitTests(unittest.TestCase):
+    """Step 6: where the proxy listens and what the unit waits for."""
+
+    def setUp(self) -> None:
+        self.sandbox = Sandbox()
+        self.addCleanup(self.sandbox.close)
+        body = blocks(section("6. Service"), "sh")[0]
+        self.assertIn(UNIT_PATH, body)
+        # Up to the end of the heredoc: what follows starts the service.
+        end = body.index("\nUNIT\n") + len("\nUNIT\n")
+        self.unit = self.sandbox.root / "temps.service"
+        self.script = body[:end].replace(UNIT_PATH, str(self.unit))
+        # `systemctl cat tailscaled` succeeds only when TAILSCALED=1.
+        write_stub(
+            self.sandbox.bin,
+            "systemctl",
+            '[ "$1 $2" = "cat tailscaled" ] && [ "${TAILSCALED:-0}" = 1 ] && exit 0\nexit 1\n',
+        )
+
+    def write_unit(self, **env: str) -> str:
+        result = self.sandbox.run(self.script, **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.unit.read_text()
+
+    def test_without_listen_the_proxy_listens_on_every_address(self):
+        unit = self.write_unit()
+        self.assertIn("--address=0.0.0.0:80 --tls-address=0.0.0.0:443", unit)
+        self.assertIn("--console-address=127.0.0.1:8081", unit)
+        self.assertIn("After=network.target docker.service\n", unit)
+        self.assertIn("Wants=docker.service\n", unit)
+
+    def test_a_tailnet_address_binds_the_proxy_there_and_waits_for_tailscaled(self):
+        unit = self.write_unit(listen="100.101.102.103", TAILSCALED="1")
+        self.assertIn("--address=100.101.102.103:80 --tls-address=100.101.102.103:443", unit)
+        self.assertNotIn("0.0.0.0", unit)
+        self.assertIn("After=network.target docker.service tailscaled.service\n", unit)
+        self.assertIn("Wants=docker.service tailscaled.service\n", unit)
+        self.assertIn("--console-address=127.0.0.1:8081", unit)
+
+    def test_another_private_network_does_not_wait_for_tailscaled(self):
+        unit = self.write_unit(listen="10.0.0.5")
+        self.assertIn("--address=10.0.0.5:80 --tls-address=10.0.0.5:443", unit)
+        self.assertNotIn("tailscaled", unit)
+
+    def test_a_listen_value_that_is_not_an_address_is_refused(self):
+        for value in ("10.0.0.5;touch injected", "eth0", "10.0.0.5 "):
+            with self.subTest(value=value):
+                result = self.sandbox.run(self.script, listen=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("service=failed", result.stdout)
+                self.assertFalse(self.unit.exists(), "nothing may be written")
+                self.assertFalse((self.sandbox.root / "injected").exists())
+
+
+SS_SHARED_INTERFACE = """\
+tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+tcp LISTEN 0 4096 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))
+tcp LISTEN 0 4096 10.0.0.5:80 0.0.0.0:* users:(("temps",pid=3,fd=10))
+tcp LISTEN 0 4096 10.0.0.5:443 0.0.0.0:* users:(("temps",pid=3,fd=11))
+tcp LISTEN 0 4096 10.0.0.50:8080 0.0.0.0:* users:(("other",pid=9,fd=5))
+tcp LISTEN 0 4096 127.0.0.1:8081 0.0.0.0:* users:(("temps",pid=3,fd=9))
+udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=2,fd=13))
+udp UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*
+udp UNCONN 0 0 [::1]:323 [::]:* users:(("chronyd",pid=7,fd=6))
+"""
+
+SS_TAILNET = """\
+tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
+tcp LISTEN 0 4096 100.101.102.103:80 0.0.0.0:* users:(("temps",pid=3,fd=10))
+tcp LISTEN 0 4096 [fd7a:115c:a1e0::1]:443 [::]:* users:(("tailscaled",pid=4,fd=8))
+udp UNCONN 0 0 0.0.0.0:41641 0.0.0.0:* users:(("tailscaled",pid=4,fd=5))
+"""
+
+
+class ClosePublicPortsCheckTests(unittest.TestCase):
+    """What the check before closing the public ports reports."""
+
+    def setUp(self) -> None:
+        self.sandbox = Sandbox()
+        self.addCleanup(self.sandbox.close)
+        script = blocks(section("Close the public ports"), "sh")[0]
+        self.assertIn('/dev/tcp/$private/', script)
+        # The proxy probe dials the private address; keep it on loopback so
+        # an unroutable test address cannot hang. Only the output format is
+        # asserted for it.
+        self.script = script.replace('/dev/tcp/$private/', '/dev/tcp/127.0.0.1/')
+        write_stub(self.sandbox.bin, "ss", 'cat "$SS_OUTPUT"\n')
+        write_stub(
+            self.sandbox.bin,
+            "ip",
+            'case "$*" in\n'
+            '  *"addr show"*) cat "$IP_ADDR" ;;\n'
+            '  *"route show"*) cat "$IP_ROUTE" ;;\n'
+            "esac\n",
+        )
+        write_stub(
+            self.sandbox.bin,
+            "ufw",
+            '[ -n "$UFW_STATUS" ] || exit 127\necho "Status: $UFW_STATUS"\n',
+        )
+
+    def check(self, private: str, ss: str, addr: str, route: str, ufw: str = "inactive"):
+        result = self.sandbox.run(
+            self.script,
+            private=private,
+            SS_OUTPUT=str(self.sandbox.file("ss.txt", ss)),
+            IP_ADDR=str(self.sandbox.file("addr.txt", addr)),
+            IP_ROUTE=str(self.sandbox.file("route.txt", route)),
+            UFW_STATUS=ufw,
+        )
+        values: dict[str, list[str]] = {}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            values.setdefault(key, []).append(value)
+        return result, values
+
+    def test_a_private_address_on_the_public_interface(self):
+        result, values = self.check(
+            "10.0.0.5",
+            SS_SHARED_INTERFACE,
+            "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n",
+            "10.0.1.0/24 proto kernel scope link src 10.0.1.9\n"
+            "10.0.0.0/24 proto kernel scope link src 10.0.0.5 \n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listening = values["listening"]
+        # Loopback and the private address are dropped; a longer address that
+        # starts the same and every public listener are kept.
+        self.assertEqual(
+            listening,
+            [
+                'tcp 0.0.0.0:22 users:(("sshd",pid=1,fd=3))',
+                'tcp [::]:22 users:(("sshd",pid=1,fd=4))',
+                'tcp 10.0.0.50:8080 users:(("other",pid=9,fd=5))',
+                "udp 0.0.0.0:51820 ",
+            ],
+        )
+        self.assertEqual(values["private_range"], ["10.0.0.0/24"])
+        self.assertEqual(values["ufw"], ["inactive"])
+        for port in ("80", "443"):
+            self.assertRegex(values[f"proxy_{port}"][0], r"^(ready|failed)$")
+
+    def test_tailscale_admits_the_whole_tailnet_range(self):
+        result, values = self.check(
+            "100.101.102.103",
+            SS_TAILNET,
+            "4: tailscale0    inet 100.101.102.103/32 scope global tailscale0\n",
+            "",
+            ufw="active",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            values["listening"],
+            [
+                'tcp 0.0.0.0:22 users:(("sshd",pid=1,fd=3))',
+                'udp 0.0.0.0:41641 users:(("tailscaled",pid=4,fd=5))',
+            ],
+        )
+        self.assertEqual(values["private_range"], ["100.64.0.0/10"])
+        self.assertEqual(values["ufw"], ["active"])
+
+    def test_an_unknown_range_and_a_missing_ufw_are_reported(self):
+        result, values = self.check(
+            "10.0.0.5",
+            SS_SHARED_INTERFACE,
+            "2: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n",
+            "10.0.1.0/24 proto kernel scope link src 10.0.1.9\n",
+            ufw="",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(values["private_range"], ["unknown"])
+        self.assertEqual(values["ufw"], [""])
+
+    def test_a_private_value_that_is_not_an_address_is_refused(self):
+        result, values = self.check("10.0.0.5;id", SS_SHARED_INTERFACE, "", "")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed", values["private"][0])
+        self.assertNotIn("listening", values)
+
+
+class ClosePublicPortsUfwTests(unittest.TestCase):
+    """The ufw rules the user runs: the private range must win over the deny."""
+
+    def setUp(self) -> None:
+        person = blocks(section("Close the public ports"), "bash person-runs")
+        self.assertEqual(len(person), 1)
+        self.commands: dict[str, list[str]] = {}
+        state = None
+        for line in person[0].splitlines():
+            if line.startswith("# ufw="):
+                state = line.removeprefix("# ufw=")
+            elif line.strip():
+                inner = re.search(r"sudo sh -c '([^']*)'", line)
+                self.assertIsNotNone(inner, line)
+                self.commands[state] = [part.strip() for part in inner.group(1).split("&&")]
+        self.assertEqual(set(self.commands), {"inactive", "active"})
+
+    def test_no_rule_is_tied_to_one_interface(self):
+        # The public address can arrive on any interface (several NICs, cloud
+        # NAT), and may share one with the private network.
+        for rules in self.commands.values():
+            for rule in rules:
+                self.assertNotRegex(rule, r"\bon\b", rule)
+
+    def test_inactive_ufw_allows_the_private_range_before_denying_ssh(self):
+        rules = self.commands["inactive"]
+        self.assertEqual(rules[0], "ufw default allow incoming")
+        allow = rules.index("ufw allow in from <private range>")
+        deny = rules.index("ufw deny in to any port <port> proto tcp")
+        self.assertLess(allow, deny, "ufw applies the first rule that matches")
+        self.assertEqual(rules[-1], "ufw enable")
+
+    def test_active_ufw_ends_with_the_private_range_first(self):
+        rules = self.commands["active"]
+        # Each prepend goes to the top, so the one run last is matched first.
+        self.assertEqual(
+            rules,
+            [
+                "ufw prepend deny in to any port <port> proto tcp",
+                "ufw prepend allow in from <private range>",
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
