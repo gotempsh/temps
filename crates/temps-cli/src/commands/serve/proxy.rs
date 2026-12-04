@@ -125,6 +125,10 @@ pub(crate) struct LocalRouting {
     /// port 80 (ADR-104 D3). Never set while it does not, so a call to a
     /// name cannot reach whatever else holds that port.
     pub names_slot: temps_dns::OverlayDnsSlot,
+    /// The addresses this process's public proxy listens on (`--address`,
+    /// `--tls-address`), so internal routing never takes the gateway's port
+    /// 80 from it (issue #2251).
+    pub public_addresses: Vec<String>,
 }
 
 /// Reload the route table once, so the deployment DNS publisher runs and
@@ -381,6 +385,7 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                         db.clone(),
                         routing_docker.clone(),
                         &local.data_dir,
+                        super::internal_routing::direct_fallback(gateway, &local.public_addresses),
                     ));
                 }
             }
@@ -670,6 +675,9 @@ pub fn start_proxy_server(
         peer_table: route_table.clone(),
         data_dir: config.data_dir.clone(),
         names_slot: internal_names_slot.clone(),
+        public_addresses: std::iter::once(address.clone())
+            .chain(tls_address.clone())
+            .collect(),
     };
     if let Some(docker) = docker {
         spawn_control_plane_dns_bootstrap(

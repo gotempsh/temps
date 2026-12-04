@@ -513,11 +513,14 @@ impl AgentCommand {
                     // keeps its port. Without the redirect the agent falls
                     // back to binding port 80 directly. Supervised for the
                     // agent's lifetime; each pass rides on the heartbeat.
+                    // The agent's public ingress names one interface, never
+                    // 0.0.0.0 or ::, so it never needs the bridge's port 80.
                     temps_node_agent::internal_routing::supervise(
                         bridge_ip,
                         store,
                         proxy_docker,
                         proxy_shutdown,
+                        temps_node_agent::internal_routing::DirectFallback::Allowed,
                     )
                     .await;
                 });
