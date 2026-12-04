@@ -148,7 +148,7 @@ First see what SSH really connects to, which an SSH alias can change (with
 nothing):
 
 ```sh
-ssh -G -p <port> <destination> | grep -E '^(user|hostname|hostkeyalias|port|identityfile|certificatefile|proxyjump) '
+ssh -G -p <port> <destination> | grep -E '^(user|hostname|hostkeyalias|port|identityfile|certificatefile|proxyjump|userknownhostsfile) '
 ```
 
 In this section and in [Close the public ports](#close-the-public-ports),
@@ -204,7 +204,9 @@ ssh -t -p <port> -i <key file> <destination> sudo tailscale up
 When they say it is done, run `<ssh> 'tailscale ip -4'`. The `100.x.y.z`
 address it prints is `<private ip>`; no answer means it is not signed in yet.
 
-**Its address.** Check that this computer reaches it:
+**Its address.** Check that this computer reaches it (when the private address
+needs the jump host, skip this: the first connection below over `-J <jump>` is
+the test):
 
 ```sh
 nc -z -w 5 <private ip> <port>
@@ -234,7 +236,9 @@ user's, as `-i <file>` or `-o CertificateFile=<file>`, as does `-i <key file>`
 where you used it.
 
 It is the same server with the same host key, under a new name. Show the user
-the fingerprint they accepted with `ssh-keygen -lF <host key name>`. When
+the fingerprint they accepted with `ssh-keygen -lF <host key name>`, adding
+`-f <file>` for each `userknownhostsfile` printed above when the alias set one
+other than SSH's own (`~/.ssh/known_hosts`, `~/.ssh/known_hosts2`). When
 `hostkeyalias` was printed above, SSH stored the key under that name exactly as
 written, whatever the port: it is `<host key name>`. Otherwise it is
 `<ssh host>`, or `'[<ssh host>]:<port>'` for a port other than 22. They connect
@@ -516,9 +520,12 @@ Expect `listening=` lines only for `sshd` (tcp, on `<port>`), the private
 network's own port (udp; `tailscaled` for Tailscale) and a DHCP client (udp,
 port 68). Any other one answers from the internet
 unless a firewall blocks it, and the outside check below cannot see UDP: show
-the user each one, and ask whether to stop that service or block its port with
-the same `ufw prepend deny` rule as SSH, its port and protocol in place of
-`<port>` and `tcp`.
+the user each one, and ask whether to stop that service or close its port. A
+port closes the way SSH does below: its rule at the provider's firewall goes,
+or, on a server without one, the same `ufw prepend deny` rule as SSH, with its
+port and protocol in place of `<port>` and `tcp`, before the `ufw enable` of
+those commands (a ufw rule does nothing while ufw is off). Add each such `tcp`
+port to the checks below with the published ones.
 
 `published=` lines are containers Docker publishes on a public address (Temps
 publishes its own on loopback only). Docker routes their traffic before ufw sees
@@ -536,6 +543,9 @@ Then check from this computer, before anything is closed:
 for port in <port> 80 443 <published tcp ports>; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
 nc -z -w 5 <private ip> <port> && echo "private=reachable"
 ```
+
+With a jump host, the last line cannot reach the private address from here:
+`<ssh> true && echo "private=reachable"` checks it instead.
 
 Expect `port_<port>=open`: it proves this computer reaches the public address,
 so a `closed` afterwards means closed, not unreachable. If it says `closed`
