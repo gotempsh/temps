@@ -10,6 +10,7 @@ import {
   hubTargetFor,
   indentCommand,
   joinCommand,
+  joinUrlFor,
   linksNeedingAttention,
   meshDoctorFindings,
   pendingPairings,
@@ -156,6 +157,38 @@ describe('joinCommand', () => {
     expect(joinCommand(makeMesh(), true)).toBe(
       'temps join https://temps.example.com <join-token> --private-address <worker-public-ip>'
     )
+  })
+
+  test('joins over HTTPS when the CLI reached the same host over HTTPS', () => {
+    const mesh = makeMesh({ join_url: 'http://console.example.com' })
+    expect(joinCommand(mesh, true, 'https://console.example.com/api')).toBe(
+      'temps join https://console.example.com <join-token> --private-address <worker-public-ip>'
+    )
+    expect(
+      joinUrlFor('http://console.example.com:80/', 'https://console.example.com')
+    ).toBe('https://console.example.com')
+  })
+
+  test('takes the port HTTPS answered on, and keeps the configured path', () => {
+    // HTTP on :8080 behind HTTPS on 443: that port only speaks HTTP.
+    expect(
+      joinUrlFor('http://console.example.com:8080', 'https://console.example.com/api')
+    ).toBe('https://console.example.com')
+    // HTTPS on :8443 with an HTTP URL that names no port.
+    expect(
+      joinUrlFor('http://console.example.com/temps', 'https://console.example.com:8443/api')
+    ).toBe('https://console.example.com:8443/temps')
+  })
+
+  test('keeps the configured URL for another host or a plain HTTP API', () => {
+    expect(
+      joinUrlFor('http://console.example.com', 'https://other.example.com')
+    ).toBe('http://console.example.com')
+    expect(joinUrlFor('http://console.example.com', 'http://console.example.com')).toBe(
+      'http://console.example.com'
+    )
+    expect(joinUrlFor('not a url', 'https://console.example.com')).toBe('not a url')
+    expect(joinUrlFor('  ', 'https://console.example.com')).toBeNull()
   })
 
   test('uses a placeholder rather than a wrong URL when none is configured', () => {

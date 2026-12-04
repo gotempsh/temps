@@ -20,10 +20,31 @@ function hasOwn(object: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(object, key)
 }
 
-/** Whether a parameter schema property is an object (the `env` map). */
-export function isObjectSchemaProperty(prop: { type?: unknown }): boolean {
+/**
+ * Whether a parameter schema property is an object (the `env` map), in any
+ * of the shapes a JSON Schema generator writes an optional map in:
+ * `type: "object"`, `type: ["object", "null"]`, or an `anyOf`/`oneOf` with
+ * an object branch.
+ */
+export function isObjectSchemaProperty(prop: {
+  type?: unknown
+  anyOf?: unknown
+  oneOf?: unknown
+}): boolean {
   const type = prop?.type
-  return Array.isArray(type) ? type.includes('object') : type === 'object'
+  if (Array.isArray(type) ? type.includes('object') : type === 'object') {
+    return true
+  }
+  return [prop?.anyOf, prop?.oneOf].some(
+    (branches) =>
+      Array.isArray(branches) &&
+      branches.some(
+        (branch) =>
+          typeof branch === 'object' &&
+          branch !== null &&
+          isObjectSchemaProperty(branch as { type?: unknown })
+      )
+  )
 }
 
 /**

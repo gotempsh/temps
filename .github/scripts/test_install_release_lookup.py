@@ -431,8 +431,15 @@ exec "$@"
 """
 
 
+# A `tar` stand-in: records its arguments, then runs the real tar.
+FAKE_TAR = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_TAR_CALLS"
+exec "$REAL_TAR" "$@"
+"""
+
+
 def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=None,
-                temps_already_on_path=False, fake_timeout=False):
+                temps_already_on_path=False, fake_timeout=False, fake_tar=False):
     """Run the installer to the end against a local archive.
 
     `tools` names fake verifiers to put on PATH (`cosign`, `gh`); `bundle` is
@@ -454,6 +461,9 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
         if fake_timeout:
             (bin_dir / "timeout").write_text(FAKE_TIMEOUT)
             names.append("timeout")
+        if fake_tar:
+            (bin_dir / "tar").write_text(FAKE_TAR)
+            names.append("tar")
         for name in names:
             (bin_dir / name).chmod(0o755)
 
@@ -485,6 +495,9 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
             environment.pop(name, None)
         if bundle is not None:
             environment["FAKE_BUNDLE"] = bundle
+        if fake_tar:
+            environment["REAL_TAR"] = shutil.which("tar")
+            environment["FAKE_TAR_CALLS"] = str(root / "tar-calls")
         environment.update(environment_extra or {})
         result = subprocess.run(
             ["bash", str(INSTALLER), *arguments],
@@ -514,6 +527,23 @@ class CompletedInstallTests(unittest.TestCase):
         output = self.install(temps_already_on_path=False)
         self.assertIn("temps --help", output)
         self.assertIn(CAPABILITIES_URL, output)
+
+    def test_extraction_never_keeps_the_archive_owner(self):
+        # As root, tar restores the release build user's uid unless told not
+        # to, and the agent service then refuses a binary root runs that
+        # another uid owns.
+        with tempfile.TemporaryDirectory(prefix="temps-install-tar-") as temporary:
+            calls = Path(temporary) / "tar-calls"
+            result = run_install(fake_tar=True,
+                                 environment_extra={"FAKE_TAR_CALLS": str(calls)})
+            self.assertEqual(result.returncode, 0, result.output)
+            self.assertTrue(result.installed, result.output)
+            extractions = [line for line in calls.read_text().splitlines()
+                           if line.split(" ", 1)[0].startswith("-x")
+                           or " -x" in line or line.startswith("--no-same-owner")]
+            self.assertTrue(extractions, calls.read_text())
+            for line in extractions:
+                self.assertIn("--no-same-owner", line)
 
     def test_reinstall_with_temps_on_path_links_to_capabilities_page(self):
         output = self.install(temps_already_on_path=True)

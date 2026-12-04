@@ -210,6 +210,8 @@ export function statusBadge(status: string): string {
     deployed: chalk.green,
     ready: chalk.green,
     pending: chalk.yellow,
+    creating: chalk.yellow,
+    starting: chalk.yellow,
     building: chalk.yellow,
     deploying: chalk.yellow,
     warning: chalk.yellow,

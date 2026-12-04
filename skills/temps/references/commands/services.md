@@ -12,6 +12,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`services remove`](#services-remove-alias-rm)
 - [`services start`](#services-start)
 - [`services stop`](#services-stop)
+- [`services retry`](#services-retry)
 - [`services types`](#services-types)
 - [`services projects`](#services-projects)
 - [`services update`](#services-update)
@@ -95,6 +96,7 @@ Manage external services (databases, caches, storage)
 - `remove` (`rm`) - Remove a service
 - `start` - Start a stopped service
 - `stop` - Stop a running service
+- `retry` - Retry creating a cluster service whose creation failed
 - `types` - List available service types
 - `projects` - List projects linked to a service
 - `update` - Update a service
@@ -239,6 +241,17 @@ Stop a running service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID | - | Yes |
+
+### `services retry`
+
+Retry creating a cluster service whose creation failed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Service ID | - | Yes |
+| `--member <role[@node]>` | Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable) | `` | No |
 
 ### `services types`
 

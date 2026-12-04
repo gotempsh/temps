@@ -23,7 +23,11 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { JsonSchemaForm } from '@/components/forms/JsonSchemaForm'
+import {
+  JsonSchemaForm,
+  type SubmittedValue,
+} from '@/components/forms/JsonSchemaForm'
+import { envOverridesUnavailableReason } from '@/components/storage/edit-service-payload'
 import { useServiceTypePreset } from '@/components/forms/ServiceTypePresets'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -370,6 +374,15 @@ export function CreateService() {
   const [topology, setTopology] = useState<'standalone' | 'cluster'>(
     'standalone'
   )
+  // A cluster refuses environment overrides: show the field read-only with
+  // the reason, and never send it.
+  const clusterEnvReason = envOverridesUnavailableReason({
+    topology: supportsCluster ? topology : 'standalone',
+  })
+  const clusterEnvUnavailable = useMemo(
+    () => (clusterEnvReason ? { env: clusterEnvReason } : undefined),
+    [clusterEnvReason]
+  )
   // What the user picked; `null` until they pick, so the default can follow
   // the capability and the worker list once they load.
   const [chosenNodeId, setChosenNodeId] = useState<string | null>(null)
@@ -567,7 +580,7 @@ export function CreateService() {
   const submitting = createServiceMut.isPending || startRestoreMut.isPending
 
   const handleSubmit = async (
-    parameterValues: Record<string, string | null | number>
+    parameterValues: Record<string, SubmittedValue>
   ) => {
     if (!serviceName.trim()) {
       toast.error('Service name is required')
@@ -1020,6 +1033,7 @@ export function CreateService() {
           hiddenFields={
             topology === 'cluster' ? ['host', 'port', 'docker_image'] : []
           }
+          unavailableFields={clusterEnvUnavailable}
         />
         {verificationDialog}
       </div>

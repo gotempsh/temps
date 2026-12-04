@@ -300,6 +300,50 @@ describe('parseReplicaCount', () => {
   })
 })
 
+describe('resources placement warnings', () => {
+  const environment = {
+    id: 7, slug: 'staging', name: 'Staging',
+    deployment_config: { memoryLimit: 6144, cpuLimit: 1000000 },
+  }
+  const routes = {
+    'GET /projects/by-slug/app': { id: 4, slug: 'app' },
+    'GET /projects/4/environments': [environment],
+    'PUT /projects/4/environments/7/settings': environment,
+  }
+
+  test('a limit no node can satisfy is warned about after the update', async () => {
+    const message = "one replica is configured with 6144 MB of memory (the node has 4096 MB): more than node 'small' (4) has in total, so it can never get that there"
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'resources', 'staging', '-p', 'app', '--memory', '6144', '--cpu', '1000'],
+      {
+        ...routes,
+        'GET /internal/environments/7/placement/explain': {
+          environment_id: 7, recommended: [], excluded: [], placement: [4, 4],
+          unschedulable: null, unschedulable_reason: null, pinned_by: null,
+          warnings: [message],
+        },
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.requests).toContain('GET /internal/environments/7/placement/explain')
+    expect(`${run.stdout}\n${run.stderr}`).toContain('can never get that there')
+  })
+
+  test('an unavailable dry run does not fail the update', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'resources', 'staging', '-p', 'app', '--memory', '6144'],
+      {
+        ...routes,
+        'GET /internal/environments/7/placement/explain': new Response(
+          JSON.stringify({ title: 'Forbidden', status: 403 }),
+          { status: 403, headers: { 'content-type': 'application/problem+json' } }
+        ),
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.stdout).toContain('Resources updated')
+  })
+})
 
 test('invalid routing JSON fails before authentication or network requests', async () => {
   const result = await runCommand(registerEnvironmentsCommands, ['environments', 'scale', '-p', 'my-app', '--load-balancing', '[3,5]'])
