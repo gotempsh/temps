@@ -116,9 +116,11 @@ pub struct PluginGrantsUpdate {
     /// The `revision` the change was decided on. When given, the change is
     /// refused with 409 if the grants were changed since, instead of undoing
     /// that change. Required, or the change is refused with 400, when it
-    /// grants platform permissions or limits them to projects (a non-empty
-    /// `api_permissions` or `permission_projects`); otherwise, when absent,
-    /// the change replaces whatever is granted.
+    /// names any platform permission (a non-empty `api_permissions`), or
+    /// sends `permission_projects` at all, even an empty or unchanged list,
+    /// while `permissions` is not empty: a limit left out of that list is
+    /// removed, and its permission then reaches every project. Otherwise,
+    /// when absent, the change replaces whatever is granted.
     #[serde(default)]
     pub revision: Option<String>,
 }
@@ -303,7 +305,7 @@ async fn get_plugin_grants(
     request_body = PluginGrantsUpdate,
     responses(
         (status = 200, description = "The permissions now in effect", body = PluginGrantsResponse),
-        (status = 400, description = "A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions without the revision it was decided on", body = temps_core::ProblemDetails),
+        (status = 400, description = "A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions or changing project limits without the revision it was decided on", body = temps_core::ProblemDetails),
         (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::ProblemDetails),
         (status = 404, description = "The plugin is not running or was never added", body = temps_core::ProblemDetails),
@@ -366,7 +368,7 @@ async fn put_plugin_grants(
                 plugin_name: name.clone(),
             }));
         }
-        None if config.sets_platform_reads() => {
+        None if config.needs_revision() => {
             return Err(grant_problem(crate::grants::GrantError::RevisionRequired {
                 plugin_name: name.clone(),
             }));
@@ -1790,24 +1792,42 @@ mod tests {
             api_permissions: Some(vec![scope()]),
             ..Default::default()
         };
+        let host = || vec![temps_plugin_protocol::channel::PluginHostPermission::DeploymentsRead];
         let limits = PluginGrantConfig {
-            permission_projects: Some(vec![scope()]),
+            permissions: host(),
+            permission_projects: Some(vec![PluginPermissionScope {
+                permission: "deployments_read".into(),
+                project_ids: Some(vec![7]),
+            }]),
             ..Default::default()
         };
-        assert!(reads.sets_platform_reads());
-        assert!(limits.sets_platform_reads());
-        // Leaving them as they are, or taking them all away, puts nothing back.
-        assert!(!PluginGrantConfig::default().sets_platform_reads());
+        // An empty list removes every limit, so the permission it limited
+        // reaches every project again.
+        let unlimited = PluginGrantConfig {
+            permissions: host(),
+            permission_projects: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(reads.needs_revision());
+        assert!(limits.needs_revision());
+        assert!(unlimited.needs_revision());
+        // Leaving them as they are puts nothing back, and neither does taking
+        // every permission away, whatever its limits were.
+        assert!(!PluginGrantConfig {
+            permissions: host(),
+            ..Default::default()
+        }
+        .needs_revision());
         assert!(!PluginGrantConfig {
             api_permissions: Some(Vec::new()),
             permission_projects: Some(Vec::new()),
             ..Default::default()
         }
-        .sets_platform_reads());
+        .needs_revision());
 
         // Refused before anything is read or written.
         let state = test_state();
-        for config in [reads, limits] {
+        for config in [reads, limits, unlimited] {
             let error = state
                 .service
                 .update_plugin_grants_for_actor("reports", "actor", config, None)

@@ -29110,9 +29110,11 @@ export type PluginGrantsUpdate = PluginGrantConfig & {
      * The `revision` the change was decided on. When given, the change is
      * refused with 409 if the grants were changed since, instead of undoing
      * that change. Required, or the change is refused with 400, when it
-     * grants platform permissions or limits them to projects (a non-empty
-     * `api_permissions` or `permission_projects`); otherwise, when absent,
-     * the change replaces whatever is granted.
+     * names any platform permission (a non-empty `api_permissions`), or
+     * sends `permission_projects` at all, even an empty or unchanged list,
+     * while `permissions` is not empty: a limit left out of that list is
+     * removed, and its permission then reaches every project. Otherwise,
+     * when absent, the change replaces whatever is granted.
      */
     revision?: string | null;
 };
@@ -114737,7 +114739,7 @@ export type PutPluginGrantsData = {
 
 export type PutPluginGrantsErrors = {
     /**
-     * A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions without the revision it was decided on
+     * A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions or changing project limits without the revision it was decided on
      */
     400: ProblemDetails;
     /**

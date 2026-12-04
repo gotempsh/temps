@@ -73,17 +73,25 @@ pub struct PluginGrantConfig {
 }
 
 impl PluginGrantConfig {
-    /// Whether this change grants a platform permission or names the projects
-    /// a permission is limited to. An administrator's change that does is
-    /// accepted only with the revision it was decided on: without it, a change
-    /// decided on grants read earlier would put back a read another
-    /// administrator took away since. Leaving both out keeps them as they
-    /// are, and empty lists only take away, so neither needs one.
-    pub fn sets_platform_reads(&self) -> bool {
-        let names_any = |scopes: &Option<Vec<PluginPermissionScope>>| {
-            scopes.as_ref().is_some_and(|scopes| !scopes.is_empty())
-        };
-        names_any(&self.api_permissions) || names_any(&self.permission_projects)
+    /// Whether this change could give a plugin more to read than it has, so
+    /// that an administrator's change is accepted only with the revision it
+    /// was decided on: without it, a change decided on grants read earlier
+    /// would put back a read another administrator took away since.
+    ///
+    /// That is a change naming any platform permission, and any change of the
+    /// projects host permissions are limited to while host permissions stay
+    /// granted: a limit left out, or an empty list, removes the limit, and the
+    /// permission then reaches every project. Leaving both fields out keeps
+    /// them as they are; an empty `api_permissions` revokes them all, and
+    /// limits do not matter once no host permission is granted, so neither
+    /// needs a revision.
+    pub fn needs_revision(&self) -> bool {
+        let names_any = self
+            .api_permissions
+            .as_ref()
+            .is_some_and(|scopes| !scopes.is_empty());
+        let changes_limits = self.permission_projects.is_some() && !self.permissions.is_empty();
+        names_any || changes_limits
     }
 
     /// The platform permissions granted, without those no plugin may hold and
@@ -194,7 +202,7 @@ pub enum GrantError {
     )]
     Stale { plugin_name: String },
     #[error(
-        "A change of plugin '{plugin_name}' that grants platform permissions or limits them to projects must include the revision of the grants it was decided on; read them and send their revision"
+        "A change of plugin '{plugin_name}' that grants platform permissions or changes the projects its permissions are limited to must include the revision of the grants it was decided on; read them and send their revision"
     )]
     RevisionRequired { plugin_name: String },
     #[error("Database operation '{operation}' failed for plugin '{plugin_name}': {source}")]

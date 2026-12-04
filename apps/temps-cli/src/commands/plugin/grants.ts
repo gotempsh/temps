@@ -247,15 +247,20 @@ export function readScopesOver(
 }
 
 /**
- * Whether a change grants platform permissions or limits them to services.
- * Temps accepts such a change only with the revision of the grants it was
- * decided on, so it cannot put back what another administrator took away.
+ * Whether a change could give a plugin more to read: it names a platform
+ * permission, or it replaces the services host permissions are limited to
+ * while some stay granted (a limit it leaves out is removed). Temps accepts
+ * such a change only with the revision of the grants it was decided on, so
+ * it cannot put back what another administrator took away.
  */
-export const setsPlatformReads = (
-  config: Pick<GrantConfig, "api_permissions" | "permission_projects">,
+export const needsRevision = (
+  config: Pick<
+    GrantConfig,
+    "permissions" | "api_permissions" | "permission_projects"
+  >,
 ) =>
   (config.api_permissions?.length ?? 0) > 0 ||
-  (config.permission_projects?.length ?? 0) > 0;
+  (config.permission_projects !== undefined && config.permissions.length > 0);
 
 /** A replacement sent with the revision it replaces. */
 export function withRevision<T extends object>(
@@ -401,22 +406,21 @@ export function registerPluginGrantCommands(plugin: Command) {
       pluginName(name);
       const partial = onlyReadScopes(options);
       // Refuses what is not valid before anything is sent.
-      const replacement = partial
-        ? readScopes(options)
-        : grantReplacement(options);
+      if (partial) readScopes(options);
+      const replacement = partial ? undefined : grantReplacement(options);
       await requireAuth();
       await setupClient();
       try {
-        let body: object = replacement;
-        if (partial || setsPlatformReads(replacement)) {
+        let body: object | undefined = replacement;
+        if (!replacement || needsRevision(replacement)) {
           const current = await client.get<
             { 200: PluginGrantsResponse },
             unknown,
             true
           >({ url: `/x/plugins/${name}/grants`, throwOnError: true });
-          body = partial
-            ? readScopesOver(options, current.data)
-            : withRevision(replacement, current.data);
+          body = replacement
+            ? withRevision(replacement, current.data)
+            : readScopesOver(options, current.data);
         }
         const result = await client.put<
           { 200: PluginGrantsResponse },

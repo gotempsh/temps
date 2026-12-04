@@ -5,6 +5,7 @@ import { Command } from "commander";
 import { config, credentials } from "../../config/store.js";
 import {
   grantReplacement,
+  needsRevision,
   pluginName,
   registerPluginGrantCommands,
   requestedGrants,
@@ -323,4 +324,34 @@ test("grant commands use the shared authenticated client for GET and PUT", async
     apiUrl.mockRestore();
     apiKey.mockRestore();
   }
+});
+
+test("a change that could give a plugin more to read is sent with the revision it replaces", () => {
+  const scope = { permission: "deployments_read", project_ids: [7] };
+  expect(
+    needsRevision({
+      permissions: [],
+      api_permissions: [{ permission: "domains:read", project_ids: null }],
+    }),
+  ).toBe(true);
+  // Limits replace every limit: one left out is removed, and its permission
+  // reaches every service again.
+  expect(
+    needsRevision({
+      permissions: ["deployments_read"],
+      permission_projects: [scope],
+    }),
+  ).toBe(true);
+  expect(
+    needsRevision({ permissions: ["deployments_read"], permission_projects: [] }),
+  ).toBe(true);
+  // Left as they are, or with nothing granted for them to limit: none needed.
+  expect(needsRevision({ permissions: ["deployments_read"] })).toBe(false);
+  expect(
+    needsRevision({
+      permissions: [],
+      api_permissions: [],
+      permission_projects: [],
+    }),
+  ).toBe(false);
 });
