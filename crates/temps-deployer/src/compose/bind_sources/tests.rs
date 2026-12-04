@@ -798,18 +798,19 @@ async fn what_is_written_while_a_volume_is_replaced_is_kept() {
     }
 }
 
-const STEPS: [Step; 6] = [
+const STEPS: [Step; 7] = [
     Step::Staged,
     Step::Recorded,
     Step::MovedAside,
     Step::MovedIn,
     Step::RecordedNew,
     Step::Discarding,
+    Step::Discarded,
 ];
 
 async fn crash_during(host: &Host, compose: &str, files: &[(&str, &str)], step: Step) {
     let checkout = Host::checkout(files);
-    if step == Step::Discarding {
+    if matches!(step, Step::Discarding | Step::Discarded) {
         // The next deployment does that.
         host.start(compose, checkout.path()).await.unwrap();
     }
@@ -843,10 +844,45 @@ async fn a_replacement_interrupted_at_any_step_is_completed_or_undone() {
                 assert_eq!(read(data.join(&file["data/".len()..])), "v4", "{step:?}");
             }
             assert_eq!(read(source(&model, 1)), "v4", "{step:?}");
-            assert_eq!(warnings, Vec::<String>::new(), "{step:?}");
-            assert_eq!(swap_entries(&host), Vec::<String>::new(), "{step:?}");
+            let left = swap_entries(&host);
+            if step == Step::Discarding {
+                // Nobody can tell any more that it is what it was.
+                assert_eq!((warnings.len(), left.is_empty()), (1, false));
+                assert!(warnings[0].contains(".kept-"), "{warnings:?}");
+                assert!(left.iter().all(|name| name.contains(".kept-")), "{left:?}");
+            } else {
+                assert_eq!(warnings, Vec::<String>::new(), "{step:?}");
+                assert_eq!(left, Vec::<String>::new(), "{step:?}");
+            }
         }
     }
+}
+
+/// Being interrupted does not make up for the look that was not taken.
+#[tokio::test]
+async fn what_is_written_before_removing_is_interrupted_is_kept() {
+    let host = Host::new();
+    let compose = volumes(&["./data:/data"]);
+    host.deploy(&compose, &[("data/a", "v1")]).await;
+    host.deploy(&compose, &[("data/a", "v2")]).await;
+    let swap = host.binds().join(".temps-swap");
+    let aside = fs::read_dir(&swap).unwrap().next().unwrap().unwrap();
+    let mut open = fs::OpenOptions::new()
+        .append(true)
+        .open(aside.path().join("a"))
+        .unwrap();
+    let checkout = Host::checkout(&[("data/a", "v3")]);
+    crash::at(&host.binds(), Step::Discarding);
+    host.start(&compose, checkout.path()).await.unwrap_err();
+    std::io::Write::write_all(&mut open, b" and rows").unwrap();
+
+    let (_, warnings) = host.deploy(&compose, &[("data/a", "v3")]).await;
+
+    let kept = swap_entries(&host);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(read(swap.join(&kept[0]).join("a")), "v1 and rows");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&kept[0]), "{warnings:?}");
 }
 
 /// The content a replacement moved aside is looked at once more, long after
@@ -918,7 +954,9 @@ async fn data_written_after_an_interrupted_replacement_is_kept() {
         assert_eq!(read(data.join("database")), "rows", "{step:?}");
         assert_eq!(read(data.join("a")), before, "{step:?}");
         assert_eq!(warnings.len(), 1, "{step:?}: {warnings:?}");
-        assert_eq!(swap_entries(&host), Vec::<String>::new(), "{step:?}");
+        let left = swap_entries(&host);
+        assert_eq!(left.len(), usize::from(step == Step::Discarding));
+        assert!(left.iter().all(|name| name.contains(".kept-")), "{left:?}");
     }
 }
 
