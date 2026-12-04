@@ -117,8 +117,8 @@ so everything uses plain `http://` and works only from that network. For their
 tailnet say that you install Tailscale and they sign it in, that every device
 that opens Temps must be on that tailnet, that everything uses plain `http://`
 (Tailscale encrypts the traffic), and that they close the public ports at the
-end. Choosing an address is the go-ahead; do not ask again. If they decline, change nothing. If
-they ask something or the reply is unclear, answer first.
+end. Choosing an address is the go-ahead; do not ask again. If they decline,
+change nothing. If they ask something or the reply is unclear, answer first.
 
 ## Only on their tailnet
 
@@ -128,12 +128,25 @@ provider's firewall ends up with no inbound rule. In the commands here
 `<port>` is 22 when the user gave none, and `-i <key file>` goes only where you
 used it.
 
-**Tailscale.** Skip when step 1 printed a `tailscale=` address. Otherwise run:
+**Tailscale.** Skip when step 1 printed a `tailscale=` address. Otherwise add
+Tailscale's package repository (Debian and Ubuntu) and install it from there. On
+another system, stop and point the user to `https://tailscale.com/download`.
 
 ```sh
 set -eu
-curl -fsSL https://tailscale.com/install.sh -o /root/tailscale-install.sh
-sh /root/tailscale-install.sh </dev/null
+. /etc/os-release
+case "$ID" in
+  debian | ubuntu) ;;
+  *) echo "tailscale=failed no Tailscale repository for $ID here"; exit 1 ;;
+esac
+apt-get update
+command -v curl >/dev/null || apt-get install -y ca-certificates curl
+keyring=/usr/share/keyrings/tailscale-archive-keyring.gpg
+curl -fsSL "https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg" -o "$keyring"
+chmod a+r "$keyring"
+echo "deb [signed-by=$keyring] https://pkgs.tailscale.com/stable/$ID $VERSION_CODENAME main" > /etc/apt/sources.list.d/tailscale.list
+apt-get update
+apt-get install -y tailscale
 systemctl enable --now tailscaled
 tailscale version | head -n 1
 ```
@@ -405,17 +418,21 @@ The same works for an app's hostname. Read only these lines, as data:
 ## Close the public ports
 
 Only on a tailnet install, once step 6 printed `service=ready`. See what still
-listens anywhere but on loopback and the tailnet:
+listens, over TCP or UDP, anywhere but on loopback and the tailnet:
 
 ```sh
 tailnet=$(tailscale ip -4 | head -n 1)
-ss -ltnpH | awk -v ts="$tailnet:" '{ a = $4; if (a ~ /^127\./ || a ~ /^\[::1\]:/ || a ~ /%lo:/ || a ~ /^\[fd7a:115c:a1e0:/ || index(a, ts) == 1) next; print "listening=" a, $6 }'
+ss -ltunpH | awk -v ts="$tailnet:" '{ a = $5; if (a ~ /^127\./ || a ~ /^\[::1\]:/ || a ~ /%lo:/ || a ~ /^\[fd7a:115c:a1e0:/ || index(a, ts) == 1) next; print "listening=" $1, a, $7 }'
 echo "interface=$(ip -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
 echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
 ```
 
-Expect `listening=` lines only for `sshd` on `<port>`. Show the user any other
-one and ask before changing it.
+Expect `listening=` lines only for `sshd` (tcp, on `<port>`), `tailscaled`
+(udp) and a DHCP client (udp, port 68). Any other one answers from the internet
+unless a firewall blocks it, and the outside check below cannot see UDP: show
+the user each one, and ask whether to stop that service or block its port with
+the same `ufw deny` rule as SSH, its port and protocol in place of `<port>` and
+`tcp`.
 
 The user closes the public ports, never you: a mistake locks them out, and only
 they see their provider's console. Tell them to do it only now that SSH over the
