@@ -455,7 +455,7 @@ fn only_root_removes_and_only_what_is_its_own() {
 #[test]
 fn another_owner_at_any_level_is_refused() {
     if user() != 0 {
-        println!("not running as root; skipping");
+        crate::scratch::cannot_run_without_root("not running as root");
         return;
     }
     for level in [
@@ -939,7 +939,7 @@ fn with_mounts(test: impl FnOnce(&Path) + Send) {
             .spawn(|| {
                 // SAFETY: affects only this thread, which ends with the test.
                 if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-                    println!("mounts need root; skipping");
+                    crate::scratch::cannot_run_without_root("mounts need root");
                     return;
                 }
                 let private = libc::MS_REC | libc::MS_PRIVATE;

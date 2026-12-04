@@ -514,5 +514,26 @@ impl ScratchSlot {
     }
 }
 
+/// For a test that cannot run without root: say so, so that it can return
+/// early where tests run without root, which is where developers run them.
+/// CI runs these tests as root as well, with `TEMPS_TEST_REQUIRE_ROOT` set,
+/// and there one that did not get root fails instead of passing untested.
+///
+/// The variable is read only here, in test code: it tells a test run what it
+/// may expect, and configures nothing that Temps does.
+#[cfg(test)]
+fn cannot_run_without_root(missing: &str) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only: set by the CI step that runs these tests as root"
+    )]
+    let required = std::env::var_os("TEMPS_TEST_REQUIRE_ROOT").is_some();
+    assert!(
+        !required,
+        "{missing}, although TEMPS_TEST_REQUIRE_ROOT says this run has root"
+    );
+    println!("{missing}; skipping");
+}
+
 #[cfg(test)]
 mod tests;

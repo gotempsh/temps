@@ -389,7 +389,7 @@ async fn a_root_of_another_user_is_refused() {
         .await
         .unwrap();
     if std::os::unix::fs::lchown(root.path(), Some(4242), None).is_err() {
-        println!("not running as root; skipping");
+        super::cannot_run_without_root("not running as root");
         return;
     }
     let error = root.create_dir(1, false).await.unwrap_err();
