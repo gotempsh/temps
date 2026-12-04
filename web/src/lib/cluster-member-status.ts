@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import type {
+  ClusterHealthReportResponse,
+  ServiceMemberInfo,
+} from '@/api/client'
+
+import { bucketMemberHealth, type MemberHealthBucket } from './cluster-health'
+
+/**
+ * What the Cluster members card shows for one member: its role and its
+ * state, read from the pg_auto_failover monitor rather than from the
+ * container alone. A container can run for hours without its node ever
+ * registering with the monitor; showing that as "Running" / "Replica"
+ * hides exactly the failure the operator is looking for.
+ */
+export type BadgeVariant =
+  'default' | 'secondary' | 'outline' | 'destructive' | 'warning-subtle'
+
+export interface MemberBadge {
+  label: string
+  variant: BadgeVariant
+  /** Tooltip explaining the label, when it needs one. */
+  title?: string
+}
+
+export interface MemberPresentation {
+  role: MemberBadge
+  status: MemberBadge
+  /**
+   * Whether the monitor knows this member: `true` when it reports it,
+   * `false` when the monitor answered without it, `undefined` when that is
+   * not known (monitor unreachable or not yet asked, or the row is the
+   * monitor itself).
+   */
+  registered: boolean | undefined
+  /** The monitor reports this member as the writable primary. */
+  isPrimary: boolean
+}
+
+/** The cluster health query, as far as this card needs it. */
+export interface ClusterHealthInput {
+  report?: ClusterHealthReportResponse
+  /** The health request itself failed (not the monitor). */
+  failed?: boolean
+}
+
+type Member = Pick<
+  ServiceMemberInfo,
+  'role' | 'status' | 'container_name' | 'live_state'
+>
+
+const BUCKET_STATUS: Record<MemberHealthBucket, MemberBadge> = {
+  healthy: { label: 'Healthy', variant: 'default' },
+  degraded: { label: 'Degraded', variant: 'warning-subtle' },
+  down: { label: 'Down', variant: 'destructive' },
+  unreachable: {
+    label: 'Unreachable',
+    variant: 'destructive',
+    title: 'The monitor has not heard from this node recently',
+  },
+}
+
+function containerStatus(status: string): MemberBadge {
+  return {
+    label: status,
+    variant:
+      status === 'running'
+        ? 'default'
+        : status === 'failed'
+          ? 'destructive'
+          : status === 'creating'
+            ? 'outline'
+            : 'secondary',
+  }
+}
+
+function isPrimaryState(state: string | null | undefined): boolean {
+  return state === 'primary' || state === 'single'
+}
+
+function roleFromState(state: string): MemberBadge {
+  return isPrimaryState(state)
+    ? { label: 'primary', variant: 'default' }
+    : { label: 'replica', variant: 'secondary' }
+}
+
+const UNKNOWN_ROLE: MemberBadge = {
+  label: 'unknown role',
+  variant: 'outline',
+}
+
+export function describeClusterMember(
+  member: Member,
+  health: ClusterHealthInput
+): MemberPresentation {
+  const report = health.report
+  const monitorError = report?.monitor_error ?? undefined
+  const monitorAnswered = report !== undefined && !monitorError
+  const containerRunning = member.status === 'running'
+
+  if (member.role === 'monitor') {
+    let status = containerStatus(member.status)
+    if (containerRunning && monitorError) {
+      status = {
+        label: 'Unreachable',
+        variant: 'destructive',
+        title: `The container runs, but the monitor does not answer: ${monitorError}`,
+      }
+    }
+    return {
+      role: { label: 'monitor', variant: 'secondary' },
+      status,
+      registered: undefined,
+      isPrimary: false,
+    }
+  }
+
+  const entry = report?.members.find(
+    (candidate) => candidate.nodename === member.container_name
+  )
+
+  if (entry) {
+    return {
+      role: roleFromState(entry.reported_state),
+      status: containerRunning
+        ? BUCKET_STATUS[bucketMemberHealth(entry)]
+        : containerStatus(member.status),
+      registered: true,
+      isPrimary: isPrimaryState(entry.reported_state),
+    }
+  }
+
+  if (monitorAnswered) {
+    return {
+      role: {
+        ...UNKNOWN_ROLE,
+        title: 'The monitor has no record of this node',
+      },
+      status: containerRunning
+        ? {
+            label: 'Not registered',
+            variant: 'destructive',
+            title:
+              'The container runs, but this node has not registered with the ' +
+              'pg_auto_failover monitor. Check its logs for connection errors ' +
+              'to the monitor.',
+          }
+        : containerStatus(member.status),
+      registered: false,
+      isPrimary: false,
+    }
+  }
+
+  if (monitorError || health.failed) {
+    const reason = monitorError
+      ? `The monitor does not answer: ${monitorError}`
+      : 'The cluster health check failed'
+    return {
+      role: { ...UNKNOWN_ROLE, title: reason },
+      status: containerRunning
+        ? { label: 'Unknown', variant: 'secondary', title: reason }
+        : containerStatus(member.status),
+      registered: undefined,
+      isPrimary: false,
+    }
+  }
+
+  // The monitor has not been asked yet: use what the member list carries.
+  if (member.live_state) {
+    return {
+      role: roleFromState(member.live_state),
+      status: containerStatus(member.status),
+      registered: true,
+      isPrimary: isPrimaryState(member.live_state),
+    }
+  }
+  return {
+    role: UNKNOWN_ROLE,
+    status: containerStatus(member.status),
+    registered: undefined,
+    isPrimary: false,
+  }
+}
