@@ -867,6 +867,103 @@ async fn a_volume_that_cannot_get_its_first_content_gives_the_stack_back() {
     );
 }
 
+/// What cannot be put back for now still can be later, when nothing is left of
+/// the deployment that failed.
+#[tokio::test]
+async fn volumes_that_were_not_put_back_still_can_be() {
+    let Some(stack) = Stack::new("put-back-later").await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = old_checkout(&scratch);
+    let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+    let next = compose.replace(
+        "    volumes:\n",
+        "    volumes:\n      - ./one:/one\n      - ./two:/two\n",
+    );
+    let files = [("one/f", "v2"), ("two/f", "v2"), ("data/seed", "v2")];
+    let candidate = stack.prepare(&next, &files).await.unwrap();
+    stack.stop_for(&candidate).await.unwrap();
+    let executor = stack.executor();
+    executor
+        .apply_bind_seeds(&stack.project, &candidate.generation)
+        .await
+        .unwrap();
+    assert!(stack.storage("one").exists() && stack.storage("two").exists());
+    // Nothing can be moved there.
+    let swap = stack.storage("one").with_file_name(".temps-swap");
+    let swap_aside = swap.with_file_name(".aside");
+    std::fs::rename(&swap, &swap_aside).unwrap();
+    std::fs::write(&swap, "").unwrap();
+
+    let given_up = stack.give_up(&candidate).await;
+
+    assert!(
+        matches!(given_up, PreviousStack::Stopped { .. }),
+        "{given_up:?}"
+    );
+    assert!(!executor
+        .file_generation_dir(&stack.project, &candidate.generation)
+        .exists());
+    assert!(!running(&containers[1]));
+
+    std::fs::remove_file(&swap).unwrap();
+    std::fs::rename(&swap_aside, &swap).unwrap();
+    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
+    assert_runs_as_before(&stack, &old, &containers);
+    assert!(!stack.storage("one").exists() && !stack.storage("two").exists());
+}
+
+/// Dependents wait for what they need to be healthy, and what does not keep
+/// running is not reported as started.
+#[tokio::test]
+async fn a_stack_is_started_again_as_compose_would() {
+    let Some(stack) = Stack::new("in-order").await else {
+        return;
+    };
+    let sleep = "command: [\"sleep\", \"600\"]";
+    let app = definition("    volumes: [\"./data:/data\"]\n    depends_on:\n      db: {condition: service_healthy}\n").replace(
+        sleep,
+        "command: [\"sh\", \"-c\", \"test -e /data/ready || exit 3; sleep 600\"]",
+    );
+    let db = definition(
+        "    volumes: [\"./data:/data\"]\n    healthcheck: {test: [\"CMD\", \"test\", \"-e\", \"/data/ready\"], interval: 1s, retries: 60}\n",
+    )
+    .replace(
+        sleep,
+        "command: [\"sh\", \"-c\", \"rm -f /data/ready; sleep 4; touch /data/ready; sleep 600\"]",
+    );
+    let once = definition("    volumes: [\"./data:/data\"]\n").replace(
+        sleep,
+        "command: [\"sh\", \"-c\", \"test ! -e /data/stop || exit 3; sleep 600\"]",
+    );
+    let compose = format!("services:\n  app:\n{app}  db:\n{db}  once:\n{once}");
+    stack.deploy(&compose, &[]).await;
+    let containers = ["app", "db", "once"].map(|service| stack.containers(service)[0].clone());
+
+    let candidate = stack.prepare(&compose, &[]).await.unwrap();
+    stack.exec("db", "rm /data/ready");
+    stack.stop_for(&candidate).await.unwrap();
+    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
+    assert!(containers.iter().all(|container| running(container)));
+    assert_eq!(stack.exec("app", "ls /data"), "ready");
+
+    let candidate = stack.prepare(&compose, &[]).await.unwrap();
+    stack.exec("db", "touch /data/stop");
+    stack.stop_for(&candidate).await.unwrap();
+    let given_up = stack.give_up(&candidate).await;
+    let PreviousStack::Stopped { reason, .. } = &given_up else {
+        panic!("{given_up:?}");
+    };
+    assert!(reason.contains("once-1"), "{reason}");
+    assert!(reason.contains("exit code 3"), "{reason}");
+    assert!(running(&containers[0]) && !running(&containers[2]));
+
+    stack.exec("db", "rm /data/stop");
+    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
+    assert!(containers.iter().all(|container| running(container)));
+}
+
 /// The same when a volume was replaced by then.
 #[tokio::test]
 async fn a_volume_that_was_replaced_comes_back_with_the_stack() {
@@ -1119,124 +1216,6 @@ async fn a_stack_that_does_not_start_again_comes_with_the_command_that_does() {
         run(printed[0]);
         assert_runs_as_before(&stack, &old, &containers);
     }
-}
-
-/// A container that waits for its database to be healthy does so too when the
-/// stack is started again, and one that ends at once is not called running.
-#[tokio::test]
-async fn a_stack_is_started_again_in_the_order_it_needs() {
-    let Some(stack) = Stack::new("in-order").await else {
-        return;
-    };
-    // Without a restart policy, the application fails for good when it is
-    // started before the database answers.
-    let compose = |database: &str, app: &str| {
-        let sleep = "command: [\"sleep\", \"600\"]";
-        let database = definition(&format!(
-            "    volumes: [\"./db:/db\"]\n    healthcheck:\n      test: [\"CMD\", \"test\", \"-f\", \"/tmp/ready\"]\n      interval: 1s\n      retries: 60\n{database}"
-        ))
-        .replace(sleep, "command: [\"sh\", \"-c\", \"rm -f /tmp/ready; sleep 3; touch /tmp/ready /db/ready; sleep 600\"]");
-        let app = definition(&format!(
-            "    volumes: [\"./db:/db\"]\n    depends_on:\n      db:\n        condition: service_healthy\n{app}"
-        ))
-        .replace(sleep, "command: [\"sh\", \"-c\", \"test -f /db/ready && rm /db/ready && sleep 600\"]");
-        format!("services:\n  db:\n{database}  app:\n{app}")
-    };
-    stack.deploy(&compose("", ""), &[]).await;
-    let containers = [stack.containers("db"), stack.containers("app")].concat();
-
-    let next = compose("    cpus: 9999\n", "");
-    for _ in 0..2 {
-        let candidate = stack.prepare(&next, &[]).await.unwrap();
-        stack.stop_for(&candidate).await.unwrap();
-        let failure = stack.try_start(candidate).await.unwrap_err();
-        assert_eq!(
-            failure.previous_stack,
-            PreviousStack::StartedAgain,
-            "{failure}"
-        );
-        assert!(containers.iter().all(|container| running(container)));
-    }
-
-    // Now it ends as soon as it is started.
-    let broken = service("").replace(
-        "[\"sleep\", \"600\"]",
-        "[\"sh\", \"-c\", \"test ! -f /data/fail && sleep 600\"]",
-    ) + "    volumes: [\"./data:/data\"]\n";
-    let candidate = stack.prepare(&broken, &[]).await.unwrap();
-    stack.stop_for(&candidate).await.unwrap();
-    stack.start(candidate).await.unwrap();
-    let app = stack.containers("app");
-    let candidate = stack
-        .prepare(&format!("{broken}    cpus: 9999\n"), &[])
-        .await
-        .unwrap();
-    stack.stop_for(&candidate).await.unwrap();
-    std::fs::write(stack.storage("data").join("fail"), "").unwrap();
-    let failure = stack.try_start(candidate).await.unwrap_err();
-    let PreviousStack::Stopped { reason, command } = &failure.previous_stack else {
-        panic!("{failure}");
-    };
-    assert!(reason.contains("exited with code 1"), "{reason}");
-    // Nothing of it was removed, and the command starts it.
-    assert_eq!(stack.containers("app"), app);
-    std::fs::remove_file(stack.storage("data").join("fail")).unwrap();
-    // A daemon in a virtual machine shares its files with a delay.
-    let started = (0..50).any(|_| {
-        run(command);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        running(&app[0])
-    });
-    assert!(started, "{command}");
-}
-
-/// Giving the deployment up again succeeds once what kept a volume from being
-/// put back is gone.
-#[tokio::test]
-async fn a_stack_whose_volume_could_not_be_put_back_can_be_given_back_later() {
-    use std::os::unix::fs::PermissionsExt;
-    if nix::unistd::getuid().is_root() {
-        println!("Nothing is out of reach for root; skipping");
-        return;
-    }
-    let Some(stack) = Stack::new("later").await else {
-        return;
-    };
-    let compose = |more: &str| service(&format!("    volumes:\n      - ./data:/data\n{more}"));
-    stack.deploy(&compose(""), &[("data/f", "v1")]).await;
-    let containers = stack.containers("app");
-    let next = compose("      - ./more:/more\n") + "    cpus: 9999\n";
-    let files = [("data/f", "v2"), ("more/f", "v2")];
-    let candidate = stack.prepare(&next, &files).await.unwrap();
-    let generation = candidate.generation.clone();
-    stack.stop_for(&candidate).await.unwrap();
-    // The last thing before Compose runs, so the volumes are in place by then.
-    let executor = stack.executor();
-    executor
-        .apply_bind_seeds(&stack.project, &generation)
-        .await
-        .unwrap();
-    let binds = executor.binds_dir(&stack.project);
-    let mode = |mode| std::fs::set_permissions(&binds, std::fs::Permissions::from_mode(mode));
-    mode(0o500).unwrap();
-
-    let previous = stack.give_up(&candidate).await;
-    mode(0o755).unwrap();
-
-    assert!(
-        matches!(previous, PreviousStack::Stopped { .. }),
-        "{previous:?}"
-    );
-    assert!(!running(&containers[0]));
-    assert_eq!(stack.give_up(&candidate).await, PreviousStack::StartedAgain);
-    assert_eq!(stack.containers("app"), containers);
-    assert_eq!(stack.exec("app", "cat /data/f"), "v1");
-    assert!(!stack.storage("more").exists());
-    // And what it took to do that is gone.
-    assert!(!stack
-        .generations()
-        .iter()
-        .any(|path| path.ends_with(&generation)));
 }
 
 /// A volume that becomes read-only, or leaves the repository, stays mounted.

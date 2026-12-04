@@ -436,23 +436,17 @@ impl ComposeExecutor {
     }
 
     /// Give up a candidate generation that will not start. When the previous
-    /// stack was stopped for it, that is started again first. While that does
-    /// not succeed, what it takes to try again stays: the next deployment that
-    /// starts removes it.
+    /// stack was stopped for it, that is started again first.
     pub async fn discard_generation(
         &self,
         project_name: &str,
         generation: &str,
     ) -> Result<PreviousStack, ComposeError> {
         let previous = self.restore_previous_stack(project_name, generation).await;
-        let cleaned_up = if matches!(previous, PreviousStack::Stopped { .. }) {
-            self.remove_secret_generation(project_name, generation)
-                .await
-        } else {
-            self.cleanup_secret_generation(project_name, generation)
-                .await
-        };
-        match cleaned_up {
+        match self
+            .cleanup_secret_generation(project_name, generation)
+            .await
+        {
             Ok(()) => Ok(previous),
             Err(error) => Err(error.with_previous_stack(&previous)),
         }
@@ -470,16 +464,6 @@ impl ComposeExecutor {
         Self::validate_service_dir_name(generation)?;
         self.discard_file_generation_or_defer(project_name, generation)
             .await;
-        self.remove_secret_generation(project_name, generation)
-            .await
-    }
-
-    async fn remove_secret_generation(
-        &self,
-        project_name: &str,
-        generation: &str,
-    ) -> Result<(), ComposeError> {
-        Self::validate_service_dir_name(generation)?;
         let dir = self.secret_generation_dir(project_name, generation);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),

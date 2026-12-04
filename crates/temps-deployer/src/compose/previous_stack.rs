@@ -17,12 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bollard::models::{
-    ContainerState, ContainerStateStatusEnum as Status, ContainerSummary,
-    ContainerSummaryStateEnum as State, HealthStatusEnum as Health,
-};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum as State, HealthStatusEnum};
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::bind_sources::previous::{StackState, CONTAINER_LIST_TIMEOUT};
@@ -32,17 +28,13 @@ use super::{ComposeError, ComposeExecutor, COMPOSE_PROJECT_LABEL};
 /// How long a container gets to stop, as `docker compose down` gives it.
 const STOP_TIMEOUT_SECONDS: i32 = 30;
 
+/// How long the containers others wait for get to become healthy again.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long containers have to keep running to count as started again.
+const SETTLE_TIME: Duration = Duration::from_secs(3);
+
 const RECORDS_DIR: &str = ".stopped";
-
-/// How long starting a stack again waits, in all, for what its containers
-/// depend on. They are started then all the same: that serves more than
-/// nothing, and it is how they ran.
-const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// How long containers that were started again are watched.
-const SETTLE_TIME: Duration = Duration::from_secs(5);
-
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What became of the stack a deployment was to replace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -86,11 +78,18 @@ impl PreviousStack {
 struct StoppedContainer {
     id: String,
     name: String,
-    #[serde(default)]
-    service: String,
-    /// What it waits for before it starts, by service.
-    #[serde(default)]
-    conditions: BTreeMap<String, String>,
+    /// Not one that was only being restarted over and over.
+    ran: bool,
+    /// The containers that have to be healthy before it starts.
+    after: Vec<String>,
+}
+
+/// A volume a deployment is about to change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ChangedVolume {
+    pub(super) storage: String,
+    /// It did not exist.
+    pub(super) was_new: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,8 +100,8 @@ struct StoppedStack {
     containers: BTreeMap<String, BTreeMap<String, String>>,
     /// The running ones, in the order they are stopped: dependents first.
     running: Vec<Vec<StoppedContainer>>,
-    /// Once the volumes are about to be changed: those that did not exist.
-    new_volumes: Option<Vec<String>>,
+    /// Once they are about to be changed.
+    changed_volumes: Vec<ChangedVolume>,
 }
 
 impl ComposeExecutor {
@@ -159,7 +158,7 @@ impl ComposeExecutor {
                 .filter_map(|container| Some((container.id.clone()?, networks(container))))
                 .collect(),
             running: stop_order(&containers),
-            new_volumes: None,
+            changed_volumes: Vec::new(),
         };
         self.write_stopped(project_name, &stack).await?;
         let stopped = match self.stop_containers(project_name, &stack.running).await {
@@ -287,9 +286,9 @@ impl ComposeExecutor {
                 return stopped(reason, command);
             }
         }
-        if let Some(new_volumes) = &stack.new_volumes {
+        if !stack.changed_volumes.is_empty() {
             if let Err(undone) = self
-                .undo_bind_seeds(project_name, &stack.generation, new_volumes)
+                .undo_bind_seeds(project_name, &stack.changed_volumes)
                 .await
             {
                 let command = match undone.put_back {
@@ -299,7 +298,7 @@ impl ComposeExecutor {
                 return stopped(undone.error.to_string(), command);
             }
             let undone = StoppedStack {
-                new_volumes: None,
+                changed_volumes: Vec::new(),
                 ..stack.clone()
             };
             if let Err(error) = self.write_stopped(project_name, &undone).await {
@@ -311,99 +310,26 @@ impl ComposeExecutor {
             return PreviousStack::NotRunning;
         }
         let mut failures = Vec::new();
-        let deadline = Instant::now() + DEPENDENCY_TIMEOUT;
-        for level in stack.running.iter().rev() {
-            self.wait_for_dependencies(level, stack, deadline).await;
-            for container in level {
-                if let Err(error) = docker.start_container(&container.id, None).await {
-                    failures.push(format!("starting '{}': {error}", container.name));
-                }
+        let deadline = tokio::time::Instant::now() + HEALTH_TIMEOUT;
+        for container in order() {
+            for dependency in &container.after {
+                wait_until_healthy(&docker, dependency, deadline).await;
+            }
+            if let Err(error) = docker.start_container(&container.id, None).await {
+                failures.push(format!("starting '{}': {error}", container.name));
             }
         }
         if failures.is_empty() {
-            failures = self.containers_that_ended(stack).await;
+            tokio::time::sleep(SETTLE_TIME).await;
+            for container in order().filter(|container| container.ran) {
+                failures.extend(why_not_running(&docker, container).await);
+            }
         }
         if failures.is_empty() {
             PreviousStack::StartedAgain
         } else {
             stopped(failures.join("; "), command)
         }
-    }
-
-    /// Wait until what the containers of `level` depend on is as they need it,
-    /// as Compose does when it starts them.
-    async fn wait_for_dependencies(
-        &self,
-        level: &[StoppedContainer],
-        stack: &StoppedStack,
-        deadline: Instant,
-    ) {
-        let conditions: BTreeSet<(&str, &str)> = level
-            .iter()
-            .flat_map(|container| &container.conditions)
-            .map(|(service, condition)| (service.as_str(), condition.as_str()))
-            .collect();
-        for (service, condition) in conditions {
-            let dependencies = stack.running.iter().flatten();
-            for dependency in dependencies.filter(|container| container.service == service) {
-                loop {
-                    let met = match self.container_state(&dependency.id).await {
-                        Ok(state) => condition_met(condition, &state),
-                        Err(error) => Some(Err(error.to_string())),
-                    };
-                    let late = Instant::now() >= deadline;
-                    let problem = match met {
-                        Some(Ok(())) => break,
-                        Some(Err(problem)) => problem,
-                        None if late => "it took too long".to_string(),
-                        None => {
-                            tokio::time::sleep(POLL_INTERVAL).await;
-                            continue;
-                        }
-                    };
-                    warn!(container = %dependency.name, %condition, %problem, "Starting containers again although what they depend on is not as they need it");
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Watch containers that were started again for a moment, and say which of
-    /// them do not go on running. One that succeeded had only that to do.
-    async fn containers_that_ended(&self, stack: &StoppedStack) -> Vec<String> {
-        let deadline = Instant::now() + SETTLE_TIME;
-        loop {
-            let mut failures = Vec::new();
-            for container in stack.running.iter().flatten() {
-                match self.container_state(&container.id).await {
-                    Ok(state) => failures.extend(
-                        why_ended(&state).map(|reason| format!("'{}' {reason}", container.name)),
-                    ),
-                    Err(error) => failures.push(error.to_string()),
-                }
-            }
-            if !failures.is_empty() || Instant::now() >= deadline {
-                return failures;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-
-    async fn container_state(&self, id: &str) -> Result<ContainerState, ComposeError> {
-        let inspected = tokio::time::timeout(
-            CONTAINER_LIST_TIMEOUT,
-            self.require_docker()?.inspect_container(id, None),
-        )
-        .await
-        .map_err(|_| {
-            ComposeError::Docker(format!(
-                "inspect_container '{id}' took longer than {}s",
-                CONTAINER_LIST_TIMEOUT.as_secs()
-            ))
-        })?;
-        inspected
-            .map(|container| container.state.unwrap_or_default())
-            .map_err(|error| ComposeError::Docker(format!("inspect_container '{id}': {error}")))
     }
 
     /// The containers of the new stack, if they can be given up for the old
@@ -438,11 +364,11 @@ impl ComposeExecutor {
         &self,
         project_name: &str,
         generation: &str,
-        new_volumes: Vec<String>,
+        changed_volumes: Vec<ChangedVolume>,
     ) -> Result<(), ComposeError> {
         match self.read_stopped(project_name).await? {
             Some(mut stack) if stack.generation == generation => {
-                stack.new_volumes = Some(new_volumes);
+                stack.changed_volumes = changed_volumes;
                 self.write_stopped(project_name, &stack).await
             }
             _ => Ok(()),
@@ -603,53 +529,6 @@ fn networks(container: &ContainerSummary) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Whether a container is as another one that waits for `condition` needs it.
-/// Nothing when that can still become so, and an error when it will not.
-fn condition_met(condition: &str, state: &ContainerState) -> Option<Result<(), String>> {
-    match condition {
-        "service_healthy" => {
-            if let Some(reason) = why_ended(state) {
-                return Some(Err(reason));
-            }
-            match state.health.as_ref().and_then(|health| health.status) {
-                Some(Health::STARTING) => None,
-                Some(Health::UNHEALTHY) => Some(Err("is unhealthy".to_string())),
-                Some(Health::HEALTHY | Health::NONE | Health::EMPTY) | None => Some(Ok(())),
-            }
-        }
-        "service_completed_successfully" => match why_ended(state) {
-            Some(reason) => Some(Err(reason)),
-            None if state.status == Some(Status::EXITED) => Some(Ok(())),
-            None => None,
-        },
-        _ => Some(Ok(())),
-    }
-}
-
-/// Why a container that was started does not run, unless it succeeded.
-fn why_ended(state: &ContainerState) -> Option<String> {
-    let code = state.exit_code.unwrap_or_default();
-    match state.status {
-        Some(Status::EXITED) if code == 0 => None,
-        Some(Status::EXITED) => Some(format!(
-            "exited with code {code} after it was started again"
-        )),
-        Some(Status::DEAD) => Some("is dead after it was started again".to_string()),
-        Some(Status::RESTARTING) => Some(format!(
-            "keeps restarting after it was started again (exit code {code})"
-        )),
-        Some(
-            Status::RUNNING
-            | Status::CREATED
-            | Status::PAUSED
-            | Status::STOPPING
-            | Status::REMOVING
-            | Status::EMPTY,
-        )
-        | None => None,
-    }
-}
-
 /// The running containers, those that depend on others before them.
 fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
     let label = |container: &ContainerSummary, name: &str| {
@@ -660,15 +539,16 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
             .cloned()
             .unwrap_or_default()
     };
+    // A state that is not known may be running.
+    let runs = |container: &ContainerSummary| {
+        !matches!(
+            container.state,
+            Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
+        )
+    };
     let mut left: Vec<(StoppedContainer, String, BTreeSet<String>)> = containers
         .iter()
-        .filter(|container| {
-            // A state that is not known may be running.
-            !matches!(
-                container.state,
-                Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
-            )
-        })
+        .filter(|container| runs(container))
         .filter_map(|container| {
             let id = container.id.clone()?;
             let name = container
@@ -678,25 +558,31 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
                 .next()
                 .map_or(id.clone(), |name| name.trim_start_matches('/').to_string());
             // "db:service_healthy:true,cache:service_started:false"
-            let conditions: BTreeMap<String, String> =
-                label(container, "com.docker.compose.depends_on")
-                    .split(',')
-                    .filter_map(|entry| {
-                        let mut parts = entry.split(':');
-                        let service = parts.next().filter(|service| !service.is_empty())?;
-                        let condition = parts.next().unwrap_or_default();
-                        Some((service.to_string(), condition.to_string()))
-                    })
-                    .collect();
-            let needs = conditions.keys().cloned().collect();
+            let dependencies = label(container, "com.docker.compose.depends_on");
+            let (mut needs, mut healthy) = (BTreeSet::new(), BTreeSet::new());
+            for entry in dependencies.split(',') {
+                let mut parts = entry.split(':');
+                let needed = parts.next().unwrap_or_default().to_string();
+                if parts.next() == Some("service_healthy") {
+                    healthy.insert(needed.clone());
+                }
+                needs.insert(needed);
+            }
+            let after = containers
+                .iter()
+                .filter(|other| {
+                    runs(other) && healthy.contains(&label(other, "com.docker.compose.service"))
+                })
+                .filter_map(|other| other.id.clone())
+                .collect();
             let service = label(container, "com.docker.compose.service");
-            let container = StoppedContainer {
+            let stopped = StoppedContainer {
                 id,
                 name,
-                service: service.clone(),
-                conditions,
+                ran: container.state == Some(State::RUNNING),
+                after,
             };
-            Some((container, service, needs))
+            Some((stopped, service, needs))
         })
         .collect();
     let mut levels = Vec::new();
@@ -717,6 +603,43 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
         left = later;
     }
     levels
+}
+
+/// Wait for a container that was started again, but not for longer than it runs:
+/// what depends on it is started in any case, as after a restart of the host.
+async fn wait_until_healthy(docker: &bollard::Docker, id: &str, deadline: tokio::time::Instant) {
+    let healthy = async {
+        while let Ok(container) = docker.inspect_container(id, None).await {
+            let state = container.state.unwrap_or_default();
+            let health = state.health.and_then(|health| health.status);
+            let waiting = matches!(
+                health,
+                Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY)
+            );
+            if !waiting || state.running != Some(true) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    if tokio::time::timeout_at(deadline, healthy).await.is_err() {
+        warn!(container = %id, "A container of the previous Compose stack is not healthy yet; what depends on it is started anyway");
+    }
+}
+
+async fn why_not_running(docker: &bollard::Docker, container: &StoppedContainer) -> Option<String> {
+    let state = match docker.inspect_container(&container.id, None).await {
+        Ok(found) => found.state.unwrap_or_default(),
+        Err(error) => return Some(format!("looking at '{}': {error}", container.name)),
+    };
+    if state.running == Some(true) && state.restarting != Some(true) {
+        return None;
+    }
+    Some(format!(
+        "'{}' was started, but ended with exit code {}",
+        container.name,
+        state.exit_code.unwrap_or_default()
+    ))
 }
 
 #[cfg(test)]
@@ -768,66 +691,24 @@ mod tests {
     }
 
     #[test]
-    fn what_a_container_waits_for_is_kept_with_it() {
+    fn only_a_healthy_dependency_is_waited_for() {
         let levels = stop_order(&[
             container("db", State::RUNNING, ""),
+            container("cache", State::RUNNING, ""),
+            container("looping", State::RESTARTING, ""),
             container(
                 "web",
                 State::RUNNING,
-                "db:service_healthy:true,job:service_completed_successfully:true",
+                "db:service_healthy:true,cache:service_started:false",
             ),
         ]);
-        assert!(levels[1][0].conditions.is_empty());
-        let web = &levels[0][0];
-        assert_eq!(web.service, "web");
-        assert_eq!(web.conditions["db"], "service_healthy");
-        assert_eq!(web.conditions["job"], "service_completed_successfully");
-        // A record from before it was kept.
-        let stopped: StoppedContainer = serde_json::from_str(r#"{"id":"i","name":"n"}"#).unwrap();
-        assert!(stopped.conditions.is_empty());
-    }
-
-    #[test]
-    fn a_condition_is_met_will_be_or_will_not() {
-        let state = |status, exit_code, health: Option<Health>| ContainerState {
-            status: Some(status),
-            exit_code: Some(exit_code),
-            health: health.map(|status| bollard::models::Health {
-                status: Some(status),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let running = |health| state(Status::RUNNING, 0, health);
-        let healthy = |state: ContainerState| condition_met("service_healthy", &state);
-        assert_eq!(healthy(running(Some(Health::STARTING))), None);
-        assert_eq!(healthy(running(Some(Health::HEALTHY))), Some(Ok(())));
-        assert!(matches!(
-            healthy(running(Some(Health::UNHEALTHY))),
-            Some(Err(_))
-        ));
-        assert_eq!(healthy(running(None)), Some(Ok(())));
-        assert!(matches!(
-            healthy(state(Status::EXITED, 1, Some(Health::STARTING))),
-            Some(Err(_))
-        ));
-        let completed =
-            |state: ContainerState| condition_met("service_completed_successfully", &state);
-        assert_eq!(completed(running(None)), None);
-        assert_eq!(completed(state(Status::EXITED, 0, None)), Some(Ok(())));
-        assert!(matches!(
-            completed(state(Status::EXITED, 3, None)),
-            Some(Err(_))
-        ));
-        assert_eq!(
-            condition_met("service_started", &running(Some(Health::STARTING))),
-            Some(Ok(()))
-        );
-
-        assert_eq!(why_ended(&running(None)), None);
-        assert_eq!(why_ended(&state(Status::EXITED, 0, None)), None);
-        for status in [Status::EXITED, Status::RESTARTING, Status::DEAD] {
-            assert!(why_ended(&state(status, 7, None)).is_some(), "{status:?}");
+        for container in levels.iter().flatten() {
+            let expected: &[&str] = match container.name.as_str() {
+                "web-1" => &["db-id"],
+                _ => &[],
+            };
+            assert_eq!(container.after, expected, "{}", container.name);
+            assert_eq!(container.ran, container.name != "looping-1");
         }
     }
 

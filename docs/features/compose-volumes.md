@@ -58,10 +58,9 @@ Different paths have separate storage, even when one is inside the other. With `
 
 ### If a deployment fails
 
-The running stack is stopped for the new one, but its containers are kept until Compose replaces them. When a deployment fails before that (stopping the stack fails, a volume cannot get its content, Compose cannot create a container, or it is cancelled), Temps puts the volumes back as they were and starts those same containers again. The failure reason says so.
+The running stack is stopped for the new one, but its containers are kept until Compose replaces them. When a deployment fails before that (stopping the stack fails, a volume cannot get its content, Compose cannot create a container, or it is cancelled), Temps puts the volumes back as they were and starts those same containers again, dependencies first. A service that depends on another with `condition: service_healthy` waits for it, for at most two minutes in all. The failure reason says so.
 
-- They are started in the order of `depends_on`, waiting up to two minutes in all for its conditions (`service_healthy`, `service_completed_successfully`), and watched for a moment.
-- If they cannot be started again, or one of them fails at once, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed, and neither is what it takes to put its volumes back, until a later deployment starts.
+- If they cannot be started again, or one of them ends within the first seconds, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed.
 - Once Compose has removed a container of the old stack, or started a new one, the old stack is not started again: its containers are gone, and the new version may already have changed the data. This is the case when one of several services was replaced and the next one cannot be created, when a container cannot start, or when the stack does not become ready. The failed stack is kept for its logs, as before, and the next deployment replaces it.
 - Containers that were stopped and started again may be given other ports on the host. Temps routes to the new ones.
 - A stack from an earlier version whose checkout is gone may not be able to start again, with or without a deployment: Docker refuses a mounted file that does not exist, and creates an empty directory for a mounted directory.
