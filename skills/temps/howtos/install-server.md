@@ -234,11 +234,11 @@ user's, as `-i <file>` or `-o CertificateFile=<file>`, as does `-i <key file>`
 where you used it.
 
 It is the same server with the same host key, under a new name. Show the user
-the fingerprint they accepted with `ssh-keygen -lF <host key name>`
-(`'[<host key name>]:<port>'` for a port other than 22), where `<host key name>`
-is the `hostkeyalias` printed above when there is one, since SSH stored the key
-under it, and `<ssh host>` otherwise. They connect once in their own terminal,
-accept only that fingerprint, and tell you:
+the fingerprint they accepted with `ssh-keygen -lF <host key name>`. When
+`hostkeyalias` was printed above, SSH stored the key under that name exactly as
+written, whatever the port: it is `<host key name>`. Otherwise it is
+`<ssh host>`, or `'[<ssh host>]:<port>'` for a port other than 22. They connect
+once in their own terminal, accept only that fingerprint, and tell you:
 
 **The user runs:**
 
