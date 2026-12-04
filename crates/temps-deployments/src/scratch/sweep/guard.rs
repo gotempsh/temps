@@ -181,6 +181,10 @@ pub(super) struct Guard {
     /// Root, but for tests.
     owner: u32,
     privileged: bool,
+    /// Whether to take the mount IDs this kernel gives, so that tests can see
+    /// what happens on one that gives none (Linux before 5.8).
+    #[cfg(test)]
+    mount_ids: bool,
 }
 
 impl Guard {
@@ -191,6 +195,8 @@ impl Guard {
             top: PathBuf::from("/"),
             owner: 0,
             privileged: user == 0,
+            #[cfg(test)]
+            mount_ids: true,
         }
     }
 
@@ -201,7 +207,24 @@ impl Guard {
             top: top.to_path_buf(),
             owner,
             privileged,
+            mount_ids: true,
         }
+    }
+
+    /// As on a kernel that does not tell mounts apart.
+    #[cfg(test)]
+    pub fn without_mount_ids(mut self) -> Self {
+        self.mount_ids = false;
+        self
+    }
+
+    /// The mount `directory` is seen through, if this kernel tells.
+    fn mount_of(&self, directory: &Dir) -> Option<u64> {
+        #[cfg(test)]
+        if !self.mount_ids {
+            return None;
+        }
+        directory.identity().mount
     }
 
     pub fn owner(&self) -> u32 {
@@ -501,7 +524,7 @@ impl Guard {
                 })?;
             if to_remove {
                 let mounted = match depth {
-                    0 => check_tmp(&directory, &next)?,
+                    0 => check_tmp(&directory, &next, self.mount_of(&next))?,
                     _ if next.identity().shares_mount_with(&directory.identity()) => None,
                     _ => Some("is another filesystem or mount"),
                 };
@@ -546,8 +569,8 @@ fn unchecked(path: &Path, source: std::io::Error) -> Refusal {
 
 /// `/tmp` is a directory of the root filesystem or a filesystem of its own,
 /// not a directory of another one or one that is mounted elsewhere too.
-fn check_tmp(top: &Dir, tmp: &Dir) -> Result<Option<&'static str>, Refusal> {
-    let Some(id) = tmp.identity().mount else {
+fn check_tmp(top: &Dir, tmp: &Dir, mount: Option<u64>) -> Result<Option<&'static str>, Refusal> {
+    let Some(id) = mount else {
         return Ok(Some("is on a mount this kernel does not tell apart"));
     };
     if tmp.identity().shares_mount_with(&top.identity()) {
@@ -567,6 +590,20 @@ fn check_tmp(top: &Dir, tmp: &Dir) -> Result<Option<&'static str>, Refusal> {
         .any(|mount| mount.id != id && mount.device == own.device);
     let is_own = own.root == Path::new("/") && !elsewhere;
     Ok((!is_own).then_some("is a bind mount"))
+}
+
+/// Whether this kernel tells mounts apart. One that does not (Linux before
+/// 5.8) never gets past `/tmp`, so a test of what the guard or the sweep does
+/// beyond that has nothing to run there.
+#[cfg(test)]
+pub(super) fn kernel_tells_mounts_apart() -> bool {
+    let tells = Dir::open_path(Path::new("/")).is_ok_and(|dir| dir.identity().mount.is_some());
+    if !tells {
+        println!(
+            "this kernel does not tell mounts apart, so nothing is removed from /tmp; skipping"
+        );
+    }
+    tells
 }
 
 #[cfg(test)]

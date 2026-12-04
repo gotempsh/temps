@@ -321,6 +321,9 @@ fn a_lock_tells_whether_a_directory_is_in_use() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn removes_untouched_leftovers_of_older_versions() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let with_nonce = legacy_dir(&host.legacy(), OLD_NAME);
     let without_nonce = legacy_dir(&host.legacy(), "deployment-13-1700000000");
@@ -347,11 +350,32 @@ async fn removes_untouched_leftovers_of_older_versions() {
     assert!(host.legacy().is_dir());
 }
 
+/// On Linux before 5.8 the sweep keeps every old directory, and says why.
+/// Simulated, to run on any kernel.
+#[tokio::test]
+#[serial_test::serial(deployment_temp_dir_env_var)]
+async fn on_a_kernel_that_does_not_tell_mounts_apart_everything_is_kept() {
+    let host = Host::new();
+    let path = legacy_dir(&host.legacy(), OLD_NAME);
+    let mut sweeper = host.sweeper(mounting(&[]));
+    sweeper.guard = sweeper.guard.clone().without_mount_ids();
+    let report = sweep_twice(&mut sweeper).await;
+    assert!(report.removed.is_empty(), "{report:?}");
+    match kept(&report, &path) {
+        KeptReason::NotOurs(why) => assert!(why.contains("does not tell apart"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(path.join("repository/blob").is_file());
+}
+
 /// An older Temps process sharing the directory may still be deploying from
 /// one it created long ago.
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn leaves_legacy_directories_something_still_writes_to() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let active = legacy_dir(&host.legacy(), OLD_NAME);
     let source = legacy_dir(&host.sources(), OLD_SOURCE);
@@ -370,6 +394,9 @@ async fn leaves_legacy_directories_something_still_writes_to() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn never_removes_a_directory_a_container_mounts() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let mounted = legacy_dir(&host.legacy(), OLD_NAME);
     // The mounted path itself need not exist: Docker recreates it.
@@ -383,6 +410,9 @@ async fn never_removes_a_directory_a_container_mounts() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_mount_spelled_through_a_link_still_counts() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let mounted = legacy_dir(&host.legacy(), OLD_NAME);
     let links = tempfile::tempdir().unwrap();
@@ -401,6 +431,9 @@ async fn a_mount_spelled_through_a_link_still_counts() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_container_that_mounts_a_parent_keeps_its_directories() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let links = tempfile::tempdir().unwrap();
     let alias = links.path().join("alias");
     let host = Host::new();
@@ -418,6 +451,9 @@ async fn a_container_that_mounts_a_parent_keeps_its_directories() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn mounts_outside_the_directory_do_not_keep_it() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let sibling = host.legacy().join(format!("{OLD_NAME}0"));
@@ -431,6 +467,9 @@ async fn mounts_outside_the_directory_do_not_keep_it() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn removes_nothing_when_docker_or_the_records_cannot_be_asked() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let orphan = host.orphan().await;
     let (path, mut sweeper) = ready_to_remove(&host).await;
@@ -483,6 +522,9 @@ async fn a_scratch_root_that_cannot_be_listed_is_reported() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn without_a_docker_daemon_nothing_is_removed() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let legacy = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(Some(MountInventory::NoDaemon));
@@ -563,6 +605,9 @@ async fn follows_no_links() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn keeps_what_is_in_a_root_other_users_can_rename_entries_of() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     set_mode(&host.legacy(), 0o777);
@@ -661,6 +706,9 @@ async fn more_directories_than_are_looked_at_are_reported() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn records_that_do_not_answer_keep_the_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     struct Stalling {
         calls: std::sync::atomic::AtomicUsize,
         stable: usize,
@@ -736,6 +784,9 @@ async fn keeps_what_belongs_to_another_user() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn never_removes_what_compose_may_have_run_in() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     for job_types in [
@@ -763,6 +814,9 @@ async fn never_removes_what_compose_may_have_run_in() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn keeps_what_changed_after_a_build_deployment_ended() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut record = built(12, &path);
@@ -774,6 +828,9 @@ async fn keeps_what_changed_after_a_build_deployment_ended() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn keeps_unexpected_contents_of_any_legacy_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let repository = path.join("repository");
@@ -800,6 +857,9 @@ async fn keeps_unexpected_contents_of_any_legacy_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn keeps_a_legacy_directory_no_deployment_accounts_for() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     for record in [
@@ -824,6 +884,9 @@ async fn keeps_a_legacy_directory_no_deployment_accounts_for() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn an_operator_has_time_to_look_at_a_directory_before_it_is_removed() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(&[]));
@@ -860,6 +923,9 @@ async fn an_operator_has_time_to_look_at_a_directory_before_it_is_removed() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn an_operator_is_told_again_when_what_will_be_removed_changes() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(&[]));
@@ -897,6 +963,9 @@ async fn an_operator_is_told_again_when_what_will_be_removed_changes() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn the_time_to_look_begins_when_an_operator_is_told() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(&[]));
@@ -926,6 +995,9 @@ async fn the_time_to_look_begins_when_an_operator_is_told() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn the_time_to_look_begins_when_a_directory_qualifies() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(&[]));
@@ -942,6 +1014,9 @@ async fn the_time_to_look_begins_when_a_directory_qualifies() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_legacy_directory_must_be_seen_unchanged_first() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let (path, mut sweeper) = ready_to_remove(&host).await;
     // Something changed in between, deep in the tree.
@@ -957,6 +1032,9 @@ async fn a_legacy_directory_must_be_seen_unchanged_first() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn removes_nothing_from_older_versions_unless_it_is_root() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = host.legacy().join(OLD_NAME);
     fill(&path);
@@ -975,6 +1053,9 @@ async fn removes_nothing_from_older_versions_unless_it_is_root() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_directory_a_process_uses_or_that_is_bind_mounted_is_kept() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let proc = quiet_proc();
@@ -1011,6 +1092,9 @@ async fn a_directory_a_process_uses_or_that_is_bind_mounted_is_kept() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn an_operator_is_told_what_is_kept_how_large_it_is_and_why() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     std::fs::write(path.join("repository/app.db"), "x").unwrap();
@@ -1091,6 +1175,9 @@ fn a_report_that_cannot_be_looked_at_is_an_error() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_legacy_directory_in_use_is_listed_too() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let path = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(std::slice::from_ref(&path)));
@@ -1179,6 +1266,9 @@ fn aside(path: &Path) -> PathBuf {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_container_that_comes_during_a_sweep_keeps_its_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     for stable in [BEFORE, RENAMED] {
         let host = Host::new();
         let (path, mut sweeper) = ready_to_remove(&host).await;
@@ -1199,6 +1289,9 @@ async fn a_container_that_comes_during_a_sweep_keeps_its_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_process_that_starts_during_a_sweep_keeps_its_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     for (stable, bind_mounted) in [
         (BEFORE, false),
         (BEFORE, true),
@@ -1246,6 +1339,9 @@ async fn a_process_that_starts_during_a_sweep_keeps_its_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn records_that_change_during_a_sweep_keep_the_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let mut running = built(12, Path::new("/set below"));
     running.ended = false;
     let mut longer = built(12, Path::new("/set below"));
@@ -1285,6 +1381,9 @@ async fn records_that_change_during_a_sweep_keep_the_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn a_slow_last_look_keeps_the_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let (path, mut sweeper) = ready_to_remove(&host).await;
     sweeper.ages.last_look = Duration::from_millis(100);
@@ -1318,6 +1417,9 @@ async fn a_slow_last_look_keeps_the_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn what_is_written_during_the_last_look_is_kept() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     for (stable, write) in [(BEFORE, true), (RENAMED, true), (RENAMED, false)] {
         let host = Host::new();
         let (path, mut sweeper) = ready_to_remove(&host).await;
@@ -1362,6 +1464,9 @@ async fn what_is_written_during_the_last_look_is_kept() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn what_a_killed_process_was_removing_is_kept() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     for partly in [false, true] {
         let host = Host::new();
         let path = legacy_dir(&host.legacy(), OLD_NAME);
@@ -1395,6 +1500,9 @@ async fn what_a_killed_process_was_removing_is_kept() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn no_answer_after_the_tree_was_read_keeps_the_directory() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let (path, mut sweeper) = ready_to_remove(&host).await;
     sweeper.records = Arc::new(ChangingRecords {
@@ -1412,6 +1520,9 @@ async fn no_answer_after_the_tree_was_read_keeps_the_directory() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn the_real_proc_shows_the_sweep_what_is_open() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let legacy = legacy_dir(&host.legacy(), OLD_NAME);
     let mut sweeper = host.sweeper(mounting(&[]));
@@ -1428,6 +1539,9 @@ const DECOYS: &str = "TEMPS_TEST_SWEEP_DECOYS";
 /// where the sweep removes. In a process of its own, for its `TMPDIR`.
 #[test]
 fn nothing_configurable_leads_the_sweep_anywhere() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     let decoys = tempfile::tempdir().unwrap();
     let decoys = decoys.path().canonicalize().unwrap();
     let mut paths = vec![decoys.join(OLD_NAME), decoys.join(OLD_SOURCE)];
@@ -1456,6 +1570,9 @@ fn nothing_configurable_leads_the_sweep_anywhere() {
 #[tokio::test]
 #[serial_test::serial(deployment_temp_dir_env_var)]
 async fn sweeps_among_decoys() {
+    if !guard::kernel_tells_mounts_apart() {
+        return;
+    }
     #[allow(
         clippy::disallowed_methods,
         reason = "set by the test that starts this one as a process of its own"

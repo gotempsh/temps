@@ -182,6 +182,30 @@ fn never(_: &Path) -> Result<Instant, KeptReason> {
     panic!("it should have been refused before it was renamed")
 }
 
+/// Linux before 5.8 does not tell a bind mount of `/tmp` from `/tmp` itself,
+/// so nothing is removed there. Simulated, to run on any kernel.
+#[test]
+fn on_a_kernel_that_does_not_tell_mounts_apart_nothing_is_removed() {
+    let host = Host::new();
+    let before = host.snapshot();
+    let guard = host.guard().without_mount_ids();
+    for (root, name) in [
+        (LegacyRoot::Checkouts, CHECKOUT),
+        (LegacyRoot::Sources, SOURCE),
+    ] {
+        let proof = host.proof(root, name);
+        let refused = guard.delete(root, name, &proof, never);
+        match refused {
+            Err(Refusal::Unsafe { path, why }) => {
+                assert_eq!(path, host.at("tmp"));
+                assert_eq!(why, "is on a mount this kernel does not tell apart");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert!(before == host.snapshot());
+}
+
 #[test]
 fn the_roots_are_constants_below_tmp() {
     let guard = Guard::for_host();
@@ -201,6 +225,9 @@ fn the_roots_are_constants_below_tmp() {
 /// link in it leads.
 #[test]
 fn removes_exactly_the_named_directory() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     symlink(host.at("decoy"), host.checkout().join("repository/link")).unwrap();
     symlink("/tmp", host.checkout().join("repository/absolute")).unwrap();
@@ -222,6 +249,9 @@ fn removes_exactly_the_named_directory() {
 
 #[test]
 fn no_hostile_name_reaches_the_filesystem() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let before = host.snapshot();
     let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
@@ -473,6 +503,9 @@ fn a_directory_replaced_between_looking_and_opening_is_not_opened() {
 
 #[test]
 fn a_root_whose_entries_others_can_rename_is_refused() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     for level in ["tmp", "tmp/temps-deployments"] {
         for (mode, refused) in [
             (0o777, true),
@@ -497,6 +530,9 @@ fn a_root_whose_entries_others_can_rename_is_refused() {
 /// After it was renamed, before and after it is checked, at every level.
 #[test]
 fn a_directory_swapped_for_another_or_a_link_leads_nowhere() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let aside = format!("temps-removing-{CHECKOUT}");
     for level in [
         "tmp".to_string(),
@@ -549,6 +585,9 @@ fn a_directory_swapped_for_another_or_a_link_leads_nowhere() {
 /// neither removed nor replaced.
 #[test]
 fn what_takes_the_name_of_a_directory_that_is_removed_stays() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     for (doubt, empty) in [(false, false), (false, true), (true, false), (true, true)] {
         let host = Host::new();
         let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
@@ -600,6 +639,9 @@ fn a_directory_is_never_set_aside_over_another() {
 
 #[test]
 fn in_doubt_a_directory_gets_its_name_back() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
     let before = host.snapshot();
@@ -629,6 +671,9 @@ fn in_doubt_a_directory_gets_its_name_back() {
 /// A process that was killed leaves it renamed, whole or in part.
 #[test]
 fn what_was_set_aside_gets_its_name_back() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let guard = host.guard();
     let before = host.snapshot();
@@ -714,6 +759,9 @@ fn an_entry_that_is_not_as_it_was_checked_is_not_removed() {
 
 #[test]
 fn what_is_written_while_it_is_removed_stops_the_removal() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     type Write = fn(&Path);
     let writes: [(&str, Write); 4] = [
         ("new", |path| std::fs::write(path, "data").unwrap()),
@@ -756,6 +804,9 @@ fn what_is_written_while_it_is_removed_stops_the_removal() {
 /// Not in it, but to it.
 #[test]
 fn a_directory_that_changes_itself_after_the_checks_is_not_removed() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
     let before = host.snapshot();
@@ -774,6 +825,9 @@ fn a_directory_that_changes_itself_after_the_checks_is_not_removed() {
 
 #[test]
 fn nothing_is_removed_after_the_deadline() {
+    if !kernel_tells_mounts_apart() {
+        return;
+    }
     let host = Host::new();
     let proof = host.proof(LegacyRoot::Checkouts, CHECKOUT);
     let before = host.snapshot();
