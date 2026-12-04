@@ -52,8 +52,9 @@ function overHttpsLikeOrigin(url: string, origin: string): string {
       join.hostname === reached.hostname
     ) {
       join.protocol = 'https:'
-      // An explicit `:80` belongs to the HTTP URL, not the HTTPS one.
-      if (join.port === '80') join.port = ''
+      // The HTTPS port is the one that answered, not the HTTP one
+      // (`:8080` behind HTTPS on 443, or HTTPS on `:8443`); the path stays.
+      join.port = reached.port
       return join.toString().replace(/\/$/, '')
     }
   } catch {

@@ -100,6 +100,19 @@ describe('join URL', () => {
         'https://console.example.com'
       )
     ).toEqual({ url: 'https://console.example.com', configured: true })
+    // The port HTTPS answered on, not the HTTP one; the path stays.
+    expect(
+      joinUrl(
+        mesh({ join_url: 'http://console.example.com:8080' }),
+        'https://console.example.com'
+      ).url
+    ).toBe('https://console.example.com')
+    expect(
+      joinUrl(
+        mesh({ join_url: 'http://console.example.com/temps' }),
+        'https://console.example.com:8443'
+      ).url
+    ).toBe('https://console.example.com:8443/temps')
     // Another host, or a console on plain HTTP: as configured.
     expect(
       joinUrl(

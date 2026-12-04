@@ -169,6 +169,17 @@ describe('joinCommand', () => {
     ).toBe('https://console.example.com')
   })
 
+  test('takes the port HTTPS answered on, and keeps the configured path', () => {
+    // HTTP on :8080 behind HTTPS on 443: that port only speaks HTTP.
+    expect(
+      joinUrlFor('http://console.example.com:8080', 'https://console.example.com/api')
+    ).toBe('https://console.example.com')
+    // HTTPS on :8443 with an HTTP URL that names no port.
+    expect(
+      joinUrlFor('http://console.example.com/temps', 'https://console.example.com:8443/api')
+    ).toBe('https://console.example.com:8443/temps')
+  })
+
   test('keeps the configured URL for another host or a plain HTTP API', () => {
     expect(
       joinUrlFor('http://console.example.com', 'https://other.example.com')
