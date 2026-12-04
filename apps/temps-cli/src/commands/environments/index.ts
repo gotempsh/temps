@@ -23,6 +23,7 @@ import {
   getEnvironmentCrons,
   getCronById,
   getCronExecutions,
+  adminExplainEnvironmentPlacement,
 } from '../../api/sdk.gen.js'
 import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronExecutionInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
@@ -1407,6 +1408,9 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
     success(`Resources updated for ${resolved.slug}/${environment}`)
     newline()
     displayResources(updatedEnv)
+    for (const message of await placementWarnings(targetEnv.id)) {
+      warning(message)
+    }
   } else {
     // Display current resources
     if (options.json) {
@@ -1425,6 +1429,26 @@ async function resourcesCmd(environment: string, options: ResourcesOptions): Pro
     header(`${icons.folder} Resources for ${resolved.slug}/${environment}`)
     newline()
     displayResources(targetEnv)
+  }
+}
+
+/**
+ * What the scheduler warns about placing the environment with its new
+ * resources, e.g. a replica that needs more memory than a best-effort node
+ * has in total. Advisory: when the dry run is not available to this token
+ * (it needs settings access) the update has still succeeded, so nothing is
+ * printed.
+ */
+async function placementWarnings(environmentId: number): Promise<string[]> {
+  try {
+    const { data, error } = await adminExplainEnvironmentPlacement({
+      client,
+      path: { environment_id: environmentId },
+    })
+    if (error || !data) return []
+    return data.warnings
+  } catch {
+    return []
   }
 }
 
