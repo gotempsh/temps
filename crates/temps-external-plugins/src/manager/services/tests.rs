@@ -2231,7 +2231,8 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
     };
 
     // A build whose pin cannot be saved changes nothing: the approved build
-    // keeps what it was granted.
+    // keeps what it was granted, every entry and project of it.
+    let before = grants.get("reports").await.expect("grants");
     let nowhere = ServiceBinding {
         project_id: i32::MAX,
         ..binding
@@ -2258,6 +2259,10 @@ async fn a_permission_a_build_dropped_is_not_back_when_a_later_build_asks_again(
         granted_reads().await,
         [api("vulnerability_scans:read"), api("emails:read")]
     );
+    // The revision digests the whole stored grant, so it also catches a
+    // changed project of an entry, or a changed limit.
+    let after = grants.get("reports").await.expect("grants");
+    assert_eq!(after.revision, before.revision);
     grants
         .bind_service("reports", binding, &second, "build-2", deployment_id)
         .await
