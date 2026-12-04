@@ -164,8 +164,9 @@ properties:
 3. **Past traffic does not hang on one long-lived secret.** The ML-KEM private
    key exists in one agent's memory for one exchange. Pair keys are replaced
    on a schedule and the replaced key is wiped from the node, so a key that
-   leaks opens one rotation period of recorded traffic, not the history.
-   Copies of a node's disk are the limit of that; see
+   leaks opens the traffic recorded while it was in use, not the history.
+   That is one rotation period when exchanges complete on time. A stalled
+   rotation and copies of a node's disk are the limits of that; see
    [Rotation](#rotation).
 4. **A pair never returns to no key by itself**, and an operator can require
    a key on every pair.
@@ -329,15 +330,24 @@ interval, not the history. The period has a floor of ten minutes: one
 exchange takes up to four, three relayed steps at the agents' poll interval
 and then WireGuard's own rekey.
 
+The period is how often an exchange starts, not how long a key lives. A key
+is in use from the moment it is applied until the next one is, so an exchange
+that fails or is delayed leaves the current key carrying traffic past the
+period, for as long as the pair goes without a completed exchange. The mesh
+page shows each pair's key age for that reason, and a key older than the
+period is the sign that the pair's rotation is not completing.
+
 Wiping reaches the node's disk, not copies of it. A snapshot or backup of a
 node's disk holds the pair keys that were in the file when it was taken,
 beside the WireGuard private key: for each pair the key in use, and on a
 follower with an exchange open the candidate too. Whoever obtains that copy
 and later breaks Curve25519 can open what those pairs carried under those
-keys. At the default period that is an hour of traffic per pair and copy, and
-two hours for a pair the copy caught with both keys. Nothing after them,
-because every later key also needs an ML-KEM secret the copy does not
-contain. A copy that includes the node's memory can catch the next key on
+keys, each from when it was applied to when the next one was. When every
+exchange completes on time, the default period makes that an hour of traffic
+per pair and copy, and two hours for a pair the copy caught with both keys. A
+copy taken from a pair whose rotation was failing or late holds a key that
+covers the whole of that longer stretch. Nothing after those keys, because
+every later key also needs an ML-KEM secret the copy does not contain. A copy that includes the node's memory can catch the next key on
 either end, which is the same bound of two. Two requirements on D2 follow:
 
 - The pair-key file stays out of everything Temps itself copies off a node,
