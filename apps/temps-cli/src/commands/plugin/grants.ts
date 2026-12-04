@@ -227,13 +227,16 @@ function readScopes(
 /**
  * What to send when only `--api` or `--limit` was given: the rest stays as it
  * is. Without this, a change of what a plugin may read would take away what
- * else it was allowed.
+ * else it was allowed. The revision read is sent back, so Temps refuses the
+ * change if someone changed the grants in between, rather than this putting
+ * back what they took away.
  */
 export function readScopesOver(
   options: GrantOptions,
   current: PluginGrantsResponse,
-): GrantConfig {
+): GrantConfig & { revision?: string } {
   return {
+    ...(current.revision ? { revision: current.revision } : {}),
     permissions: current.permissions as GrantConfig["permissions"],
     ai_daily_call_limit: current.ai.daily_call_limit,
     ai_max_output_tokens: current.ai.max_output_tokens,
@@ -253,6 +256,8 @@ const onlyReadScopes = (options: GrantOptions) =>
 // Plugin APIs intentionally use local interfaces, outside the canonical core SDK.
 interface PluginGrantsResponse {
   actor: { id: string; name: string; active: boolean };
+  /** Absent from a Temps that predates it. */
+  revision?: string;
   ai: {
     configured: boolean;
     daily_call_limit: number;

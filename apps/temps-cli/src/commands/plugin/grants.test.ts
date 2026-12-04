@@ -197,6 +197,7 @@ test("grant commands use the shared authenticated client for GET and PUT", async
     });
     return Response.json({
       actor: { id: "plugin:sample", name: "sample", active: true },
+      revision: "3f2a",
       ai: {
         configured: true,
         daily_call_limit: 0,
@@ -253,8 +254,11 @@ test("grant commands use the shared authenticated client for GET and PUT", async
       ["GET", "https://temps.invalid/api/x/plugins/sample/grants"],
       ["PUT", "https://temps.invalid/api/x/plugins/sample/grants"],
     ]);
-    // Only what it may read changes; what else it was allowed is sent back.
+    // Only what it may read changes; what else it was allowed is sent back,
+    // with the revision it was read at, so a change made in between is not
+    // undone.
     expect(requests[4]?.body).toEqual({
+      revision: "3f2a",
       permissions: ["api_write"],
       ai_daily_call_limit: 0,
       ai_max_output_tokens: 1024,

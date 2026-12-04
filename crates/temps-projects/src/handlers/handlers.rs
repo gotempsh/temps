@@ -1520,6 +1520,8 @@ pub async fn get_projects(
         )
         .await
         .map_err(Problem::from)?;
+    // A plugin's read is recorded with the projects it was given.
+    auth.record_delegated_listing(projects.iter().map(|project| project.id));
 
     let response = PaginatedProjectList {
         projects: projects

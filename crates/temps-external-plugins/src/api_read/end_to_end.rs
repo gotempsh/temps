@@ -145,6 +145,20 @@ fn other_routes() -> Router {
         permission_guard!(auth, VulnerabilityScansRead);
         Ok(Json(vec!["every project"]))
     }
+    /// Lists two projects, filtered by the grant as `GET /projects` is.
+    async fn filtered(
+        RequireAuth(auth): RequireAuth,
+        Path((first, second)): Path<(i32, i32)>,
+    ) -> Result<impl IntoResponse, Problem> {
+        permission_guard!(auth, VulnerabilityScansRead);
+        let only = auth.delegated_project_filter(&Permission::VulnerabilityScansRead);
+        let listed: Vec<i32> = [first, second]
+            .into_iter()
+            .filter(|id| only.as_ref().is_none_or(|only| only.contains(id)))
+            .collect();
+        auth.record_delegated_listing(listed.iter().copied());
+        Ok(Json(listed))
+    }
     /// Checks who is calling and nothing else.
     async fn unguarded(RequireAuth(_auth): RequireAuth) -> impl IntoResponse {
         Json("unguarded")
@@ -211,6 +225,7 @@ fn other_routes() -> Router {
     let authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer> = Arc::new(AlwaysConfirmed);
     Router::new()
         .route("/all-scans", get(across_projects))
+        .route("/filtered/{first}/{second}", get(filtered))
         .route("/unguarded", get(unguarded))
         .route("/missing", get(missing))
         .route("/needs/{permission}", get(needs))
@@ -399,6 +414,15 @@ impl World {
             .await
     }
 
+    /// Read as a signed-in user, who gets the data itself: a withheld
+    /// answer, also a 404, is not one.
+    async fn ok(&self, user: i32, path: &str) -> serde_json::Value {
+        match self.read(user, path).await {
+            Ok((200, body)) => body,
+            other => panic!("{path} was not answered with its data: {other:?}"),
+        }
+    }
+
     async fn refused(&self, user: i32, path: &str) -> DenialReason {
         let error = match self.read(user, path).await {
             Err(error) => error,
@@ -501,9 +525,9 @@ async fn every_step_that_is_missing_is_named_and_a_change_applies_to_the_next_ca
     assert_eq!(world.refused(ADMIN, &of_a).await, DenialReason::NotGranted);
     // Granted for every project.
     world.grant(vec![scope(SCANS, None)]).await;
-    assert!(world.read(ADMIN, &of_a).await.is_ok());
-    assert!(world.read(ADMIN, &of_b).await.is_ok());
-    assert!(world.read(ADMIN, "/all-scans").await.is_ok());
+    world.ok(ADMIN, &of_a).await;
+    world.ok(ADMIN, &of_b).await;
+    world.ok(ADMIN, "/all-scans").await;
     // Moved from all to B, over the same channel.
     world
         .grant(vec![scope(SCANS, Some(vec![world.b.project]))])
@@ -512,7 +536,7 @@ async fn every_step_that_is_missing_is_named_and_a_change_applies_to_the_next_ca
         world.refused(ADMIN, &of_a).await,
         DenialReason::NotGrantedForProject
     );
-    assert!(world.read(ADMIN, &of_b).await.is_ok());
+    world.ok(ADMIN, &of_b).await;
     // Taken away.
     world.grant(Vec::new()).await;
     assert_eq!(world.refused(ADMIN, &of_b).await, DenialReason::NotGranted);
@@ -562,7 +586,7 @@ async fn a_permission_the_manifest_does_not_request_is_refused_even_when_granted
         },
     ];
     world.grant(vec![scope(SCANS, None)]).await;
-    assert!(world.read(ADMIN, &of_a).await.is_ok());
+    world.ok(ADMIN, &of_a).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -574,7 +598,7 @@ async fn a_plugin_reads_no_more_than_the_person_it_acts_for() {
 
     // The member has the permission and access to A only.
     for path in world.paths_of(world.a) {
-        assert!(world.read(MEMBER, &path).await.is_ok(), "{path}");
+        world.ok(MEMBER, &path).await;
     }
     for path in world.paths_of(world.b) {
         assert_eq!(
@@ -730,7 +754,7 @@ async fn reads_are_recorded_with_what_they_used_and_why_they_were_refused() {
         .await;
     let of_a = format!("/vulnerability-scans/{}", world.a.scan);
     let of_b = format!("/vulnerability-scans/{}", world.b.scan);
-    world.read(ADMIN, &of_a).await.expect("scan of A");
+    world.ok(ADMIN, &of_a).await;
     world.refused(ADMIN, &of_b).await;
     world.refused(ADMIN, "/x/plugins").await;
 
@@ -746,6 +770,19 @@ async fn reads_are_recorded_with_what_they_used_and_why_they_were_refused() {
             "project_ids": [world.a.project],
         })
     );
+    // A list filtered by the grant is recorded with what it returned.
+    let filtered = format!("/filtered/{}/{}", world.a.project, world.b.project);
+    assert_eq!(
+        world.ok(ADMIN, &filtered).await,
+        serde_json::json!([world.a.project])
+    );
+    let read = world.audit.of("EXTERNAL_PLUGIN_HOST_OPERATION_SUCCEEDED");
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(
+        read[1].1["api_read"]["project_ids"],
+        serde_json::json!([world.a.project])
+    );
+
     let denied = world.audit.of("EXTERNAL_PLUGIN_HOST_OPERATION_DENIED");
     assert_eq!(denied.len(), 2, "{denied:?}");
     assert_eq!(denied[0].1["actor"]["name"], PLUGIN);
@@ -776,7 +813,7 @@ async fn reads_are_recorded_with_what_they_used_and_why_they_were_refused() {
             .audit
             .of("EXTERNAL_PLUGIN_HOST_OPERATION_SUCCEEDED")
             .len(),
-        1
+        2
     );
     let failed = world.audit.of("EXTERNAL_PLUGIN_HOST_OPERATION_FAILED");
     assert_eq!(failed.len(), 1, "{failed:?}");

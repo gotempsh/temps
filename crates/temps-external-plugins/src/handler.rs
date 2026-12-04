@@ -28,6 +28,10 @@ use crate::service::ExternalPluginsError;
 use crate::service::ExternalPluginsService;
 use temps_plugin_protocol::channel::{PluginActorInfo, PluginAiCapability, PluginHostPermission};
 
+/// The problem type of a change refused because the grants changed since the
+/// `revision` it was decided on, so a client can offer to read them again.
+pub const PLUGIN_GRANTS_CHANGED: &str = "https://temps.sh/probs/plugin-grants-changed";
+
 fn grant_problem(error: crate::grants::GrantError) -> Problem {
     match error {
         crate::grants::GrantError::AiToolsPublication { .. } => {
@@ -51,6 +55,12 @@ fn grant_problem(error: crate::grants::GrantError) -> Problem {
                 .with_title("Plugin Actor Changed")
                 .with_detail(error.to_string())
         }
+        crate::grants::GrantError::Stale { .. } => {
+            temps_core::problemdetails::new(StatusCode::CONFLICT)
+                .with_type(PLUGIN_GRANTS_CHANGED)
+                .with_title("Plugin Grants Changed")
+                .with_detail(error.to_string())
+        }
         crate::grants::GrantError::Database { .. } => {
             tracing::error!(error = %error, "Plugin grant database operation failed");
             temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -65,6 +75,9 @@ fn grant_problem(error: crate::grants::GrantError) -> Problem {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PluginGrantsResponse {
     pub actor: PluginActorInfo,
+    /// Send it back with a change to refuse the change if the grants were
+    /// changed in the meantime.
+    pub revision: String,
     pub requested_permissions: Vec<PluginHostPermission>,
     pub permissions: Vec<PluginHostPermission>,
     pub ai: PluginAiCapability,
@@ -88,6 +101,18 @@ pub struct PluginGrantsResponse {
     pub events: Vec<String>,
     /// What the plugin's container may connect to.
     pub outbound_network: PluginOutboundNetwork,
+}
+
+/// A change of a plugin's grants.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PluginGrantsUpdate {
+    #[serde(flatten)]
+    pub config: crate::grants::PluginGrantConfig,
+    /// The `revision` the change was decided on. When given, the change is
+    /// refused with 409 if the grants were changed since, instead of undoing
+    /// that change. Absent: the change replaces whatever is granted.
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 /// Whether a platform permission a plugin asks for can be granted.
@@ -267,14 +292,14 @@ async fn get_plugin_grants(
     put,
     path = "/x/plugins/{name}/grants",
     params(("name" = String, Path, description = "The plugin's name")),
-    request_body = crate::grants::PluginGrantConfig,
+    request_body = PluginGrantsUpdate,
     responses(
         (status = 200, description = "The permissions now in effect", body = PluginGrantsResponse),
         (status = 400, description = "A permission the plugin did not ask for, or a scope that is not valid", body = temps_core::ProblemDetails),
         (status = 401, description = "Unauthorized", body = temps_core::ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = temps_core::ProblemDetails),
         (status = 404, description = "The plugin is not running or was never added", body = temps_core::ProblemDetails),
-        (status = 409, description = "The plugin was replaced while its permissions were being changed", body = temps_core::ProblemDetails),
+        (status = 409, description = "The plugin was replaced, or its permissions were changed since `revision`", body = temps_core::ProblemDetails),
         (status = 428, description = "Recent verification is required", body = temps_core::ProblemDetails),
         (status = 500, description = "The plugin's permissions could not be saved", body = temps_core::ProblemDetails),
     ),
@@ -285,7 +310,7 @@ async fn put_plugin_grants(
     State(state): State<ExternalPluginsAppState>,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
     Path(name): Path<String>,
-    Json(config): Json<crate::grants::PluginGrantConfig>,
+    Json(PluginGrantsUpdate { config, revision }): Json<PluginGrantsUpdate>,
 ) -> Result<Json<PluginGrantsResponse>, Problem> {
     permission_guard!(auth, SystemAdmin);
     temps_auth::require_sensitive_action(
@@ -326,6 +351,15 @@ async fn put_plugin_grants(
         .await
         .map_err(grant_problem)?;
     let actor_id = old.actor.id.clone();
+    // Refused before it is audited as a change that would happen.
+    if revision
+        .as_deref()
+        .is_some_and(|revision| revision != old.revision)
+    {
+        return Err(grant_problem(crate::grants::GrantError::Stale {
+            plugin_name: name.clone(),
+        }));
+    }
     record_required_audit(
         &state,
         &PluginGrantChangeAudit {
@@ -338,7 +372,7 @@ async fn put_plugin_grants(
     .await?;
     state
         .service
-        .update_plugin_grants_for_actor(&name, &actor_id, config)
+        .update_plugin_grants_for_actor(&name, &actor_id, config, revision.as_deref())
         .await
         .map_err(grant_problem)?;
     record_audit(
@@ -391,6 +425,7 @@ async fn plugin_grants_response(
         .map_err(|error| service_problem(&error))?;
     let configured = state.service.manager().ai_available().await;
     Ok(PluginGrantsResponse {
+        revision: grants.revision,
         api_permissions: PluginApiPermission::all_of(&requested_api, &grants.config),
         permission_projects: grants.config.permission_projects.unwrap_or_default(),
         limitable_permissions: crate::grants::LIMITABLE_PERMISSIONS
@@ -1089,6 +1124,7 @@ pub fn configure_routes() -> Router<ExternalPluginsAppState> {
             services::PluginResourceLimitsResponse,
             crate::manager::ServicePluginState,
             crate::grants::PluginGrantConfig,
+            PluginGrantsUpdate,
             crate::grants::PluginPermissionScope,
             PluginApiPermission,
             PluginApiPermissionKind,
@@ -1717,6 +1753,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_change_decided_on_older_grants_is_a_typed_conflict() {
+        let problem = grant_problem(crate::grants::GrantError::Stale {
+            plugin_name: "reports".into(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&problem.body).expect("problem body");
+        assert_eq!(body["type"], PLUGIN_GRANTS_CHANGED);
+        assert!(body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("changed since they were read")));
+    }
+
     #[tokio::test]
     async fn plugin_grants_write_requires_recent_sensitive_verification() {
         let audit = Arc::new(RecordingAuditLogger::default());
@@ -1727,7 +1776,10 @@ mod tests {
             State(state),
             metadata(),
             Path("safe-plugin".to_string()),
-            Json(crate::grants::PluginGrantConfig::default()),
+            Json(PluginGrantsUpdate {
+                config: crate::grants::PluginGrantConfig::default(),
+                revision: None,
+            }),
         )
         .await
         .expect_err("grant mutation must require sensitive verification");

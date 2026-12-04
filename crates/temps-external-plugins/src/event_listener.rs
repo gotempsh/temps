@@ -290,21 +290,50 @@ impl PluginEventListener {
         }
 
         for target in &targets {
-            // Try the WebSocket channel first (faster, already connected)
-            if manager
-                .send_event_via_channel(&target.plugin, &target.actor, event)
-                .await
-            {
-                debug!(
-                    plugin = %target.plugin,
-                    event_type = %event.event_type,
-                    event_id = %event.id,
-                    "Event delivered to plugin via channel"
-                );
-                continue;
-            }
-            Self::deliver_over_http(manager, target, event).await;
+            Self::deliver_to_target(manager, target, event).await;
         }
+    }
+
+    /// Deliver `event` to one plugin it was listed for, if it is still
+    /// granted it. Returns whether the plugin took it.
+    ///
+    /// The grant is read again here, not only when the plugins were listed:
+    /// the event may have waited behind slower plugins for as long as their
+    /// deliveries took, and a grant taken away meanwhile applies to it, by
+    /// either way in.
+    pub(crate) async fn deliver_to_target(
+        manager: &Arc<ExternalPluginManager>,
+        target: &EventTarget,
+        event: &PluginEvent,
+    ) -> bool {
+        if manager
+            .event_recipient(&target.plugin, event)
+            .await
+            .as_deref()
+            != Some(target.actor.as_str())
+        {
+            debug!(
+                plugin = %target.plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event not delivered: the plugin is no longer granted it"
+            );
+            return false;
+        }
+        // Try the WebSocket channel first (faster, already connected)
+        if manager
+            .send_event_via_channel(&target.plugin, &target.actor, event)
+            .await
+        {
+            debug!(
+                plugin = %target.plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event delivered to plugin via channel"
+            );
+            return true;
+        }
+        Self::deliver_over_http(manager, target, event).await
     }
 
     /// Deliver `event` to a plugin with `POST /_events`, when its channel
@@ -433,6 +462,21 @@ impl PluginEventListener {
         plugin: String,
         event: PluginEvent,
     ) -> bool {
+        // Read again just before starting it: the grant may have changed
+        // since the event was matched, and a service is not started for an
+        // event it would not be given.
+        if !manager
+            .stopped_service_takes_event(&plugin, event.project_id)
+            .await
+        {
+            debug!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event dropped: the plugin is no longer granted it, so it is not started for it"
+            );
+            return false;
+        }
         if let Err(reason) = manager.revive_service(&plugin).await {
             warn!(
                 plugin = %plugin,

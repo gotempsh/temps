@@ -141,9 +141,10 @@ impl ExternalPluginsService {
         name: &str,
         actor_id: &str,
         config: crate::grants::PluginGrantConfig,
+        expected_revision: Option<&str>,
     ) -> Result<crate::grants::PluginGrants, crate::grants::GrantError> {
         crate::grants::PluginGrantService::new(self.db.clone())
-            .update_for_actor(name, actor_id, config)
+            .update_for_actor(name, actor_id, config, expected_revision)
             .await
     }
 

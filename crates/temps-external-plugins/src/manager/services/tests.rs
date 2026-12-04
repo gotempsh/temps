@@ -2073,6 +2073,33 @@ async fn an_event_starts_an_idle_plugin_only_when_it_may_receive_events() {
             .is_some_and(|status| status.state == ServicePluginState::Asleep)
     })
     .await;
+    // An event matched while it was granted, whose grant was taken away
+    // before the service was started for it, does not start it.
+    let granted = PluginGrantService::new(platform.db());
+    granted
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(
+        !PluginEventListener::deliver_after_start(
+            manager.clone(),
+            "reports".to_string(),
+            event.clone()
+        )
+        .await
+    );
+    assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 1);
+    granted
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
+
     platform.waker.fail.store(true, AtomicOrdering::SeqCst);
     for _ in 0..2 {
         assert!(
@@ -2340,6 +2367,29 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
     );
     assert!(PluginEventListener::deliver_over_http(&manager, &listed[0], &event).await);
     assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    // A grant taken away after the event's plugins were listed, while it
+    // waited for its turn, applies to it.
+    grants
+        .update("reports", PluginGrantConfig::default())
+        .await
+        .expect("revoke events");
+    assert!(!PluginEventListener::deliver_to_target(&manager, &listed[0], &event).await);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    grants
+        .update(
+            "reports",
+            PluginGrantConfig {
+                permissions: vec![PluginHostPermission::EventsRead],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant events again");
+    assert!(PluginEventListener::deliver_to_target(&manager, &listed[0], &event).await);
+    eventually("the granted plugin is given the event again", || async {
+        plugin.events.load(AtomicOrdering::SeqCst) == 3
+    })
+    .await;
     let of_type = |event_type: &str| temps_plugin_protocol::PluginEvent {
         event_type: event_type.to_string(),
         ..event.clone()
@@ -2368,7 +2418,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
             .await
     );
     assert!(!PluginEventListener::deliver_over_http(&manager, &replaced, &event).await);
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 3);
 
     assert!(!manager.disable_service("absent").await, "no such plugin");
     assert!(manager.disable_service("reports").await);
@@ -2418,7 +2468,7 @@ async fn a_disabled_plugin_is_cut_off_at_once_and_stays_off_until_it_is_enabled(
             .map(|status| status.state),
         Some(ServicePluginState::Disabled)
     );
-    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(plugin.events.load(AtomicOrdering::SeqCst), 3);
     assert_eq!(platform.waker.wakes.load(AtomicOrdering::SeqCst), 0);
 
     // A restarted Temps keeps it off, and keeps its routes.

@@ -37,6 +37,8 @@ A name this Temps does not know is shown as not available and breaks nothing. Th
 
 Different permissions may reach different projects. Nothing is granted by being asked for. Grants are read for each call, so a change applies to the next one, on a channel that is already open.
 
+The grants come with a revision, a digest of what they hold. A change sent with the revision it was decided on is refused with 409 if they changed since, so a screen left open, or a CLI change of one part, cannot put back what another administrator took away.
+
 A build that stops asking for a permission loses the grant with it, and an update that asks for a new one waits for approval and starts with it off (ADR-120 D5).
 
 ### D3. What a call may read
@@ -48,7 +50,7 @@ A call reads what all of these allow:
 3. the person the plugin acts for holds it now, and has access to that project;
 4. the permission is one a plugin may hold (D5).
 
-A plugin never acts on its own: a call without the short-lived token of a signed-in person, API key or deployment token is refused, as before.
+A plugin never acts on its own: a call without the short-lived token of a signed-in person, API key or deployment token is refused, as before. An API key confined to one project reaches through a plugin only the paths it reaches over HTTP.
 
 ### D4. Enforced where every handler already asks
 
@@ -86,7 +88,7 @@ Permissions over things that belong to no project (domains, backups, mail provid
 
 ### D6. Refusals say which step
 
-A refusal carries one of `not_requested`, `not_granted`, `not_granted_for_project`, `never_delegable` and `caller_lacks`, with a message for a person. A refusal for a project does not name it. Reads and refusals are audited with the plugin, the person, the permissions used and the projects; changes to grants are audited with what they were and what they became, before they are saved.
+A refusal carries one of `not_requested`, `not_granted`, `not_granted_for_project`, `never_delegable` and `caller_lacks`, with a message for a person. A refusal for a project does not name it. Reads and refusals are audited with the plugin, the person, the permissions used and the projects, including those a filtered list returned; changes to grants are audited with what they were and what they became, before they are saved.
 
 ### D7. Existing plugins and writes
 

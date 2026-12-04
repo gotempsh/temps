@@ -28,7 +28,7 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { imageWithContent } from '@/lib/plugin-image'
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 
@@ -198,6 +198,15 @@ function useUpdateApproval({
 }: UpdateApproval) {
   const approve = useApprovePluginUpdate()
   const update = plugin?.pending_update
+  // An approval that ends after the reader left does not take them anywhere.
+  // Set in an effect so a remount in Strict Mode sets it again.
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   async function submit() {
     if (!plugin || !update) return
     try {
@@ -208,7 +217,8 @@ function useUpdateApproval({
       toast.success(
         `${approved.name} now runs deployment #${approved.deployment_id}.`
       )
-      onApproved?.(approved.name, approved.difference.asks_for_more)
+      if (mounted.current)
+        onApproved?.(approved.name, approved.difference.asks_for_more)
     } catch (error) {
       // Any other failure is shown by the app-wide mutation error handler
       // with the server's reason, and repeated next to the review.

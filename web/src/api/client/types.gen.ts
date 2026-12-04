@@ -29088,6 +29088,11 @@ export type PluginGrantsResponse = {
     public_paths: Array<string>;
     requested_permissions: Array<PluginHostPermission>;
     /**
+     * Send it back with a change to refuse the change if the grants were
+     * changed in the meantime.
+     */
+    revision: string;
+    /**
      * What a plugin granted `api_write` may change. Empty: nothing.
      */
     write_areas: Array<PluginWriteArea>;
@@ -29095,6 +29100,18 @@ export type PluginGrantsResponse = {
      * The only projects those changes may touch. Absent: every project.
      */
     write_project_ids?: Array<number> | null;
+};
+
+/**
+ * A change of a plugin's grants.
+ */
+export type PluginGrantsUpdate = PluginGrantConfig & {
+    /**
+     * The `revision` the change was decided on. When given, the change is
+     * refused with 409 if the grants were changed since, instead of undoing
+     * that change. Absent: the change replaces whatever is granted.
+     */
+    revision?: string | null;
 };
 
 /**
@@ -114704,7 +114721,7 @@ export type GetPluginGrantsResponses = {
 export type GetPluginGrantsResponse = GetPluginGrantsResponses[keyof GetPluginGrantsResponses];
 
 export type PutPluginGrantsData = {
-    body: PluginGrantConfig;
+    body: PluginGrantsUpdate;
     path: {
         /**
          * The plugin's name
@@ -114733,7 +114750,7 @@ export type PutPluginGrantsErrors = {
      */
     404: ProblemDetails;
     /**
-     * The plugin was replaced while its permissions were being changed
+     * The plugin was replaced, or its permissions were changed since `revision`
      */
     409: ProblemDetails;
     /**

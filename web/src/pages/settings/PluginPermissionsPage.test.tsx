@@ -28,9 +28,11 @@ const grants = (
   granted: Pick<
     PluginGrantsResponse['api_permissions'][number],
     'granted' | 'project_ids'
-  > = { granted: false }
+  > = { granted: false },
+  revision = 'r1'
 ): PluginGrantsResponse => ({
   actor: { id: 'actor-1', name: 'reports', active: true },
+  revision,
   ai: {
     configured: true,
     daily_call_limit: 100,
@@ -112,7 +114,7 @@ test('permissions are a page: one is allowed for a chosen service and saved', as
       }),
     'PUT /x/plugins/reports/grants': async (request) => {
       sent = await request.json()
-      return jsonResponse(grants({ granted: true, project_ids: [7] }))
+      return jsonResponse(grants({ granted: true, project_ids: [7] }, 'r2'))
     },
   })
   const view = mount('/settings/plugins/reports/permissions')
@@ -143,6 +145,8 @@ test('permissions are a page: one is allowed for a chosen service and saved', as
   fireEvent.click(saveButton())
   await waitFor(() => expect(sent).toBeDefined())
   expect(sent).toMatchObject({
+    // What the change was decided on, so a newer change is not undone.
+    revision: 'r1',
     permissions: ['projects_read'],
     api_permissions: [
       { permission: 'vulnerability_scans:read', project_ids: [7] },
@@ -152,6 +156,59 @@ test('permissions are a page: one is allowed for a chosen service and saved', as
   // Saved: the page stays, with nothing left to save.
   await waitFor(() => expect(saveButton().disabled).toBe(true))
   expect(view.getByText('1 service chosen.')).toBeTruthy()
+})
+
+test('a save refused because the grants changed says so, and loads them again', async () => {
+  let reads = 0
+  mockApi({
+    'GET /x/plugins/reports/grants': () => {
+      reads += 1
+      return jsonResponse(
+        reads === 1
+          ? grants()
+          : grants({ granted: true, project_ids: null }, 'r2')
+      )
+    },
+    'GET /projects': () =>
+      jsonResponse({
+        projects: [{ id: 7, name: 'storefront', slug: 'storefront' }],
+        total: 1,
+      }),
+    'PUT /x/plugins/reports/grants': () =>
+      jsonResponse(
+        // As Temps answers it: no status in the body.
+        {
+          type: 'https://temps.sh/probs/plugin-grants-changed',
+          title: 'Plugin Grants Changed',
+          detail:
+            "The grants of plugin 'reports' were changed since they were read; read them again and reapply the change",
+        },
+        409
+      ),
+  })
+  const view = mount('/settings/plugins/reports/permissions')
+  const group = await view.findByRole('radiogroup', {
+    name: 'Access: Read vulnerability scans',
+  })
+  fireEvent.click(
+    Array.from(group.querySelectorAll('button')).find(
+      (button) => button.textContent === 'All services'
+    )!
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Save permissions' }))
+
+  // Said next to the save button, and stays there.
+  const alert = await view.findByRole('alert')
+  expect(alert.textContent).toContain('were changed since they were read')
+  fireEvent.click(
+    view.getByRole('button', { name: 'Load the current permissions' })
+  )
+  await waitFor(() => expect(reads).toBe(2))
+  await waitFor(() => expect(view.queryByRole('alert')).toBeNull())
+  const saveButton = view.getByRole('button', {
+    name: 'Save permissions',
+  }) as HTMLButtonElement
+  expect(saveButton.disabled).toBe(true)
 })
 
 test('what could not be read is not shown as not allowed', async () => {
@@ -235,4 +292,70 @@ test('an update is reviewed on its page, and one that asks for more ends on the 
       '/settings/plugins/reports/permissions'
     )
   )
+})
+
+test('an approval that ends after the reader left takes them nowhere', async () => {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  const difference = {
+    version_from: '1.0.0',
+    version_to: '1.1.0',
+    added_permissions: [],
+    removed_permissions: [],
+    added_api_permissions: [],
+    removed_api_permissions: [],
+    added_capabilities: [],
+    added_public_paths: [],
+    added_events: [],
+    // Would end on the permissions page.
+    asks_for_more: true,
+  }
+  let answer: (response: Response) => void = () => {}
+  let approvals = 0
+  mockApi({
+    'GET /x/plugins/services': () =>
+      jsonResponse({
+        configured: true,
+        plugins: [
+          {
+            name: 'reports',
+            state: 'update_waiting',
+            pinned_deployment_id: 41,
+            pending_update: {
+              deployment_id: 42,
+              review: 'review-42',
+              since: '2026-11-28T10:00:00Z',
+              difference,
+            },
+          } as unknown as ServicePluginResponse,
+        ],
+        total: 1,
+        page: 1,
+        page_size: 100,
+        retired: [],
+      }),
+    'POST /x/plugins/reports/update/approve': () => {
+      approvals += 1
+      return new Promise<Response>((resolve) => {
+        answer = resolve
+      })
+    },
+  })
+  const view = mount('/settings/plugins/reports/update')
+  fireEvent.click(await view.findByRole('button', { name: 'Approve update' }))
+  await waitFor(() => expect(approvals).toBe(1))
+  fireEvent.click(view.getByRole('link', { name: 'Not now' }))
+  await waitFor(() =>
+    expect(view.getByTestId('where').textContent).toBe('/settings/plugins')
+  )
+  // The reader went to the plugins list, and only then the approval ends.
+  answer(
+    jsonResponse({
+      name: 'reports',
+      version: '1.1.0',
+      deployment_id: 42,
+      difference,
+    })
+  )
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(view.getByTestId('where').textContent).toBe('/settings/plugins')
 })

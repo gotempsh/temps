@@ -182,8 +182,13 @@ bunx --bun @temps-sdk/cli plugin grants get route-checker
 ```
 
 `plugin grants set --grant` replaces the list of host permissions: it revokes every one it
-does not repeat, and leaves what the plugin may read through the API as it is. `--api` and `--limit` replace what the plugin may read through the API and
-where, and given alone they keep the rest. Show the administrator what `get` prints and the complete list you propose.
+does not repeat, `api_read` included, and keeps only the named platform permissions granted
+with `--api`. `--api` replaces those named platform permissions, each for every service or
+for some (`--api vulnerability_scans:read=7`). `--limit` replaces the services a host
+permission such as `api_read` or `deployments_read` reaches (`--limit api_read=7`); it does
+not change a named platform permission. Given alone, `--api` and `--limit` keep the rest,
+and are refused if someone changed the grants in between. Show the administrator what `get`
+prints and the complete list you propose.
 
 **The person runs:**
 
@@ -200,9 +205,10 @@ instance data directory is refused.
 A newly added plugin has no permissions. Grant only permissions declared and used by the
 plugin. For data beyond projects, environments and deployments, the manifest requests the
 platform permission the endpoint needs with a reason (`api_permission` in Rust,
-`requestApiPermission` in TypeScript), and an administrator allows each for every service
-or for chosen ones; read it with `PlatformApi::get` or `ctx.temps.readApi`, and treat a
-refusal as a normal state. A declaration does not self-approve a grant. An update is a new deployment of the
+`requestApiPermission` in TypeScript), and an administrator allows each one that belongs to
+a service for every service or for chosen ones, and one over the whole installation (domains,
+backups) on or off; read it with `PlatformApi::get` or `ctx.temps.readApi` (`get_text` and
+`readApiText` for an endpoint that answers with text), and treat a refusal as a normal state. A declaration does not self-approve a grant. An update is a new deployment of the
 service. Temps does not follow it: the plugin is pinned to the build an administrator
 approved, the new build waits with what it asks for beyond the approved one, and it runs
 as the plugin only once an administrator approves that deployment. Approving allows no

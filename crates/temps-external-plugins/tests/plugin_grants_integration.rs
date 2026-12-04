@@ -609,3 +609,70 @@ async fn test_update_permission_scopes_persist_are_edited_and_survive_a_client_w
         "a refused change changes nothing"
     );
 }
+
+#[tokio::test]
+async fn test_a_save_decided_on_grants_changed_since_is_refused() {
+    let Some(database) = boot_database().await else {
+        return;
+    };
+    let service = PluginGrantService::new(database.connection_arc());
+    let actor = service
+        .ensure_actor("contested-plugin", "sha256:first", "service:contested")
+        .await
+        .expect("create plugin actor");
+    let read = service.get("contested-plugin").await.expect("grants");
+
+    // Two administrators read the same grants. The first saves.
+    let first = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            configured_grants(),
+            Some(&read.revision),
+        )
+        .await
+        .expect("a save on the current grants");
+    assert_ne!(first.revision, read.revision, "a change moves the revision");
+
+    // The second decided on what the first has replaced, and is refused
+    // rather than taking the first one's change back.
+    let stale = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            PluginGrantConfig::default(),
+            Some(&read.revision),
+        )
+        .await;
+    assert!(
+        matches!(&stale, Err(GrantError::Stale { plugin_name }) if plugin_name == "contested-plugin"),
+        "{stale:?}"
+    );
+    let kept = service.get("contested-plugin").await.expect("grants");
+    assert_eq!(kept.config.permissions, configured_grants().permissions);
+    assert_eq!(kept.revision, first.revision);
+
+    // Saving what is already granted changes nothing, revision included.
+    let same = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            configured_grants(),
+            Some(&first.revision),
+        )
+        .await
+        .expect("a save on the current grants");
+    assert_eq!(same.revision, first.revision);
+
+    // Without a revision, a save replaces whatever is granted, as before.
+    let replaced = service
+        .update_for_actor(
+            "contested-plugin",
+            &actor.actor.id,
+            PluginGrantConfig::default(),
+            None,
+        )
+        .await
+        .expect("a save without a revision");
+    assert!(replaced.config.permissions.is_empty());
+}

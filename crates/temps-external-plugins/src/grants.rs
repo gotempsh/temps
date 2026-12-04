@@ -130,6 +130,18 @@ impl Default for PluginGrantConfig {
 pub struct PluginGrants {
     pub actor: PluginActorInfo,
     pub config: PluginGrantConfig,
+    /// Changes whenever what is granted changes, so a save can be refused
+    /// when it was decided on grants that are no longer current.
+    pub revision: String,
+}
+
+/// SQL for the revision of the grants `grants` of actor `actor`: a digest of
+/// everything a grant decides, read with the same defaults as a plugin with
+/// no grants row. Writes that change nothing leave it as it was.
+fn revision_sql(actor: &str, grants: &str) -> String {
+    format!(
+        "md5(concat_ws('|',{actor}::text,COALESCE({grants}.permissions,ARRAY[]::text[])::text,COALESCE({grants}.ai_daily_call_limit,100)::text,COALESCE({grants}.ai_max_output_tokens,1024)::text,COALESCE({grants}.write_areas,ARRAY[]::text[])::text,COALESCE({grants}.write_project_ids::text,'all'),COALESCE({grants}.api_permissions,'[]'::jsonb)::text,COALESCE({grants}.permission_projects,'[]'::jsonb)::text))"
+    )
 }
 
 /// A plugin that runs as a Temps service, as its actor row records it.
@@ -164,6 +176,10 @@ pub enum GrantError {
     Invalid { plugin_name: String, reason: String },
     #[error("Plugin actor for '{plugin_name}' changed while grants were being approved")]
     ActorChanged { plugin_name: String },
+    #[error(
+        "The grants of plugin '{plugin_name}' were changed since they were read; read them again and reapply the change"
+    )]
+    Stale { plugin_name: String },
     #[error("Database operation '{operation}' failed for plugin '{plugin_name}': {source}")]
     Database {
         plugin_name: String,
@@ -222,6 +238,7 @@ impl PluginGrantService {
                 active: false,
             },
             config: PluginGrantConfig::default(),
+            revision: String::new(),
         })
     }
 
@@ -535,7 +552,7 @@ impl PluginGrantService {
 
     pub async fn get(&self, plugin_name: &str) -> Result<PluginGrants, GrantError> {
         let row = self.db.query_one(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "SELECT a.id::text AS id,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens,COALESCE(g.write_areas,ARRAY[]::text[]) AS write_areas,g.write_project_ids,COALESCE(g.api_permissions,'[]'::jsonb) AS api_permissions,COALESCE(g.permission_projects,'[]'::jsonb) AS permission_projects FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE",
+            format!("SELECT a.id::text AS id,{} AS revision,a.plugin_name,a.active,COALESCE(g.permissions,ARRAY[]::text[]) AS permissions,COALESCE(g.ai_daily_call_limit,100) AS ai_daily_call_limit,COALESCE(g.ai_max_output_tokens,1024) AS ai_max_output_tokens,COALESCE(g.write_areas,ARRAY[]::text[]) AS write_areas,g.write_project_ids,COALESCE(g.api_permissions,'[]'::jsonb) AS api_permissions,COALESCE(g.permission_projects,'[]'::jsonb) AS permission_projects FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.active=TRUE", revision_sql("a.id", "g")),
             [plugin_name.into()])).await
             .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "read grants", source })?
             .ok_or_else(|| GrantError::NotFound { plugin_name: plugin_name.into() })?;
@@ -624,6 +641,9 @@ impl PluginGrantService {
                 api_permissions: Some(api_permissions),
                 permission_projects: Some(permission_projects),
             },
+            revision: row
+                .try_get("", "revision")
+                .map_err(decode("decode grants revision"))?,
         })
     }
 
@@ -634,15 +654,19 @@ impl PluginGrantService {
     ) -> Result<PluginGrants, GrantError> {
         validate(plugin_name, &config)?;
         let current = self.get(plugin_name).await?;
-        self.update_for_actor(plugin_name, &current.actor.id, config)
+        self.update_for_actor(plugin_name, &current.actor.id, config, None)
             .await
     }
 
+    /// Replace the grants of `actor_id`. With `expected_revision`, only if
+    /// they are still the grants of that revision: a decision made on grants
+    /// someone has changed since is refused rather than undoing that change.
     pub async fn update_for_actor(
         &self,
         plugin_name: &str,
         actor_id: &str,
         config: PluginGrantConfig,
+        expected_revision: Option<&str>,
     ) -> Result<PluginGrants, GrantError> {
         validate(plugin_name, &config)?;
         self.ensure_projects_exist(plugin_name, &config).await?;
@@ -668,11 +692,49 @@ impl PluginGrantService {
             .iter()
             .map(|area| area.as_str().to_string())
             .collect::<Vec<_>>();
-        let result = self.db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
-            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens,write_areas,write_project_ids,api_permissions,permission_projects) SELECT id,$3,$4,$5,$6,$7,COALESCE($8::jsonb,'[]'::jsonb),COALESCE($9::jsonb,'[]'::jsonb) FROM external_plugin_actors WHERE plugin_name=$1 AND id=$2::uuid AND active=TRUE ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,write_areas=EXCLUDED.write_areas,write_project_ids=EXCLUDED.write_project_ids,api_permissions=COALESCE($8::jsonb,external_plugin_grants.api_permissions),permission_projects=COALESCE($9::jsonb,external_plugin_grants.permission_projects),updated_at=NOW()",
-            [plugin_name.into(), actor_id.into(), values.into(), (config.ai_daily_call_limit as i32).into(), (config.ai_max_output_tokens as i32).into(), areas.into(), config.write_project_ids.clone().into(), api_permissions.into(), permission_projects.into()])).await
-            .map_err(|source| GrantError::Database { plugin_name: plugin_name.into(), operation: "update grants", source })?;
+        // The revision is compared where the row is read and again on the
+        // row a concurrent save may have written in between.
+        let sql = format!(
+            "INSERT INTO external_plugin_grants(actor_id,permissions,ai_daily_call_limit,ai_max_output_tokens,write_areas,write_project_ids,api_permissions,permission_projects) SELECT a.id,$3,$4,$5,$6,$7,COALESCE($8::jsonb,'[]'::jsonb),COALESCE($9::jsonb,'[]'::jsonb) FROM external_plugin_actors a LEFT JOIN external_plugin_grants g ON g.actor_id=a.id WHERE a.plugin_name=$1 AND a.id=$2::uuid AND a.active=TRUE AND ($10::text IS NULL OR {current}=$10) ON CONFLICT(actor_id) DO UPDATE SET permissions=EXCLUDED.permissions,ai_daily_call_limit=EXCLUDED.ai_daily_call_limit,ai_max_output_tokens=EXCLUDED.ai_max_output_tokens,write_areas=EXCLUDED.write_areas,write_project_ids=EXCLUDED.write_project_ids,api_permissions=COALESCE($8::jsonb,external_plugin_grants.api_permissions),permission_projects=COALESCE($9::jsonb,external_plugin_grants.permission_projects),updated_at=NOW() WHERE $10::text IS NULL OR {stored}=$10",
+            current = revision_sql("a.id", "g"),
+            stored = revision_sql("external_plugin_grants.actor_id", "external_plugin_grants"),
+        );
+        let result = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                sql,
+                [
+                    plugin_name.into(),
+                    actor_id.into(),
+                    values.into(),
+                    (config.ai_daily_call_limit as i32).into(),
+                    (config.ai_max_output_tokens as i32).into(),
+                    areas.into(),
+                    config.write_project_ids.clone().into(),
+                    api_permissions.into(),
+                    permission_projects.into(),
+                    expected_revision.map(str::to_string).into(),
+                ],
+            ))
+            .await
+            .map_err(|source| GrantError::Database {
+                plugin_name: plugin_name.into(),
+                operation: "update grants",
+                source,
+            })?;
         if result.rows_affected() != 1 {
+            // Nothing was written: either the actor was replaced, or, with a
+            // revision, the grants changed since they were read.
+            if expected_revision.is_some() {
+                if let Ok(current) = self.get(plugin_name).await {
+                    if current.actor.id == actor_id {
+                        return Err(GrantError::Stale {
+                            plugin_name: plugin_name.into(),
+                        });
+                    }
+                }
+            }
             return Err(GrantError::ActorChanged {
                 plugin_name: plugin_name.into(),
             });
@@ -999,6 +1061,7 @@ mod tests {
                 "rotated-plugin",
                 "00000000-0000-0000-0000-000000000001",
                 PluginGrantConfig::default(),
+                None,
             )
             .await;
 

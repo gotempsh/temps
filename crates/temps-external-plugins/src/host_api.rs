@@ -422,6 +422,11 @@ impl RouterHostApi {
     ) -> Result<DelegatedCall, ChannelError> {
         let auth = self.resolve_actor(plugin, &call).await?;
         let acting_user_id = auth.user_id();
+        // An API key confined to one project stays confined when a plugin
+        // acts for it. Over HTTP the authentication middleware checks the
+        // path; it does not for a context injected here, so it is checked
+        // before the router is asked.
+        let outside_key_scope = temps_auth::enforce_api_key_path(&auth, &call.path).err();
         let (auth, delegation) = match grant {
             None => (auth, None),
             Some(grant) => {
@@ -493,12 +498,15 @@ impl RouterHostApi {
 
         debug!(plugin = %plugin, method = %call.method.as_str(), uri = %uri, "Serving plugin API call");
 
-        let response = self.router.clone().oneshot(request).await.map_err(|e| {
-            ChannelError::new(
-                ChannelErrorCode::Internal,
-                format!("Platform router failed to serve {uri} for plugin '{plugin}': {e}"),
-            )
-        })?;
+        let response = match outside_key_scope {
+            Some(refused) => axum::response::IntoResponse::into_response(refused),
+            None => self.router.clone().oneshot(request).await.map_err(|e| {
+                ChannelError::new(
+                    ChannelErrorCode::Internal,
+                    format!("Platform router failed to serve {uri} for plugin '{plugin}': {e}"),
+                )
+            })?,
+        };
 
         let status = response.status().as_u16();
         // Judged before the body is read: an answer the plugin may not have is
@@ -926,6 +934,67 @@ mod tests {
         drop(api);
         let sql = transaction_sql(db);
         assert!(sql.contains("\"api_keys\".\"is_active\" ="), "{sql}");
+    }
+
+    /// A key confined to one project reaches only that project's paths
+    /// through a plugin, as it does over HTTP.
+    #[tokio::test]
+    async fn a_project_scoped_api_key_stays_in_its_scope_through_a_plugin() {
+        let crypto = crypto();
+        let mut key = api_key(None);
+        key.project_id = Some(7);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user()]])
+            .append_query_results([vec![key.clone()]])
+            .append_query_results([vec![owner_admin_grants(0)]])
+            .append_query_results([vec![user()]])
+            .append_query_results([vec![key]])
+            .append_query_results([vec![owner_admin_grants(0)]])
+            .into_connection();
+        let db = Arc::new(db);
+        let users = Arc::new(UserService::new(
+            db.clone(),
+            Arc::new(
+                temps_core::EncryptionService::new(&"7a".repeat(32))
+                    .expect("fixed test key must be valid"),
+            ),
+        ));
+        let router = Router::new()
+            .route("/api/projects", axum::routing::get(|| async { "[]" }))
+            .route(
+                "/api/projects/7/deployments",
+                axum::routing::get(|| async { "[]" }),
+            );
+        let api = RouterHostApi::new(router, db, crypto.clone(), users);
+        let call = |path: &str| ApiCall {
+            path: path.to_string(),
+            ..actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 })
+        };
+
+        let outside = api
+            .call(TEST_PLUGIN, call("/projects"), ApiAccess::Caller)
+            .await
+            .expect("a refusal is an answer");
+        assert_eq!(outside.result.status, 403);
+        assert!(
+            outside
+                .result
+                .body
+                .as_str()
+                .contains("confined to project 7"),
+            "{}",
+            outside.result.body.as_str()
+        );
+
+        let inside = api
+            .call(
+                TEST_PLUGIN,
+                call("/projects/7/deployments"),
+                ApiAccess::Caller,
+            )
+            .await
+            .expect("an answer");
+        assert_eq!(inside.result.status, 200);
     }
 
     #[tokio::test]

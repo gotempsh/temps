@@ -14,6 +14,7 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useDebounce } from '@/hooks/useDebounce'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { problemDetail } from '@/lib/api-problem'
 import { RUNNING_PLUGINS_URL } from '@/lib/add-plugin-navigation'
 import {
   grantedApiPermissions,
@@ -24,6 +25,8 @@ import {
   type PluginGrantsValues,
 } from '@/lib/plugin-grants'
 import { canManageExternalPlugins } from '@/lib/plugin-registry'
+import { isStepUpRequired } from '@/lib/sensitiveActionProblem'
+import { Button } from '@/components/ui/button'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { PageHeader, SaveRow } from '@temps-sdk/ds'
@@ -116,15 +119,35 @@ function PluginPermissions({ name }: { name: string }) {
         ))}
       </div>
     )
-  return <PluginPermissionsForm name={name} grants={grants.data} />
+  // A new revision is a new starting point: what was read is what is edited.
+  return (
+    <PluginPermissionsForm
+      key={grants.data.revision}
+      name={name}
+      grants={grants.data}
+      onReload={() => void grants.refetch()}
+    />
+  )
+}
+
+/** Whether a save was refused because the grants changed after they were read. */
+function changedSinceRead(error: unknown): boolean {
+  return (
+    !!error &&
+    typeof error === 'object' &&
+    (error as { type?: unknown }).type ===
+      'https://temps.sh/probs/plugin-grants-changed'
+  )
 }
 
 function PluginPermissionsForm({
   name,
   grants,
+  onReload,
 }: {
   name: string
   grants: PluginGrantsResponse
+  onReload: () => void
 }) {
   const queries = useQueryClient()
   const { handleSensitiveActionError, verificationDialog } =
@@ -152,7 +175,9 @@ function PluginPermissionsForm({
       (
         await putPluginGrants({
           path: { name },
-          body: pluginGrantsBody(values),
+          // Refused if someone changed the grants since they were read,
+          // instead of undoing their change.
+          body: { ...pluginGrantsBody(values), revision: grants.revision },
           throwOnError: true,
         })
       ).data,
@@ -168,7 +193,7 @@ function PluginPermissionsForm({
     try {
       await save.mutateAsync(values)
     } catch (error) {
-      // Failures are toasted by the app-wide mutation error handler.
+      // Any other failure is shown next to the save button.
       handleSensitiveActionError(error, () => void submit(values))
     }
   }
@@ -225,6 +250,29 @@ function PluginPermissionsForm({
             {message}
           </p>
         ))}
+        {save.isError && !isStepUpRequired(save.error) && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-3 text-sm text-destructive"
+          >
+            <span>
+              {problemDetail(
+                save.error,
+                'The permissions were not saved. Try again.'
+              )}
+            </span>
+            {changedSinceRead(save.error) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onReload}
+              >
+                Load the current permissions
+              </Button>
+            )}
+          </div>
+        )}
         <SaveRow
           sticky
           dirty={form.formState.isDirty}

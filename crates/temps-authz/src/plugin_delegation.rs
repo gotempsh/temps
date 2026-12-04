@@ -285,6 +285,8 @@ struct Observed {
     projects: BTreeSet<i32>,
     /// Permissions whose projects the handler applied to its own query.
     filtered: Vec<Permission>,
+    /// Projects such a filtered list returned, for the record of the read.
+    listed: BTreeSet<i32>,
     /// The most recent refusal.
     denial: Option<DelegationDenial>,
 }
@@ -448,11 +450,18 @@ impl PluginDelegation {
             .unwrap_or_default()
     }
 
-    /// The projects the handler's guards let through.
+    /// The projects the handler's guards let through, and those a list
+    /// filtered by the grant returned.
     pub fn projects(&self) -> Vec<i32> {
         self.observed()
-            .map(|observed| observed.projects.iter().copied().collect())
+            .map(|observed| observed.projects.union(&observed.listed).copied().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn record_listed(&self, projects: impl IntoIterator<Item = i32>) {
+        if let Some(mut observed) = self.observed() {
+            observed.listed.extend(projects);
+        }
     }
 
     /// Whether the handler's answer may be handed to the plugin.
@@ -529,6 +538,18 @@ impl AuthContext {
     /// to a plugin whose permission is limited to some projects.
     pub fn delegated_project_filter(&self, permission: &Permission) -> Option<Vec<i32>> {
         self.delegation()?.filter_for(permission)
+    }
+
+    /// Record the projects a list returned to a plugin, so the record of the
+    /// read names them. Nothing for a call that is not a plugin's.
+    ///
+    /// A handler that filters by [`AuthContext::delegated_project_filter`]
+    /// calls it with the projects of the page it answers with. It proves
+    /// nothing: the filter is what keeps the list inside the grant.
+    pub fn record_delegated_listing(&self, projects: impl IntoIterator<Item = i32>) {
+        if let Some(delegation) = self.delegation() {
+            delegation.record_listed(projects);
+        }
     }
 
     /// The refusal for a project outside the plugin's grant, used by the
@@ -884,6 +905,24 @@ mod tests {
 
         // Not a plugin's call at all.
         assert_eq!(admin().delegated_project_filter(&projects), None);
+    }
+
+    #[test]
+    fn what_a_filtered_list_returned_is_recorded_and_proves_nothing() {
+        let projects = Permission::ProjectsRead;
+        let (auth, delegation) = delegated(&admin(), &[(projects, only(&[PROJECT_A]))]);
+        assert!(auth.has_permission(&projects));
+        // Recorded, but a list that did not filter is still refused.
+        auth.record_delegated_listing([PROJECT_A]);
+        assert_eq!(delegation.projects(), vec![PROJECT_A]);
+        assert_eq!(
+            delegation.verify(),
+            Err(DelegationDenial::NotTiedToAProject(projects))
+        );
+        auth.delegated_project_filter(&projects);
+        assert_eq!(delegation.verify(), Ok(()));
+        // Nothing to record on a call that is not a plugin's.
+        admin().record_delegated_listing([PROJECT_A]);
     }
 
     #[test]
