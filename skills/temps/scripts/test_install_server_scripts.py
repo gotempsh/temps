@@ -285,15 +285,23 @@ class ClosePublicPortsUfwTests(unittest.TestCase):
         person = blocks(section("Close the public ports"), "bash person-runs")
         self.assertEqual(len(person), 1)
         self.commands: dict[str, list[str]] = {}
+        self.lines: list[str] = []
         state = None
         for line in person[0].splitlines():
             if line.startswith("# ufw="):
                 state = line.removeprefix("# ufw=")
             elif line.strip():
+                self.lines.append(line)
                 inner = re.search(r"sudo sh -c '([^']*)'", line)
                 self.assertIsNotNone(inner, line)
                 self.commands[state] = [part.strip() for part in inner.group(1).split("&&")]
         self.assertEqual(set(self.commands), {"inactive", "active"})
+
+    def test_the_user_connects_through_the_destination_in_use(self):
+        # <destination> keeps an alias, and its keys, when the alias already
+        # points at the private address; a bare user@address would drop them.
+        for line in self.lines:
+            self.assertRegex(line, r"^ssh -t -p <port> -i <key file> <destination> ", line)
 
     def test_no_rule_is_tied_to_one_interface(self):
         # The public address can arrive on any interface (several NICs, cloud

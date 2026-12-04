@@ -219,7 +219,9 @@ it here and signs in to the same account. Wait.
 
 ### SSH over the private network
 
-Skip when `<ssh host>` already is `<private ip>`. Otherwise the new name has
+When `<ssh host>` already is `<private ip>`, you already connect over the
+private network: keep `<destination>` as it is, alias and all, so its keys and
+settings stay in use, and go on to the table below. Otherwise the new name has
 none of an alias's settings. See which keys SSH would use for it:
 
 ```sh
@@ -247,7 +249,7 @@ From then on, everywhere in this guide and in
 
 | Placeholder | Is |
 |---|---|
-| `<destination>` | `<user>@<private ip>` |
+| `<destination>` | `<user>@<private ip>`, with the options above; unchanged when you already connected over the private network |
 | `<server ip>` | `<private ip>` |
 | The address | `<private-ip-with-dashes>.sslip.io`, or their domain with both A records on `<private ip>` |
 | Step 5 | `scheme=http` |
@@ -549,9 +551,9 @@ private network works:
 
 ```bash person-runs
 # ufw=inactive
-ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw default allow incoming && ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range> && ufw enable'"
+ssh -t -p <port> -i <key file> <destination> "sudo sh -c 'ufw default allow incoming && ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range> && ufw enable'"
 # ufw=active
-ssh -t -p <port> -i <key file> <user>@<private ip> "sudo sh -c 'ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range>'"
+ssh -t -p <port> -i <key file> <destination> "sudo sh -c 'ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range>'"
 ```
 
 `<private range>` is the one printed above. ufw applies the first rule that
