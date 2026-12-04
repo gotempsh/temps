@@ -163,7 +163,7 @@ impl ComposeExecutor {
                 .iter()
                 .filter_map(|container| Some((container.id.clone()?, networks(container))))
                 .collect(),
-            running: stop_order(&containers),
+            running: stop_order(&containers, runs),
             changed_volumes: Vec::new(),
         };
         self.write_stopped(project_name, &stack).await?;
@@ -242,7 +242,7 @@ impl ComposeExecutor {
             Ok(_) => return PreviousStack::Replaced,
             Err(error) => {
                 warn!(project = %project_name, %error, "Cannot tell whether a stack was stopped for this deployment");
-                return PreviousStack::Replaced;
+                return self.kept_without_a_record(project_name, &error).await;
             }
         };
         let restored = self.try_restore(project_name, &stack).await;
@@ -256,6 +256,42 @@ impl ComposeExecutor {
             PreviousStack::Replaced | PreviousStack::NotRunning => {}
         }
         restored
+    }
+
+    /// What was stopped cannot be read, so nothing is done to it. It is not
+    /// known to be replaced, so nothing of it may be removed either.
+    async fn kept_without_a_record(
+        &self,
+        project_name: &str,
+        error: &ComposeError,
+    ) -> PreviousStack {
+        let command = match self.project_containers(project_name).await {
+            Ok(containers) => {
+                if containers.is_empty() {
+                    return PreviousStack::Replaced;
+                }
+                if containers.iter().any(runs) {
+                    return PreviousStack::NotRunning;
+                }
+                let names: Vec<String> = stop_order(&containers, |container| {
+                    container.state != Some(State::CREATED)
+                })
+                .into_iter()
+                .rev()
+                .flatten()
+                .map(|container| container.name)
+                .collect();
+                format!("docker start {}", names.join(" "))
+            }
+            Err(_) => format!("docker compose -p {project_name} start"),
+        };
+        PreviousStack::Stopped {
+            reason: format!(
+                "Temps cannot tell whether it was stopped, because its record cannot be read: \
+                 {error}"
+            ),
+            command,
+        }
     }
 
     async fn try_restore(&self, project_name: &str, stack: &StoppedStack) -> PreviousStack {
@@ -555,7 +591,10 @@ fn networks(container: &ContainerSummary) -> BTreeMap<String, String> {
 }
 
 /// The running containers, those that depend on others before them.
-fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
+fn stop_order(
+    containers: &[ContainerSummary],
+    included: impl Fn(&ContainerSummary) -> bool,
+) -> Vec<Vec<StoppedContainer>> {
     let label = |container: &ContainerSummary, name: &str| {
         container
             .labels
@@ -564,16 +603,9 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
             .cloned()
             .unwrap_or_default()
     };
-    // A state that is not known may be running.
-    let runs = |container: &ContainerSummary| {
-        !matches!(
-            container.state,
-            Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
-        )
-    };
     let mut left: Vec<(StoppedContainer, String, BTreeSet<String>)> = containers
         .iter()
-        .filter(|container| runs(container))
+        .filter(|container| included(container))
         .filter_map(|container| {
             let id = container.id.clone()?;
             let name = container
@@ -596,7 +628,7 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
             let after = containers
                 .iter()
                 .filter(|other| {
-                    runs(other) && healthy.contains(&label(other, "com.docker.compose.service"))
+                    included(other) && healthy.contains(&label(other, "com.docker.compose.service"))
                 })
                 .filter_map(|other| other.id.clone())
                 .collect();
@@ -628,6 +660,14 @@ fn stop_order(containers: &[ContainerSummary]) -> Vec<Vec<StoppedContainer>> {
         left = later;
     }
     levels
+}
+
+/// A state that is not known may be running.
+fn runs(container: &ContainerSummary) -> bool {
+    !matches!(
+        container.state,
+        Some(State::EXITED | State::CREATED | State::DEAD | State::REMOVING)
+    )
 }
 
 /// Wait for a container that was started again, but not for longer than it runs:
@@ -691,7 +731,7 @@ mod tests {
     }
 
     fn names(containers: &[ContainerSummary]) -> Vec<Vec<String>> {
-        stop_order(containers)
+        stop_order(containers, runs)
             .into_iter()
             .map(|level| level.into_iter().map(|container| container.name).collect())
             .collect()
@@ -717,16 +757,19 @@ mod tests {
 
     #[test]
     fn only_a_healthy_dependency_is_waited_for() {
-        let levels = stop_order(&[
-            container("db", State::RUNNING, ""),
-            container("cache", State::RUNNING, ""),
-            container("looping", State::RESTARTING, ""),
-            container(
-                "web",
-                State::RUNNING,
-                "db:service_healthy:true,cache:service_started:false",
-            ),
-        ]);
+        let levels = stop_order(
+            &[
+                container("db", State::RUNNING, ""),
+                container("cache", State::RUNNING, ""),
+                container("looping", State::RESTARTING, ""),
+                container(
+                    "web",
+                    State::RUNNING,
+                    "db:service_healthy:true,cache:service_started:false",
+                ),
+            ],
+            runs,
+        );
         for container in levels.iter().flatten() {
             let expected: &[&str] = match container.name.as_str() {
                 "web-1" => &["db-id"],

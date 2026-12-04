@@ -971,6 +971,45 @@ async fn volumes_that_were_not_put_back_still_can_be() {
     assert!(!stack.storage("one").exists() && !stack.storage("two").exists());
 }
 
+/// What was stopped cannot be read. Nothing is known to be replaced, so nothing
+/// is removed.
+#[tokio::test]
+async fn a_stack_whose_record_is_lost_is_kept() {
+    let Some(stack) = Stack::new("no-record").await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let old = old_checkout(&scratch);
+    let (compose, containers) = stack_from_a_checkout(&stack, &old).await;
+    let candidate = stack.prepare(&compose, &[]).await.unwrap();
+    let record = stack
+        .data_dir
+        .path()
+        .join("compose-files/.stopped")
+        .join(format!("{}.json", stack.project));
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+
+    // It was not even stopped.
+    std::fs::write(&record, "{").unwrap();
+    assert_eq!(stack.give_up(&candidate).await, PreviousStack::NotRunning);
+    assert_runs_as_before(&stack, &old, &containers);
+
+    let candidate = stack.prepare(&compose, &[]).await.unwrap();
+    stack.stop_for(&candidate).await.unwrap();
+    std::fs::write(&record, "{").unwrap();
+    let given_up = stack.give_up(&candidate).await;
+    let PreviousStack::Stopped { command, .. } = &given_up else {
+        panic!("{given_up:?}");
+    };
+    assert_eq!(
+        [stack.containers("db"), stack.containers("app")].concat(),
+        containers
+    );
+    assert!(!running(&containers[0]));
+    run(command);
+    assert_runs_as_before(&stack, &old, &containers);
+}
+
 /// Dependents wait for what they need to be healthy, and what does not keep
 /// running is not reported as started.
 #[tokio::test]
