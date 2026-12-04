@@ -347,8 +347,9 @@ exchange completes on time, the default period makes that an hour of traffic
 per pair and copy, and two hours for a pair the copy caught with both keys. A
 copy taken from a pair whose rotation was failing or late holds a key that
 covers the whole of that longer stretch. Nothing after those keys, because
-every later key also needs an ML-KEM secret the copy does not contain. A copy that includes the node's memory can catch the next key on
-either end, which is the same bound of two. Two requirements on D2 follow:
+every later key also needs an ML-KEM secret the copy does not contain. A copy
+that includes the node's memory can catch the next key on either end, which
+is the same bound of two. Two requirements on D2 follow:
 
 - The pair-key file stays out of everything Temps itself copies off a node,
   backups and diagnostics included, and a test holds that.
