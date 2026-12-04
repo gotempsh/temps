@@ -326,11 +326,14 @@ Do this if you deploy Docker Compose stacks with relative volumes, such as `./da
 3. Stop the stack, so that its files are complete, and copy the directory to disk, with its owners:
 
    ```bash
-   source=   # the directory that step 1 shows for the container, in quotes
+   source=   # the stack's directory that step 1 shows for the container, in quotes
    backups=/var/backups/temps-rescue
    backup=$backups/$(date +%s)
    data=$(sudo realpath -e -- "$source") &&   # where a link leads
      sudo test -d "$data" &&
+     case $data in
+       /|/tmp|/tmp/temps-deployments) echo "NOT ONE STACK'S DIRECTORY: $data"; false ;;
+     esac &&
      sudo mkdir -p "$backups" &&
      case $(findmnt -n -o FSTYPE --target "$backups") in
        ''|tmpfs|ramfs|overlay) echo "NOT ON DISK: $backups"; false ;;
@@ -341,7 +344,7 @@ Do this if you deploy Docker Compose stacks with relative volumes, such as `./da
      echo "COPIED $data to $backup"
    ```
 
-   Do this for each directory that step 1 shows for the stack. Each try gets a backup of its own. If it does not print `COPIED`, do not rely on what is in it: fix the cause (a full disk, for example, or `backups` on a filesystem in memory), remove that backup and try again. What a link leads to is not copied with it: copy it, too, if it is outside the directory.
+   Do this for each directory that step 1 shows for the stack. For a container with `ALL OF IT`, step 1 shows `/` or `/tmp`, not where the stack keeps its data: copy the stack's own checkout or uploaded source instead, the directory that holds its Compose file. If you cannot tell which one that is, stop and keep them all. Each try gets a backup of its own. If it does not print `COPIED`, do not rely on what is in it: fix the cause (a full disk, for example, or `backups` on a filesystem in memory), remove that backup and try again. What a link leads to is not copied with it: copy it, too, if it is outside the directory.
 
 To make Temps keep everything in `/tmp`, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES=1` until you are done. It also keeps the checkouts and extracted source of new deployments, but not their build contexts and image transfers.
 
@@ -352,7 +355,7 @@ Only directories with exactly the names older versions gave them, directly in on
 A directory is removed only if all of this holds:
 
 - Temps runs as root on Linux, and root owns `/tmp`, the directory and everything in it. Neither `/tmp` nor `/tmp/temps-deployments` is a link, and other users cannot rename what is in them. Temps removes nothing if `/tmp` is a bind mount or is also mounted elsewhere (a container, systemd's `PrivateTmp`), or on kernels before 5.8, which do not tell mounts apart. A filesystem or bind mount inside the directory keeps it.
-- The database says that one deployment of this installation used it, and that deployment has ended. **It neither ran nor may have run Docker Compose.**
+- The database says that one deployment of this installation used it, and when that deployment ended. A stopped deployment records no end time, so its directory is kept. **It neither ran nor may have run Docker Compose.**
 - The job of that deployment that fetched the source recorded this very path. A download that failed recorded none, so its directory is kept.
 - No container, running or stopped, mounts it, anything in it or a directory it is in, such as `/tmp`. Only the whole host (`/`) does not count, as containers that watch the host mount it. No process has it or anything in it mounted, open, mapped or as its working directory, and none has anything mounted on a path in it. Temps asks its own Docker daemon and looks at every process; one it cannot read in full keeps every directory.
 - No file in it changed or was moved in after the deployment ended, and it holds no database files, sockets, devices, hard links or entries Temps did not create.
@@ -395,8 +398,12 @@ dir=$(realpath -e -- "$1") || exit 1
 name=${dir##*/} used=0 failed=0
 # Every thread: one can have files, directories and mounts of its own.
 for p in /proc/[0-9]*/task/[0-9]*; do
-  # One that has ended uses nothing.
-  case $(awk '/^State:/ { print $2 }' "$p/status" 2>/dev/null) in ''|Z|X) continue ;; esac
+  # One that has ended uses nothing. One that is there but cannot be read may.
+  [ -e "$p/status" ] || continue
+  case $(awk '/^State:/ { print $2 }' "$p/status" 2>/dev/null) in
+    Z|X) continue ;;
+    '') if [ -e "$p/status" ]; then echo "CANNOT READ: $p/status"; failed=1; fi; continue ;;
+  esac
   for link in "$p/cwd" "$p/root" "$p"/fd/*; do
     if target=$(readlink -- "$link"); then
       case $target in "$dir"|"$dir"/*|*"/$name"|*"/$name/"*) echo "IN USE: $link -> $target"; used=1 ;; esac
