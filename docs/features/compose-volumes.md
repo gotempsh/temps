@@ -30,7 +30,7 @@ A volume is Temps' or the application's as a whole:
 | Is exactly what Temps last put there | Replaces all of it with the repository's version, also when that version has fewer files or is a rollback |
 | Differs in anything | Leaves all of it as it is, and the deployment log names it |
 
-Anything means any file, directory or link (hard links too) added, changed, renamed or deleted, its content, its permissions or its owner; anything that cannot be read or is not a file, directory or link; and a missing or unreadable record of what Temps put there. Content is compared, never times. A volume that a container still uses is left too. If the repository's version has not changed either, there is nothing to report.
+Anything means any file, directory or link (hard links too) added, changed, renamed or deleted, its content, its permissions or its owner; anything that cannot be read or is not a file, directory or link; and a missing or unreadable record of what Temps put there. Content is compared, never times. A volume that a container still uses is left too, also when the container is started while the volume is replaced. If the repository's version has not changed either, there is nothing to report.
 
 Files of one volume are never mixed: a database and its journal (`app.db` and `app.db-wal`) always stay together.
 
@@ -50,7 +50,7 @@ A path that has storage keeps it: its containers mount the same files, read-only
 
 ### When a path changes
 
-Storage is named after the path as it is written in the Compose file. A different path starts with new storage, also when it leads to the same directory (`./data` in `deploy/compose.yml`, then `./deploy/data` in `compose.yml`); the previous one stays in `binds/`. Copy its files while the stack is stopped. Moving the Compose file and leaving the path as it is keeps the storage.
+Storage is named after the path as it is written in the Compose file, and Temps remembers which directory of the repository it belongs to. A different path to the same directory finds the same storage (`./data` in `deploy/compose.yml`, then `./deploy/data` in `compose.yml`). Moving the Compose file and leaving the path as it is keeps the storage too. A path to another directory starts with new storage; the previous one stays in `binds/`. Copy its files while the stack is stopped.
 
 ### Paths inside each other
 
@@ -60,7 +60,8 @@ Different paths have separate storage, even when one is inside the other. With `
 
 The running stack is stopped for the new one, but its containers are kept until Compose replaces them. When a deployment fails before that (stopping the stack fails, a volume cannot get its content, Compose cannot create a container, or it is cancelled), Temps puts the volumes back as they were and starts those same containers again. The failure reason says so.
 
-- If they cannot be started again, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed.
+- They are started in the order of `depends_on`, waiting up to two minutes in all for its conditions (`service_healthy`, `service_completed_successfully`), and watched for a moment.
+- If they cannot be started again, or one of them fails at once, the failure reason says that the application is stopped, why, and the command that starts it (`docker start ...`). Nothing of the old stack is removed, and neither is what it takes to put its volumes back, until a later deployment starts.
 - Once Compose has removed a container of the old stack, or started a new one, the old stack is not started again: its containers are gone, and the new version may already have changed the data. This is the case when one of several services was replaced and the next one cannot be created, when a container cannot start, or when the stack does not become ready. The failed stack is kept for its logs, as before, and the next deployment replaces it.
 - Containers that were stopped and started again may be given other ports on the host. Temps routes to the new ones.
 - A stack from an earlier version whose checkout is gone may not be able to start again, with or without a deployment: Docker refuses a mounted file that does not exist, and creates an empty directory for a mounted directory.
@@ -97,6 +98,7 @@ Then deploy again, without starting the containers in between. What you copied i
 
 - This also happens to files that were never changed, because Temps does not guess which ones were.
 - If the files appear only after the deployment was prepared, the stack is stopped, checked and started again, and the deployment is refused in the same way.
+- If that is too much to show, the message names a file on that machine with all of the commands (`<data dir>/compose/<project>/volumes-to-copy.txt`).
 - If the files of one volume are in more than one checkout directory, combine them in one and move the others away first. The message has the commands.
 - A symbolic link on the path, or something that cannot be read, is refused too. Temps proposes no copy through a link: look at what is there first.
 - A named volume created with a `device` in a checkout keeps that directory in Docker. The message has the commands to copy the files and remove the volume, which does not delete the directory.

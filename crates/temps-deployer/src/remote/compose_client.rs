@@ -421,7 +421,13 @@ async fn problem_detail(response: reqwest::Response) -> String {
             Ok(chunk) if body.len() + chunk.len() <= MAX_PROBLEM_BYTES => {
                 body.extend_from_slice(&chunk)
             }
-            Ok(_) => return "the worker's explanation is too long to show".to_string(),
+            Ok(_) => {
+                return format!(
+                    "the worker's explanation is too long to show. It is in {} in the directory of \
+                     this stack, `compose/<project>` in the data directory of the worker",
+                    crate::compose::VOLUME_INSTRUCTIONS_FILE
+                )
+            }
             Err(error) => return format!("the worker's explanation is not readable: {error}"),
         }
     }

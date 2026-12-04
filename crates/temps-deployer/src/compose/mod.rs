@@ -44,6 +44,7 @@ mod support;
 #[cfg(test)]
 mod test_support;
 
+pub(crate) use bind_sources::previous::INSTRUCTIONS_FILE as VOLUME_INSTRUCTIONS_FILE;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
@@ -527,7 +528,7 @@ pub struct PreparedComposeDeploy {
 }
 
 /// Docker Compose deployment executor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ComposeExecutor {
     policy: temps_entities::compose_security::ComposeSecurityPolicy,
     policy_authoritative: bool,

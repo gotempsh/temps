@@ -30,9 +30,12 @@ use super::storage::Volumes;
 /// How long listing containers may take before it is treated as failed.
 pub(in crate::compose) const CONTAINER_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How much is said about volumes before only their number is. The rest is
-/// said once these are copied.
+/// How much is said about volumes before the rest is only in a file.
 const MAX_DESCRIBED: usize = 64 * 1024;
+
+/// Where everything is said when it is more than that, next to the project's
+/// volumes.
+pub(crate) const INSTRUCTIONS_FILE: &str = "volumes-to-copy.txt";
 
 /// A mount of the running stack whose source is in a checkout.
 #[derive(Debug, Clone)]
@@ -340,6 +343,69 @@ fn describe_several(places: &[&OldPlace], volumes: &Volumes) -> String {
     text
 }
 
+/// What fits into the answer of a worker and a failure reason. When that is not
+/// everything, everything is in a file on the machine that runs the stack.
+pub(super) fn describe_within(stop: &str, descriptions: &[String], volumes: &Volumes) -> String {
+    let mut described = String::new();
+    let mut named = 0;
+    for description in descriptions {
+        if described.len() + description.len() > MAX_DESCRIBED {
+            break;
+        }
+        if named > 0 {
+            described.push_str("\n\n");
+        }
+        described.push_str(description);
+        named += 1;
+    }
+    let left_out = descriptions.len() - named;
+    if left_out == 0 {
+        return described;
+    }
+    let path = volumes.instructions();
+    let everything = format!("{stop}\n\n{}\n", descriptions.join("\n\n"));
+    let written = write_private(&path, &everything);
+    if let (Err(_), 0) = (&written, named) {
+        // Too long by itself, and nowhere else to find it.
+        described.push_str(&descriptions[0]);
+    }
+    let rest = match written {
+        Ok(()) => format!(
+            "This is also needed for {left_out} more volumes. The commands for all of them are in \
+             {} on that machine",
+            path.display()
+        ),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "Could not write which volumes have to be copied");
+            format!(
+                "This is also needed for {left_out} more volumes, which the next refusal names \
+                 once these are copied. They could not be written to {} ({error})",
+                path.display()
+            )
+        }
+    };
+    if !described.is_empty() {
+        described.push_str("\n\n");
+    }
+    described.push_str(&rest);
+    described
+}
+
+fn write_private(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(content.as_bytes())
+}
+
 /// Refuse when any place holds files a deployment would start without.
 pub(super) fn refuse_old_places(
     project_name: &str,
@@ -359,31 +425,20 @@ pub(super) fn refuse_old_places(
     if conflicts.is_empty() {
         return Ok(());
     }
-    let mut described = String::new();
+    let mut descriptions = Vec::new();
     let mut containers = BTreeSet::new();
-    let mut left_out = 0;
     for found in conflicts.values() {
         containers.extend(found.iter().flat_map(|(place, _)| place.containers.clone()));
-        if described.len() > MAX_DESCRIBED {
-            left_out += 1;
-            continue;
-        }
-        if !described.is_empty() {
-            described.push_str("\n\n");
-        }
-        match found.as_slice() {
-            [(place, found)] => described.push_str(&place.describe(found, volumes)),
+        descriptions.push(match found.as_slice() {
+            [(place, found)] => place.describe(found, volumes),
             several => {
                 let places: Vec<_> = several.iter().map(|(place, _)| *place).collect();
-                described.push_str(&describe_several(&places, volumes));
+                describe_several(&places, volumes)
             }
-        }
+        });
     }
-    if left_out > 0 {
-        described.push_str(&format!(
-            "\n\nThis is also needed for {left_out} more volumes, which the next refusal names"
-        ));
-    }
+    let stop = format!("docker stop {}", names(&containers));
+    let described = describe_within(&stop, &descriptions, volumes);
     let state = match stack {
         StackState::Running => "The running stack was left as it is",
         StackState::StoppedToLookAgain => {
@@ -397,11 +452,9 @@ pub(super) fn refuse_old_places(
              one would start without them. Temps does not copy or delete them. {state}. To go on, \
              on the machine that runs the stack and as root, first stop the containers that write \
              there, because a copy of files that are being written, above all of a database, can be \
-             unusable:\n\n  docker stop {}\n\n{}\n\nThen deploy again without starting those \
+             unusable:\n\n  {stop}\n\n{described}\n\nThen deploy again without starting those \
              containers in between. Temps keeps what is copied as it is and does not put repository \
-             content into it; the originals stay where they are",
-            names(&containers),
-            described
+             content into it; the originals stay where they are"
         ),
     })
 }
