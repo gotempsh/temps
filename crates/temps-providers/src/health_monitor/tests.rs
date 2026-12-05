@@ -489,6 +489,37 @@ fn a_member_restart_claim_keeps_the_health_verdict() {
     }
 }
 
+/// Greptile on #2267: the member watch ran inside the health check, and
+/// the cycle waits for every service, so a slow cluster delayed every other
+/// service's checks and alerts. It runs on its own task, one per cluster
+/// at a time, and the check uses its last finished report.
+#[test]
+fn one_member_watch_runs_per_cluster_and_its_report_is_kept() {
+    let watches = Arc::new(MemberWatches::default());
+    let run = watches.try_start(7).expect("no watch is running");
+    assert!(watches.try_start(7).is_none(), "one at a time per cluster");
+    assert!(watches.try_start(8).is_some(), "clusters are independent");
+    assert_eq!(watches.latest(7), ClusterMemberWatchReport::default());
+
+    run.finish(member_watch_with(true));
+    assert_eq!(watches.latest(7), member_watch_with(true));
+    let again = watches
+        .try_start(7)
+        .expect("the finished watch released it");
+
+    // A watch that panics still releases its cluster.
+    let panicked = std::thread::spawn(move || {
+        let _run = again;
+        panic!("watch failed");
+    })
+    .join();
+    assert!(panicked.is_err());
+    assert!(watches.try_start(7).is_some());
+
+    watches.retain(&std::collections::HashSet::from([8]));
+    assert_eq!(watches.latest(7), ClusterMemberWatchReport::default());
+}
+
 #[test]
 fn a_watch_that_found_nothing_leaves_the_verdict_alone() {
     let (status, message) = with_member_watch(

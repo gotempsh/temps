@@ -203,6 +203,88 @@ pub struct ExternalServiceHealthMonitor {
     /// services checked concurrently in a cycle (see
     /// `ExternalServiceManager::watch_cluster_members`).
     member_restarts: Arc<MemberRestartBackoff>,
+    /// Each cluster's member watch, run off the health cycle (see
+    /// [`MemberWatches`]).
+    member_watches: Arc<MemberWatches>,
+}
+
+/// The clusters' member watches, which run on their own tasks: reading
+/// every member and starting the ones that are down can take minutes on a
+/// slow Docker daemon or worker, and the health cycle waits for every
+/// service before the next one, so running them inline would delay every
+/// other service's checks and outage alerts. At most one watch per cluster
+/// runs at a time, and a cluster's health check uses the report of its last
+/// finished watch.
+///
+/// Bounded by the number of clusters: reports of clusters no longer
+/// checked are dropped every cycle. The locks are only held for map
+/// operations, never across an `await`.
+#[derive(Debug, Default)]
+pub(crate) struct MemberWatches {
+    running: std::sync::Mutex<std::collections::HashSet<i32>>,
+    reports: std::sync::Mutex<HashMap<i32, ClusterMemberWatchReport>>,
+}
+
+/// Marks a cluster's member watch as running until dropped, even if the
+/// watch panics, so a later one can start.
+#[derive(Debug)]
+pub(crate) struct MemberWatchRun {
+    watches: Arc<MemberWatches>,
+    service_id: i32,
+}
+
+impl Drop for MemberWatchRun {
+    fn drop(&mut self) {
+        self.watches
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.service_id);
+    }
+}
+
+impl MemberWatchRun {
+    /// Record the finished watch's report for the cluster's next checks.
+    pub(crate) fn finish(self, report: ClusterMemberWatchReport) {
+        self.watches
+            .reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.service_id, report);
+    }
+}
+
+impl MemberWatches {
+    /// Start a watch of cluster `service_id`, unless one is running.
+    pub(crate) fn try_start(self: &Arc<Self>, service_id: i32) -> Option<MemberWatchRun> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(service_id)
+            .then(|| MemberWatchRun {
+                watches: Arc::clone(self),
+                service_id,
+            })
+    }
+
+    /// The report of cluster `service_id`'s last finished watch, or an
+    /// empty one.
+    pub(crate) fn latest(&self, service_id: i32) -> ClusterMemberWatchReport {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&service_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keep only the reports of `service_ids`.
+    pub(crate) fn retain(&self, service_ids: &std::collections::HashSet<i32>) {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| service_ids.contains(id));
+    }
 }
 
 /// Idle polls are not backup operations; one event per completed shipping batch.
@@ -272,6 +354,7 @@ impl ExternalServiceHealthMonitor {
             metrics_store: None,
             stats_baselines: Arc::new(StatsBaselines::default()),
             member_restarts: Arc::new(MemberRestartBackoff::default()),
+            member_watches: Arc::new(MemberWatches::default()),
         }
     }
 
@@ -336,6 +419,12 @@ impl ExternalServiceHealthMonitor {
             .map(|s| s.id)
             .collect();
 
+        let watched_clusters: std::collections::HashSet<i32> = services
+            .iter()
+            .filter(|s| s.topology == "cluster" && s.status == "running")
+            .map(|s| s.id)
+            .collect();
+
         const MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
         stream::iter(services)
             .for_each_concurrent(MAX_CONCURRENT_HEALTH_CHECKS, |service| async move {
@@ -350,6 +439,7 @@ impl ExternalServiceHealthMonitor {
 
         self.stats_baselines.retain(&sampled_ids).await;
         self.member_restarts.prune(Instant::now());
+        self.member_watches.retain(&watched_clusters);
 
         Ok(())
     }
@@ -367,20 +457,36 @@ impl ExternalServiceHealthMonitor {
         self.check_service(&service).await
     }
 
+    /// Start a watch of cluster `service`'s members on its own task, unless
+    /// one is already running. Returns its task, if one was started.
+    fn spawn_member_watch(
+        &self,
+        service: &external_services::Model,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let run = self.member_watches.try_start(service.id)?;
+        let manager = self.manager.clone();
+        let backoff = self.member_restarts.clone();
+        let service = service.clone();
+        Some(tokio::spawn(async move {
+            let report = manager.watch_cluster_members(&service, &backoff).await;
+            run.finish(report);
+        }))
+    }
+
     /// Check one service and record the result.
     async fn check_service(
         &self,
         service: &external_services::Model,
     ) -> Result<(), HealthMonitorError> {
-        // A running cluster's members are checked against their containers
-        // first: one that is not running is recorded `exited` and started
-        // again (with backoff), and the verdict below says so.
+        // A running cluster's members are checked against their containers:
+        // one that is not running is recorded `exited` and started again
+        // (with backoff). That runs on its own task (see `MemberWatches`);
+        // the verdict below says what its last finished run found.
         let member_watch = if lifecycle_probe(&service.status) == LifecycleProbe::Probe
             && service.topology == "cluster"
         {
-            self.manager
-                .watch_cluster_members(service, &self.member_restarts)
-                .await
+            self.spawn_member_watch(service);
+            self.member_watches.latest(service.id)
         } else {
             ClusterMemberWatchReport::default()
         };
