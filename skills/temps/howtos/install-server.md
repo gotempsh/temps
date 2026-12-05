@@ -315,12 +315,32 @@ else
 fi
 ```
 
-When Docker was already there, `temps setup` (step 5) adds the pool to its
+Only `pools=set` means Docker starts with the pool. On `pools=later`, or when
+Docker was already there, `temps setup` (step 5) adds the pool to
 `daemon.json`, keeping every other setting and a backup, but does not restart
-Docker, which would stop the user's containers for a moment. After step 6, run
-`<ssh> 'sudo -n temps doctor docker-pools'`. If its line is `WARN`, tell the
-user, and only once they agree that the host's containers may stop for a
-moment, run `<ssh> 'sudo -n temps doctor docker-pools --fix --yes --restart-docker'`.
+Docker: the database container from step 3 is already running, and a restart
+stops every container on the host. Those with a restart policy come back;
+those without one (Docker's default, `no`) stay stopped until someone starts
+them. So on those hosts, after step 6, run
+`<ssh> 'sudo -n temps doctor docker-pools'` and act on its line:
+
+- `PASS`: nothing to do.
+- `WARN` saying Docker uses its built-in address pools, or that `daemon.json`
+  already sets the pool and Docker applies it when it restarts: tell the user
+  the restart stops every container on the host and that any without a
+  restart policy stay stopped until started again. Show them which, from each
+  running container's name and policy:
+
+  ```sh
+  <ssh> 'sudo -n sh -c "docker ps -q | xargs -r docker inspect -f \"{{.Name}} {{.HostConfig.RestartPolicy.Name}}\""'
+  ```
+
+  Only once they agree, run
+  `<ssh> 'sudo -n temps doctor docker-pools --fix --yes --restart-docker'`.
+- `WARN` saying the address pools are nearly full, on a pool already
+  configured: `--fix` never changes a pool someone configured. Report it;
+  enlarging that pool or removing unused networks is the user's decision, each
+  with its own approval.
 
 ## 3. Database
 

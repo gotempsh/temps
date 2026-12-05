@@ -268,7 +268,8 @@ pub struct SetupCommand {
     pub auto: bool,
 
     /// Restart Docker at the end of setup if that is what applies its new
-    /// address pool. Every container on this host stops for a moment.
+    /// address pool. Every container on this host stops; those without a
+    /// restart policy stay stopped until started again.
     /// Without it, Docker is restarted only when it has no containers, or
     /// after a yes on the terminal
     #[arg(long, conflicts_with = "skip_docker_address_pools")]

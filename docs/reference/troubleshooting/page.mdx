@@ -506,7 +506,7 @@ A sandbox or workspace fails to start with `all predefined address pools have be
 sudo temps doctor docker-pools --fix
 ```
 
-It adds `"default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]` (room for 1024 networks) to `/etc/docker/daemon.json`, keeps every other setting and a backup of the file, and leaves an existing `default-address-pools` alone. Docker applies it only when it restarts, which stops every container on the host for a moment, so it asks first; `--restart-docker` restarts without asking. Networks that already exist keep their subnets. See [Docker address pools](/docs/installation#docker-address-pools).
+It adds `"default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]` (room for 1024 networks) to `/etc/docker/daemon.json`, keeps every other setting and a backup of the file, and leaves an existing `default-address-pools` alone. Docker applies it only when it restarts, which stops every container on the host (unless `live-restore` is on); containers with a restart policy start again, but those without one stay stopped until you start them, so it asks first; `--restart-docker` restarts without asking. Networks that already exist keep their subnets. See [Docker address pools](/docs/installation#docker-address-pools).
 ---
 
 ## Restores {{ anchor: true, id: 'restores' }}

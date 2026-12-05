@@ -29,8 +29,8 @@ pub struct DockerPoolsDoctorArgs {
     pub yes: bool,
 
     /// With --fix: restart Docker to apply the pool now. Every container on
-    /// this host stops for a moment; containers with a restart policy start
-    /// again
+    /// this host stops; those with a restart policy start again, those
+    /// without one stay stopped until started
     #[arg(long, requires = "fix")]
     pub restart_docker: bool,
 }
@@ -44,25 +44,30 @@ pub(super) async fn check(docker: &bollard::Docker, report: &mut DiagnosticRepor
     report.add("Address pools", result);
 }
 
-/// The `daemon.json` of the Docker systemd runs (when it serves the socket
+/// The `daemon.json` of the Docker systemd runs (when it holds the socket
 /// checked) when that file already sets the pool but Docker has not applied
 /// it yet (it has not restarted since).
 async fn pending_path(state: &DockerPoolState) -> Option<PathBuf> {
-    if !state.configured.is_empty() || !cfg!(target_os = "linux") {
+    if state.explicit || !cfg!(target_os = "linux") {
         return None;
     }
     let endpoint = crate::docker_context::docker_endpoint();
     let socket = endpoint.host.strip_prefix("unix://")?;
     let daemon = pools::system_daemon().await.ok()?;
-    if !daemon.serves(socket) {
+    if !daemon.listens_on(Path::new(socket)).unwrap_or(false) {
         return None;
     }
-    let path = daemon.config_path();
-    pools::file_sets_pools(&path).then_some(path)
+    pools::file_sets_pools(&daemon.config).then_some(daemon.config)
 }
 
 fn pool_result(state: &DockerPoolState, pending: Option<&Path>) -> CheckResult {
-    let assessment = pools::assess(&state.configured, &state.subnets);
+    if state.explicit && state.configured.is_empty() {
+        return CheckResult::Warn(format!(
+            "Docker's `default-address-pools` lists only IPv6 pools, so how many IPv4 networks it \
+             can create cannot be told. Add an IPv4 pool to it, such as {TEMPS_POOL}"
+        ));
+    }
+    let assessment = pools::assess(&state.configured, &state.subnets, state.rootless);
     if assessment.healthy() {
         CheckResult::Pass(assessment.message(None))
     } else {
@@ -91,9 +96,15 @@ pub(super) async fn run(args: &DockerPoolsDoctorArgs) -> anyhow::Result<()> {
     if !args.fix {
         return Ok(());
     }
-    if !state.configured.is_empty() {
+    if state.explicit {
         println!("  Docker already sets `default-address-pools`; nothing to change.");
         return Ok(());
+    }
+    if state.rootless {
+        anyhow::bail!(
+            "this is rootless Docker, which reads its own ~/.config/docker/daemon.json; add \
+             `default-address-pools` there and run `systemctl --user restart docker`"
+        );
     }
     // Only the daemon systemd runs as docker.service, behind the socket
     // just checked, is configured and restarted.
@@ -106,7 +117,9 @@ pub(super) async fn run(args: &DockerPoolsDoctorArgs) -> anyhow::Result<()> {
     let daemon = pools::system_daemon()
         .await
         .map_err(|reason| anyhow::anyhow!("{reason}; --fix only configures that daemon"))?;
-    if !daemon.serves(socket) {
+    if !daemon.listens_on(Path::new(socket)).map_err(|reason| {
+        anyhow::anyhow!("{reason}; --fix needs to know which daemon it changes")
+    })? {
         anyhow::bail!(
             "Docker at {} is not the daemon systemd runs as docker.service (pid {}); --fix only \
              configures that one",
@@ -116,7 +129,7 @@ pub(super) async fn run(args: &DockerPoolsDoctorArgs) -> anyhow::Result<()> {
     }
     let interactive = pools::stdin_is_terminal();
     if pending.is_none() {
-        println!("{}", fix_explanation(&daemon.config_path()));
+        println!("{}", fix_explanation(&daemon.config));
         println!();
         if !args.yes {
             if !interactive {
@@ -150,12 +163,11 @@ fn fix_explanation(path: &Path) -> String {
     format!(
         "  This adds `default-address-pools` ({TEMPS_POOL}, room for {} networks) to {}, keeping \
          every other setting and a copy of the current file.\n  Docker reads it only when it \
-         restarts, and a restart stops every container on this host for a moment (containers \
-         with a restart policy start again).\n  Docker is not restarted unless you confirm it \
-         next or pass --restart-docker. Existing networks keep their subnets; only new networks \
-         use the pool.",
+         restarts. {}\n  Docker is not restarted unless you confirm it next or pass \
+         --restart-docker. Existing networks keep their subnets; only new networks use the pool.",
         TEMPS_POOL.capacity(),
-        path.display()
+        path.display(),
+        pools::RESTART_EFFECT
     )
 }
 
@@ -165,6 +177,7 @@ mod tests {
 
     fn state(configured: Vec<pools::AddressPool>, subnets: &[&str]) -> DockerPoolState {
         DockerPoolState {
+            explicit: !configured.is_empty(),
             configured,
             containers: Some(4),
             rootless: false,
@@ -178,7 +191,10 @@ mod tests {
         let CheckResult::Warn(message) = result else {
             panic!("expected a warning, got {result:?}");
         };
-        assert!(message.contains("30 networks left of 31"), "{message}");
+        assert!(
+            message.contains("room for up to 30 more networks of 31"),
+            "{message}"
+        );
         assert!(message.contains("docker-pools --fix"), "{message}");
     }
 
@@ -188,7 +204,10 @@ mod tests {
         let CheckResult::Pass(message) = result else {
             panic!("expected a pass, got {result:?}");
         };
-        assert_eq!(message, "1023 networks left of 1024 (1 in use)");
+        assert_eq!(
+            message,
+            "room for up to 1023 more networks of 1024 (1 in use)"
+        );
     }
 
     #[test]
@@ -202,6 +221,18 @@ mod tests {
         };
         assert!(message.contains("applies it when it restarts"), "{message}");
         assert!(!message.contains("--fix"), "{message}");
+    }
+
+    #[test]
+    fn an_ipv6_only_pool_list_is_not_taken_for_the_built_in_pools() {
+        let mut ipv6_only = state(vec![], &[]);
+        ipv6_only.explicit = true;
+        let result = pool_result(&ipv6_only, None);
+        let CheckResult::Warn(message) = result else {
+            panic!("expected a warning, got {result:?}");
+        };
+        assert!(message.contains("only IPv6 pools"), "{message}");
+        assert!(!message.contains("built-in"), "{message}");
     }
 
     #[test]

@@ -10,7 +10,9 @@ fn path() -> PathBuf {
 fn updated(contents: &str) -> String {
     match merge_pool(&path(), contents).unwrap() {
         Merge::Updated(text) => text,
-        Merge::AlreadySet => panic!("expected the pool to be added to {contents:?}"),
+        Merge::AlreadySet | Merge::SetEmpty => {
+            panic!("expected the pool to be added to {contents:?}")
+        }
     }
 }
 
@@ -74,11 +76,6 @@ fn a_one_line_file_stays_valid() {
 fn existing_pools_are_left_alone() {
     let original = r#"{ "default-address-pools": [{ "base": "10.99.0.0/16", "size": 24 }] }"#;
     assert_eq!(merge_pool(&path(), original).unwrap(), Merge::AlreadySet);
-    // Even an empty list is the operator's choice.
-    assert_eq!(
-        merge_pool(&path(), r#"{"default-address-pools": []}"#).unwrap(),
-        Merge::AlreadySet
-    );
 }
 
 #[test]
@@ -111,7 +108,14 @@ fn a_missing_file_is_created_with_its_directory_and_no_backup() {
 
     let outcome = write_pool(&file).unwrap();
 
-    assert_eq!(outcome, WriteOutcome::Written { backup: None });
+    let WriteOutcome::Written {
+        backup: None,
+        contents,
+    } = outcome
+    else {
+        panic!("expected a new file without a backup, got {outcome:?}");
+    };
+    assert_eq!(contents, std::fs::read_to_string(&file).unwrap());
     let value = parse(&std::fs::read_to_string(&file).unwrap());
     assert_eq!(value["default-address-pools"], temps_pool_json());
     #[cfg(unix)]
@@ -131,6 +135,7 @@ fn an_existing_file_is_backed_up_and_merged() {
 
     let WriteOutcome::Written {
         backup: Some(backup),
+        ..
     } = write_pool(&file).unwrap()
     else {
         panic!("expected a backup");
@@ -206,17 +211,21 @@ fn restore_puts_back_the_backup_or_removes_a_created_file() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("daemon.json");
     std::fs::write(&file, "{\"debug\": true}").unwrap();
-    let WriteOutcome::Written { backup } = write_pool(&file).unwrap() else {
+    let WriteOutcome::Written { backup, contents } = write_pool(&file).unwrap() else {
         panic!("expected a write");
     };
-    restore(&file, backup.as_deref()).unwrap();
+    restore(&file, backup.as_deref(), &contents).unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"debug\": true}");
 
     let created = dir.path().join("new").join("daemon.json");
-    let WriteOutcome::Written { backup: None } = write_pool(&created).unwrap() else {
+    let WriteOutcome::Written {
+        backup: None,
+        contents,
+    } = write_pool(&created).unwrap()
+    else {
         panic!("expected no backup for a new file");
     };
-    restore(&created, None).unwrap();
+    restore(&created, None, &contents).unwrap();
     assert!(!created.exists());
 }
 
@@ -316,7 +325,7 @@ fn parses_docker_reported_pools_and_skips_ipv6() {
 
 #[test]
 fn the_built_in_pools_hold_31_networks() {
-    let assessment = assess(&[], &[net("172.17.0.0/16"), net("172.18.0.0/16")]);
+    let assessment = assess(&[], &[net("172.17.0.0/16"), net("172.18.0.0/16")], false);
     assert!(assessment.built_in);
     assert_eq!(assessment.capacity, 31);
     assert_eq!(assessment.used, 2);
@@ -324,7 +333,10 @@ fn the_built_in_pools_hold_31_networks() {
     assert!(!assessment.healthy());
     let message = assessment.message(None);
     assert!(message.contains("built-in address pools"), "{message}");
-    assert!(message.contains("29 networks left of 31"), "{message}");
+    assert!(
+        message.contains("room for up to 29 more networks of 31"),
+        "{message}"
+    );
     assert!(
         message.contains("sudo temps doctor docker-pools --fix"),
         "{message}"
@@ -338,7 +350,7 @@ fn the_temps_pool_is_reported_healthy() {
         net("10.204.1.0/24"),
         net("10.202.4.0/24"),
     ];
-    let assessment = assess(&[TEMPS_POOL], &subnets);
+    let assessment = assess(&[TEMPS_POOL], &subnets, false);
     assert!(!assessment.built_in);
     assert_eq!(assessment.capacity, 1024);
     // The overlay's 10.202.4.0/24 is not Docker's to hand out.
@@ -353,7 +365,7 @@ fn a_small_configured_pool_is_reported_short() {
     let subnets: Vec<Ipv4Net> = (0..=10u8)
         .map(|third| Ipv4Net::new(Ipv4Addr::new(10, 50, third, 0), 24).unwrap())
         .collect();
-    let assessment = assess(&[small], &subnets);
+    let assessment = assess(&[small], &subnets, false);
     assert_eq!(assessment.capacity, 256);
     assert_eq!(assessment.free, 245);
     assert!(!assessment.healthy());
@@ -363,7 +375,7 @@ fn a_small_configured_pool_is_reported_short() {
 
 #[test]
 fn a_written_but_unapplied_pool_says_docker_must_restart() {
-    let message = assess(&[], &[]).message(Some(Path::new("/etc/docker/daemon.json")));
+    let message = assess(&[], &[], false).message(Some(Path::new("/etc/docker/daemon.json")));
     assert!(
         message.contains("/etc/docker/daemon.json already sets `default-address-pools`"),
         "{message}"
@@ -416,12 +428,12 @@ fn describing_a_pending_write_warns_about_the_restart() {
 
 #[test]
 fn a_subnet_covering_the_whole_pool_leaves_no_room() {
-    let assessment = assess(&[TEMPS_POOL], &[net("10.204.0.0/14")]);
+    let assessment = assess(&[TEMPS_POOL], &[net("10.204.0.0/14")], false);
     assert_eq!(assessment.used, 1024);
     assert_eq!(assessment.free, 0);
     assert!(!assessment.healthy());
     // Wider still: a /8 that contains the pool.
-    assert_eq!(assess(&[TEMPS_POOL], &[net("10.0.0.0/8")]).free, 0);
+    assert_eq!(assess(&[TEMPS_POOL], &[net("10.0.0.0/8")], false).free, 0);
 }
 
 #[test]
@@ -434,51 +446,192 @@ fn a_larger_subnet_takes_every_block_it_covers_once() {
         net("10.205.0.0/16"),
         net("10.206.3.0/24"),
     ];
-    let assessment = assess(&[TEMPS_POOL], &subnets);
+    let assessment = assess(&[TEMPS_POOL], &subnets, false);
     assert_eq!(assessment.used, 257);
     assert_eq!(assessment.free, 1024 - 257);
     // A /26 still takes the whole /24 block it sits in.
-    assert_eq!(assess(&[TEMPS_POOL], &[net("10.204.9.64/26")]).used, 1);
+    assert_eq!(
+        assess(&[TEMPS_POOL], &[net("10.204.9.64/26")], false).used,
+        1
+    );
 }
 
 #[test]
-fn the_restarted_daemon_must_serve_the_inspected_socket() {
+fn the_daemon_is_matched_to_the_live_listening_socket() {
+    // /proc/net/unix: Num RefCount Protocol Flags Type St Inode Path.
+    let table = "Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 01 4242 /run/docker.sock
+0000000000000000: 00000002 00000000 00010000 0001 01 5151 /var/srv/docker.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 6161 /run/docker.sock
+0000000000000000: 00000002 00000000 00010000 0001 01 7171
+";
+    // Only listening sockets (flag 0x10000) at the path asked for count; a
+    // connected socket at the same path does not, nor does /var/srv for /srv.
+    assert_eq!(
+        listening_inodes(table, |path| path == "/run/docker.sock"),
+        vec![4242]
+    );
+    assert!(listening_inodes(table, |path| path == "/srv/docker.sock").is_empty());
+    assert_eq!(socket_inode("socket:[4242]"), Some(4242));
+    assert_eq!(socket_inode("pipe:[4242]"), None);
+    assert_eq!(socket_inode("/dev/null"), None);
+}
+
+#[test]
+fn validation_uses_the_services_own_flags() {
     let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-    // Packaged unit: socket activation of the default socket.
-    let packaged = args(&[
+    let daemon = args(&[
         "/usr/bin/dockerd",
         "-H",
         "fd://",
-        "--containerd=/run/containerd/containerd.sock",
+        "--log-level=info",
+        "--config-file",
+        "/srv/old.json",
     ]);
-    assert!(serves_socket(&packaged, &[], "/var/run/docker.sock"));
-    assert!(serves_socket(&packaged, &[], "/run/docker.sock"));
-    assert!(!serves_socket(&packaged, &[], "/run/user/1000/docker.sock"));
-    // No -H: the default socket only.
-    assert!(serves_socket(
-        &args(&["dockerd"]),
-        &[],
-        "/var/run/docker.sock"
-    ));
-    assert!(!serves_socket(&args(&["dockerd"]), &[], "/srv/other.sock"));
-    // Explicit sockets, in each spelling.
-    let explicit = args(&[
-        "dockerd",
-        "--host=unix:///srv/a.sock",
-        "-Hunix:///srv/b.sock",
-    ]);
-    assert!(serves_socket(&explicit, &[], "/srv/a.sock"));
-    assert!(serves_socket(&explicit, &[], "/srv/b.sock"));
-    assert!(!serves_socket(&explicit, &[], "/var/run/docker.sock"));
-    // Without -H, the hosts daemon.json lists.
-    let configured =
-        hosts_in_config(r#"{"hosts": ["unix:///srv/c.sock", "tcp://127.0.0.1:2375"]}"#);
-    assert_eq!(configured, ["unix:///srv/c.sock", "tcp://127.0.0.1:2375"]);
-    let plain = args(&["/usr/bin/dockerd"]);
-    assert!(serves_socket(&plain, &configured, "/srv/c.sock"));
-    assert!(!serves_socket(&plain, &configured, "/var/run/docker.sock"));
-    assert!(hosts_in_config("{}").is_empty());
-    assert!(hosts_in_config("not json").is_empty());
+    assert_eq!(
+        validation_args(&daemon, Path::new("/etc/docker/daemon.json")),
+        args(&[
+            "-H",
+            "fd://",
+            "--log-level=info",
+            "--validate",
+            "--config-file",
+            "/etc/docker/daemon.json"
+        ])
+    );
+    assert_eq!(
+        validation_args(
+            &args(&["dockerd", "--config-file=/x.json"]),
+            Path::new("/y.json")
+        ),
+        args(&["--validate", "--config-file", "/y.json"])
+    );
+}
+
+#[test]
+fn an_empty_pool_list_is_the_operators_choice() {
+    assert_eq!(
+        merge_pool(&path(), r#"{"default-address-pools": []}"#).unwrap(),
+        Merge::SetEmpty
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, r#"{"default-address-pools": []}"#).unwrap();
+    assert_eq!(write_pool(&file).unwrap(), WriteOutcome::SetEmpty);
+    // Not reported as a pool waiting for a restart.
+    assert!(!file_sets_pools(&file));
+    std::fs::write(
+        &file,
+        r#"{"default-address-pools": [{"base": "10.9.0.0/16", "size": 24}]}"#,
+    )
+    .unwrap();
+    assert!(file_sets_pools(&file));
+}
+
+#[test]
+fn a_pool_inside_another_adds_no_networks() {
+    let wide = AddressPool::new(net("10.50.0.0/16"), 24);
+    let nested = AddressPool::new(net("10.50.0.0/17"), 24);
+    assert_eq!(effective_pools(&[wide, nested]), vec![wide]);
+    assert_eq!(effective_pools(&[nested, wide]), vec![wide]);
+    assert_eq!(effective_pools(&[wide, wide]), vec![wide]);
+    let assessment = assess(&[wide, nested], &[net("10.50.1.0/24")], false);
+    assert_eq!(assessment.capacity, 256);
+    assert_eq!(assessment.free, 255);
+}
+
+#[test]
+fn rootless_docker_is_told_where_its_own_config_is() {
+    let message = assess(&[], &[], true).message(None);
+    assert!(
+        message.contains("~/.config/docker/daemon.json"),
+        "{message}"
+    );
+    assert!(
+        message.contains("systemctl --user restart docker"),
+        "{message}"
+    );
+    assert!(!message.contains("sudo temps doctor"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_daemon_json_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let managed = dir.path().join("managed.json");
+    std::fs::write(&managed, "{}").unwrap();
+    let link = dir.path().join("daemon.json");
+    std::os::unix::fs::symlink(&managed, &link).unwrap();
+
+    let error = write_pool(&link).unwrap_err();
+
+    assert!(
+        matches!(error, DockerPoolsError::Symlink { .. }),
+        "{error:?}"
+    );
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&managed).unwrap(), "{}");
+}
+
+#[test]
+fn a_rollback_keeps_a_change_made_in_the_meantime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"debug\": true}").unwrap();
+    let WriteOutcome::Written { backup, contents } = write_pool(&file).unwrap() else {
+        panic!("expected a write");
+    };
+    let edited = "{\"debug\": false, \"log-level\": \"warn\"}";
+    std::fs::write(&file, edited).unwrap();
+
+    let error = restore(&file, backup.as_deref(), &contents).unwrap_err();
+
+    assert!(
+        matches!(error, DockerPoolsError::Conflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    // Nor is a created file removed once someone else rewrote it.
+    let created = dir.path().join("new.json");
+    let WriteOutcome::Written { contents, .. } = write_pool(&created).unwrap() else {
+        panic!("expected a write");
+    };
+    std::fs::write(&created, "{}").unwrap();
+    assert!(restore(&created, None, &contents).is_err());
+    assert!(created.exists());
+}
+
+#[test]
+fn a_file_changed_before_the_rename_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"b\": 2}").unwrap();
+    assert!(!replace_file(&file, Some("{\"a\": 1}"), b"{}").unwrap());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"b\": 2}");
+    // And nothing is left beside it.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_daemon_json_stays_private_in_its_copies() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"debug\": true}").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let WriteOutcome::Written {
+        backup: Some(backup),
+        ..
+    } = write_pool(&file).unwrap()
+    else {
+        panic!("expected a backup");
+    };
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&backup), 0o600);
+    assert_eq!(mode(&file), 0o600);
 }
 
 #[cfg(unix)]
