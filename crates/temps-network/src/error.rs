@@ -111,6 +111,18 @@ pub enum NetworkError {
         reason: String,
     },
 
+    /// No address on the network's subnet is free to pin a container to.
+    #[error(
+        "no free fixed address on Docker network '{network}' ({subnet}) for container \
+         '{container}': {reason}"
+    )]
+    NoFreeAddress {
+        network: String,
+        subnet: Ipv4Net,
+        container: String,
+        reason: String,
+    },
+
     /// The CIDR we were asked to use for our Docker network is already in use
     /// by a different Docker network on this host.
     #[error(
