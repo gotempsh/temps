@@ -297,7 +297,13 @@ fn copy_sibling(
     let resolved = fs::canonicalize(sibling)
         .ok()
         .filter(|path| path.is_file())?;
-    if same_contents(&resolved, target).unwrap_or(false) {
+    // Keep a copy already there only if it is a real, executable file only
+    // root can change: an identical symlink to someone's file, or one they
+    // own, would let them change the agent later.
+    let keep = fs::symlink_metadata(target).is_ok_and(|metadata| executable_by_everyone(&metadata))
+        && trust(target).is_ok()
+        && same_contents(&resolved, target).unwrap_or(false);
+    if keep {
         return None;
     }
     let problem = match trust(&resolved) {
@@ -950,6 +956,44 @@ mod tests {
         let warning = relocated.warnings.join("\n");
         assert!(warning.contains("writable by others"), "{warning}");
         assert!(warning.contains("fetches it from the release"), "{warning}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identical_guest_agent_at_the_target_is_kept_only_when_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = relocation_fixture(dir.path());
+        let sibling = from.with_file_name("temps-pty-agent");
+        fs::write(&sibling, b"guest agent").unwrap();
+        let target = to.with_file_name("temps-pty-agent");
+        let theirs = to.parent().unwrap().parent().unwrap().join("theirs");
+        fs::write(&theirs, b"guest agent").unwrap();
+        // The same bytes, through a link to a file someone else can change.
+        std::os::unix::fs::symlink(&theirs, &target).unwrap();
+
+        assert_eq!(copy_sibling(&sibling, &target, &trusted), None);
+
+        let copied = fs::symlink_metadata(&target).unwrap();
+        assert!(copied.file_type().is_file(), "{copied:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"guest agent");
+
+        // A real, executable, trusted copy is kept as it is...
+        assert_eq!(copy_sibling(&sibling, &target, &trusted), None);
+        assert_eq!(fs::metadata(&target).unwrap().ino(), copied.ino());
+
+        // ...and one that fails the ownership check is replaced.
+        let checked = target.clone();
+        let untrusted_target = move |path: &Path| {
+            if path == checked {
+                Err("owned by uid 1000".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(copy_sibling(&sibling, &target, &untrusted_target), None);
+        assert_ne!(fs::metadata(&target).unwrap().ino(), copied.ino());
+        assert_eq!(fs::read(&target).unwrap(), b"guest agent");
     }
 
     #[test]

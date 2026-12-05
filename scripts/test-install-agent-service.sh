@@ -104,12 +104,16 @@ grep -Fq "Would copy $(readlink -f "${home_bin}/temps") to /usr/local/bin/temps"
 # The relocation, run on its own against a fixture tree standing in for
 # /usr/local/bin and a home directory (`mv -T` needs GNU coreutils, which the
 # Linux hosts this installer supports have).
-relocation="$(sed -n -e '/^executable_file() {/,/^}/p' -e '/^publish_executable() {/,/^}/p' \
+relocation="$(sed -n -e '/^executable_file() {/,/^}/p' -e '/^root_only() {/,/^}/p' -e '/^publish_executable() {/,/^}/p' \
   -e '/^relocate_guest_agents() {/,/^}/p' -e '/^in_system_bin_dir() {/,/^}/p' \
   -e '/^unit_runs_system_binary() {/,/^}/p' -e '/^relocate_binary() {/,/^}/p' "${installer}")"
 [[ -n "${relocation}" ]] || fail_assertion "could not load the relocation functions"
 
-# Relocate SOURCE to SYSTEM; prints its output, returns its status.
+# Ownership is faked by path: anything under an `untrusted` directory is
+# someone else's, the rest root's (the fixture lives under /tmp, which root
+# does not trust, so the real check would refuse everything).
+# Relocate SOURCE to SYSTEM; prints its output, then the binary the unit
+# would run, and returns its status.
 run_relocation() {
   (
     set +e
@@ -121,9 +125,43 @@ run_relocation() {
     fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
     restorecon() { :; }
     eval "${relocation}"
-    relocate_binary
+    root_only() { [[ "$1" != */untrusted/* ]]; }
+    relocate_binary || exit
+    printf 'runs %s\n' "${TEMPS_BINARY}"
   ) 2>&1
 }
+
+# The ownership check itself, against a fake `stat` (uid gid mode by path).
+check_root_only() {
+  (
+    set +e
+    eval "$(sed -n '/^root_only() {/,/^}/p' "${installer}")"
+    stat() {
+      case "${@: -1}" in
+        /) echo "0 0 755" ;;
+        /usr | /usr/local | /usr/local/bin) echo "0 0 755" ;;
+        /usr/local/bin/agent) echo "0 0 755" ;;
+        /usr/local/bin/group-root) echo "0 0 775" ;;
+        /usr/local/bin/group-staff) echo "0 50 775" ;;
+        /usr/local/bin/everyone) echo "0 0 757" ;;
+        /usr/local/bin/theirs) echo "1000 1000 755" ;;
+        /home | /home/dev) echo "1000 1000 755" ;;
+        /home/dev/agent) echo "0 0 755" ;;
+        *) return 1 ;;
+      esac
+    }
+    root_only "$1"
+  )
+}
+for path in /usr/local/bin/agent /usr/local/bin/group-root; do
+  check_root_only "${path}" || fail_assertion "root_only refused ${path}"
+done
+for path in /usr/local/bin/group-staff /usr/local/bin/everyone /usr/local/bin/theirs \
+  /home/dev/agent /usr/local/bin/missing; do
+  if check_root_only "${path}"; then
+    fail_assertion "root_only trusted ${path}"
+  fi
+done
 
 if [[ "$(uname -s)" == Linux ]]; then
   relocation_root="${fixture_root}/relocation"
@@ -177,6 +215,33 @@ if [[ "$(uname -s)" == Linux ]]; then
     fail_assertion "relocation into a directory does not say why: ${output}"
   [[ -f "${source_binary}" && ! -L "${source_binary}" ]] ||
     fail_assertion "a refused relocation changed the source: ${output}"
+  # A guest agent that links to a file someone else can change is not
+  # copied, and the older copy goes, so sandbox setup fetches the release's.
+  mkdir -p "${relocation_root}/untrusted"
+  printf 'their agent\n' >"${relocation_root}/untrusted/agent"
+  rm -f "${source_dir}/temps-pty-agent"
+  ln -s "${relocation_root}/untrusted/agent" "${source_dir}/temps-pty-agent"
+  printf 'older guest agent\n' >"${system_dir}/temps-pty-agent"
+  rmdir "${system_binary}"
+  output="$(run_relocation "${source_binary}" "${system_binary}")" ||
+    fail_assertion "relocation with an untrusted guest agent failed: ${output}"
+  [[ ! -e "${system_dir}/temps-pty-agent" ]] ||
+    fail_assertion "an untrusted guest agent was copied or an older one kept: ${output}"
+  grep -Fq "did not copy ${relocation_root}/untrusted/agent" <<<"${output}" ||
+    fail_assertion "an untrusted guest agent was skipped silently: ${output}"
+
+  # /usr/local/bin linking to the source's directory: run it in place.
+  linked_root="${fixture_root}/linked"
+  mkdir -p "${linked_root}/opt/temps/bin"
+  printf '#!/bin/sh\necho in place\n' >"${linked_root}/opt/temps/bin/temps"
+  chmod 0755 "${linked_root}/opt/temps/bin/temps"
+  ln -s "${linked_root}/opt/temps/bin" "${linked_root}/local-bin"
+  output="$(run_relocation "${linked_root}/opt/temps/bin/temps" "${linked_root}/local-bin/temps")" ||
+    fail_assertion "relocation through a linked target directory failed: ${output}"
+  [[ -f "${linked_root}/opt/temps/bin/temps" && ! -L "${linked_root}/opt/temps/bin/temps" ]] ||
+    fail_assertion "the source was replaced with a link to itself: ${output}"
+  grep -Fqx "runs ${linked_root}/opt/temps/bin/temps" <<<"${output}" ||
+    fail_assertion "the unit does not run the source in place: ${output}"
 else
   echo "relocation tests need GNU coreutils (Linux); skipped on $(uname -s)"
 fi

@@ -170,6 +170,22 @@ executable_file() {
   [[ -f "$1" && ! -L "$1" && -n "$(find "$1" -maxdepth 0 -perm -0111 2>/dev/null)" ]]
 }
 
+# Whether only root can change $1 (a resolved path): it and every directory
+# above it are owned by root and writable by no one else (a group-writable
+# entry is fine when the group is root's), as `temps agent service install`
+# requires of what a root service runs.
+root_only() {
+  local path="$1" owner group mode
+  while :; do
+    read -r owner group mode < <(stat -L -c '%u %g %a' "${path}" 2>/dev/null) || return 1
+    [[ "${owner}" == 0 ]] || return 1
+    (((8#${mode} & 8#002) == 0)) || return 1
+    (((8#${mode} & 8#020) == 0 || group == 0)) || return 1
+    [[ "${path}" != / ]] || return 0
+    path="$(dirname "${path}")"
+  done
+}
+
 # Copy $1 over $2 atomically, mode 0755, replacing exactly that path.
 publish_executable() {
   local staged="$2.install.$$"
@@ -179,7 +195,9 @@ publish_executable() {
 
 # Bring the guest agents beside the source (in directory $1) along to
 # SYSTEM_BINARY's directory. Sandbox setup uses one it finds there instead of
-# the release's, so a copy that fails must not leave an older one behind.
+# the release's and runs it as root in a guest, so only one only root can
+# change is copied (or kept), and one that is not copied must not leave an
+# older one behind.
 relocate_guest_agents() {
   local source_dir="$1" target_dir name sibling target
   target_dir="$(dirname "${SYSTEM_BINARY}")"
@@ -187,11 +205,16 @@ relocate_guest_agents() {
     sibling="${source_dir}/${name}"
     target="${target_dir}/${name}"
     [[ -f "${sibling}" ]] || continue
+    # What is copied is what a symlink points at, so that is what is checked.
     sibling="$(readlink -f "${sibling}")"
-    if executable_file "${target}" && cmp -s "${sibling}" "${target}"; then
+    if executable_file "${target}" && root_only "${target}" && cmp -s "${sibling}" "${target}"; then
       continue
     fi
-    if ! publish_executable "${sibling}" "${target}"; then
+    if ! root_only "${sibling}"; then
+      rm -f "${target}"
+      printf 'Warning: did not copy %s: someone other than root can change it or a directory above it; sandbox setup fetches it from the release instead.\n' \
+        "${sibling}" >&2
+    elif ! publish_executable "${sibling}" "${target}"; then
       rm -f "${target}"
       printf 'Warning: could not copy %s to %s; sandbox setup fetches it from the release instead.\n' \
         "${sibling}" "${target}" >&2
@@ -205,7 +228,13 @@ relocate_guest_agents() {
 relocate_binary() {
   [[ "${BINARY_EXPLICIT}" == false ]] || return 0
   in_system_bin_dir "${TEMPS_BINARY}" && return 0
-  local source="${TEMPS_BINARY}"
+  local source="${TEMPS_BINARY}" target_dir
+  # Through a linked directory (/usr/local/bin -> the source's), the target
+  # is the source itself: run it in place rather than link it to itself.
+  target_dir="$(readlink -f "$(dirname "${SYSTEM_BINARY}")" 2>/dev/null || true)"
+  if [[ -n "${target_dir}" && "${target_dir}/$(basename "${SYSTEM_BINARY}")" == "${source}" ]]; then
+    return 0
+  fi
 
   if [[ "${DRY_RUN}" == true ]]; then
     printf 'Would copy %s to %s and replace %s with a link to it.\n' \
@@ -225,10 +254,11 @@ relocate_binary() {
     fail "refusing to replace ${SYSTEM_BINARY}: it is a different program from ${source} and the agent service does not run it. Install this build there yourself (sudo install -m 0755 ${source} ${SYSTEM_BINARY}) and rerun, or pass --binary with a path systemd can execute"
   fi
 
-  # Keep only a real, executable file with the same bytes. A symlink (say
-  # to the source, left by an earlier install) is replaced with a copy:
-  # linking the source back to it would make a loop.
-  if ! executable_file "${SYSTEM_BINARY}" || ! cmp -s "${source}" "${SYSTEM_BINARY}"; then
+  # Keep only a real, executable file only root can change, with the same
+  # bytes. A symlink (say to the source, left by an earlier install) is
+  # replaced with a copy: linking the source back to it would make a loop.
+  if ! executable_file "${SYSTEM_BINARY}" || ! root_only "${SYSTEM_BINARY}" \
+    || ! cmp -s "${source}" "${SYSTEM_BINARY}"; then
     publish_executable "${source}" "${SYSTEM_BINARY}" \
       || fail "could not copy ${source} to ${SYSTEM_BINARY}"
     printf 'Copied %s to %s: systemd may not execute programs in a home directory.\n' \
