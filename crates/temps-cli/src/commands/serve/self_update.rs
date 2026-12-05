@@ -25,7 +25,10 @@
 //! resolved on the next boot by comparing the running version against the
 //! target (`reconcile_journal`). So the console can say "updated to v0.2.0" or
 //! "came back on the old version" instead of the operator staring at a
-//! reconnecting spinner with no idea what happened.
+//! reconnecting spinner with no idea what happened. Where this process serves
+//! the public ports, booting on the target version is not enough: the attempt
+//! stays `pending` until they accept connections, and fails if they never do
+//! (`confirm_public_listeners`, issue #2251).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -61,6 +64,14 @@ const ESTIMATED_RESTART_SECS: u64 = 45;
 /// Bound on an operator-triggered check so a hung release API cannot leave the
 /// request (and the spinner behind it) waiting indefinitely.
 const CHECK_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long the new version has, from the start of the check, to accept
+/// connections on its public ports before the update is reported failed.
+/// Pingora alone retries a busy port for 30 s before it gives up.
+const LISTENER_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Wait between two checks of the public ports.
+const LISTENER_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 struct UpdaterState {
@@ -116,6 +127,10 @@ pub struct BinarySelfUpdater {
     /// forwarded to the migrate child as the flag (so it does not depend on the
     /// child inheriting the environment).
     pre_migration_backup: bool,
+    /// The public proxy's addresses when this process serves them
+    /// (`--role=all`): an update is a success only once they accept
+    /// connections. Empty when another process does (`--role=console`).
+    public_listeners: Vec<String>,
 }
 
 impl BinarySelfUpdater {
@@ -135,6 +150,7 @@ impl BinarySelfUpdater {
         update_status: Arc<UpdateStatusSlot>,
         database_url: String,
         pre_migration_backup: bool,
+        public_listeners: Vec<String>,
     ) -> Self {
         let binary_path = std::env::current_exe()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -161,6 +177,7 @@ impl BinarySelfUpdater {
             state: Arc::new(RwLock::new(UpdaterState::default())),
             database_url,
             pre_migration_backup,
+            public_listeners,
         };
 
         let last_attempt = updater.reconcile_journal();
@@ -177,6 +194,58 @@ impl BinarySelfUpdater {
             });
         }
         updater
+    }
+
+    /// Whether `attempt` is waiting for this process's public ports: it
+    /// targeted the running version and has not been decided.
+    fn awaits_listeners(&self, attempt: &SelfUpdateAttempt) -> bool {
+        !self.public_listeners.is_empty()
+            && attempt.status == SelfUpdateStatus::Pending
+            && attempt.to_version.as_deref() == Some(current_version_tag().as_str())
+    }
+
+    /// Decide an attempt left `pending` by [`Self::reconcile_journal`]: a
+    /// success once every public listener accepts connections, a failure if
+    /// one still does not after [`LISTENER_CONFIRM_DEADLINE`]. Returns at once
+    /// when nothing waits. Run once per process, after startup begins.
+    pub(crate) async fn confirm_public_listeners(&self) {
+        self.confirm_public_listeners_within(LISTENER_CONFIRM_DEADLINE, LISTENER_PROBE_INTERVAL)
+            .await;
+    }
+
+    async fn confirm_public_listeners_within(
+        &self,
+        deadline: std::time::Duration,
+        interval: std::time::Duration,
+    ) {
+        let waiting = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.last_attempt.clone())
+            .filter(|attempt| self.awaits_listeners(attempt));
+        let Some(mut attempt) = waiting else {
+            return;
+        };
+        let outcome =
+            super::listener_probe::wait_for_listeners(&self.public_listeners, deadline, interval)
+                .await;
+        record_listener_outcome(&mut attempt, outcome, &self.binary_path, deadline);
+
+        let Ok(mut state) = self.state.write() else {
+            return;
+        };
+        // A newer attempt started meanwhile owns the journal now.
+        let still_ours = state.last_attempt.as_ref().is_some_and(|current| {
+            current.started_at == attempt.started_at && current.status == SelfUpdateStatus::Pending
+        });
+        if !still_ours {
+            return;
+        }
+        if let Err(e) = write_journal(&self.journal_path(), &attempt) {
+            warn!("Could not persist the self-update outcome: {}", e);
+        }
+        state.last_attempt = Some(attempt);
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -217,12 +286,27 @@ impl BinarySelfUpdater {
         let awaiting_manual_restart = attempt.status == SelfUpdateStatus::InstalledPendingRestart;
         attempt.finished_at = Some(Utc::now());
         if attempt.to_version.as_deref() == Some(running.as_str()) {
-            attempt.status = SelfUpdateStatus::Succeeded;
-            info!(
-                from = %attempt.from_version,
-                to = %running,
-                "Self-update completed: restarted on the new version"
-            );
+            if self.public_listeners.is_empty() {
+                attempt.status = SelfUpdateStatus::Succeeded;
+                info!(
+                    from = %attempt.from_version,
+                    to = %running,
+                    "Self-update completed: restarted on the new version"
+                );
+            } else {
+                // Decided by `confirm_public_listeners` once the public ports
+                // answer, or not. Left `pending` on disk too, so a process that
+                // dies before they do (it cannot bind them) is checked again on
+                // the next boot instead of having been called a success.
+                attempt.status = SelfUpdateStatus::Pending;
+                attempt.finished_at = None;
+                info!(
+                    from = %attempt.from_version,
+                    to = %running,
+                    listeners = ?self.public_listeners,
+                    "Restarted on the new version; the update succeeds once the public ports accept connections"
+                );
+            }
         } else if awaiting_manual_restart {
             // Still on the old binary, but nothing ever promised otherwise:
             // this install is waiting on a restart the operator hasn't done.
@@ -1416,6 +1500,54 @@ pub(crate) fn migrate_child_args(pre_migration_backup: Option<&Path>) -> Vec<std
 /// process dies between the two steps, the install is still intact. Best
 /// effort: failing to keep a backup must not block an otherwise valid update,
 /// since the release remains downloadable.
+/// Decide `attempt` from whether the public listeners answered.
+fn record_listener_outcome(
+    attempt: &mut SelfUpdateAttempt,
+    outcome: Result<(), Vec<String>>,
+    binary_path: &Path,
+    deadline: std::time::Duration,
+) {
+    attempt.finished_at = Some(Utc::now());
+    let target = attempt
+        .to_version
+        .clone()
+        .unwrap_or_else(|| "?".to_string());
+    match outcome {
+        Ok(()) => {
+            attempt.status = SelfUpdateStatus::Succeeded;
+            info!(
+                from = %attempt.from_version,
+                to = %target,
+                "Self-update completed: the new version serves its public ports"
+            );
+        }
+        Err(refused) => {
+            attempt.status = SelfUpdateStatus::Failed;
+            let rollback = match &attempt.previous_binary_path {
+                Some(previous) => format!(
+                    " To go back to the previous version, run `sudo mv {previous} {}` and \
+                     restart Temps.",
+                    binary_path.display()
+                ),
+                None => String::new(),
+            };
+            attempt.error = Some(format!(
+                "Restarted on {target}, but nothing accepts connections on {} {} s after it \
+                 started, so applications are unreachable. Its log names the cause: a bind \
+                 error means another program holds the port.{rollback}",
+                refused.join(", "),
+                deadline.as_secs()
+            ));
+            error!(
+                from = %attempt.from_version,
+                to = %target,
+                refused = ?refused,
+                "Self-update failed: the new version does not serve its public ports"
+            );
+        }
+    }
+}
+
 fn backup_current_binary(binary_path: &Path) -> anyhow::Result<Option<PathBuf>> {
     let backup_path = binary_path.with_extension("bak");
     match std::fs::copy(binary_path, &backup_path) {
@@ -1640,6 +1772,7 @@ mod tests {
             // doesn't matter — it only needs to be present in the struct.
             database_url: String::new(),
             pre_migration_backup: false,
+            public_listeners: Vec::new(),
         }
     }
 
@@ -1892,6 +2025,126 @@ mod tests {
         // Resolution is persisted, so a later boot doesn't redo it.
         let reread = read_journal(&path).expect("read").expect("entry");
         assert_eq!(reread.status, SelfUpdateStatus::Succeeded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An attempt that reached the running version, written by the process
+    /// that installed it, with where the old binary was kept.
+    fn pending_on_this_version(dir: &Path) -> SelfUpdateAttempt {
+        let attempt = SelfUpdateAttempt {
+            from_version: "v0.0.1".to_string(),
+            to_version: Some(current_version_tag()),
+            status: SelfUpdateStatus::Pending,
+            started_at: Utc::now(),
+            finished_at: None,
+            triggered_by_user_id: Some(3),
+            error: None,
+            previous_binary_path: Some("/usr/local/bin/temps.bak".to_string()),
+            migrations_applied: None,
+            migrations_total: None,
+        };
+        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
+        attempt
+    }
+
+    /// The updater a `--role=all` process builds: it serves `listeners`.
+    fn serving(dir: &Path, listeners: Vec<String>) -> BinarySelfUpdater {
+        let mut updater = updater(dir, false, SupervisorKind::Systemd);
+        updater.public_listeners = listeners;
+        let last_attempt = updater.reconcile_journal();
+        updater.state.write().unwrap().last_attempt = last_attempt;
+        updater
+    }
+
+    /// Issue #2251: booting on the new version is not a success while the
+    /// public ports may still not serve; the attempt waits, on disk too, so
+    /// a process that dies before they do is not recorded as a success.
+    #[test]
+    fn test_matching_version_waits_for_the_public_ports_before_succeeding() {
+        let dir = temp_dir("journal-awaits-listeners");
+        pending_on_this_version(&dir);
+        let updater = serving(&dir, vec!["0.0.0.0:80".to_string()]);
+        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
+        assert_eq!(attempt.status, SelfUpdateStatus::Pending);
+        assert_eq!(attempt.finished_at, None);
+        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
+            .expect("read")
+            .expect("entry");
+        assert_eq!(reread.status, SelfUpdateStatus::Pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_public_ports_that_answer_make_the_update_succeed() {
+        let dir = temp_dir("journal-listeners-up");
+        pending_on_this_version(&dir);
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let updater = serving(&dir, vec![http.local_addr().unwrap().to_string()]);
+
+        updater
+            .confirm_public_listeners_within(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+
+        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
+        assert_eq!(attempt.status, SelfUpdateStatus::Succeeded);
+        assert!(attempt.finished_at.is_some());
+        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
+            .expect("read")
+            .expect("entry");
+        assert_eq!(reread.status, SelfUpdateStatus::Succeeded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The issue's outage: the process runs the new version, its console
+    /// answers, and nothing serves the public port. The update fails, names
+    /// the port and says how to go back.
+    #[tokio::test]
+    async fn test_public_ports_that_never_answer_fail_the_update_with_a_rollback() {
+        let dir = temp_dir("journal-listeners-down");
+        pending_on_this_version(&dir);
+        let closed = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().to_string()
+        };
+        let updater = serving(&dir, vec![closed.clone()]);
+
+        updater
+            .confirm_public_listeners_within(
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+
+        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
+        assert_eq!(attempt.status, SelfUpdateStatus::Failed);
+        let error = attempt.error.expect("a failure explains itself");
+        assert!(error.contains(&closed), "{error}");
+        assert!(
+            error.contains("sudo mv /usr/local/bin/temps.bak"),
+            "{error}"
+        );
+        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
+            .expect("read")
+            .expect("entry");
+        assert_eq!(reread.status, SelfUpdateStatus::Failed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing waits when no update is pending: a normal boot never probes.
+    #[tokio::test]
+    async fn test_no_pending_update_means_no_check() {
+        let dir = temp_dir("journal-listeners-none");
+        let updater = serving(&dir, vec!["127.0.0.1:1".to_string()]);
+        updater
+            .confirm_public_listeners_within(
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        assert!(updater.state.read().unwrap().last_attempt.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -134,6 +134,11 @@ pub(super) async fn register_core_services(
     // Registered behind the trait so temps-config depends only on the
     // temps-core contract, never on the CLI crate that implements it.
     service_context.register_service(self_updater.clone() as Arc<dyn temps_core::SelfUpdater>);
+    // An update this boot finishes is decided once the public ports answer.
+    {
+        let self_updater = self_updater.clone();
+        tokio::spawn(async move { self_updater.confirm_public_listeners().await });
+    }
     // The version this binary was built as, so the commands the server
     // generates for a new worker (the pairing command) install the release
     // it runs, as the console's Add worker panel does.
