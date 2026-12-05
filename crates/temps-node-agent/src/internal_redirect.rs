@@ -176,6 +176,26 @@ pub fn removal_ruleset(table: &str) -> String {
     format!("add table ip {table}\ndelete table ip {table}\n")
 }
 
+/// Stops `table`'s rule from matching `address`, without touching anything
+/// else in it: removes `address` from the liveness set, which the rule
+/// requires (`ip daddr @agent_alive`). For the control plane's handoff from
+/// [`TABLE`], which it used before it had a table of its own (ADR-104 D10):
+/// an agent on the same host may own that table now, and its element (its
+/// own bridge address) and rule stay as they are.
+///
+/// Idempotent: the table, set and element are declared before the element is
+/// deleted, so it succeeds whether or not they exist. Where none existed it
+/// leaves an empty table and set behind, which redirect nothing; an agent
+/// that starts later replaces them.
+pub fn liveness_removal_ruleset(table: &str, address: Ipv4Addr) -> String {
+    format!(
+        "add table ip {table}\n\
+         add set ip {table} {LIVENESS_SET} {{ type ipv4_addr; flags timeout; }}\n\
+         add element ip {table} {LIVENESS_SET} {{ {address} }}\n\
+         delete element ip {table} {LIVENESS_SET} {{ {address} }}\n"
+    )
+}
+
 /// Applies an nft script. A trait so the supervisor can be tested without
 /// touching the host's rules.
 pub trait NftApply: Send + Sync + 'static {
@@ -383,6 +403,32 @@ mod tests {
             removal_ruleset(CONTROL_PLANE_TABLE),
             "add table ip temps_internal_proxy_cp\ndelete table ip temps_internal_proxy_cp\n"
         );
+    }
+
+    /// The handoff removes one address from the old table's liveness set and
+    /// nothing else: no table, chain or rule is deleted, and the set is
+    /// declared exactly as [`Redirect::ruleset`] declares it, so an agent's
+    /// table is accepted unchanged.
+    #[test]
+    fn the_liveness_removal_only_takes_out_its_own_address() {
+        let ruleset = liveness_removal_ruleset(TABLE, "172.18.0.1".parse().unwrap());
+        assert_eq!(
+            ruleset,
+            "add table ip temps_internal_proxy\n\
+             add set ip temps_internal_proxy agent_alive { type ipv4_addr; flags timeout; }\n\
+             add element ip temps_internal_proxy agent_alive { 172.18.0.1 }\n\
+             delete element ip temps_internal_proxy agent_alive { 172.18.0.1 }\n"
+        );
+        assert!(!ruleset.contains("delete table"));
+        assert!(!ruleset.contains("delete chain"));
+        assert!(!ruleset.contains("delete rule"));
+        assert!(!ruleset.contains("flush"));
+        let set_line = |text: &str| {
+            text.lines()
+                .find(|line| line.starts_with("add set "))
+                .map(str::to_string)
+        };
+        assert_eq!(set_line(&ruleset), set_line(&redirect().ruleset()));
     }
 
     /// A control plane and an agent on one host each replace their whole

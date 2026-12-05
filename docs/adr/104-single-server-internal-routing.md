@@ -254,6 +254,17 @@ proxy not serving) gets the other workers' addresses as before, never the
 control plane's app-network gateway, which workers cannot route to. Every
 other record (service members and roles) is unchanged.
 
+The narrowing changes what a worker should hold without changing any record,
+so a worker already at the current generation would never ask again. The
+upgrade's migration bumps `dns_generation` once
+(`m20261205_000001_refresh_worker_dns_for_scoped_names`), and every worker
+fetches its narrowed zone on its next poll.
+
+A worker bridge at the same address as the control plane's gateway gets one
+record, the worker's: the registry keys records by name, type and address,
+so a second record would overwrite the worker's `node_id`. The control
+plane's resolver treats a record at its own gateway's address as its own.
+
 ### D10. The control plane serves its containers' names with workers too
 
 D1's "no worker has a bridge" condition is dropped. While its resolver
@@ -261,9 +272,12 @@ answers, the control plane runs the same supervisor, and D3 publishes its
 gateway beside the workers' bridges. Its redirect moves to a table of its own,
 `ip temps_internal_proxy_cp`, so a `temps agent` on the same host, which
 replaces `ip temps_internal_proxy` on every pass, never deletes it, nor the
-reverse. A control plane upgraded from a single-server release leaves the old
-table to expire after 90 s (ADR-098 D3); until then both redirect the same
-address to the same port.
+reverse. A control plane upgraded from a single-server release left its rule
+in that old table. On its first pass the supervisor takes its own address out
+of that table's liveness set, which stops the old rule at once without
+touching an agent's rule there. Otherwise, while the new supervisor cannot
+hold port 591, the old rule would keep handing calls to whoever does for up to
+90 s.
 
 ### Why not identify callers from other nodes by overlay source address
 

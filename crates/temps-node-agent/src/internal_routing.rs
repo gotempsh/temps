@@ -39,7 +39,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::internal_redirect::{
-    removal_ruleset, NftApply, NftCommand, Redirect, RedirectError, CONTAINER_HTTP_PORT, TABLE,
+    liveness_removal_ruleset, removal_ruleset, NftApply, NftCommand, Redirect, RedirectError,
+    CONTAINER_HTTP_PORT, TABLE,
 };
 use crate::route_store::SharedRouteStore;
 
@@ -293,6 +294,10 @@ pub(crate) struct Routing<L, N> {
     /// The nftables table this supervisor owns: [`TABLE`] on a worker,
     /// [`crate::internal_redirect::CONTROL_PLANE_TABLE`] on the control plane.
     table: &'static str,
+    /// Whether this supervisor's address still has to be taken out of
+    /// [`TABLE`]'s liveness set: true for a supervisor in another table, which
+    /// is the control plane, until done once (ADR-104 D10).
+    legacy_pending: bool,
     fallback: DirectFallback,
     proxy: Option<Running>,
     direct: Option<Running>,
@@ -331,6 +336,7 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
             listeners,
             nft,
             table: TABLE,
+            legacy_pending: false,
             fallback: DirectFallback::Allowed,
             proxy: None,
             direct: None,
@@ -352,10 +358,47 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
     }
 
     /// Install, refresh and remove the redirect in `table` only.
+    ///
+    /// A supervisor outside [`TABLE`] is the control plane's, which kept its
+    /// redirect in [`TABLE`] before it had a table of its own. Its first
+    /// passes also take its address out of that table's liveness set, so a
+    /// rule an older release left there stops matching at once instead of
+    /// after up to [`crate::internal_redirect::LIVENESS_TIMEOUT`]: while this
+    /// supervisor cannot hold the proxy port, that rule would hand calls to
+    /// whoever does. An agent's rule in that table is left alone.
     pub(crate) fn in_table(mut self, table: &'static str) -> Self {
         self.table = table;
+        self.legacy_pending = table != TABLE;
         self.redirect = self.redirect.map(|redirect| redirect.in_table(table));
         self
+    }
+
+    /// Take this address out of [`TABLE`]'s liveness set, until it worked
+    /// once (or there is no nft, so no table either).
+    async fn clear_legacy_liveness(&mut self) {
+        if !self.legacy_pending {
+            return;
+        }
+        let Ok(redirect) = self.redirect.as_ref() else {
+            // No redirect can exist for this address here (not Linux, or not
+            // IPv4), so none from an older release can either.
+            self.legacy_pending = false;
+            return;
+        };
+        let ruleset = liveness_removal_ruleset(TABLE, redirect.address());
+        match self
+            .nft
+            .apply("stop an older release's redirect of this address", &ruleset)
+            .await
+        {
+            Ok(()) | Err(RedirectError::NftMissing) => self.legacy_pending = false,
+            Err(error) => warn!(
+                %error,
+                bridge_ip = %self.bridge_ip,
+                table = TABLE,
+                "could not stop the redirect an older release left for this address; it expires on its own, and this is retried on the next pass"
+            ),
+        }
     }
 
     fn supported(&self) -> bool {
@@ -374,6 +417,7 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
     pub(crate) async fn pass(&mut self) -> InternalRoutingStatus {
         self.attempts = self.attempts.saturating_add(1);
         self.reap_exited();
+        self.clear_legacy_liveness().await;
         match self.redirect.clone() {
             Ok(redirect) => self.ensure_redirect(&redirect).await,
             Err(reason) => {
@@ -1019,12 +1063,87 @@ mod tests {
         listeners.refuse(INTERNAL_PROXY_PORT, std::io::ErrorKind::AddrInUse);
         routing.pass().await;
         assert_eq!(nft.last(), removal_ruleset(CONTROL_PLANE_TABLE));
-        for applied in nft.applied.lock().unwrap().iter() {
-            assert!(
-                !applied.contains(&format!("ip {TABLE}\n")),
-                "touched the agent's table: {applied}"
-            );
-        }
+        // The agent's table is touched once, to take this address out of
+        // its liveness set, and never deleted or replaced.
+        let handoff = liveness_removal_ruleset(TABLE, "10.205.0.1".parse().unwrap());
+        let applied = nft.applied.lock().unwrap().clone();
+        let touching: Vec<&String> = applied
+            .iter()
+            .filter(|ruleset| {
+                ruleset.contains(&format!("ip {TABLE} "))
+                    || ruleset.contains(&format!("ip {TABLE}\n"))
+            })
+            .collect();
+        assert_eq!(touching, vec![&handoff], "{applied:?}");
+    }
+
+    /// The upgrade case: an older control plane left its redirect in the
+    /// agent's table, and this one cannot hold the proxy port. The old rule
+    /// stops matching on the first pass (its address leaves the liveness
+    /// set) instead of handing calls to whoever holds the port for up to
+    /// 90 s, and its own table is removed as usual.
+    #[tokio::test]
+    async fn a_control_plane_that_cannot_hold_the_port_stops_the_old_redirect_at_once() {
+        use crate::internal_redirect::CONTROL_PLANE_TABLE;
+        let listeners = FakeListeners::default();
+        listeners.refuse(INTERNAL_PROXY_PORT, std::io::ErrorKind::AddrInUse);
+        let nft = FakeNft::default();
+        let mut routing = routing(&listeners, &nft).in_table(CONTROL_PLANE_TABLE);
+        routing.pass().await;
+        let applied = nft.applied.lock().unwrap().clone();
+        assert_eq!(
+            applied,
+            vec![
+                liveness_removal_ruleset(TABLE, "10.205.0.1".parse().unwrap()),
+                removal_ruleset(CONTROL_PLANE_TABLE),
+            ]
+        );
+    }
+
+    /// Retried until it works, then never again.
+    #[tokio::test]
+    async fn the_handoff_is_retried_after_a_failure_and_then_done() {
+        use crate::internal_redirect::CONTROL_PLANE_TABLE;
+        let listeners = FakeListeners::default();
+        let nft = FakeNft::default();
+        let mut routing = routing(&listeners, &nft).in_table(CONTROL_PLANE_TABLE);
+        let handoff = liveness_removal_ruleset(TABLE, "10.205.0.1".parse().unwrap());
+        let handoffs = |nft: &FakeNft| {
+            nft.applied
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ruleset| **ruleset == handoff)
+                .count()
+        };
+        nft.fail_with(Some(RedirectError::Rejected {
+            operation: "test",
+            exit_code: 1,
+            reason: "busy".into(),
+        }));
+        routing.pass().await;
+        assert!(routing.legacy_pending, "a failed handoff is retried");
+        nft.fail_with(None);
+        routing.pass().await;
+        assert!(!routing.legacy_pending);
+        routing.pass().await;
+        // FakeNft records what it applied: once, on the second pass.
+        assert_eq!(handoffs(&nft), 1);
+    }
+
+    /// A worker's supervisor owns the table; it has nothing to hand off.
+    #[tokio::test]
+    async fn an_agent_never_runs_the_handoff() {
+        let listeners = FakeListeners::default();
+        let nft = FakeNft::default();
+        let mut routing = routing(&listeners, &nft);
+        routing.pass().await;
+        assert!(nft
+            .applied
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|ruleset| !ruleset.contains("delete element")));
     }
 
     #[tokio::test]
