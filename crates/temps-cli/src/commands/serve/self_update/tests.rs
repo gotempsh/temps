@@ -526,10 +526,11 @@ async fn test_public_ports_that_never_answer_fail_the_update_with_a_rollback() {
     assert_eq!(attempt.status, SelfUpdateStatus::Failed);
     let error = attempt.error.expect("a failure explains itself");
     assert!(error.contains(&closed), "{error}");
-    assert!(
-        error.contains("sudo mv /usr/local/bin/temps.bak"),
-        "{error}"
+    let rollback = format!(
+        "sudo mv /usr/local/bin/temps.bak {}",
+        dir.join("temps").display()
     );
+    assert!(error.contains(&rollback), "{error}");
     let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
         .expect("read")
         .expect("entry");
@@ -614,6 +615,114 @@ fn test_the_console_waits_for_the_public_ports_check_too() {
         updater.estimated_restart_secs(),
         ESTIMATED_RESTART_SECS + LISTENER_CONFIRM_DEADLINE.as_secs()
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A newer update past its active phases owns the journal too. Once it has
+/// swapped the binary it is `pending` and `restarting`, which is not an
+/// active phase, so only its own `started_at` tells it from the attempt the
+/// old check is about: the old check's late result must not replace it.
+#[tokio::test]
+async fn test_a_restarting_newer_update_is_not_overwritten_by_a_late_check() {
+    let dir = temp_dir("journal-listeners-newer-restarting");
+    pending_on_this_version(&dir);
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let updater = serving(&dir, vec![http.local_addr().unwrap().to_string()]);
+    let path = dir.join(SELF_UPDATE_JOURNAL_FILE);
+    let newer = SelfUpdateAttempt {
+        from_version: current_version_tag(),
+        to_version: Some("v999.0.0".to_string()),
+        status: SelfUpdateStatus::Pending,
+        started_at: Utc::now() + chrono::Duration::seconds(5),
+        finished_at: None,
+        triggered_by_user_id: Some(4),
+        error: None,
+        previous_binary_path: Some("/usr/local/bin/temps.bak".to_string()),
+        migrations_applied: None,
+        migrations_total: None,
+    };
+
+    let check = updater.confirm_public_listeners_within(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(50),
+    );
+    let newer_update = async {
+        updater.try_claim().expect("claim");
+        write_journal(&path, &newer).expect("write the newer journal");
+        updater.state.write().unwrap().last_attempt = Some(newer.clone());
+        // Swapped and about to exit: no longer an active phase.
+        updater.set_phase(SelfUpdatePhase::Restarting, None);
+        updater.listeners_bound.mark();
+    };
+    tokio::join!(check, newer_update);
+
+    let on_disk = read_journal(&path).expect("read").expect("entry");
+    assert_eq!(on_disk, newer, "the newer attempt's journal must survive");
+    assert_eq!(
+        updater.state.read().unwrap().last_attempt.as_ref(),
+        Some(&newer)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window counts from the first boot on the new version, not from each
+/// boot: a process that keeps dying before its ports answer must not leave
+/// the update pending forever. Here earlier boots already used it up, so
+/// this one fails the update at once.
+#[tokio::test]
+async fn test_the_window_is_shared_by_every_boot_on_the_new_version() {
+    let dir = temp_dir("journal-listeners-window");
+    let attempt = pending_on_this_version(&dir);
+    std::fs::write(
+        dir.join(LISTENER_CHECK_FILE),
+        serde_json::to_vec(&ListenerCheckStart {
+            attempt_started_at: attempt.started_at,
+            first_check_at: Utc::now() - chrono::Duration::minutes(10),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let closed = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().to_string()
+    };
+    let updater = serving(&dir, vec![closed]);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        updater.confirm_public_listeners_within(
+            std::time::Duration::from_secs(180),
+            std::time::Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("no new 180 s window on this boot");
+
+    let resolved = updater.state.read().unwrap().last_attempt.clone().unwrap();
+    assert_eq!(resolved.status, SelfUpdateStatus::Failed);
+    assert!(
+        !dir.join(LISTENER_CHECK_FILE).exists(),
+        "a decided attempt leaves no check record behind"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first boot records when the check began; a later boot reads it back.
+#[test]
+fn test_the_check_start_is_recorded_once_per_attempt() {
+    let dir = temp_dir("journal-listeners-start");
+    let attempt = pending_on_this_version(&dir);
+    let updater = serving(&dir, vec!["0.0.0.0:80".to_string()]);
+    let first = updater.listener_check_started(&attempt);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(updater.listener_check_started(&attempt), first);
+
+    // Another attempt starts its own window.
+    let other = SelfUpdateAttempt {
+        started_at: attempt.started_at + chrono::Duration::seconds(1),
+        ..attempt
+    };
+    assert!(updater.listener_check_started(&other) > first);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

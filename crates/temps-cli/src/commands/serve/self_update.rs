@@ -73,6 +73,20 @@ const LISTENER_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from
 /// Wait between two checks of the public ports.
 const LISTENER_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Beside the journal: when the first process on an attempt's target version
+/// started checking its public ports. The deadline counts from there, so a
+/// process that keeps dying before its ports answer (it cannot bind them)
+/// does not restart the window on every boot.
+const LISTENER_CHECK_FILE: &str = "self-update-listener-check.json";
+
+/// What [`LISTENER_CHECK_FILE`] holds.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ListenerCheckStart {
+    /// The attempt it belongs to, by its `started_at`.
+    attempt_started_at: chrono::DateTime<Utc>,
+    first_check_at: chrono::DateTime<Utc>,
+}
+
 #[derive(Debug, Default)]
 struct UpdaterState {
     phase: SelfUpdatePhase,
@@ -253,13 +267,18 @@ impl BinarySelfUpdater {
         let Some(mut attempt) = waiting else {
             return;
         };
+        // What is left of the window the first boot on this version opened.
+        let spent = (Utc::now() - self.listener_check_started(&attempt))
+            .to_std()
+            .unwrap_or_default();
+        let remaining = deadline.saturating_sub(spent);
         let started = tokio::time::Instant::now();
         // Bound by this process first: before that, whatever answers on the
         // port (another program, the startup bind check) is not the proxy.
-        let outcome = if self.listeners_bound.wait(deadline).await {
+        let outcome = if self.listeners_bound.wait(remaining).await {
             super::listener_probe::wait_for_listeners(
                 &self.public_listeners,
-                deadline.saturating_sub(started.elapsed()),
+                remaining.saturating_sub(started.elapsed()),
                 interval,
             )
             .await
@@ -288,6 +307,38 @@ impl BinarySelfUpdater {
             warn!("Could not persist the self-update outcome: {}", e);
         }
         state.last_attempt = Some(attempt);
+        let check = self.data_dir.join(LISTENER_CHECK_FILE);
+        if let Err(e) = std::fs::remove_file(&check) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %check.display(), "Could not remove the self-update listener check: {}", e);
+            }
+        }
+    }
+
+    /// When the check of `attempt`'s public ports began: as recorded by an
+    /// earlier boot on its version, or now, recorded for the next one. An
+    /// unreadable or unwritable record degrades to now, which only means the
+    /// window starts over.
+    fn listener_check_started(&self, attempt: &SelfUpdateAttempt) -> chrono::DateTime<Utc> {
+        let path = self.data_dir.join(LISTENER_CHECK_FILE);
+        let recorded = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ListenerCheckStart>(&bytes).ok())
+            .filter(|check| check.attempt_started_at == attempt.started_at);
+        if let Some(check) = recorded {
+            return check.first_check_at;
+        }
+        let check = ListenerCheckStart {
+            attempt_started_at: attempt.started_at,
+            first_check_at: Utc::now(),
+        };
+        let written = serde_json::to_vec(&check)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| std::fs::write(&path, bytes));
+        if let Err(e) = written {
+            warn!(path = %path.display(), "Could not record when the self-update listener check began: {}", e);
+        }
+        check.first_check_at
     }
 
     fn journal_path(&self) -> PathBuf {
@@ -1575,8 +1626,8 @@ fn record_listener_outcome(
             };
             attempt.error = Some(format!(
                 "Restarted on {target}, but its proxy was not serving {} {} s after it \
-                 started, so applications are unreachable. Its log names the cause: a bind \
-                 error means another program holds the port.{rollback}",
+                 first started, so applications are unreachable. Its log names the cause: a \
+                 bind error means another program holds the port.{rollback}",
                 refused.join(", "),
                 deadline.as_secs()
             ));
