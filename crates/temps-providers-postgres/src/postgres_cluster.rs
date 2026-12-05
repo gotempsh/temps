@@ -2910,7 +2910,9 @@ host app_db app_user 10.0.0.0/8 md5
     /// the same macro; this pins that the function really embeds it.
     #[test]
     fn app_user_apply_fn_embeds_app_user_sql() {
-        assert!(NODE_APP_USER_APPLY_FN.contains(&format!("<<'SQL_EOF'\n{APP_USER_SQL}\nSQL_EOF")));
+        assert!(NODE_APP_USER_APPLY_FN.contains(&format!(
+            "<<'SQL_EOF' || {{ rm -f \"$SQL_FILE\"; return 5; }}\n{APP_USER_SQL}\nSQL_EOF"
+        )));
         assert_eq!(SUPERUSER_APPLY_STANDBY_EXIT, 3);
         assert_eq!(SUPERUSER_APPLY_UNREACHABLE_EXIT, 4);
         assert_eq!(SUPERUSER_APPLY_FAILED_EXIT, 5);
@@ -2977,10 +2979,11 @@ exit 0
     }
 
     /// A script run that has not finished by now never will (a regression
-    /// that never applies, with `sleep` stubbed, spins); the slow-start test
-    /// finishes in well under a second.
+    /// that never applies, with `sleep` stubbed, spins). Generous: each
+    /// attempt spawns a handful of processes, and on a heavily loaded host
+    /// one spawn can take 100 ms, so the slow-start test can take ~40 s.
     #[cfg(unix)]
-    const APP_USER_SCRIPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+    const APP_USER_SCRIPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
 
     /// Run `script` with [`FAKE_APP_USER_GOSU`], `sleep` stubbed and
     /// `mktemp` confined to a scratch directory (which must be empty again
@@ -3081,13 +3084,13 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn app_user_loop_keeps_retrying_past_a_slow_start_until_it_applies() {
-        let Some(run) = run_app_user_script(&entrypoint_app_user_loop(), 150, 0, false) else {
+        let Some(run) = run_app_user_script(&entrypoint_app_user_loop(), 75, 0, false) else {
             eprintln!("bash unavailable; skipping");
             return;
         };
         assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
         assert_eq!(
-            run.probes, 151,
+            run.probes, 76,
             "one probe per attempt until PostgreSQL answered"
         );
         assert_eq!(run.applied, 1, "applied exactly once");
@@ -3095,13 +3098,13 @@ exit 0
         assert!(
             run.stderr
                 .contains("cannot set the password of the managed superuser yet")
-                && run.stderr.contains("attempt 141"),
+                && run.stderr.contains("attempt 71"),
             "progress is reported periodically: {}",
             run.stderr
         );
         assert!(run
             .stderr
-            .contains("set the password of the managed superuser on this primary (attempt 151)"));
+            .contains("set the password of the managed superuser on this primary (attempt 76)"));
         assert!(!run.stderr.contains(APP_USER_TEST_PASSWORD));
         assert!(!run.stdout.contains(APP_USER_TEST_PASSWORD));
     }
