@@ -216,6 +216,11 @@ impl LoadBalancer {
                 inherited_https_policy(
                     production_https,
                     self.cert_host_cache.has_cert_for_host(&ctx.host),
+                    || {
+                        temps_core::workload_api_address::names_this_machine(host_without_port(
+                            &ctx.host,
+                        ))
+                    },
                 )
             },
         );

@@ -165,23 +165,53 @@ fn after_last_at(text: &str) -> String {
         .to_string()
 }
 
-/// Whether `host` only ever means the machine a request starts on.
-fn names_this_machine(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if let Ok(ip) = host.parse::<IpAddr>() {
+/// Whether `host` only ever means the machine a request starts on:
+/// `localhost`, a `localho.st` name, a loopback address, or a wildcard DNS name
+/// written for one (`127-0-0-1.sslip.io`). No public certificate authority
+/// issues a certificate for such a name, so it is only ever served over plain
+/// HTTP unless an operator installed one by hand.
+///
+/// `host` is a bare hostname or IP address, without a port; an IPv6 address
+/// may keep its brackets. Allocates only for `sslip.io`/`nip.io` names, so the
+/// proxy can ask it per request.
+pub fn names_this_machine(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return ip.is_loopback() || ip.is_unspecified();
     }
     if ["localhost", "localho.st"]
         .iter()
-        .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+        .any(|base| is_name_or_subdomain_of(host, base))
     {
         return true;
     }
-    let written = addresses_in_name(&host);
+    if !ends_with_ignore_case(host, ".sslip.io") && !ends_with_ignore_case(host, ".nip.io") {
+        return false;
+    }
+    let written = addresses_in_name(&host.to_ascii_lowercase());
     !written.is_empty()
         && written
             .iter()
             .all(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Whether `host` is `base` or a name under it, ignoring ASCII case.
+fn is_name_or_subdomain_of(host: &str, base: &str) -> bool {
+    host.eq_ignore_ascii_case(base)
+        || (host.len() > base.len()
+            && ends_with_ignore_case(host, base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+}
+
+fn ends_with_ignore_case(host: &str, suffix: &str) -> bool {
+    host.len() >= suffix.len()
+        && host
+            .get(host.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 /// The IPv4 addresses written in a wildcard DNS name, which answers with
@@ -218,6 +248,40 @@ mod tests {
 
     fn problem(base_url: &str, configured: bool) -> Option<WorkloadApiAddressProblem> {
         WorkloadApiAddress::from_base_url(base_url, configured).problem
+    }
+
+    #[test]
+    fn local_names_are_recognised_whatever_their_case_and_trailing_dot() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "localho.st",
+            "localho.st.",
+            "temps-cloud-api-production.localho.st",
+            "App.LocalHo.St",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "0.0.0.0",
+            "app-127-0-0-1.sslip.io",
+            "APP.127.0.0.1.NIP.IO",
+        ] {
+            assert!(names_this_machine(host), "{host} names this machine");
+        }
+        for host in [
+            "notlocalho.st",
+            "localho.st.example.com",
+            "temps.example.com",
+            "192.168.1.20",
+            "app-10-0-0-1.sslip.io",
+            "sslip.io",
+            "",
+        ] {
+            assert!(
+                !names_this_machine(host),
+                "{host} is reachable from elsewhere"
+            );
+        }
     }
 
     #[test]

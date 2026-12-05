@@ -118,8 +118,9 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        deployment_asset_scope, inherited_https_policy, legacy_deployment_asset_scope,
-        should_apply_production_https_default, should_redirect_to_https,
+        deployment_asset_scope, host_without_port, inherited_https_policy,
+        legacy_deployment_asset_scope, should_apply_production_https_default,
+        should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -179,9 +180,40 @@ mod deployment_asset_scope_tests {
 
     #[test]
     fn production_https_cannot_be_bypassed_with_an_unknown_host() {
-        assert!(inherited_https_policy(true, false));
-        assert!(!inherited_https_policy(false, false));
-        assert!(inherited_https_policy(false, true));
+        assert!(inherited_https_policy(true, false, || false));
+        assert!(!inherited_https_policy(false, false, || false));
+        assert!(inherited_https_policy(false, true, || false));
+    }
+
+    #[test]
+    fn a_local_name_without_a_certificate_is_served_over_http() {
+        // `*.localho.st` cannot hold a public certificate: redirecting it
+        // sends the request to a TLS handshake that fails.
+        assert!(!inherited_https_policy(true, false, || true));
+        // A certificate the operator installed for it still wins.
+        assert!(inherited_https_policy(true, true, || true));
+        assert!(inherited_https_policy(false, true, || true));
+        // The name is only looked at when it decides the answer.
+        assert!(inherited_https_policy(false, true, || {
+            panic!("not needed when the host holds a certificate")
+        }));
+        assert!(!inherited_https_policy(false, false, || {
+            panic!("not needed without the production default")
+        }));
+    }
+
+    #[test]
+    fn host_without_port_keeps_the_name_and_ipv6_brackets() {
+        assert_eq!(
+            host_without_port("api-production.localho.st:80"),
+            "api-production.localho.st"
+        );
+        assert_eq!(
+            host_without_port("api-production.localho.st"),
+            "api-production.localho.st"
+        );
+        assert_eq!(host_without_port("[::1]:8080"), "[::1]");
+        assert_eq!(host_without_port("[::1]"), "[::1]");
     }
 
     #[test]

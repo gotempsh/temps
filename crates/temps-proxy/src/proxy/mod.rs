@@ -298,8 +298,31 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
-fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
-    production_https || host_has_cert
+/// Whether an environment with no `force_https` of its own redirects plain
+/// HTTP to HTTPS: when its host holds a certificate, or when the production
+/// default applies and the host is not a name for "this machine".
+///
+/// `*.localho.st` (the default preview domain), `localhost` and loopback names
+/// never get a certificate from a public CA, so redirecting one that has none
+/// sends every request to a TLS handshake that fails. Such a name only resolves
+/// to the client's own machine, so serving it over HTTP downgrades no visitor
+/// reaching the app from elsewhere; its custom domains keep the default.
+/// `names_this_machine` is only asked when the answer depends on it.
+fn inherited_https_policy(
+    production_https: bool,
+    host_has_cert: bool,
+    host_names_this_machine: impl FnOnce() -> bool,
+) -> bool {
+    host_has_cert || (production_https && !host_names_this_machine())
+}
+
+/// `host` from a `Host` header without its port, keeping an IPv6 address's
+/// brackets.
+fn host_without_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    host.split(':').next().unwrap_or(host)
 }
 
 /// Whether the "production" HTTPS-by-default assumption (no `external_url`

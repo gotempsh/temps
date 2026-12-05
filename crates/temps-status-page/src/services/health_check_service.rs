@@ -309,6 +309,22 @@ fn should_route_probe_locally(is_managed: bool, uses_external_url: bool) -> bool
     is_managed && !uses_external_url
 }
 
+/// `url` over plain HTTP when it is an HTTPS URL on a name that only means
+/// this machine (`https://api-production.localho.st:8443/healthz` becomes
+/// `http://api-production.localho.st:8443/healthz`; the local probe replaces
+/// the port with its listener's). `None` for any other URL.
+fn local_name_over_http(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !temps_core::workload_api_address::names_this_machine(parsed.host_str()?) {
+        return None;
+    }
+    parsed.set_scheme("http").ok()?;
+    Some(parsed.into())
+}
+
 fn local_listener_for_url<'a>(
     logical_url: &str,
     http_listener: &'a str,
@@ -1561,6 +1577,17 @@ impl HealthCheckService {
                 }
             }
         }
+
+        // A local probe of a name for "this machine" (`*.localho.st`) goes
+        // over plain HTTP: no public CA certifies such a name, and the proxy
+        // serves it over HTTP unless it holds a certificate for it, in which
+        // case it answers with its HTTPS redirect and the follow-up below
+        // takes the TLS listener as before.
+        let health_url = if pinned_public_client.is_none() {
+            local_name_over_http(&health_url).unwrap_or(health_url)
+        } else {
+            health_url
+        };
 
         // `request_url` is what is sent: `health_url` itself, or for a probe
         // through the local proxy the same URL on the listener's port.
@@ -3889,6 +3916,29 @@ mod tests {
         // What the runtime probes say when a gate answered and they are asked.
         runtime: Option<Option<&str>>,
     ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
+        run_local_probe_with_console(
+            http_address,
+            tls_address,
+            tls_roots,
+            blocks,
+            accepted,
+            runtime,
+            None,
+        )
+        .await
+    }
+
+    /// [`run_local_probe_accepting`] on an install whose console is at
+    /// `external_url`, whose scheme and port the generated address copies.
+    async fn run_local_probe_with_console(
+        http_address: SocketAddr,
+        tls_address: Option<SocketAddr>,
+        tls_roots: Vec<reqwest::Certificate>,
+        blocks: bool,
+        accepted: Option<&[&str]>,
+        runtime: Option<Option<&str>>,
+        external_url: Option<&str>,
+    ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let mut monitor = make_monitor(1, Some(1));
         monitor.is_managed = true;
@@ -3900,7 +3950,7 @@ mod tests {
             .append_query_results([vec![health_probe_counts(1, 1)]])
             .append_query_results([vec![settings_row(temps_config::AppSettings {
                 preview_domain: "localho.st".into(),
-                external_url: None,
+                external_url: external_url.map(str::to_string),
                 ..temps_config::AppSettings::default()
             })]]);
         let db = match runtime {
@@ -3959,6 +4009,86 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         (check, asked)
+    }
+
+    /// The reported case: the console is at an `https://` URL on another
+    /// name, so the generated address is `https://proj-env-1.localho.st:8443`.
+    /// No certificate can exist for a `localho.st` name, and the TLS listener
+    /// refuses the probe; the app answers over the HTTP listener, which is
+    /// where the check has to go.
+    #[tokio::test]
+    async fn a_local_name_on_an_https_console_is_checked_over_http() {
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the HTTP listener");
+        let http_address = http_listener
+            .local_addr()
+            .expect("read HTTP listener address");
+        // A TLS listener address nothing listens on: a probe sent there fails.
+        let closed_tls = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let tls_address = closed_tls.local_addr().expect("read reserved address");
+        drop(closed_tls);
+        let http = tokio::spawn(async move {
+            let (mut stream, _) = http_listener
+                .accept()
+                .await
+                .expect("the probe comes over HTTP");
+            let mut request = vec![0_u8; 4096];
+            let size = stream.read(&mut request).await.expect("read the probe");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("answer the probe");
+            String::from_utf8(request[..size].to_vec()).expect("request is valid HTTP")
+        });
+
+        let (check, _) = run_local_probe_with_console(
+            http_address,
+            Some(tls_address),
+            Vec::new(),
+            false,
+            None,
+            None,
+            Some("https://console.example.test:8443"),
+        )
+        .await;
+        let request = http.await.expect("the HTTP listener task completes");
+
+        assert_eq!(check.status, "operational", "{check:?}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nhost: proj-env-1.localho.st"),
+            "the environment's name must reach the proxy: {request}"
+        );
+    }
+
+    #[test]
+    fn only_https_urls_on_local_names_are_probed_over_http() {
+        assert_eq!(
+            local_name_over_http("https://api-production.localho.st:8443/healthz").as_deref(),
+            Some("http://api-production.localho.st:8443/healthz")
+        );
+        assert_eq!(
+            local_name_over_http("https://api-production.localho.st/ready?x=1").as_deref(),
+            Some("http://api-production.localho.st/ready?x=1")
+        );
+        assert_eq!(
+            local_name_over_http("https://localhost:9443/").as_deref(),
+            Some("http://localhost:9443/")
+        );
+        // Already HTTP, or a name another machine can reach: unchanged.
+        assert_eq!(
+            local_name_over_http("http://api-production.localho.st/healthz"),
+            None
+        );
+        assert_eq!(
+            local_name_over_http("https://app.example.test/healthz"),
+            None
+        );
+        assert_eq!(local_name_over_http("not a url"), None);
     }
 
     /// The first attempt is upgraded to HTTPS and answered with 503 through
