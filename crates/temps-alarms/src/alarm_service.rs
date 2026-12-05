@@ -979,6 +979,29 @@ impl AlarmService {
         self.resolve_firing_alarms(firing_alarms, alarm_type).await
     }
 
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
+    /// one environment, whichever deployment they name: for conditions a
+    /// later successful deployment of the environment ends, such as a failed
+    /// failover recovery. Returns the IDs this call closed.
+    pub async fn resolve_environment_alarms(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
     /// no project, when there is one: for instance-wide conditions a monitor
     /// raises once and reads back, not on every pass.
@@ -1036,8 +1059,29 @@ impl AlarmService {
             .await?)
     }
 
-    /// Resolve `alarms`, read with [`Self::open_system_alarms`] for the same
-    /// `alarm_type`. Returns the ones this call closed: one that was closed
+    /// Every open (firing or acknowledged) alarm of `alarm_type` that names a
+    /// node in `metadata.node_id`, whichever project it belongs to: a node's
+    /// outage raises alarms for the node itself and, for a failover that
+    /// cannot move an environment, for that environment.
+    pub async fn open_node_alarms(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'node_id' IS NOT NULL",
+            ))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve `alarms`, read with [`Self::open_system_alarms`] or
+    /// [`Self::open_node_alarms`] for the same `alarm_type`. Returns the ones this call closed: one that was closed
     /// meanwhile sends no second recovery notification.
     pub async fn resolve_open_alarms(
         &self,
@@ -2642,6 +2686,66 @@ mod tests {
         assert!(resolved.is_empty());
         assert_eq!(notification_service.send_count(), 0);
         assert_eq!(job_queue.send_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_environment_alarms_closes_that_environments_alarms_of_any_deployment() {
+        let alarm = sample_alarm(11, "deployment_failed", "critical", "acknowledged");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm]])
+                .append_query_results([closed_ids(&[11])])
+                .into_connection(),
+        );
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service =
+            AlarmService::new(db.clone(), notification_service.clone(), job_queue.clone());
+
+        let resolved = service
+            .resolve_environment_alarms(1, 2, AlarmType::DeploymentFailed)
+            .await
+            .expect("environment resolve succeeds");
+
+        assert_eq!(resolved, vec![11]);
+        assert_eq!(job_queue.send_count(), 1, "one AlarmResolved job");
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let select = &log[0].statements()[0].sql;
+        for expected in [
+            r#""project_id" = "#,
+            r#""environment_id" = "#,
+            r#""alarm_type" = "#,
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."deployment_id" ="#),
+            "any deployment of the environment: {select}"
+        );
+        assert!(
+            format!("{:?}", log[0]).contains("acknowledged"),
+            "acknowledged alarms close too"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_environment_alarms_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let service = AlarmService::new(
+            Arc::new(db),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let error = service
+            .resolve_environment_alarms(1, 2, AlarmType::DeploymentFailed)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
     }
 
     // ── AlarmService runtime health alarm tests ───────────────────────

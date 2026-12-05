@@ -563,10 +563,7 @@ async fn run_service_create(
             }
 
             // Start the container
-            if let Err(e) = docker
-                .start_container(&container_name, None::<StartContainerOptions>)
-                .await
-            {
+            if let Err(e) = start_with_overlay_repin(docker, &container_name).await {
                 tracing::error!(
                     container = %container_name,
                     "Failed to start service container: {}",
@@ -1217,10 +1214,7 @@ pub async fn start_service(
         }
     };
 
-    match docker
-        .start_container(&name, None::<StartContainerOptions>)
-        .await
-    {
+    match start_with_overlay_repin(docker, &name).await {
         Ok(()) => {
             tracing::info!(service = %name, "Service container started");
             ok_response("started".to_string()).into_response()
@@ -2843,23 +2837,32 @@ fn build_s3_restore_env(request: &ServiceRestoreRequest) -> HashMap<String, Stri
 /// Attach a container to the multi-host overlay network (ADR-011) if the
 /// overlay exists on this host. Best-effort: returns `Ok(())` when the
 /// overlay isn't bootstrapped yet (single-host mode) or when the
-/// container is already attached. Only true bollard errors propagate.
+/// container is already attached.
 ///
 /// The agent calls this between `create_container` and `start_container`
 /// for service members so they come up dual-attached to both the legacy
 /// `temps-app-network` (so existing single-host code paths keep working)
 /// AND `temps-overlay` (so cross-node DNS records can be written and
 /// apps anywhere on the overlay can reach the container by FQDN VIP).
+///
+/// The overlay address is fixed (`IPAMConfig.IPv4Address`), so a restart or
+/// a reboot gives the container its own address back rather than whichever
+/// one Docker hands out first, which another container may have had.
 pub(crate) async fn attach_to_overlay_if_present(
     docker: &bollard::Docker,
     container_id: &str,
-) -> std::result::Result<(), bollard::errors::Error> {
+) -> std::result::Result<(), temps_network::NetworkError> {
     let overlay_name = temps_network::overlay_name::current().docker_network;
 
     // Cheap existence probe — if the overlay isn't here, skip silently.
     let networks = docker
         .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
-        .await?;
+        .await
+        .map_err(|error| temps_network::NetworkError::Docker {
+            op: "list_networks",
+            network: overlay_name.clone(),
+            reason: error.to_string(),
+        })?;
     let exists = networks
         .iter()
         .any(|n| n.name.as_deref() == Some(overlay_name.as_str()));
@@ -2872,24 +2875,60 @@ pub(crate) async fn attach_to_overlay_if_present(
         return Ok(());
     }
 
-    let req = bollard::models::NetworkConnectRequest {
-        container: container_id.to_string(),
-        ..Default::default()
+    let address = temps_network::static_address::connect_with_stable_address(
+        docker,
+        &overlay_name,
+        container_id,
+        None,
+    )
+    .await?;
+    tracing::info!(
+        container = %container_id,
+        overlay = %overlay_name,
+        address = ?address,
+        "service container is on the overlay"
+    );
+    Ok(())
+}
+
+/// Start a service container. Docker does not reserve a stopped
+/// container's fixed overlay address, so another container may have been
+/// given it meanwhile and the start fails; the container then gets a free
+/// address and is started once more.
+pub(crate) async fn start_with_overlay_repin(
+    docker: &bollard::Docker,
+    name: &str,
+) -> std::result::Result<(), bollard::errors::Error> {
+    let Err(error) = docker
+        .start_container(name, None::<StartContainerOptions>)
+        .await
+    else {
+        return Ok(());
     };
-    match docker.connect_network(&overlay_name, req).await {
-        Ok(()) => {
-            tracing::info!(
-                container = %container_id,
-                overlay = %overlay_name,
-                "attached service container to overlay"
+    let overlay_name = temps_network::overlay_name::current().docker_network;
+    match temps_network::static_address::repin_if_taken(docker, &overlay_name, name).await {
+        Ok(Some(moved)) => {
+            tracing::warn!(
+                service = %name,
+                previous = %moved.previous,
+                holder = %moved.holder,
+                address = %moved.address,
+                "service container's overlay address was taken while it was stopped; \
+                 starting it on a new one"
             );
-            Ok(())
+            docker
+                .start_container(name, None::<StartContainerOptions>)
+                .await
         }
-        // 403 from /networks/<id>/connect = "already connected" — no-op.
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 403, ..
-        }) => Ok(()),
-        Err(e) => Err(e),
+        Ok(None) => Err(error),
+        Err(repin_error) => {
+            tracing::debug!(
+                service = %name,
+                error = %repin_error,
+                "could not check the overlay address after a failed start"
+            );
+            Err(error)
+        }
     }
 }
 

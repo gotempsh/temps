@@ -577,7 +577,7 @@ async fn closed_port() -> SocketAddr {
 async fn a_fill_stores_what_the_app_marks_cacheable_and_asks_as_the_host() {
     let (address, backend) = start_backend().await;
     let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
 
     let outcome = cache
         .fill(&client, &job("/asset.js", vec![address.to_string()]))
@@ -605,7 +605,7 @@ async fn a_fill_stores_what_the_app_marks_cacheable_and_asks_as_the_host() {
 async fn a_fill_does_not_store_what_the_app_keeps_private_or_what_is_too_large() {
     let (address, _backend) = start_backend().await;
     let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let backends = vec![address.to_string()];
 
     assert_eq!(
@@ -636,7 +636,7 @@ async fn a_fill_moves_to_the_next_backend_and_reports_when_none_answers() {
     let (address, backend) = start_backend().await;
     let dead = closed_port().await;
     let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
 
     let outcome = cache
         .fill(
@@ -673,7 +673,7 @@ async fn the_refresh_worker_replaces_a_stale_entry_and_stops_when_told() {
     let stop = Arc::new(tokio::sync::Notify::new());
     let worker = tokio::spawn(run_refresh_worker(
         Arc::clone(&cache),
-        reqwest::Client::new(),
+        temps_core::http_client::client(),
         jobs,
         Arc::clone(&stop),
     ));
@@ -715,7 +715,9 @@ async fn a_failed_refresh_keeps_the_stale_copy_and_can_be_asked_again() {
     assert!(cache.request_refresh(job("/a.js", vec![dead.to_string()]), &stale));
     let queued = jobs.recv().await.expect("queued");
     assert_eq!(
-        cache.fill(&reqwest::Client::new(), &queued).await,
+        cache
+            .fill(&temps_core::http_client::client(), &queued)
+            .await,
         FillOutcome::Unreachable
     );
 
@@ -733,7 +735,7 @@ async fn a_failed_refresh_keeps_the_stale_copy_and_can_be_asked_again() {
 #[tokio::test]
 async fn a_refresh_the_app_answers_with_something_uncacheable_retires_the_stale_copy() {
     let (address, _backend) = start_backend().await;
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     // `private` now, gone (404), and grown past the object limit.
     for path in ["/account", "/missing", "/big.bin"] {
         let (cache, mut jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
@@ -769,7 +771,9 @@ async fn a_refresh_the_app_fails_keeps_the_stale_copy() {
         let queued = jobs.recv().await.expect("queued");
 
         assert_eq!(
-            cache.fill(&reqwest::Client::new(), &queued).await,
+            cache
+                .fill(&temps_core::http_client::client(), &queued)
+                .await,
             FillOutcome::Unreachable,
             "{path}"
         );
@@ -802,7 +806,9 @@ async fn retiring_a_stale_copy_leaves_a_newer_one() {
         .await;
 
     assert_eq!(
-        cache.fill(&reqwest::Client::new(), &queued).await,
+        cache
+            .fill(&temps_core::http_client::client(), &queued)
+            .await,
         FillOutcome::NotStored(NotStored::Forbidden)
     );
 
@@ -954,7 +960,7 @@ async fn each_scheme_has_its_own_copy() {
     );
 
     assert_eq!(
-        cache.fill(&reqwest::Client::new(), &job).await,
+        cache.fill(&temps_core::http_client::client(), &job).await,
         FillOutcome::Stored
     );
 
@@ -1219,7 +1225,9 @@ async fn a_queued_refresh_does_not_keep_an_evicted_body() {
         "the queued refresh kept the body in memory"
     );
     assert_eq!(
-        cache.fill(&reqwest::Client::new(), &queued).await,
+        cache
+            .fill(&temps_core::http_client::client(), &queued)
+            .await,
         FillOutcome::Superseded
     );
     assert_eq!(backend.requests.load(Ordering::SeqCst), 0);
@@ -1236,7 +1244,7 @@ async fn a_queued_refresh_does_not_keep_an_evicted_body() {
 #[tokio::test]
 async fn a_refresh_does_not_undo_what_a_request_did_meanwhile() {
     let (address, backend) = start_backend().await;
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let key = key("app.example.test", 1, "/asset.js");
 
     // Retired by a request (which still holds the entry it found).
@@ -1444,7 +1452,7 @@ async fn a_fill_with_no_room_for_its_body_says_so() {
     assert_eq!(
         cache
             .fill(
-                &reqwest::Client::new(),
+                &temps_core::http_client::client(),
                 &job("/asset.js", vec![address.to_string()])
             )
             .await,
@@ -1541,7 +1549,7 @@ mod prewarm {
     fn config(control_plane_url: String) -> PrewarmConfig {
         PrewarmConfig {
             control_plane_url,
-            client: reqwest::Client::new(),
+            client: temps_core::http_client::client(),
             node_id: 5,
             node_token: "node-token".to_string(),
         }
@@ -1601,7 +1609,7 @@ mod prewarm {
             true,
         );
         let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -1672,7 +1680,7 @@ mod prewarm {
             true,
         );
         let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -1712,7 +1720,7 @@ mod prewarm {
         let report = pass(
             &cache,
             &store,
-            &reqwest::Client::new(),
+            &temps_core::http_client::client(),
             &config(control_plane),
             &mut warmed,
         )
@@ -1748,7 +1756,7 @@ mod prewarm {
             true,
         );
         let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -1799,7 +1807,7 @@ mod prewarm {
             true,
         );
         let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -1840,7 +1848,7 @@ mod prewarm {
             true,
         );
         let (cache, _jobs) = EdgeCache::new(DEFAULT_MEMORY_BYTES);
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
         for _ in 0..RETRY_PASSES {
@@ -1918,7 +1926,7 @@ mod prewarm {
             true,
         );
         let (cache, reading) = cache_held_by_slow_clients().await;
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -1979,7 +1987,7 @@ mod prewarm {
             true,
         );
         let (cache, _reading) = cache_held_by_slow_clients().await;
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let config = config(control_plane);
         let mut warmed = Warmed::default();
 
@@ -2026,7 +2034,7 @@ mod prewarm {
         let report = pass(
             &cache,
             &store,
-            &reqwest::Client::new(),
+            &temps_core::http_client::client(),
             &config(control_plane),
             &mut warmed,
         )
@@ -2063,7 +2071,7 @@ mod prewarm {
         let report = pass(
             &cache,
             &store,
-            &reqwest::Client::new(),
+            &temps_core::http_client::client(),
             &config(format!("http://{address}")),
             &mut warmed,
         )

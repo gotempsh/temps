@@ -24,6 +24,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
+mod member_addresses;
 mod networking;
 mod persistence;
 mod project_links;
@@ -42,6 +43,7 @@ pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,

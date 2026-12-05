@@ -271,7 +271,11 @@ hyper = { version = "1.5.2", features = ["full"] }
 # ============================================================================
 # HTTP Client
 # ============================================================================
-reqwest = { version = "0.12.15", features = ["json", "stream", "multipart", "rustls-tls"] }
+# Default features off: `default-tls` makes OpenSSL the TLS backend of every
+# client, and each client then parses and keeps its own copy of the system CA
+# bundle (about 1.2 MB, in the C heap). Trusts the system's CAs and the bundled
+# webpki ones.
+reqwest = { version = "0.12.15", default-features = false, features = ["charset", "http2", "json", "multipart", "rustls-tls", "rustls-tls-native-roots", "stream", "system-proxy"] }
 
 # ============================================================================
 # API Documentation (OpenAPI/Swagger)

@@ -370,7 +370,7 @@ mod tests {
         if pin_lz4 {
             query.push((NETWORK_COMPRESSION_METHOD_SETTING, "lz4"));
         }
-        let body = reqwest::Client::new()
+        let body = temps_core::http_client::client()
             .post(&config.url)
             .query(&query)
             .basic_auth(&config.user, Some(&config.password))

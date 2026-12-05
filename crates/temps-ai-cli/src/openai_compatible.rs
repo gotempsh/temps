@@ -320,7 +320,7 @@ impl reqwest::dns::Resolve for ExternalOnlyResolver {
 pub fn external_only_http_client(
     request_timeout: Option<Duration>,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let builder = reqwest::Client::builder()
+    let builder = temps_core::http_client::client_builder()
         .connect_timeout(Duration::from_secs(10))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

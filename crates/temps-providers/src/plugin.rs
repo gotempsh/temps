@@ -232,6 +232,58 @@ impl TempsPlugin for ProvidersPlugin {
                     .await;
             });
 
+            // Cluster members on this host (the control plane) have no node
+            // and send no heartbeat, so nothing else keeps their DNS records
+            // on the address their containers hold: after a reboot a
+            // member's name could name another project's container.
+            let manager_for_members = external_service_manager.clone();
+            tokio::spawn(async move {
+                let mut tick =
+                    tokio::time::interval(crate::services::CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // A persistent failure is reported once, not every tick.
+                let mut last_failure: Option<String> = None;
+                loop {
+                    tick.tick().await;
+                    match manager_for_members
+                        .follow_control_plane_member_addresses()
+                        .await
+                    {
+                        Ok(followed) => {
+                            if last_failure.take().is_some() {
+                                tracing::info!(
+                                    "following the control plane's cluster member addresses \
+                                     works again"
+                                );
+                            }
+                            if let Some(change) =
+                                followed.filter(|f| *f != temps_dns::MemberFollow::default())
+                            {
+                                tracing::info!(
+                                    moved = change.moved,
+                                    withdrawn = change.withdrawn,
+                                    republished = change.republished,
+                                    "control-plane cluster member records follow their containers"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            if last_failure.as_deref() != Some(message.as_str()) {
+                                tracing::warn!(
+                                    error = %message,
+                                    "could not follow or repair the control plane's cluster \
+                                     member addresses; retrying every interval"
+                                );
+                            } else {
+                                tracing::debug!(error = %message, "member address follow still failing");
+                            }
+                            last_failure = Some(message);
+                        }
+                    }
+                }
+            });
+
             // Multi-node networking can be enabled or repaired while the
             // control plane keeps running (`temps network setup-multi-node`).
             // Re-publish standalone service records periodically so existing

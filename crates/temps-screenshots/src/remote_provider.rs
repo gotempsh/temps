@@ -127,7 +127,7 @@ struct ScreenshotResponse {
 impl RemoteScreenshotProvider {
     /// Create a new remote screenshot provider
     pub fn new(service_url: String, api_key: Option<String>) -> ScreenshotResult<Self> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| {

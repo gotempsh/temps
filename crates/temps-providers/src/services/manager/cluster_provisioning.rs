@@ -65,7 +65,9 @@ pub(super) fn control_plane_address_for_members(
 }
 
 pub(super) fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
-    format!("{service_name}-{ordinal}.{service_name}.temps.local")
+    // One definition with the registry, which republishes members' records
+    // under the same name.
+    temps_dns::cluster_member_fqdn(service_name, ordinal)
 }
 
 /// How the members of a cluster address each other in pg_auto_failover
@@ -1545,8 +1547,13 @@ impl ExternalServiceManager {
         // routable cross-node IP and the DNS registry can write A
         // records pointing at it. Skipped silently when the overlay
         // isn't bootstrapped on this host (single-host mode).
+        //
+        // The address is fixed (Docker keeps it in the container's endpoint
+        // configuration), so a restart or a host reboot gives the member its
+        // own address back instead of whichever one Docker hands out first:
+        // the member's DNS name must never come to name another container.
         let overlay_name = temps_network::overlay_name::current().docker_network;
-        match docker
+        let on_overlay = match docker
             .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
             .await
         {
@@ -1555,23 +1562,23 @@ impl ExternalServiceManager {
                     .iter()
                     .any(|n| n.name.as_deref() == Some(overlay_name.as_str())) =>
             {
-                let req = bollard::models::NetworkConnectRequest {
-                    container: response.id.clone(),
-                    ..Default::default()
-                };
-                match docker.connect_network(&overlay_name, req).await {
-                    Ok(()) => {
+                match temps_network::static_address::connect_with_stable_address(
+                    &docker,
+                    &overlay_name,
+                    &response.id,
+                    None,
+                )
+                .await
+                {
+                    Ok(address) => {
                         info!(
                             container = container_name,
                             overlay = %overlay_name,
-                            "attached cluster member to overlay"
+                            address = ?address,
+                            "attached cluster member to overlay with a fixed address"
                         );
+                        true
                     }
-                    // 403 = already connected — no-op.
-                    Err(bollard::errors::Error::DockerResponseServerError {
-                        status_code: 403,
-                        ..
-                    }) => {}
                     Err(e) => {
                         warn!(
                             container = container_name,
@@ -1579,6 +1586,7 @@ impl ExternalServiceManager {
                             error = %e,
                             "Failed to attach cluster member to overlay; continuing single-host"
                         );
+                        false
                     }
                 }
             }
@@ -1588,20 +1596,60 @@ impl ExternalServiceManager {
                     overlay = %overlay_name,
                     "overlay not present on this host; skipping attach"
                 );
+                false
             }
             Err(e) => {
                 warn!(error = %e, "list_networks failed during overlay-attach probe");
+                false
             }
-        }
+        };
 
-        // Start container
-        docker
+        // Start container. Docker does not reserve a fixed address while its
+        // container is stopped, so between the attach and the start another
+        // container may have been given it; the member then gets a free one.
+        if let Err(start_error) = docker
             .start_container(container_name, None::<StartContainerOptions>)
             .await
-            .map_err(|e| ExternalServiceError::DockerError {
+        {
+            let start_failed = |e: bollard::errors::Error| ExternalServiceError::DockerError {
                 id: 0,
                 reason: format!("Failed to start container {}: {}", container_name, e),
-            })?;
+            };
+            if !on_overlay {
+                return Err(start_failed(start_error));
+            }
+            match temps_network::static_address::repin_if_taken(
+                &docker,
+                &overlay_name,
+                container_name,
+            )
+            .await
+            {
+                Ok(Some(moved)) => {
+                    warn!(
+                        container = container_name,
+                        previous = %moved.previous,
+                        holder = %moved.holder,
+                        address = %moved.address,
+                        "cluster member's overlay address was taken before it started; \
+                         starting it on a new one"
+                    );
+                    docker
+                        .start_container(container_name, None::<StartContainerOptions>)
+                        .await
+                        .map_err(start_failed)?;
+                }
+                Ok(None) => return Err(start_failed(start_error)),
+                Err(e) => {
+                    warn!(
+                        container = container_name,
+                        error = %e,
+                        "could not check the cluster member's overlay address after a failed start"
+                    );
+                    return Err(start_failed(start_error));
+                }
+            }
+        }
 
         // Each member uses a unique port — container_port == host_port
         let host_port = Some(params.container_port as i32);

@@ -361,7 +361,7 @@ impl Route53Provider {
     /// Create a provider that talks to `endpoint` instead of AWS (tests point
     /// it at a mock server).
     fn with_endpoint(credentials: Route53Credentials, endpoint: &str) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;

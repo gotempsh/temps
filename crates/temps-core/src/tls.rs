@@ -52,3 +52,88 @@ pub fn insecure_tls_enabled() -> bool {
 pub fn set_insecure_tls(enabled: bool) {
     INSECURE_TLS.store(enabled, Ordering::Relaxed);
 }
+
+/// Why [`check_root_certificates_pem`] refused a PEM.
+#[derive(Debug, thiserror::Error)]
+pub enum CertificatePemError {
+    #[error("no PEM certificate found in the {length} bytes given")]
+    NoCertificate { length: usize },
+    #[error("PEM certificate {index} is not valid PEM: {reason}")]
+    Encoding { index: usize, reason: String },
+    #[error("PEM certificate {index} cannot be a trust root: {reason}")]
+    NotATrustRoot { index: usize, reason: String },
+}
+
+/// Check that `pem` holds at least one certificate usable as a trust root,
+/// and return how many it holds.
+///
+/// With rustls, `reqwest::Certificate::from_pem` keeps the bytes without
+/// reading them, and the client builder later adds whatever certificates it
+/// finds, none for text that is not PEM. A malformed CA would then go
+/// unnoticed until every connection failed, so callers check it here first
+/// and report the reason.
+pub fn check_root_certificates_pem(pem: &[u8]) -> Result<usize, CertificatePemError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let mut roots = rustls::RootCertStore::empty();
+    let mut count = 0;
+    for (index, certificate) in CertificateDer::pem_slice_iter(pem).enumerate() {
+        let certificate = certificate.map_err(|error| CertificatePemError::Encoding {
+            index,
+            reason: error.to_string(),
+        })?;
+        roots
+            .add(certificate)
+            .map_err(|error| CertificatePemError::NotATrustRoot {
+                index,
+                reason: error.to_string(),
+            })?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(CertificatePemError::NoCertificate { length: pem.len() });
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ca_pem() -> String {
+        rcgen::generate_simple_self_signed(vec!["ca.internal".to_string()])
+            .unwrap()
+            .cert
+            .pem()
+    }
+
+    #[test]
+    fn a_certificate_and_a_bundle_are_accepted() {
+        let one = ca_pem();
+        assert_eq!(check_root_certificates_pem(one.as_bytes()).unwrap(), 1);
+        let bundle = format!("{one}{}", ca_pem());
+        assert_eq!(check_root_certificates_pem(bundle.as_bytes()).unwrap(), 2);
+    }
+
+    #[test]
+    fn text_without_a_certificate_is_refused() {
+        assert!(matches!(
+            check_root_certificates_pem(b"not-a-pem-certificate"),
+            Err(CertificatePemError::NoCertificate { length: 21 })
+        ));
+        assert!(matches!(
+            check_root_certificates_pem(b""),
+            Err(CertificatePemError::NoCertificate { length: 0 })
+        ));
+    }
+
+    #[test]
+    fn a_certificate_with_a_damaged_body_is_refused() {
+        let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert!(matches!(
+            check_root_certificates_pem(pem.as_bytes()),
+            Err(CertificatePemError::NotATrustRoot { index: 0, .. })
+        ));
+    }
+}

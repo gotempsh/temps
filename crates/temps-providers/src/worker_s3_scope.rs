@@ -516,11 +516,11 @@ pub struct WorkerCredentialScoper {
 
 impl WorkerCredentialScoper {
     pub fn new(encryption: Arc<temps_core::EncryptionService>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(STS_TIMEOUT)
             .connect_timeout(STS_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| temps_core::http_client::client());
         Self {
             encryption,
             http,
