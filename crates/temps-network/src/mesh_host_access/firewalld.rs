@@ -143,10 +143,9 @@ fn parse_rich_rule(text: &str) -> Option<RichRule> {
                     let element = tokens.next()?;
                     if let Some(value) = element.strip_prefix("port=") {
                         port = Some(value.parse::<u16>().ok()?);
-                    } else if let Some(value) = element.strip_prefix("protocol=") {
-                        protocol = Some(Protocol::parse(value)?);
                     } else {
-                        return None;
+                        let value = element.strip_prefix("protocol=")?;
+                        protocol = Some(Protocol::parse(value)?);
                     }
                 }
             }
