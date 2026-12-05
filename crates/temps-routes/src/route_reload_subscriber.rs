@@ -83,17 +83,9 @@ impl RouteReloadSubscriber {
             loop {
                 match receiver.recv_delivery().await {
                     Ok(delivery) => {
-                        let route_request = match &delivery.job {
-                            Job::ForceRouteReload(req) => {
-                                Some((req.environment_id, req.deployment_id))
-                            }
-                            Job::CustomDomainAdded(_)
-                            | Job::CustomDomainRemoved(_)
-                            | Job::CustomRouteAdded(_)
-                            | Job::CustomRouteRemoved(_) => Some((None, None)),
-                            _ => None,
-                        };
-                        let Some((environment_id, deployment_id)) = route_request else {
+                        let route_request = route_request(&delivery.job);
+                        let Some((environment_id, deployment_id, request_id)) = route_request
+                        else {
                             if let Some(receipt) = delivery.receipt {
                                 if let Err(error) = queue.acknowledge(receipt).await {
                                     error!(error = %error, "Failed to acknowledge obsolete route command");
@@ -111,6 +103,7 @@ impl RouteReloadSubscriber {
                             &queue,
                             environment_id,
                             deployment_id,
+                            request_id,
                         )
                         .await;
                         if let Some(receipt) = delivery.receipt {
@@ -142,7 +135,7 @@ impl RouteReloadSubscriber {
                             e
                         );
                         if let Err(error) =
-                            Self::reload_and_confirm(&peer_table, &queue, None, None).await
+                            Self::reload_and_confirm(&peer_table, &queue, None, None, None).await
                         {
                             error!(error = %error, "Defensive route reload failed");
                         }
@@ -164,6 +157,7 @@ impl RouteReloadSubscriber {
         queue: &Arc<dyn JobQueue>,
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
+        request_id: Option<uuid::Uuid>,
     ) -> Result<(), RouteReloadError> {
         peer_table
             .load_routes()
@@ -176,12 +170,14 @@ impl RouteReloadSubscriber {
             deployment_id = ?deployment_id,
             "Route table reloaded in-process"
         );
-        let event = Job::RouteTableUpdated(RouteTableUpdatedJob {
-            environment_id,
-            deployment_id,
-            route_count,
-        });
-        queue.send(event).await?;
+        queue
+            .send(confirmation(
+                environment_id,
+                deployment_id,
+                request_id,
+                route_count,
+            ))
+            .await?;
         Ok(())
     }
 
@@ -194,6 +190,37 @@ impl RouteReloadSubscriber {
             }
         }
     }
+}
+
+/// What a reload request asks for: the environment, deployment and request
+/// token its confirmation carries. `None` for a job that asks for no reload.
+type RouteRequest = (Option<i32>, Option<i32>, Option<uuid::Uuid>);
+
+fn route_request(job: &Job) -> Option<RouteRequest> {
+    match job {
+        Job::ForceRouteReload(req) => Some((req.environment_id, req.deployment_id, req.request_id)),
+        Job::CustomDomainAdded(_)
+        | Job::CustomDomainRemoved(_)
+        | Job::CustomRouteAdded(_)
+        | Job::CustomRouteRemoved(_) => Some((None, None, None)),
+        _ => None,
+    }
+}
+
+/// The confirmation of a reload, echoing what the request carried so its
+/// sender can tell it from a reload that read the table earlier.
+fn confirmation(
+    environment_id: Option<i32>,
+    deployment_id: Option<i32>,
+    request_id: Option<uuid::Uuid>,
+    route_count: usize,
+) -> Job {
+    Job::RouteTableUpdated(RouteTableUpdatedJob {
+        environment_id,
+        deployment_id,
+        route_count,
+        request_id,
+    })
 }
 
 impl Drop for RouteReloadSubscriber {
@@ -280,6 +307,27 @@ mod tests {
         assert!(sub.task_handle.lock().unwrap().is_none());
     }
 
+    #[test]
+    fn a_confirmation_echoes_the_request_token() {
+        let token = uuid::Uuid::new_v4();
+        let request = Job::ForceRouteReload(temps_core::ForceRouteReloadJob {
+            environment_id: Some(7),
+            deployment_id: Some(11),
+            request_id: Some(token),
+        });
+        let (environment_id, deployment_id, request_id) =
+            route_request(&request).expect("a reload request");
+        assert_eq!(request_id, Some(token));
+        let Job::RouteTableUpdated(update) =
+            confirmation(environment_id, deployment_id, request_id, 3)
+        else {
+            panic!("expected a confirmation");
+        };
+        assert_eq!(update.request_id, Some(token));
+        assert_eq!(update.environment_id, Some(7));
+        assert_eq!(update.deployment_id, Some(11));
+    }
+
     #[tokio::test]
     async fn reload_failure_is_returned_before_confirmation() {
         let (tx, _rx) = broadcast::channel(16);
@@ -299,6 +347,7 @@ mod tests {
             &queue,
             Some(7),
             Some(11),
+            None,
         )
         .await;
 

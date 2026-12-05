@@ -7853,6 +7853,7 @@ async fn changing_compose_public_ports_requests_a_route_reload() {
         Job::ForceRouteReload(ForceRouteReloadJob {
             environment_id: None,
             deployment_id: None,
+            request_id: None,
         })
     )));
 }

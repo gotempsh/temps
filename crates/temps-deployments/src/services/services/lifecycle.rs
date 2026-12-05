@@ -611,6 +611,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await
@@ -704,6 +705,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await

@@ -50,6 +50,86 @@ pub(crate) async fn superseded_stop_grace(
     )
 }
 
+/// [`superseded_stop_grace`] for several environments in two queries, one for
+/// the environments and one for their projects. An environment missing from
+/// the answer, or a failed read, gets the platform default, with a warning.
+pub(crate) async fn stop_graces(
+    db: &sea_orm::DatabaseConnection,
+    environment_ids: &[i32],
+) -> std::collections::HashMap<i32, std::time::Duration> {
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let configured = async {
+        let environments = temps_entities::environments::Entity::find()
+            .filter(temps_entities::environments::Column::Id.is_in(environment_ids.to_vec()))
+            .all(db)
+            .await?;
+        let project_ids: Vec<i32> = environments
+            .iter()
+            .map(|environment| environment.project_id)
+            .collect();
+        let projects: std::collections::HashMap<i32, Option<i32>> =
+            temps_entities::projects::Entity::find()
+                .filter(temps_entities::projects::Column::Id.is_in(project_ids))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|project| {
+                    let seconds = project
+                        .deployment_config
+                        .and_then(|config| config.stop_timeout_seconds);
+                    (project.id, seconds)
+                })
+                .collect();
+        let environments: Vec<(i32, i32, Option<i32>)> = environments
+            .into_iter()
+            .map(|environment| {
+                let own = environment
+                    .deployment_config
+                    .as_ref()
+                    .and_then(|config| config.stop_timeout_seconds);
+                (environment.id, environment.project_id, own)
+            })
+            .collect();
+        Ok::<_, sea_orm::DbErr>((environments, projects))
+    }
+    .await;
+    let (environments, projects) = configured.unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            "Could not read the stop timeouts; stopping containers with the default grace period"
+        );
+        (Vec::new(), std::collections::HashMap::new())
+    });
+    resolve_stop_graces(environment_ids, &environments, &projects)
+}
+
+/// Each environment's grace period from its own stop timeout, else its
+/// project's, else the platform default.
+fn resolve_stop_graces(
+    environment_ids: &[i32],
+    environments: &[(i32, i32, Option<i32>)],
+    projects: &std::collections::HashMap<i32, Option<i32>>,
+) -> std::collections::HashMap<i32, std::time::Duration> {
+    let configured: std::collections::HashMap<i32, Option<i32>> = environments
+        .iter()
+        .map(|(id, project_id, own)| {
+            (
+                *id,
+                own.or_else(|| projects.get(project_id).copied().flatten()),
+            )
+        })
+        .collect();
+    environment_ids
+        .iter()
+        .map(|id| {
+            let seconds = temps_config::deployment_config::resolve_stop_timeout_seconds(
+                configured.get(id).copied().flatten(),
+            );
+            (*id, std::time::Duration::from_secs(seconds))
+        })
+        .collect()
+}
+
 /// How long one container's stop-and-remove may take before the sweep gives
 /// up on it: `base`, which already covers the default 10 s grace, plus any
 /// grace beyond that. A long stop timeout must not be cut short by the
@@ -126,6 +206,23 @@ impl super::MarkDeploymentCompleteJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graces_come_from_the_environment_then_its_project_then_the_default() {
+        let projects = std::collections::HashMap::from([(1, Some(45)), (2, None)]);
+        let environments = [(10, 1, Some(5)), (11, 1, None), (12, 2, None)];
+        let graces = resolve_stop_graces(&[10, 11, 12, 13], &environments, &projects);
+        let secs = |id: i32| graces.get(&id).map(|grace| grace.as_secs());
+        assert_eq!(secs(10), Some(5), "the environment's own timeout wins");
+        assert_eq!(secs(11), Some(45), "else the project's");
+        let default = temps_config::deployment_config::resolve_stop_timeout_seconds(None);
+        assert_eq!(secs(12), Some(default), "else the default");
+        assert_eq!(
+            secs(13),
+            Some(default),
+            "a missing environment gets the default"
+        );
+    }
 
     #[test]
     fn teardown_budget_grows_with_a_grace_period_longer_than_the_default() {

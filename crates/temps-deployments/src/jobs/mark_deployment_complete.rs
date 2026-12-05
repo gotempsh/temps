@@ -43,7 +43,7 @@ mod workflow_warning;
 pub(crate) use paused_sweep::{
     deployment_still_swept, environment_lifecycle_lock, MAX_CONCURRENT_REPLICA_STOPS,
 };
-pub(crate) use stop_grace::{superseded_stop_grace, teardown_budget};
+pub(crate) use stop_grace::{stop_graces, superseded_stop_grace, teardown_budget};
 
 /// Deployment states the previous-deployment teardown sweeps pick up. "deployed"
 /// is what `resume_deployment` leaves behind, and a later deploy supersedes it
@@ -930,6 +930,7 @@ impl MarkDeploymentCompleteJob {
             .send(Job::ForceRouteReload(temps_core::ForceRouteReloadJob {
                 environment_id: Some(environment_id),
                 deployment_id: Some(self.deployment_id),
+                request_id: None,
             }))
             .await
         {
@@ -1168,6 +1169,7 @@ impl MarkDeploymentCompleteJob {
                     .send(Job::ForceRouteReload(temps_core::ForceRouteReloadJob {
                         environment_id: Some(environment_id),
                         deployment_id: Some(self.deployment_id),
+                        request_id: None,
                     }))
                     .await
                     .map_err(|error| format!("requesting route reload: {error}"))?;
@@ -3292,6 +3294,7 @@ mod teardown_tests {
                         environment_id: event_environment,
                         deployment_id: Some(2),
                         route_count: 0,
+                        request_id: None,
                     }),
                 ])));
             MarkDeploymentCompleteJob::wait_for_route_ready(
@@ -3326,6 +3329,7 @@ mod teardown_tests {
                     environment_id: Some(1),
                     deployment_id: Some(2),
                     route_count: 0,
+                    request_id: None,
                 }),
             ])));
         assert!(MarkDeploymentCompleteJob::wait_for_route_ready(

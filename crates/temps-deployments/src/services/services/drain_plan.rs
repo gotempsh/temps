@@ -20,8 +20,10 @@ use tracing::warn;
 
 use super::{DeploymentError, DeploymentService};
 use crate::services::node_scheduler::{
-    is_dedicated_node, NodeScheduler, ReplicaPlacementRequest, CONTROL_PLANE_NODE_ID,
+    is_dedicated_node, NodeAssignment, NodeScheduler, ReplicaPlacementRequest,
+    CONTROL_PLANE_NODE_ID,
 };
+use crate::services::node_service::NodeError;
 use crate::services::node_service::{AffectedDeployment, DrainDecision};
 use crate::services::workflow_execution_service::resolve_placement_constraints;
 
@@ -40,13 +42,30 @@ struct DrainFacts {
     confirmed_elsewhere: usize,
     /// A reachable node other than this one can run it.
     can_place_elsewhere: bool,
-    /// One of those can take this replica while honouring anti-affinity.
-    has_spare_node: bool,
+    /// The scheduler places every replica of the deployment on those nodes, with
+    /// its anti-affinity setting: what the redeploy will ask for. Anti-affinity is
+    /// a preference, so replicas share a node when there are too few, but a node
+    /// excluded for a lasting reason (architecture, role, a socket grant) still
+    /// refuses a spread that cannot be met.
+    replicas_fit_elsewhere: bool,
+    /// In that placement, anti-affinity is on and two replicas land on the
+    /// same node: the redeploy will stack them, which the drain warns about.
+    replicas_share_node: bool,
 }
 
 fn decide(facts: DrainFacts, dep: &AffectedDeployment) -> DrainDecision {
-    if facts.has_spare_node || (facts.confirmed_elsewhere == 0 && facts.can_place_elsewhere) {
-        return DrainDecision::Redeploy;
+    // Every replica fits: redeploy. Without a node for each replica,
+    // anti-affinity is a preference, so replicas share a node rather than the
+    // deployment running short.
+    if facts.can_place_elsewhere && facts.replicas_fit_elsewhere {
+        return DrainDecision::Redeploy {
+            shares_node: facts.replicas_share_node,
+        };
+    }
+    // The redeploy is the only way to keep it up when nothing else is serving,
+    // even if the scheduler may not spread all of it.
+    if facts.confirmed_elsewhere == 0 && facts.can_place_elsewhere {
+        return DrainDecision::Redeploy { shares_node: false };
     }
     if facts.confirmed_elsewhere > 0 {
         return DrainDecision::Retire {
@@ -140,13 +159,6 @@ impl DeploymentService {
             )
             .all(self.db.as_ref())
             .await?;
-        let mut hosting: HashMap<i32, HashSet<i32>> = HashMap::new();
-        for replica in &replicas {
-            hosting
-                .entry(replica.deployment_id)
-                .or_default()
-                .insert(replica.node_id.unwrap_or(CONTROL_PLANE_NODE_ID));
-        }
         let confirmed = self.confirm_running(replicas, &reachable.ids).await;
 
         let environment_ids: Vec<i32> = affected
@@ -190,7 +202,7 @@ impl DeploymentService {
 
         // Environments mostly share their placement rules, and each scheduling
         // pass reads the node list.
-        let mut placeable: HashMap<PlacementQuestion, bool> = HashMap::new();
+        let mut placeable: HashMap<PlacementQuestion, Placed> = HashMap::new();
         let local_workloads = scheduler.local_workloads_enabled();
         for dep in affected.iter_mut().filter(|dep| dep.is_current) {
             let config = rules.get(&dep.environment_id).cloned().unwrap_or_default();
@@ -200,34 +212,49 @@ impl DeploymentService {
                 node_id,
                 local_workloads,
             );
-            let spare: Vec<i32> = if config.anti_affinity {
-                let hosts = hosting.get(&dep.deployment_id);
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|id| !hosts.is_some_and(|hosts| hosts.contains(id)))
-                    .collect()
+            let one = |nodes: Vec<i32>| PlacementAsk {
+                candidates: nodes,
+                labels: config.target_labels.as_ref(),
+                host_access_slug: config.host_access_slug.as_deref(),
+                replicas: 1,
+                anti_affinity: false,
+            };
+            let placement_failed = |error: NodeError| {
+                DeploymentError::Other(format!(
+                    "Could not ask the scheduler where deployment {} of project {} (environment \
+                     {}) can run while planning the drain of node {node_id}; nothing was \
+                     changed: {error}",
+                    dep.deployment_id, dep.project_id, dep.environment_id
+                ))
+            };
+            let can_place_elsewhere = can_place(scheduler, one(candidates.clone()), &mut placeable)
+                .await
+                .map_err(placement_failed)?
+                .placed_all;
+            // What the redeploy will ask for: the configured replica count, not
+            // the replicas running now. Only asked when there is somewhere to go
+            // at all.
+            let full = if can_place_elsewhere {
+                let replicas = replacement_replicas(config.replicas, dep, node_id)?;
+                can_place(
+                    scheduler,
+                    PlacementAsk {
+                        replicas,
+                        anti_affinity: config.anti_affinity,
+                        ..one(candidates)
+                    },
+                    &mut placeable,
+                )
+                .await
+                .map_err(placement_failed)?
             } else {
-                candidates.clone()
+                Placed::default()
             };
             let facts = DrainFacts {
                 confirmed_elsewhere: confirmed.get(&dep.deployment_id).copied().unwrap_or(0),
-                can_place_elsewhere: can_place(
-                    scheduler,
-                    &candidates,
-                    config.target_labels.as_ref(),
-                    config.host_access_slug.as_deref(),
-                    &mut placeable,
-                )
-                .await,
-                has_spare_node: can_place(
-                    scheduler,
-                    &spare,
-                    config.target_labels.as_ref(),
-                    config.host_access_slug.as_deref(),
-                    &mut placeable,
-                )
-                .await,
+                can_place_elsewhere,
+                replicas_fit_elsewhere: full.placed_all,
+                replicas_share_node: config.anti_affinity && full.shares_node,
             };
             dep.drain_decision = Some(decide(facts, dep));
         }
@@ -326,9 +353,19 @@ impl DeploymentService {
     }
 }
 
-/// Target nodes, labels and the slug of a project needing host Docker access: what
-/// makes one scheduling pass differ from another.
-type PlacementQuestion = (Vec<i32>, Option<String>, Option<String>);
+/// Target nodes, labels, the slug of a project needing host Docker access, the
+/// replica count and anti-affinity: what makes one scheduling pass differ from
+/// another.
+type PlacementQuestion = (Vec<i32>, Option<String>, Option<String>, u32, bool);
+
+/// One scheduling pass to ask about.
+struct PlacementAsk<'a> {
+    candidates: Vec<i32>,
+    labels: Option<&'a serde_json::Value>,
+    host_access_slug: Option<&'a str>,
+    replicas: u32,
+    anti_affinity: bool,
+}
 
 /// Where a replacement for this environment's replica may go, worked out the way a
 /// deployment works it out, so a drain can't approve a node the replacement can't use.
@@ -337,6 +374,10 @@ struct PlacementRules {
     target_nodes: Option<Vec<i32>>,
     target_labels: Option<serde_json::Value>,
     anti_affinity: bool,
+    /// Replicas the redeploy starts: the environment's setting, then the
+    /// project's, as the deploy workflow resolves them. The replicas running now
+    /// can differ when the setting changed without a redeploy.
+    replicas: u32,
     /// Only set for a project this control plane declares for host Docker access,
     /// the one case where its identity changes the answer. Leaving it off for the
     /// rest lets environments with the same rules share a scheduling pass.
@@ -362,46 +403,117 @@ impl PlacementRules {
             anti_affinity: environment
                 .or(project)
                 .is_none_or(|config| config.anti_affinity),
+            replicas: environment.or(project).map_or(1, |config| {
+                u32::try_from(config.replicas.max(1)).unwrap_or(1)
+            }),
             host_access_slug: host_access_slug.map(str::to_string),
         }
     }
 }
 
-/// Whether the scheduler would place one replica on these nodes under these labels.
+/// The replica count to ask the scheduler for, refused above
+/// `MAX_REPLICAS` as the deploy is: a row saved before the limit was checked
+/// on save can hold any count, and the scheduler allocates one assignment per
+/// replica. A planning error, not a refusal, so a bad setting stops the drain
+/// rather than retiring a replica.
+fn replacement_replicas(
+    configured: u32,
+    dep: &AffectedDeployment,
+    node_id: i32,
+) -> Result<u32, DeploymentError> {
+    let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+    if configured > max {
+        return Err(DeploymentError::InvalidInput(format!(
+            "environment {} of project {} is set to {configured} replicas, above the maximum of \
+             {max}, so the drain of node {node_id} cannot plan where deployment {} goes; lower \
+             it in the environment settings and drain again",
+            dep.environment_id, dep.project_id, dep.deployment_id
+        )));
+    }
+    Ok(configured)
+}
+
+/// What one scheduling pass answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Placed {
+    /// Every replica asked for got a node.
+    placed_all: bool,
+    /// Two of them got the same node.
+    shares_node: bool,
+}
+
+impl Placed {
+    fn of(assignments: &[NodeAssignment], replicas: u32) -> Self {
+        let nodes: HashSet<Option<i32>> = assignments
+            .iter()
+            .map(|assignment| match assignment {
+                NodeAssignment::Local => None,
+                NodeAssignment::Remote { node_id, .. } => Some(*node_id),
+            })
+            .collect();
+        Self {
+            placed_all: assignments.len() >= replicas as usize,
+            shares_node: nodes.len() < assignments.len(),
+        }
+    }
+}
+
+/// Whether the scheduler would place `ask.replicas` replicas on these nodes under
+/// these labels. A refusal is an answer; any other failure (the node list could
+/// not be read) is returned, so the drain stops before it changes anything
+/// rather than retiring a replica on a guess. Failures are not cached.
 async fn can_place(
     scheduler: &NodeScheduler,
-    candidates: &[i32],
-    labels: Option<&serde_json::Value>,
-    host_access_slug: Option<&str>,
-    known: &mut HashMap<PlacementQuestion, bool>,
-) -> bool {
+    ask: PlacementAsk<'_>,
+    known: &mut HashMap<PlacementQuestion, Placed>,
+) -> Result<Placed, NodeError> {
     // Empty target ids mean "no constraint" to the scheduler, not "nowhere".
-    if candidates.is_empty() {
-        return false;
+    if ask.candidates.is_empty() {
+        return Ok(Placed::default());
     }
     let key = (
-        candidates.to_vec(),
-        labels.map(|labels| labels.to_string()),
-        host_access_slug.map(str::to_string),
+        ask.candidates.clone(),
+        ask.labels.map(|labels| labels.to_string()),
+        ask.host_access_slug.map(str::to_string),
+        ask.replicas,
+        ask.anti_affinity,
     );
     if let Some(answer) = known.get(&key) {
-        return *answer;
+        return Ok(*answer);
     }
     let answer = scheduler
         .schedule_placement(ReplicaPlacementRequest {
-            replica_count: 1,
-            labels,
-            target_node_ids: Some(candidates),
-            anti_affinity: false,
+            replica_count: ask.replicas,
+            labels: ask.labels,
+            target_node_ids: Some(&ask.candidates),
+            anti_affinity: ask.anti_affinity,
             exclude_node_ids: &[],
             image_platforms: &[],
-            project_slug: host_access_slug,
+            project_slug: ask.host_access_slug,
             exclude_control_plane: false,
         })
-        .await
-        .is_ok_and(|outcome| !outcome.assignments.is_empty());
+        .await;
+    let answer = match answer {
+        Ok(outcome) => Placed::of(&outcome.assignments, ask.replicas),
+        Err(error) if is_placement_refusal(&error) => Placed::default(),
+        Err(error) => return Err(error),
+    };
     known.insert(key, answer);
-    answer
+    Ok(answer)
+}
+
+/// Whether the scheduler answered "these replicas cannot go there", as opposed
+/// to failing to work it out.
+fn is_placement_refusal(error: &NodeError) -> bool {
+    matches!(
+        error,
+        NodeError::NoCompatibleNode { .. }
+            | NodeError::InsufficientCompatibleNodes { .. }
+            | NodeError::PlacementConstraintsUnsatisfied { .. }
+            | NodeError::DedicatedNodesNotPinned { .. }
+            | NodeError::LocalWorkloadsDisabled { .. }
+            | NodeError::DockerSocketNotSchedulable { .. }
+    )
 }
 
 #[cfg(test)]
@@ -451,6 +563,80 @@ mod tests {
         assert_eq!(rules.target_nodes, Some(vec![4]));
     }
 
+    /// The placement is asked for the replicas the redeploy will start, from
+    /// the environment then the project as the deploy workflow resolves them,
+    /// not the replicas running now: those can differ after the setting
+    /// changed without a redeploy.
+    #[test]
+    fn the_replacement_is_placed_with_the_configured_replica_count() {
+        let project = DeploymentConfig {
+            replicas: 3,
+            ..Default::default()
+        };
+        let own = DeploymentConfig {
+            replicas: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            PlacementRules::resolve(Some(&own), Some(&project), None).replicas,
+            2
+        );
+        assert_eq!(
+            PlacementRules::resolve(None, Some(&project), None).replicas,
+            3
+        );
+        assert_eq!(PlacementRules::resolve(None, None, None).replicas, 1);
+        let zero = DeploymentConfig {
+            replicas: 0,
+            ..Default::default()
+        };
+        assert_eq!(PlacementRules::resolve(Some(&zero), None, None).replicas, 1);
+    }
+
+    /// A count saved before the limit existed stops the drain with an error
+    /// naming the environment, before the scheduler is asked to allocate it.
+    #[test]
+    fn a_replica_count_above_the_limit_stops_the_plan() {
+        let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+        assert_eq!(
+            replacement_replicas(max, &dep(), 1).expect("at the limit"),
+            max
+        );
+        let resolved = PlacementRules::resolve(
+            Some(&DeploymentConfig {
+                replicas: i32::MAX,
+                ..Default::default()
+            }),
+            None,
+            None,
+        )
+        .replicas;
+        let error = replacement_replicas(resolved, &dep(), 1).expect_err("above the limit");
+        let message = error.to_string();
+        assert!(
+            matches!(error, DeploymentError::InvalidInput(_)),
+            "{message}"
+        );
+        assert!(message.contains("environment 2 of project 1"), "{message}");
+        assert!(message.contains("node 1"), "{message}");
+    }
+
+    /// A scheduler refusal is an answer the drain decides on; a failure to read
+    /// the nodes is not, and stops the drain before anything changes.
+    #[test]
+    fn only_a_refusal_counts_as_nowhere_to_go() {
+        assert!(is_placement_refusal(&NodeError::NoCompatibleNode {
+            image_platforms: "linux/arm64".to_string(),
+            local_platform: "linux/amd64".to_string(),
+        }));
+        assert!(is_placement_refusal(&NodeError::LocalWorkloadsDisabled {
+            requested_replicas: 2,
+        }));
+        assert!(!is_placement_refusal(&NodeError::Database(
+            sea_orm::DbErr::Custom("connection reset".to_string())
+        )));
+    }
+
     #[test]
     fn no_settings_anywhere_spreads_replicas_without_constraints() {
         let rules = PlacementRules::default();
@@ -475,8 +661,54 @@ mod tests {
         DrainFacts {
             confirmed_elsewhere: confirmed,
             can_place_elsewhere: place,
-            has_spare_node: spare,
+            replicas_fit_elsewhere: place,
+            replicas_share_node: place && !spare,
         }
+    }
+
+    fn remote(node_id: i32) -> NodeAssignment {
+        NodeAssignment::Remote {
+            node_id,
+            node_name: format!("node-{node_id}"),
+            address: String::new(),
+            private_address: String::new(),
+            platform: None,
+        }
+    }
+
+    /// Whether replicas share a node comes from where the scheduler put every
+    /// one of them, not from whether one node is free: two replicas moving
+    /// to one spare node still share it.
+    #[test]
+    fn sharing_is_read_from_the_whole_placement() {
+        assert_eq!(
+            Placed::of(&[remote(2), remote(3)], 2),
+            Placed {
+                placed_all: true,
+                shares_node: false
+            }
+        );
+        assert_eq!(
+            Placed::of(&[remote(2), remote(2), NodeAssignment::Local], 3),
+            Placed {
+                placed_all: true,
+                shares_node: true
+            }
+        );
+        assert_eq!(
+            Placed::of(&[NodeAssignment::Local, NodeAssignment::Local], 2),
+            Placed {
+                placed_all: true,
+                shares_node: true
+            }
+        );
+        assert_eq!(
+            Placed::of(&[remote(2)], 2),
+            Placed {
+                placed_all: false,
+                shares_node: false
+            }
+        );
     }
 
     /// The reported outage: the row for the other replica is there, but its worker
@@ -495,11 +727,20 @@ mod tests {
     fn nothing_confirmed_with_somewhere_to_go_starts_a_replacement_first() {
         assert_eq!(
             decide(facts(0, true, false), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: true }
         );
         assert_eq!(
             decide(facts(0, true, true), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: false }
+        );
+        let lasting_exclusion = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(0, true, false)
+        };
+        assert_eq!(
+            decide(lasting_exclusion, &dep()),
+            DrainDecision::Redeploy { shares_node: false },
+            "with nothing else serving, the redeploy is the only way to keep it up"
         );
     }
 
@@ -507,20 +748,43 @@ mod tests {
     fn a_confirmed_replica_with_a_spare_node_keeps_the_replica_count() {
         assert_eq!(
             decide(facts(1, true, true), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: false }
         );
     }
 
-    /// Every other eligible node already hosts one, and anti-affinity won't stack
-    /// them: run short for now, and restore it on undrain.
+    /// Every other eligible node already hosts one. Anti-affinity is a
+    /// preference, as placement treats it: the replacement shares a node and the
+    /// deployment keeps its replica count, rather than running short.
     #[test]
-    fn a_confirmed_replica_with_no_spare_node_retires_and_restores_on_undrain() {
+    fn a_confirmed_replica_with_no_spare_node_shares_a_node_instead_of_running_short() {
         assert_eq!(
             decide(facts(1, true, false), &dep()),
-            DrainDecision::Retire {
-                restore_after_undrain: true
-            }
+            DrainDecision::Redeploy { shares_node: true }
         );
+    }
+
+    /// The scheduler won't place every replica (a node is excluded for a
+    /// lasting reason, so the spread can't be met), even with a spare node, or
+    /// no other node can run it at all: the confirmed replica keeps serving and
+    /// this one is restored on undrain, rather than a redeploy that fails.
+    #[test]
+    fn a_confirmed_replica_that_cannot_be_replaced_retires_and_restores_on_undrain() {
+        let refused_spread = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(1, true, false)
+        };
+        let refused_with_a_spare = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(1, true, true)
+        };
+        for facts in [refused_spread, refused_with_a_spare, facts(1, false, false)] {
+            assert_eq!(
+                decide(facts, &dep()),
+                DrainDecision::Retire {
+                    restore_after_undrain: true
+                }
+            );
+        }
     }
 
     fn reachable(ids: &[i32]) -> ReachableNodes {
