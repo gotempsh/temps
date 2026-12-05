@@ -4907,22 +4907,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-tls"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
-dependencies = [
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "native-tls",
- "tokio",
- "tokio-native-tls",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9821,24 +9805,22 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-rustls",
- "hyper-tls",
  "hyper-util",
  "js-sys",
  "log",
  "mime",
  "mime_guess",
- "native-tls",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tokio-native-tls",
  "tokio-rustls",
  "tokio-util",
  "tower",
@@ -13340,7 +13322,6 @@ dependencies = [
  "chrono",
  "clickhouse",
  "rand 0.10.4",
- "reqwest 0.12.28",
  "serde",
  "temps-core",
  "testcontainers",
@@ -13515,8 +13496,10 @@ dependencies = [
  "once_cell",
  "rand 0.10.4",
  "rcgen",
+ "reqwest 0.12.28",
  "rsa 0.10.0",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -13531,6 +13514,7 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
+ "webpki-roots 1.0.12",
  "x25519-dalek 3.0.0",
  "x509-parser",
  "yaml_serde",
@@ -13553,6 +13537,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
+ "tracing",
  "utoipa",
  "x509-parser",
  "yaml_serde",
@@ -13819,7 +13804,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "reqwest 0.12.28",
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
@@ -14794,7 +14778,6 @@ dependencies = [
  "mongodb",
  "pem 4.0.0",
  "redis",
- "reqwest 0.12.28",
  "sea-orm 1.1.20",
  "serde",
  "serde_json",

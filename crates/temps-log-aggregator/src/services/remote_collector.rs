@@ -38,16 +38,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::Stream;
 use futures_util::StreamExt;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::parser::{parse_docker_timestamp, parse_log_line};
 use crate::services::collector::write_drop_notice;
+use crate::services::tail::TailSender;
 use crate::services::{
     Admission, ChunkWriterService, IngestBudget, IngestSource, LogMetadataService, STATS_WINDOW,
 };
-use crate::types::{ContainerContext, LogLine, LogStream};
+use crate::types::{ContainerContext, LogStream};
 
 /// Maximum consecutive stream errors before giving up on a remote container.
 /// Mirrors the local collector; at 30 s max backoff this is ~10 minutes.
@@ -158,7 +159,7 @@ pub struct RemoteLogCollectorService {
     ingest_budget: Arc<IngestBudget>,
     /// Shared with the local collector so remote lines also reach the live
     /// SSE tail — the structured `/logs/tail` becomes multi-node complete.
-    tail_tx: broadcast::Sender<LogLine>,
+    tail_tx: TailSender,
     /// Active streaming tasks per remote container_id.
     active: Mutex<HashMap<String, StreamTask>>,
 }
@@ -169,7 +170,7 @@ impl RemoteLogCollectorService {
         chunk_writer: Arc<ChunkWriterService>,
         metadata_service: Arc<LogMetadataService>,
         ingest_budget: Arc<IngestBudget>,
-        tail_tx: broadcast::Sender<LogLine>,
+        tail_tx: TailSender,
     ) -> Self {
         Self {
             source,
@@ -281,7 +282,7 @@ impl RemoteLogCollectorService {
         source: Arc<dyn RemoteContainerLogSource>,
         chunk_writer: Arc<ChunkWriterService>,
         ingest_budget: Arc<IngestBudget>,
-        tail_tx: broadcast::Sender<LogLine>,
+        tail_tx: TailSender,
         info: RemoteContainerInfo,
         resume_after: i64,
     ) {
@@ -377,14 +378,14 @@ impl RemoteLogCollectorService {
                         }
                         // Over budget: live tail only, and only parsed when
                         // someone is tailing.
-                        if admission != Admission::Admit && tail_tx.receiver_count() == 0 {
+                        if admission != Admission::Admit && !tail_tx.has_subscribers() {
                             continue;
                         }
                         let mut line = parse_log_line(msg, ts, LogStream::Stdout, &ctx);
                         line.node_id = info.node_id;
                         line.node_name = info.node_name.clone();
 
-                        let _ = tail_tx.send(line.clone());
+                        tail_tx.publish(&line);
                         if admission != Admission::Admit {
                             continue;
                         }
@@ -538,7 +539,7 @@ mod tests {
             .append_query_results(vec![Vec::<temps_entities::log_chunks::Model>::new(); 8])
             .into_connection();
         let metadata = Arc::new(LogMetadataService::new(Arc::new(db)));
-        let (tail_tx, _) = broadcast::channel(16);
+        let tail_tx = TailSender::new(16);
         (
             RemoteLogCollectorService::new(
                 source,

@@ -92,7 +92,6 @@ use temps_deployments::jobs::node_health_check::{
     restore_recovered_replicas, spawn_node_alarm_recovery, HeartbeatWatch, NodeResourceWatch,
 };
 use temps_deployments::services::node_service::NodeService;
-use utoipa_swagger_ui::SwaggerUi;
 
 // Embed the dist directory at compile time
 static WEBSITE: Dir = include_dir!("$CARGO_MANIFEST_DIR/dist");
@@ -1668,17 +1667,18 @@ async fn require_auth_for_docs(
     }
 }
 
-fn create_swagger_router(plugin_manager: &PluginManager) -> anyhow::Result<Router> {
-    let api_doc = create_openapi(plugin_manager)?;
-    // Build the raw Swagger router, then add the auth-guard as an inner layer
+fn create_swagger_router(
+    plugin_manager: &PluginManager,
+    api_doc: &utoipa::openapi::OpenApi,
+) -> anyhow::Result<Router> {
+    // Build the raw documentation router, then add the auth-guard as an inner layer
     // (applied after the outer auth middleware has already run and injected the
     // `AuthContext` extension). Axum applies `.layer()` calls in reverse order:
     // the *last* `.layer()` wraps outermost (runs first).  Because
     // `apply_middleware_to_router` is called after we add the guard here,
     // the plugin auth middleware is the outermost shell → runs first →
     // populates `AuthContext` → then the guard reads it.
-    let swagger =
-        Router::new().merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", api_doc));
+    let swagger = api_docs::router(api_doc)?;
     // Add the auth-guard as the innermost layer (runs after auth middleware).
     let swagger_guarded = swagger.layer(axum::middleware::from_fn(require_auth_for_docs));
     // Wrap with the full plugin middleware stack (auth context injection, etc.).
@@ -2378,6 +2378,8 @@ mod ai_tool_policy;
 /// the spec, so the assistant can take it through a secret slot.
 #[cfg(test)]
 mod ai_secret_fields;
+
+mod api_docs;
 
 mod startup;
 pub use startup::start_console_api;

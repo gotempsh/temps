@@ -2598,7 +2598,7 @@ mod repository_file_tree_tests {
         let url = format!("{}/transient-failure", server.url());
 
         let error = provider
-            .send_with_retry(|| reqwest::Client::new().get(&url))
+            .send_with_retry(|| temps_core::http_client::client().get(&url))
             .await
             .expect_err("the transient response should exhaust retries");
 
