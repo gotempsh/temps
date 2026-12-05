@@ -1153,6 +1153,8 @@ mod tests {
         let mut expected = expected();
         expected.role = HostRole::ControlPlane;
         expected.address = "10.201.0.1".parse().unwrap();
+        // A control plane's lockdown always carries its node API port.
+        expected.lockdown.node_api_port = Some(8443);
         expected.peers = vec![ExpectedPeer {
             name: "worker-2".into(),
             public_key: key(9),

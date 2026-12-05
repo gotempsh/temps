@@ -693,7 +693,7 @@ mod tests {
             "no",
         );
         text = text.replace("services: \n", "services: ssh\n");
-        text = text.replace("ports: \n", "ports: 8080/tcp\n");
+        text = text.replace("\n  ports: \n", "\n  ports: 8080/tcp\n");
         text = text.replace("target: default", "target: ACCEPT");
         let changes = zone_changes(&parse_zone(&text).unwrap(), &worker());
         assert!(changes.set_target);
@@ -762,7 +762,7 @@ mod tests {
         let ours = zone("temps-mesh", "temps-wg0", &[VXLAN_RULE], "no");
         let runtime = format!("{public}\n{ours}");
         assert!(differing(&runtime, &public_saved).is_empty());
-        let extra = public.replace("ports: \n", "ports: 9000/tcp\n");
+        let extra = public.replace("\n  ports: \n", "\n  ports: 9000/tcp\n");
         assert_eq!(differing(&extra, &public_saved), ["public"]);
     }
 
@@ -836,7 +836,7 @@ mod tests {
         let saved = zone("public", "", &[], "yes");
         host.script(
             "--list-all-zones",
-            Ok(&saved.replace("ports: \n", "ports: 9000/tcp\n")),
+            Ok(&saved.replace("\n  ports: \n", "\n  ports: 9000/tcp\n")),
         );
         host.script("--permanent --list-all-zones", Ok(&saved));
         host.script("--list-all-policies", Err(1));
