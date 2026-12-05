@@ -1190,7 +1190,12 @@ pub async fn stop_service(
         .stop_container(&name, None::<StopContainerOptions>)
         .await
     {
-        Ok(()) => {
+        // 304: already stopped. The control plane sends a stop even then,
+        // so that it is recorded above.
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        }) => {
             tracing::info!(service = %name, "Service container stopped");
             ok_response("stopped".to_string()).into_response()
         }

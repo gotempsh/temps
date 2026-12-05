@@ -1157,8 +1157,14 @@ impl ExternalServiceManager {
                     .await
                     .map_err(|e| format!("on node {node_id}: cannot read its state: {e}"))
             };
-            if let Some(outcome) = remote_member_outcome(member, action, &observe().await?) {
-                return outcome;
+            // A Start of a running container is skipped. A Stop is always
+            // sent, even to a container that already reads stopped: the
+            // agent records it, and refuses a start issued before it that
+            // arrives later (a member restart whose wait timed out here).
+            if action == ClusterLifecycleAction::Start {
+                if let Some(outcome) = remote_member_outcome(member, action, &observe().await?) {
+                    return outcome;
+                }
             }
             let result = match action {
                 ClusterLifecycleAction::Stop => client.stop_service(&member.container_name).await,
@@ -1170,7 +1176,10 @@ impl ExternalServiceManager {
                 // (it was stopped or started concurrently): judge by state.
                 Err(e) => match remote_member_outcome(member, action, &observe().await?) {
                     Some(Ok(())) => Ok(()),
-                    _ => Err(format!("on node {node_id}: {e}")),
+                    // What the container's state says is wrong (it does
+                    // not exist), rather than the agent's error.
+                    Some(Err(reason)) => Err(reason),
+                    None => Err(format!("on node {node_id}: {e}")),
                 },
             };
         }

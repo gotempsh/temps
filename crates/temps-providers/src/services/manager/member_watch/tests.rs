@@ -1150,6 +1150,96 @@ mod docker {
         assert_eq!(service.claim_token, Some(new_token));
     }
 
+    /// Greptile on #2293: a cluster Stop skipped a worker member whose
+    /// container already read stopped, so the worker's agent never saw that
+    /// Stop and could not refuse a start issued before it and arriving
+    /// later. The stop is always sent, with the time it was issued.
+    #[tokio::test]
+    async fn a_stop_is_sent_to_a_worker_even_when_its_container_reads_stopped() {
+        use axum::extract::{Path as AxPath, Query as AxQuery, State as AxState};
+        use axum::routing::{get, post};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<i64>)>>>;
+        #[derive(serde::Deserialize)]
+        struct Order {
+            issued_at_ms: Option<i64>,
+        }
+        async fn status(AxPath(name): AxPath<String>) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "success": true,
+                "data": {
+                    "container_name": name,
+                    "container_id": "abc123",
+                    "running": false,
+                    "health": null,
+                    "state": "exited"
+                },
+                "error": null
+            }))
+        }
+        async fn lifecycle(
+            AxState(seen): AxState<Seen>,
+            AxPath((name, verb)): AxPath<(String, String)>,
+            AxQuery(order): AxQuery<Order>,
+        ) -> axum::Json<serde_json::Value> {
+            seen.lock()
+                .unwrap()
+                .push((format!("{name}/{verb}"), order.issued_at_ms));
+            axum::Json(serde_json::json!({"success": true, "data": "stopped", "error": null}))
+        }
+
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let seen: Seen = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/agent/services/{name}/status", get(status))
+            .route("/agent/services/{name}/{verb}", post(lifecycle))
+            .with_state(seen.clone());
+        let agent = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let node_id = 4242;
+        let mut node = crate::services::test_support::nodes_test_model(node_id);
+        node.address = format!("http://{address}");
+        node.token_encrypted = Some(
+            manager
+                .encryption_service
+                .encrypt_string("node-token")
+                .unwrap(),
+        );
+        let node: temps_entities::nodes::ActiveModel = node.into();
+        temps_entities::nodes::Entity::insert(node)
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        let name = unique("workerstop");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("primary", "running")]).await;
+        let mut member = only_member(&manager, service_id).await;
+        let mut on_worker: service_members::ActiveModel = member.clone().into();
+        on_worker.node_id = Set(Some(node_id));
+        on_worker.update(manager.db.as_ref()).await.unwrap();
+        member.node_id = Some(node_id);
+
+        let before = Utc::now().timestamp_millis();
+        let outcome = manager
+            .set_cluster_member_running(&member, ClusterLifecycleAction::Stop)
+            .await;
+        agent.abort();
+
+        assert_eq!(outcome, Ok(()));
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            matches!(
+                &seen[..],
+                [(path, Some(issued))] if path == &format!("{}/stop", member.container_name)
+                    && *issued >= before
+            ),
+            "{seen:?}"
+        );
+    }
+
     /// CodeRabbit on #2267: the claim was fenced on `updated_at`, which a
     /// health result also stamps. A health write that took its timestamp
     /// before a takeover and landed after it put back an `updated_at` the
