@@ -1178,6 +1178,17 @@ export type AgentSandboxSettings = {
      * available — otherwise Docker is used.
      */
     sandbox_backend?: string | null;
+    /**
+     * Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+     * counted from when it stopped (idle expiry or an explicit stop). An
+     * ephemeral sandbox cannot be used while stopped, only resumed, so one
+     * left stopped keeps its container, volumes and work directory for
+     * nothing. Workspace sandboxes, AI application workspaces and agent-run
+     * sandboxes are never destroyed by this. `None` = the built-in default
+     * ([`DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS`]); `0` = never destroy
+     * stopped sandboxes.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 /**
@@ -1216,6 +1227,12 @@ export type AgentSandboxSettingsMasked = {
     };
     runtime: string;
     sandbox_backend: string;
+    /**
+     * Days a stopped ephemeral sandbox is kept before it is destroyed;
+     * `null` = the default (7), `0` = keep stopped sandboxes forever.
+     * Workspace sandboxes are never destroyed by this.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 export type AggregateResponse = {

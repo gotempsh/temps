@@ -2954,6 +2954,18 @@
               "string",
               "null"
             ]
+          },
+          "stopped_sandbox_retention_days": {
+            "default": null,
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry or an explicit stop). An\nephemeral sandbox cannot be used while stopped, only resumed, so one\nleft stopped keeps its container, volumes and work directory for\nnothing. Workspace sandboxes, AI application workspaces and agent-run\nsandboxes are never destroyed by this. `None` = the built-in default\n([`DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS`]); `0` = never destroy\nstopped sandboxes.",
+            "example": 7,
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -3038,6 +3050,16 @@
           },
           "sandbox_backend": {
             "type": "string"
+          },
+          "stopped_sandbox_retention_days": {
+            "description": "Days a stopped ephemeral sandbox is kept before it is destroyed;\n`null` = the default (7), `0` = keep stopped sandboxes forever.\nWorkspace sandboxes are never destroyed by this.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5614,7 +5636,8 @@
               "network_mode": "full",
               "providers": {},
               "runtime": "node",
-              "sandbox_backend": null
+              "sandbox_backend": null,
+              "stopped_sandbox_retention_days": null
             }
           },
           "ai_chat_limits": {
