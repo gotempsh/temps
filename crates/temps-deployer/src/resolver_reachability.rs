@@ -120,7 +120,7 @@ impl ResolverReachability {
                     subnet = %access.subnet(),
                     gateway = %access.gateway(),
                     backends = ?report.changed,
-                    "Allowed container DNS to the Temps resolver through the host firewall"
+                    "Allowed container DNS and internal-name calls to the control plane through the host firewall"
                 );
                 force_probe = true;
             }
@@ -131,7 +131,7 @@ impl ResolverReachability {
                         gateway = %access.gateway(),
                         reason = %reason,
                         manual_rule = %access.manual_rule_hint(),
-                        "Could not install the host firewall rule that lets containers reach the Temps DNS resolver"
+                        "Could not install the host firewall rules that let containers reach the Temps DNS resolver and internal proxy"
                     );
                 }
             }

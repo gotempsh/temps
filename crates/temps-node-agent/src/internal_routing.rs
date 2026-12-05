@@ -51,8 +51,10 @@ pub const HEARTBEAT_KEY: &str = "internal_proxy";
 
 /// The internal proxy's own port on the bridge address (ADR-098 D1). Below
 /// 1024 so only root can hold it: the redirect outlives an agent restart, and
-/// whoever holds this port receives every internal request.
-pub const INTERNAL_PROXY_PORT: u16 = 591;
+/// whoever holds this port receives every internal request. Defined with the
+/// host-firewall rule that opens it to containers
+/// ([`temps_network::resolver_access`]), so the two cannot drift apart.
+pub const INTERNAL_PROXY_PORT: u16 = temps_network::resolver_access::INTERNAL_PROXY_PORT;
 
 /// How often a working redirect is replaced (restoring it after a ruleset
 /// flush and renewing its liveness), and the longest wait between attempts
