@@ -31,7 +31,6 @@ pub(crate) const PROCESS_FENCE_NAME: &str = "temps-process-fence";
 const EXIT_SURVIVED_KILL: i32 = 70;
 const EXIT_DISCOVERY_FAILED: i32 = 71;
 const EXIT_BROAD_PATTERN: i32 = 72;
-const EXIT_DID_NOT_STOP: i32 = 73;
 
 /// How long the script gives a process to stop after SIGSTOP, to handle
 /// SIGTERM, and to be gone after SIGKILL. `date +%s` counts whole seconds, so
@@ -155,7 +154,10 @@ recorded="$roots"
 # each to $targets, until two passes in a row find none. A process is
 # searched for children only in a snapshot that shows it stopped (or gone):
 # kill returns when the stop is queued, and a process that has not stopped
-# yet can still start a child after the search.
+# yet can still start a child after the search. On a busy host a process may
+# not be scheduled to take the stop for seconds; past FREEZE_SECONDS it is
+# searched as it is, and what it starts later is found by the searches during
+# the grace and after SIGKILL, so the fence does not fail for it.
 #
 # A snapshot is not taken at one instant: ps lists the process ids first and
 # reads each process's state after. One snapshot can show a process that has
@@ -170,11 +172,7 @@ freeze() {
   while :; do
     snapshot
     unstopped "$frontier"
-    while [ -n "$result" ]; do
-      if [ "$(now)" -ge "$deadline" ]; then
-        printf 'did not stop: %s\n' "$result"
-        fail 73
-      fi
+    while [ -n "$result" ] && [ "$(now)" -lt "$deadline" ]; do
       sleep 0.05
       snapshot
       unstopped "$frontier"
@@ -232,17 +230,32 @@ kill -KILL $targets 2>/dev/null || true
 
 # SIGKILL cannot be caught, but a process is not gone when kill returns: it
 # still has to run its exit, which for a large heap takes most of a second.
+# A process that never took its stop may have started a child after the last
+# search; it is found here as a child or a member of a recorded group, and
+# killed too. As in the grace, "all gone" is believed only when two
+# snapshots in a row say so.
 kill_end=$(( $(now) + KILL_SECONDS + 1 ))
-snapshot
-running "$targets"
-while [ -n "$result" ]; do
+settled=0
+while :; do
+  snapshot
+  related "$recorded"
+  if [ -n "$result" ]; then
+    kill -KILL $result 2>/dev/null || true
+    targets="$targets $result"
+    recorded="$recorded $result"
+  fi
+  running "$targets"
+  if [ -z "$result" ]; then
+    [ "$settled" -eq 0 ] || break
+    settled=1
+    continue
+  fi
+  settled=0
   if [ "$(now)" -ge "$kill_end" ]; then
     printf 'still running after SIGKILL: %s\n' "$result"
     exit 70
   fi
   sleep 0.1
-  snapshot
-  running "$targets"
 done
 exit 0
 "#;
@@ -338,9 +351,6 @@ pub(crate) fn process_fence_failure(exit_code: i32, output: &str) -> String {
         EXIT_BROAD_PATTERN => "the script refused a pattern that is not anchored with ^ or $, \
              or that matches a generic command line"
             .to_string(),
-        EXIT_DID_NOT_STOP => {
-            format!("processes did not stop within {FREEZE_SECONDS}s of SIGSTOP")
-        }
         other => format!("the script exited with code {other}"),
     };
     let detail: String = output.trim().chars().take(512).collect();
@@ -494,7 +504,6 @@ mod tests {
         assert!(survived.contains("exit code 70"), "{survived}");
         assert!(survived.contains("after SIGKILL"), "{survived}");
         assert!(survived.contains("41 42"), "{survived}");
-        assert!(process_fence_failure(73, "").contains("did not stop"));
         assert!(process_fence_failure(72, "").contains("not anchored"));
         assert!(process_fence_failure(71, "").contains("pgrep"));
         assert!(process_fence_failure(9, "").contains("exited with code 9"));
@@ -1049,6 +1058,96 @@ mod tests {
         assert!(
             !child_running,
             "child {child_pid}, left by a survivor that exited as the grace ended, survived the fence"
+        );
+    }
+
+    /// On a busy host a process can go unscheduled for seconds after SIGSTOP,
+    /// so its stop shows late. The fence must not fail for it, and must still
+    /// kill what it started. Here `ps` never shows the root stopped, and hides
+    /// the root's child and group while the root lives, as if the child were
+    /// started after the last search; the fence must find it once the root
+    /// is killed.
+    #[tokio::test]
+    async fn a_process_that_never_shows_stopped_is_killed_with_what_it_started() {
+        let root_marker = format!("temps-fence-unstopped-{}-root", std::process::id());
+        let script = r#"trap '' TERM
+    sh -c "trap '' TERM; exec sleep 300" temps-fence-unstopped-child &
+    echo "$!"
+    while :; do sleep 1; done"#;
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg(&root_marker)
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn root");
+        let root_pid = root.id().expect("root process id");
+        let mut lines = BufReader::new(root.stdout.take().expect("root stdout")).lines();
+        let child_pid: u32 = lines
+            .next_line()
+            .await
+            .expect("read root output")
+            .and_then(|line| line.trim().parse().ok())
+            .expect("the root started a child");
+
+        let tools = tempfile::tempdir().expect("stand-in directory");
+        let log = tools.path().join("log");
+        // ps, except that while the root lives it is never shown stopped, and
+        // its children and group are left out. Each table that hid a stop
+        // adds a line to FENCE_TEST_LOG. Rows are `pid ppid pgid state`.
+        stand_in(
+            tools.path(),
+            "ps",
+            r#"out=$(PATH="$FENCE_TEST_PATH" ps "$@"); status=$?
+    case "$*" in
+      *stat*) ;;
+      *) printf '%s\n' "$out"; exit $status ;;
+    esac
+    state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }')
+    case "$state" in
+      ""|Z*) printf '%s\n' "$out" ;;
+      *)
+        case "$state" in T*) echo unstopped >> "$FENCE_TEST_LOG" ;; esac
+        printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '
+          $1 == pid { if ($NF ~ /^T/) $NF = "S"; print; next }
+          $2 == pid || $3 == pid { next }
+          { print }' ;;
+    esac
+    exit $status
+    "#,
+        );
+        let real_path = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}:{real_path}", tools.path().display());
+        let root_pid_text = root_pid.to_string();
+        let log_text = log.to_string_lossy().into_owned();
+        let (code, output) = run_script(
+            &[&format!("{root_marker}$")],
+            &path,
+            &[
+                ("FENCE_TEST_PATH", real_path.as_str()),
+                ("FENCE_TEST_PID", root_pid_text.as_str()),
+                ("FENCE_TEST_LOG", log_text.as_str()),
+            ],
+        )
+        .await;
+        let root_running = is_running(root_pid).await;
+        let child_running = is_running(child_pid).await;
+        kill_if_running(&[root_pid, child_pid]).await;
+        let _ = root.wait().await;
+
+        assert_eq!(code, 0, "the fence failed: {output}");
+        let told = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            told.lines().any(|line| line == "unstopped"),
+            "the stand-in never hid the root's stop"
+        );
+        assert!(!root_running, "the root survived the fence");
+        assert!(
+            !child_running,
+            "child {child_pid}, started by a root that never showed stopped, survived the fence"
         );
     }
 
