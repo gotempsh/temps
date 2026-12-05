@@ -240,12 +240,24 @@ impl BackupEngine for PostgresWalgEngine {
     }
 }
 
-/// A backup refused before it ran: final, never retried. A container
-/// without the cluster resolver keeps it until it is recreated, so a retry
-/// would refuse again.
+/// What the cluster DNS check before a backup failed with. A container
+/// without the cluster resolver keeps it until it is recreated, so that
+/// refusal is final: a retry would refuse again. Anything else is a failure
+/// to run the check itself (a database read, a node that did not answer),
+/// which can pass, so the backup is retried.
 fn cluster_dns_refusal(error: temps_providers::ExternalServiceError) -> BackupError {
-    BackupError::PermanentFailure {
-        reason: error.to_string(),
+    match error {
+        refusal @ temps_providers::ExternalServiceError::ClusterDnsUnavailable { .. } => {
+            BackupError::PermanentFailure {
+                reason: refusal.to_string(),
+            }
+        }
+        other => BackupError::Failed {
+            reason: format!(
+                "Could not check whether the service's container resolves the S3 source's \
+                 overlay address before the backup: {other}"
+            ),
+        },
     }
 }
 
@@ -643,6 +655,21 @@ mod tests {
             message.contains("Recreating the container fixes it"),
             "{message}"
         );
+    }
+
+    /// Only the refusal is final. A check that could not run, such as a
+    /// database read that failed while resolving the S3 source's endpoint,
+    /// is retried like any transient failure, so a brief outage does not
+    /// lose a scheduled backup.
+    #[test]
+    fn a_check_that_could_not_run_is_retried() {
+        let failed = cluster_dns_refusal(temps_providers::ExternalServiceError::DatabaseError {
+            reason: "connection reset".to_string(),
+        });
+        assert!(!failed.is_permanent(), "{failed}");
+        let message = failed.to_string();
+        assert!(message.contains("Could not check"), "{message}");
+        assert!(message.contains("connection reset"), "{message}");
     }
 
     /// A running container to exec in, or `None` if no Docker daemon answers.
