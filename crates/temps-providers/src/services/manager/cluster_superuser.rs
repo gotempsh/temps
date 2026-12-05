@@ -221,6 +221,9 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     subject: GateSubject<'_>,
     policy: SuperuserGatePolicy,
 ) -> Result<(), Box<ClusterSuperuserError>> {
+    // One absolute deadline bounds everything: each probe and repair gets at
+    // most the time left, the wait between attempts never sleeps past it,
+    // and no probe starts once it has passed.
     let started = Instant::now();
     let deadline_at = started + policy.deadline;
     let mut last_repair_at: Option<Instant> = None;
@@ -231,7 +234,16 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     let mut last_reason: String;
 
     loop {
-        match credentials.probe().await {
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        let probe = tokio::time::timeout(remaining, credentials.probe())
+            .await
+            .unwrap_or_else(|_| SuperuserProbe::Unavailable {
+                reason: format!(
+                    "the login attempt did not finish within the gate's {}s",
+                    policy.deadline.as_secs()
+                ),
+            });
+        match probe {
             SuperuserProbe::Authenticated { member } => {
                 info!(
                     service_id = subject.service_id,
@@ -257,9 +269,10 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
                     );
                     repairs += 1;
                     last_repair_at = Some(Instant::now());
-                    match credentials.reapply(&member).await {
-                        Ok(()) => last_repair_error = None,
-                        Err(e) => {
+                    let remaining = deadline_at.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(remaining, credentials.reapply(&member)).await {
+                        Ok(Ok(())) => last_repair_error = None,
+                        Ok(Err(e)) => {
                             warn!(
                                 service_id = subject.service_id,
                                 member = %member,
@@ -267,6 +280,16 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
                                 "Re-applying the managed superuser failed; will retry"
                             );
                             last_repair_error = Some(e.to_string());
+                        }
+                        Err(_) => {
+                            warn!(
+                                service_id = subject.service_id,
+                                member = %member,
+                                "Re-applying the managed superuser did not finish before the \
+                                 gate's deadline"
+                            );
+                            last_repair_error =
+                                Some("the repair did not finish before the deadline".to_string());
                         }
                     }
                 }
@@ -284,9 +307,12 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
             }
         }
 
-        let waited = started.elapsed();
-        if waited >= policy.deadline {
-            let waited_secs = waited.as_secs();
+        let now = Instant::now();
+        if now < deadline_at {
+            tokio::time::sleep(policy.poll_interval.min(deadline_at - now)).await;
+        }
+        if Instant::now() >= deadline_at {
+            let waited_secs = started.elapsed().as_secs();
             return Err(Box::new(match last_rejection {
                 Some((member, reason)) => ClusterSuperuserError::StillRejected {
                     service_id: subject.service_id,
@@ -309,7 +335,6 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
                 },
             }));
         }
-        tokio::time::sleep(policy.poll_interval).await;
     }
 }
 
@@ -579,6 +604,58 @@ fn classify_login_error(login: &StoredSuperuser, member: String, raw: &str) -> S
     }
 }
 
+/// How one login on the presumed primary went.
+#[derive(Debug)]
+enum LoginAttempt {
+    /// The server accepted the credentials; `in_recovery` is the session's
+    /// answer to `SELECT pg_is_in_recovery()`.
+    Accepted { in_recovery: Result<bool, String> },
+    /// The connection or the authentication failed, with the driver's raw
+    /// message (it may contain the password).
+    Refused(String),
+    /// Neither finished within [`LOGIN_TIMEOUT`].
+    TimedOut,
+}
+
+/// The probe's verdict on one login. Only a session that is writable counts
+/// as the primary accepting the managed superuser: a failover between the
+/// monitor's answer and the dial can land on the former primary, now a
+/// standby, which accepts the same credentials read-only.
+fn judge_login(
+    login: &StoredSuperuser,
+    member: String,
+    endpoint: &str,
+    attempt: LoginAttempt,
+) -> SuperuserProbe {
+    match attempt {
+        LoginAttempt::Accepted {
+            in_recovery: Ok(false),
+        } => SuperuserProbe::Authenticated { member },
+        LoginAttempt::Accepted {
+            in_recovery: Ok(true),
+        } => SuperuserProbe::Unavailable {
+            reason: format!(
+                "member '{member}' accepted the login but is a standby (a failover is in progress)"
+            ),
+        },
+        LoginAttempt::Accepted {
+            in_recovery: Err(e),
+        } => SuperuserProbe::Unavailable {
+            reason: login.redact(&format!(
+                "member '{member}' accepted the login but could not say whether it is the \
+                 primary: {e}"
+            )),
+        },
+        LoginAttempt::Refused(raw) => classify_login_error(login, member, &raw),
+        LoginAttempt::TimedOut => SuperuserProbe::Unavailable {
+            reason: format!(
+                "login on primary member '{member}' at {endpoint} timed out after {}s",
+                LOGIN_TIMEOUT.as_secs()
+            ),
+        },
+    }
+}
+
 /// [`SuperuserCredentials`] for a real cluster, through the manager.
 pub(crate) struct ManagedClusterSuperuser<'a> {
     manager: &'a ExternalServiceManager,
@@ -669,33 +746,22 @@ impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
             let in_recovery = client
                 .query_one("SELECT pg_is_in_recovery()", &[])
                 .await
-                .map(|row| row.get::<_, bool>(0));
+                .map(|row| row.get::<_, bool>(0))
+                .map_err(|e| e.to_string());
             Ok::<_, String>(in_recovery)
         })
         .await;
-        let member = primary.container_name;
-        match login {
-            Ok(Ok(Ok(false))) => SuperuserProbe::Authenticated { member },
-            Ok(Ok(Ok(true))) => SuperuserProbe::Unavailable {
-                reason: format!(
-                    "member '{member}' accepted the login but is a standby (a failover is in \
-                     progress)"
-                ),
-            },
-            Ok(Ok(Err(e))) => SuperuserProbe::Unavailable {
-                reason: self.login.redact(&format!(
-                    "member '{member}' accepted the login but could not say whether it is the \
-                     primary: {e}"
-                )),
-            },
-            Ok(Err(raw)) => classify_login_error(&self.login, member, &raw),
-            Err(_) => SuperuserProbe::Unavailable {
-                reason: format!(
-                    "login on primary member '{member}' at {host}:{port} timed out after {}s",
-                    LOGIN_TIMEOUT.as_secs()
-                ),
-            },
-        }
+        let attempt = match login {
+            Ok(Ok(in_recovery)) => LoginAttempt::Accepted { in_recovery },
+            Ok(Err(raw)) => LoginAttempt::Refused(raw),
+            Err(_) => LoginAttempt::TimedOut,
+        };
+        judge_login(
+            &self.login,
+            primary.container_name,
+            &format!("{host}:{port}"),
+            attempt,
+        )
     }
 
     async fn reapply(&self, member: &str) -> Result<(), ClusterSuperuserError> {
@@ -859,6 +925,10 @@ mod tests {
         /// After this many repairs the login works.
         heals_after_repairs: Option<u32>,
         repair_error: Option<String>,
+        /// How long each probe and each repair takes.
+        probe_delay: Duration,
+        repair_delay: Duration,
+        probes: AtomicU32,
     }
 
     impl FakeCluster {
@@ -868,7 +938,14 @@ mod tests {
                 repairs: AtomicU32::new(0),
                 heals_after_repairs: None,
                 repair_error: None,
+                probe_delay: Duration::ZERO,
+                repair_delay: Duration::ZERO,
+                probes: AtomicU32::new(0),
             }
+        }
+
+        fn probes(&self) -> u32 {
+            self.probes.load(Ordering::SeqCst)
         }
 
         fn repairs(&self) -> u32 {
@@ -878,6 +955,8 @@ mod tests {
 
     impl SuperuserCredentials for FakeCluster {
         async fn probe(&self) -> SuperuserProbe {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.probe_delay).await;
             if let Some(n) = self.heals_after_repairs {
                 if self.repairs() >= n {
                     return authenticated();
@@ -893,6 +972,7 @@ mod tests {
 
         async fn reapply(&self, member: &str) -> Result<(), ClusterSuperuserError> {
             self.repairs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.repair_delay).await;
             match &self.repair_error {
                 Some(reason) => Err(ClusterSuperuserError::RepairRefused {
                     service_id: 7,
@@ -1245,6 +1325,111 @@ mod tests {
             matches!(&unavailable, SuperuserProbe::Unavailable { reason } if !reason.contains("password")),
             "{unavailable:?}"
         );
+    }
+
+    /// A failover between the monitor's answer and the dial lands on the
+    /// former primary, now a standby, which accepts the same login
+    /// read-only. That must not satisfy the gate or the self-heal.
+    #[tokio::test(start_paused = true)]
+    async fn a_login_accepted_by_a_standby_is_not_the_primary_accepting_it() {
+        let login = StoredSuperuser {
+            username: "postgres".into(),
+            password: SECRET.into(),
+            database: "postgres".into(),
+        };
+        let judge = |attempt| judge_login(&login, "pg-1".into(), "db:5432", attempt);
+        let standby = judge(LoginAttempt::Accepted {
+            in_recovery: Ok(true),
+        });
+        assert!(
+            matches!(&standby, SuperuserProbe::Unavailable { reason } if reason.contains("standby")),
+            "{standby:?}"
+        );
+        assert_eq!(
+            judge(LoginAttempt::Accepted {
+                in_recovery: Ok(false)
+            }),
+            SuperuserProbe::Authenticated {
+                member: "pg-1".into()
+            }
+        );
+        let unknown = judge(LoginAttempt::Accepted {
+            in_recovery: Err(format!("connection reset ({SECRET})")),
+        });
+        assert!(
+            matches!(&unknown, SuperuserProbe::Unavailable { reason } if !reason.contains(SECRET)),
+            "{unknown:?}"
+        );
+        assert!(matches!(
+            judge(LoginAttempt::TimedOut),
+            SuperuserProbe::Unavailable { .. }
+        ));
+
+        // The gate keeps waiting through a standby's answer and only passes
+        // once the writable primary accepts the login.
+        let cluster = FakeCluster::new(vec![standby, authenticated()]);
+        let started = Instant::now();
+        wait_for_superuser_login(&cluster, subject(), FAST_GATE)
+            .await
+            .expect("passes on the primary");
+        assert_eq!(started.elapsed(), FAST_GATE.poll_interval);
+        assert_eq!(cluster.repairs(), 0);
+    }
+
+    /// A repair that hangs (an exec that never returns) cannot hold the
+    /// gate past its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn the_gate_ends_at_its_deadline_even_when_a_repair_hangs() {
+        let mut cluster = FakeCluster::new(vec![refused()]);
+        cluster.repair_delay = Duration::from_secs(10_000);
+        let started = Instant::now();
+        let error = wait_for_superuser_login(&cluster, subject(), FAST_GATE)
+            .await
+            .expect_err("never logs in");
+        assert_eq!(started.elapsed(), FAST_GATE.deadline);
+        assert_eq!(cluster.repairs(), 1);
+        assert!(
+            error
+                .to_string()
+                .contains("did not finish before the deadline"),
+            "{error}"
+        );
+    }
+
+    /// Neither can a login attempt that hangs.
+    #[tokio::test(start_paused = true)]
+    async fn the_gate_ends_at_its_deadline_even_when_a_login_hangs() {
+        let mut cluster = FakeCluster::new(vec![authenticated()]);
+        cluster.probe_delay = Duration::from_secs(10_000);
+        let started = Instant::now();
+        let error = wait_for_superuser_login(&cluster, subject(), FAST_GATE)
+            .await
+            .expect_err("the login never finishes");
+        assert_eq!(started.elapsed(), FAST_GATE.deadline);
+        assert!(
+            matches!(*error, ClusterSuperuserError::NoLogin { .. }),
+            "{error}"
+        );
+    }
+
+    /// The wait between attempts never sleeps past the deadline, and no
+    /// probe starts after it: with a poll interval that does not divide the
+    /// deadline, the gate still ends exactly at it.
+    #[tokio::test(start_paused = true)]
+    async fn the_gate_never_sleeps_or_probes_past_its_deadline() {
+        let cluster = FakeCluster::new(vec![starting()]);
+        let policy = SuperuserGatePolicy {
+            deadline: Duration::from_secs(100),
+            poll_interval: Duration::from_secs(30),
+            repair_interval: Duration::from_secs(30),
+        };
+        let started = Instant::now();
+        wait_for_superuser_login(&cluster, subject(), policy)
+            .await
+            .expect_err("never answers");
+        assert_eq!(started.elapsed(), policy.deadline);
+        // Probes at 0, 30, 60 and 90 s; none at 100 s.
+        assert_eq!(cluster.probes(), 4);
     }
 
     #[test]
