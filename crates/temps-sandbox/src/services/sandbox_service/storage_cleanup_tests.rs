@@ -1105,6 +1105,14 @@ async fn a_dead_vm_is_a_409_naming_the_backend_and_the_row_is_marked_stopped() {
     assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
     assert!(sql.contains("UPDATE"), "the row must be reconciled: {sql}");
     assert!(sql.contains("vm_lost"), "the event must be recorded: {sql}");
+    // The stop time is recorded: retention counts from it, and the VM may
+    // have sat untouched for long before it was found down.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let set_clause = &update[..update.find("WHERE").expect("a conditional UPDATE")];
+    assert!(
+        set_clause.contains("last_activity_at"),
+        "marking a VM lost must set when it stopped: {set_clause}"
+    );
 }
 
 /// A liveness check that errors proves nothing about the VM, so the row
