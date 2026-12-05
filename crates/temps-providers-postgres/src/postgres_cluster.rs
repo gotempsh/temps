@@ -3704,8 +3704,17 @@ mod scram_docker_tests {
             while let Some(Ok(chunk)) = logs.next().await {
                 all.push_str(&chunk.to_string());
             }
+            // Ask the server where it writes its log: with the logging
+            // collector on, it is not the container's output.
             let (_, files) = self
-                .sh(container, "cat \"$PGDATA\"/log/* 2>/dev/null || true")
+                .sh(
+                    container,
+                    r#"q() { gosu postgres psql -X -At -p 5432 -d postgres -c "$1" 2>/dev/null; }
+D=$(q 'SHOW data_directory'); L=$(q 'SHOW log_directory')
+case "$L" in /*) ;; *) L="$D/$L" ;; esac
+echo "[server log: collector=$(q 'SHOW logging_collector') destination=$(q 'SHOW log_destination') directory=$L]"
+cat "$L"/* 2>/dev/null || true"#,
+                )
                 .await;
             all.push_str(&files);
             all
