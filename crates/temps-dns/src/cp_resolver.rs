@@ -173,9 +173,13 @@ pub async fn start_control_plane_resolver_with_config(
 }
 
 /// The gateway the control plane's internal proxy serves now, or `None`
-/// (no slot, nothing serving, or a poisoned slot).
-fn serving_now(slot: Option<&OverlayDnsSlot>) -> Option<IpAddr> {
-    let slot = slot?;
+/// (nothing serving, or a poisoned slot). A resolver started without a slot
+/// (no internal proxy to follow, or the entry point for tests and alternate
+/// proxies) keeps the gateway it listens on, as before slots existed.
+fn serving_now(slot: Option<&OverlayDnsSlot>, listen_gateway: IpAddr) -> Option<IpAddr> {
+    let Some(slot) = slot else {
+        return Some(listen_gateway);
+    };
     match slot.read() {
         Ok(gateway) => *gateway,
         Err(_) => {
@@ -241,7 +245,7 @@ async fn start_resolver(
         // while the database is unreachable too.
         let mut last_read: Option<(i64, Vec<service_endpoints::Model>)> = None;
         loop {
-            let serving = serving_now(serving_gateway.as_ref());
+            let serving = serving_now(serving_gateway.as_ref(), bridge_gateway);
             match registry.get_full_zone().await {
                 Ok(snapshot) => last_read = Some((snapshot.generation, snapshot.records)),
                 Err(e) => {
@@ -442,10 +446,12 @@ mod tests {
     fn the_serving_gateway_is_read_from_the_slot_on_every_call() {
         let gateway: IpAddr = "172.20.0.1".parse().unwrap();
         let slot: OverlayDnsSlot = Arc::new(std::sync::RwLock::new(Some(gateway)));
-        assert_eq!(serving_now(Some(&slot)), Some(gateway));
+        let listen: IpAddr = "172.18.0.1".parse().unwrap();
+        assert_eq!(serving_now(Some(&slot), listen), Some(gateway));
         *slot.write().unwrap() = None;
-        assert_eq!(serving_now(Some(&slot)), None);
-        assert_eq!(serving_now(None), None);
+        assert_eq!(serving_now(Some(&slot), listen), None);
+        // Without a slot, the gateway it listens on, as before slots existed.
+        assert_eq!(serving_now(None, listen), Some(listen));
     }
 
     /// The running feeder, not just the view function: with the registry
