@@ -29671,7 +29671,7 @@
             "type": "string"
           },
           "warnings": {
-            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because every other eligible\nnode already runs one (anti-affinity is a preference).",
+            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because the configured\nreplicas cannot all run on separate eligible nodes (anti-affinity is a\npreference), or a redeploy whose image platforms could not be verified.",
             "items": {
               "type": "string"
             },

@@ -45,10 +45,9 @@ pub struct DrainNodeResponse {
     #[serde(default)]
     pub replica_shortfall: usize,
     /// What the operator should know about how workloads moved: a replacement
-    /// that shares a node with another replica because every other eligible
-    /// node already runs one (anti-affinity is a preference).
-    // Also a redeploy whose image platforms could not be verified
-    // (`AffectedDeployment::drain_warnings`).
+    /// that shares a node with another replica because the configured
+    /// replicas cannot all run on separate eligible nodes (anti-affinity is a
+    /// preference), or a redeploy whose image platforms could not be verified.
     #[serde(default)]
     pub warnings: Vec<String>,
     pub message: String,

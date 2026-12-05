@@ -4262,8 +4262,9 @@ pub enum DrainDecision {
     /// Start a replacement on another node. This node's containers go when it's
     /// live, so nothing is retired on the hope something else is serving.
     Redeploy {
-        /// Every other eligible node already runs one of its replicas, so the
-        /// replacement shares a node with one. Anti-affinity is a preference:
+        /// The configured replicas cannot all run on separate eligible nodes,
+        /// so the replacement shares a node with another replica (two moving
+        /// replicas onto one empty node count too). Anti-affinity is a preference:
         /// the deployment keeps its replica count, and the drain says so.
         shares_node: bool,
     },
@@ -4297,10 +4298,10 @@ impl AffectedDeployment {
             Some(DrainDecision::Redeploy { shares_node: true })
         ) {
             warnings.push(format!(
-                "deployment {} of project {} (environment {}): every other eligible node already \
-                 runs one of its replicas, so the replacement shares a node with one \
-                 (anti-affinity is a preference). Add an eligible node, or undrain this one, \
-                 and redeploy to spread them again",
+                "deployment {} of project {} (environment {}): its configured replicas cannot \
+                 all run on separate eligible nodes, so the replacement shares a node with \
+                 another replica (anti-affinity is a preference). Add an eligible node, or \
+                 undrain this one, and redeploy to spread them again",
                 self.deployment_id, self.project_id, self.environment_id
             ));
         }
@@ -4385,6 +4386,13 @@ mod tests {
             warning.contains("anti-affinity is a preference"),
             "{warning}"
         );
+        // Sharing can come from the whole placement (two replicas onto one
+        // empty node), so the warning must not claim every node runs one.
+        assert!(
+            warning.contains("cannot all run on separate eligible nodes"),
+            "{warning}"
+        );
+        assert!(!warning.contains("already runs"), "{warning}");
 
         dep.drain_decision = Some(DrainDecision::Retire {
             restore_after_undrain: true,
