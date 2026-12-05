@@ -197,3 +197,66 @@ test('a settings refetch keeps an unsaved edit instead of resetting it', async (
     api.restore()
   }
 })
+
+test('a save of edits made before a refetch names the revision they started from', async () => {
+  let sent: { expected_revision?: string | null } | undefined
+  const stored = {
+    sandbox_backend: 'docker',
+    cpu_limit: 1,
+    memory_limit_mb: 1024,
+    stopped_sandbox_retention_days: 7,
+  }
+  const api = mockApi({
+    'GET /v1/sandboxes/resource-defaults': () =>
+      jsonResponse({
+        host_cpu_cores: 2,
+        host_memory_mb: 2048,
+        agent_cpu: 1,
+        agent_memory_mb: 1024,
+      }),
+    'GET /settings': () =>
+      jsonResponse({
+        preview_domain: 'example.com',
+        agent_sandbox: { ...stored, max_pids_limit: 1024 },
+        revision: 'r2',
+      }),
+    'PUT /settings': async (request) => {
+      sent = await request.json()
+      return jsonResponse({ message: 'Updated', revision: 'r3' })
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  client.setQueryData(['platform-settings'], {
+    agent_sandbox: stored,
+    revision: 'r1',
+  })
+  client.setQueryData(['sandbox-status'], null)
+  try {
+    const view = render(settingsTree(client))
+    const field = view.getByLabelText(
+      'Destroy stopped sandboxes after (days)'
+    ) as HTMLInputElement
+    fireEvent.change(field, { target: { value: '0' } })
+
+    // Another admin saves while the edit is unsaved; the form keeps the
+    // edit and does not show their value.
+    await act(async () => {
+      client.setQueryData(['platform-settings'], {
+        agent_sandbox: { ...stored, max_pids_limit: 1024 },
+        revision: 'r2',
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    expect(field.value).toBe('0')
+
+    // The save is based on r1, so the server refuses it rather than let
+    // this page's older max-processes value revert theirs.
+    fireEvent.click(view.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(sent).toBeDefined())
+    expect(sent?.expected_revision).toBe('r1')
+  } finally {
+    api.restore()
+  }
+})

@@ -40,6 +40,7 @@ import {
   parseConfigRepoAllowlist,
 } from './config-repo-allowlist'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
+import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
 import {
   CPU_LIMIT_RANGE,
   MEMORY_LIMIT_RANGE,
@@ -108,7 +109,6 @@ function getResourcePresetLabel(cpu: number, memory: number): string {
 const STOPPED_SANDBOX_RETENTION_ANCHOR = 'setting-stopped-sandbox-retention'
 export function SandboxRuntimeSettings() {
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
-  const updateSettings = useUpdateSettings()
 
   const [runtime, setRuntime] = useState('node')
   const [customImage, setCustomImage] = useState('')
@@ -150,6 +150,16 @@ export function SandboxRuntimeSettings() {
   const [apiLimits, setApiLimits] =
     useState<SandboxApiLimitsDraft>(NO_API_LIMITS)
   const [isDirty, setIsDirty] = useState(false)
+  // Unsaved edits ignore refetches (below), so the save must still name the
+  // revision they started from: another admin's save in the meantime is then
+  // refused instead of silently reverted by this page's older values.
+  const { baseRevision } = useFormBaseRevision(isDirty, settings?.revision)
+  // "Load latest" after a refused save takes the other admin's values, as
+  // the refusal says, so the change is applied again on top of them.
+  const updateSettings = useUpdateSettings({
+    baseRevision,
+    onLatestLoaded: () => setIsDirty(false),
+  })
 
   const [rebuilding, setRebuilding] = useState(false)
   const [buildLog, setBuildLog] = useState<string[]>([])
