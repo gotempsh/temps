@@ -56,6 +56,11 @@ fn names_service_host(value: &str, container_name: &str) -> bool {
 ///   only the host list after the authority's last `@` is examined, so a
 ///   password, a database name or a query parameter that happens to equal
 ///   the container name is never touched;
+/// - a key/value connection string, either `;`-separated
+///   (`Host=<container>;Port=5432;Password=…`, as .NET, MySQL and SQL Server
+///   drivers take it) or space-separated (`host=<container> port=5432`, as
+///   libpq takes it): only the value of a host key ([`HOST_KEYS`]) is
+///   examined;
 /// - a bare host list (`host`, `host:port`, `host:port,host:port`).
 ///
 /// A host matches only when it equals the container name exactly, so a
@@ -79,6 +84,9 @@ fn replace_service_host(
                 .map_or(authority_start, |at| authority_start + at + 1);
             (hosts_start, authority_end)
         }
+        None if value.contains('=') => {
+            return replace_in_key_value_string(value, container_name, replacement_host);
+        }
         None => (0, value.len()),
     };
     let hosts = replace_in_host_list(
@@ -92,6 +100,66 @@ fn replace_service_host(
         hosts,
         &value[hosts_end..]
     ))
+}
+
+/// Keys whose value is a host in a key/value connection string, compared
+/// without regard to case.
+const HOST_KEYS: &[&str] = &[
+    "host",
+    "hostname",
+    "server",
+    "data source",
+    "address",
+    "addr",
+    "network address",
+];
+
+/// A key/value connection string with the container name replaced in the
+/// value of every host key, or `None` when no host key names it. Other keys
+/// (passwords, database names) and the separators are kept exactly.
+fn replace_in_key_value_string(
+    value: &str,
+    container_name: &str,
+    replacement_host: &str,
+) -> Option<String> {
+    let separator = if value.contains(';') { ";" } else { " " };
+    let mut replaced_any = false;
+    let fields: Vec<String> = value
+        .split(separator)
+        .map(|field| {
+            let Some(equals) = field.find('=') else {
+                return field.to_string();
+            };
+            let key = field[..equals].trim();
+            if !HOST_KEYS
+                .iter()
+                .any(|host_key| key.eq_ignore_ascii_case(host_key))
+            {
+                return field.to_string();
+            }
+            let raw = &field[equals + 1..];
+            let hosts_start = raw.len() - raw.trim_start().len();
+            let hosts_end = hosts_start + raw.trim().len();
+            match replace_in_host_list(
+                &raw[hosts_start..hosts_end],
+                container_name,
+                replacement_host,
+            ) {
+                Some(hosts) => {
+                    replaced_any = true;
+                    format!(
+                        "{}{}{}{}",
+                        &field[..=equals],
+                        &raw[..hosts_start],
+                        hosts,
+                        &raw[hosts_end..]
+                    )
+                }
+                None => field.to_string(),
+            }
+        })
+        .collect();
+    replaced_any.then(|| fields.join(separator))
 }
 
 /// A comma-separated `host[:port]` list with every host equal to
@@ -357,6 +425,44 @@ pub(crate) mod tests {
                 None,
             ),
             ("my-postgres-orders-db:5432", None),
+            // Key/value connection strings, `;`-separated (.NET, MySQL, SQL
+            // Server): only the host key's value changes.
+            (
+                "Host=postgres-orders-db;Port=5432;Database=orders;Username=app;Password=pw",
+                Some(
+                    "Host=orders-db.temps.local;Port=5432;Database=orders;Username=app;Password=pw",
+                ),
+            ),
+            (
+                "Server=postgres-orders-db,1433;Database=postgres-orders-db;Password=postgres-orders-db",
+                Some(
+                    "Server=orders-db.temps.local,1433;Database=postgres-orders-db;Password=postgres-orders-db",
+                ),
+            ),
+            (
+                "Data Source = postgres-orders-db ; User ID=app",
+                Some("Data Source = orders-db.temps.local ; User ID=app"),
+            ),
+            // Space-separated, as libpq takes it.
+            (
+                "host=postgres-orders-db port=5432 dbname=orders password=postgres-orders-db",
+                Some(
+                    "host=orders-db.temps.local port=5432 dbname=orders password=postgres-orders-db",
+                ),
+            ),
+            (
+                "host=other-db,postgres-orders-db port=5432",
+                Some("host=other-db,orders-db.temps.local port=5432"),
+            ),
+            // The container name only in a password, or in a longer host.
+            ("Host=db.example.net;Password=postgres-orders-db", None),
+            ("Host=postgres-orders-db.example.net;Port=5432", None),
+            ("dbname=postgres-orders-db host=db.example.net", None),
+            // A JDBC URL is a URL.
+            (
+                "jdbc:postgresql://postgres-orders-db:5432/orders",
+                Some("jdbc:postgresql://orders-db.temps.local:5432/orders"),
+            ),
             ("debug", None),
             ("", None),
         ];
