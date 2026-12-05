@@ -33,7 +33,8 @@ base64 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-rsa = { workspace = true, features = ["pem"] }
+rsa = { workspace = true }
+rand = { workspace = true }
 
 [lints]
 workspace = true

@@ -142,42 +142,26 @@ jobs:
       # notices). A version bump here cannot clear any of them: either no fix is
       # released, or an upstream crate still requires the affected copy.
       # See also the RSA reachability analysis under Dependency Overrides in Cargo.toml.
-      # - RUSTSEC-2023-0071 (rsa, Marvin Attack). Locked paths and how each
-      #   uses RSA:
-      #   rsa 0.9.10:
-      #   * jsonwebtoken 10 <- octocrab (temps-git, temps-deployments).
-      #   * direct in temps-dns (providers/gcp.rs sign_rs256): GCP Cloud DNS
-      #     service-account JWT *signing*.
-      #   * openidconnect <- temps-auth: OIDC id_token signature
-      #     *verification* (public-key op).
-      #   * direct in temps-email-tracking (sns.rs verify_pkcs1v15): AWS SNS
-      #     message signature *verification* only (public key from the SNS
-      #     signing cert).
-      #   * sqlx-mysql <- sqlx (built because the workspace sqlx enables the
-      #     `mysql` feature): caching_sha2/sha256_password auth on non-TLS
-      #     connections RSA-OAEP *encrypts* the password to the server's
-      #     public key -- encryption, never decryption.
-      #   * dev-dependency only: temps-traefik-discovery (cert_validator.rs test
-      #     module generates throwaway RSA keys) and the
-      #     examples/google-indexing-plugin test module (keygen).
-      #   rsa 0.10.0:
-      #   * jsonwebtoken 12 direct in temps-git, temps-core, temps-ci-tokens
-      #     and examples/google-indexing-plugin: GitHub App and plugin RS256
-      #     JWT *signing* (temps-git github.rs, github_provider.rs,
-      #     git_provider_manager.rs) and RS256 JWT *verification*
-      #     (temps-core gate_access.rs, temps-ci-tokens ci_dispatch.rs).
-      #   * russh/ssh-key <- temps-nodes for SSH node enrollment, where RSA is
-      #     only used for host-key/user-key signatures and verification -- no
-      #     RSA decryption path exists in SSH2.
-      #   Marvin Attack is a chosen-ciphertext *decryption* oracle attack;
-      #   no workspace code calls RSA decryption (no Pkcs1v15Encrypt/Oaep
-      #   decrypt on any input; every `.decrypt(` in the workspace is the
-      #   AES-GCM EncryptionService/CookieCrypto). Uses are signing,
-      #   verification, client-side encryption, and test keygen. The
-      #   signing timing side-channel has not been independently assessed;
-      #   network latency alone does not prove it unobservable. This exception
-      #   requires maintainer risk review. No fixed `rsa` release exists upstream
-      #   yet -- tracked for a ring/aws-lc-rs-backed signing migration.
+      # - RUSTSEC-2023-0071 (rsa, Marvin Attack; fixed in rsa 0.10.0). Every
+      #   workspace crate uses rsa 0.10.0 directly, as do jsonwebtoken 12 and
+      #   russh/ssh-key. rsa 0.9.10 stays in Cargo.lock only because two
+      #   upstream crates have no release that accepts 0.10, and neither runs
+      #   an RSA private-key operation:
+      #   * openidconnect 4.1.0 <- temps-auth. Its latest release requires
+      #     rsa ^0.9.2 (the rsa 0.10 upgrade is open upstream, unreleased).
+      #     Temps uses it to *verify* OIDC id_token signatures with the IdP's
+      #     public keys; its private signing key type (CoreRsaPrivateSigningKey)
+      #     is used only in temps-auth's test module.
+      #   * sqlx-mysql 0.8.6 <- sqlx 0.8 (the workspace sqlx enables `mysql`).
+      #     caching_sha2/sha256_password auth on non-TLS connections RSA-OAEP
+      #     *encrypts* the password to the server's public key -- encryption,
+      #     never decryption. sqlx 0.9 uses rsa 0.10, but moving needs the
+      #     sea-orm 1 -> 2 migration: temps-schema and temps-workflows hand
+      #     sea-orm's sqlx 0.8 pool to sqlx code.
+      #   Marvin recovers a private key by timing private-key operations
+      #   (decryption, and signing in the same code path); no rsa 0.9 path
+      #   performs one. Drop this entry once openidconnect releases rsa 0.10
+      #   support and sqlx moves to 0.9.
       # - RUSTSEC-2026-0253 (lru 0.16.4): the locked aws-sdk-s3 uses this
       #   series for S3ExpressIdentityCache. Its key has no custom Drop,
       #   and the cache uses get_or_insert_mut. Moving S3 to lru 0.18

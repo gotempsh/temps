@@ -339,7 +339,7 @@ impl SnsVerifier {
     }
 
     /// Extract the RSA public key from a PEM-encoded X.509 certificate body.
-    fn extract_public_key(cert_pem: &[u8]) -> Result<rsa::RsaPublicKey, EmailTrackingError> {
+    fn extract_public_key(cert_pem: &[u8]) -> Result<rsa::PublicKey, EmailTrackingError> {
         use rsa::pkcs8::DecodePublicKey;
 
         let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem).map_err(|e| {
@@ -349,7 +349,7 @@ impl SnsVerifier {
             EmailTrackingError::SnsValidation(format!("Failed to parse X.509 certificate: {}", e))
         })?;
 
-        rsa::RsaPublicKey::from_public_key_der(cert.tbs_certificate.subject_pki.raw).map_err(|e| {
+        rsa::PublicKey::from_public_key_der(cert.tbs_certificate.subject_pki.raw).map_err(|e| {
             EmailTrackingError::SnsValidation(format!(
                 "Failed to extract RSA public key from certificate: {}",
                 e
@@ -363,14 +363,14 @@ impl SnsVerifier {
     /// `verify_signature` below is the thin async wrapper that fetches the
     /// cert and calls this.
     fn verify_pkcs1v15(
-        public_key: rsa::RsaPublicKey,
+        public_key: rsa::PublicKey,
         signature_version: &str,
         string_to_sign: &str,
         signature_bytes: &[u8],
     ) -> Result<(), EmailTrackingError> {
         use rsa::pkcs1v15;
+        use rsa::sha2::{Digest, Sha256};
         use rsa::signature::hazmat::PrehashVerifier;
-        use sha2_rsa::Digest;
 
         let result = match signature_version {
             "1" => {
@@ -382,11 +382,11 @@ impl SnsVerifier {
                     .verify_prehash(&hashed, &signature)
             }
             "2" => {
-                let hashed = sha2_rsa::Sha256::digest(string_to_sign.as_bytes());
+                let hashed = Sha256::digest(string_to_sign.as_bytes());
                 let signature = pkcs1v15::Signature::try_from(signature_bytes).map_err(|e| {
                     EmailTrackingError::SnsValidation(format!("Invalid signature: {}", e))
                 })?;
-                pkcs1v15::VerifyingKey::<sha2_rsa::Sha256>::new(public_key)
+                pkcs1v15::VerifyingKey::<Sha256>::new(public_key)
                     .verify_prehash(&hashed, &signature)
             }
             other => {

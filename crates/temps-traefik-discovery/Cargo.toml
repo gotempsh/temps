@@ -42,10 +42,12 @@ testcontainers = { workspace = true }
 # ADR-041 tests: generate self-signed certs for cert_validator unit tests.
 rcgen = { workspace = true }
 # Key re-encoding for SEC1 (EC) and PKCS#1 (RSA) coverage (ADR-041 verification table).
-# All three crates are already vendored as transitive dependencies; adding them here
+# These crates are already vendored as transitive dependencies; adding them here
 # only exposes their encoding APIs to the test binary, without new network downloads.
+# rand supplies the RNG for RSA key generation.
 p256 = { workspace = true }
-rsa = { workspace = true, features = ["pem"] }
+rsa = { workspace = true }
+rand = { workspace = true }
 
 [lints]
 workspace = true
