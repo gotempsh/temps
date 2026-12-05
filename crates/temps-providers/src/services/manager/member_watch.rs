@@ -240,14 +240,11 @@ pub fn member_watch_decision(
 ///
 /// Two fences keep a watch from acting on, or releasing, a claim another
 /// action took over after it went stale (no refresh for
-/// [`CLUSTER_CLAIM_STALE_AFTER`]); neither depends on the row's `updated_at`
-/// staying exactly as written, which health results and settings saves
-/// also stamp:
+/// [`CLUSTER_CLAIM_STALE_AFTER`]):
 ///
 /// - In the database, atomically: a refresh or release only matches the
-///   row while `updated_at` is earlier than this claim's last write plus
-///   [`CLUSTER_CLAIM_STALE_AFTER`]. A replacement claim is written only
-///   after this one went stale, so its `updated_at` is never that early.
+///   row while it carries this claim's `token`. Every claim and takeover
+///   writes a fresh one, and no other write touches it.
 /// - Locally: a member is started only while this watch's last refresh is
 ///   less than [`MEMBER_RESTART_CLAIM_SELF_EXPIRY`] old. The start itself
 ///   is bounded by [`MEMBER_RESTART_TIMEOUT`], so it finishes before the
@@ -257,8 +254,8 @@ pub struct MemberRestartClaim {
     pub service_id: i32,
     /// When the claim was last taken or refreshed, read before the write.
     refreshed_at: Instant,
-    /// The `updated_at` this claim last wrote.
-    written_at: chrono::DateTime<Utc>,
+    /// The `claim_token` this claim wrote.
+    token: uuid::Uuid,
 }
 
 impl MemberRestartClaim {
@@ -296,8 +293,9 @@ pub enum AbandonedClaim {
     Start,
 }
 
-/// Which claim a cluster recorded as `status`, last changed at
-/// `updated_at`, holds and nobody is finishing, if any: see
+/// Which claim a cluster recorded as `status`, its claim last refreshed at
+/// `refreshed_at` (see [`cluster_claim_refreshed_at`]), holds and nobody is
+/// finishing, if any: see
 /// [`ExternalServiceManager::recover_abandoned_cluster_claim`]. Both kinds
 /// are refreshed after every member, each bounded well under
 /// [`CLUSTER_CLAIM_STALE_AFTER`], so one older than that is abandoned.
@@ -308,10 +306,10 @@ pub enum AbandonedClaim {
 pub fn abandoned_cluster_claim(
     topology: &str,
     status: &str,
-    updated_at: chrono::DateTime<Utc>,
+    refreshed_at: chrono::DateTime<Utc>,
     now: chrono::DateTime<Utc>,
 ) -> Option<AbandonedClaim> {
-    if topology != "cluster" || now - updated_at < CLUSTER_CLAIM_STALE_AFTER {
+    if topology != "cluster" || now - refreshed_at < CLUSTER_CLAIM_STALE_AFTER {
         return None;
     }
     match status {
@@ -1164,7 +1162,7 @@ impl ExternalServiceManager {
         let claim = abandoned_cluster_claim(
             &service.topology,
             &service.status,
-            service.updated_at,
+            cluster_claim_refreshed_at(service),
             Utc::now(),
         )?;
         match claim {
@@ -1176,14 +1174,25 @@ impl ExternalServiceManager {
                         sea_orm::sea_query::Expr::value("running"),
                     )
                     .col_expr(
+                        external_services::Column::ClaimToken,
+                        sea_orm::sea_query::Expr::value(Option::<uuid::Uuid>::None),
+                    )
+                    .col_expr(
+                        external_services::Column::ClaimHeartbeatAt,
+                        sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
+                    )
+                    .col_expr(
                         external_services::Column::UpdatedAt,
                         sea_orm::sea_query::Expr::value(now),
                     )
                     .filter(external_services::Column::Id.eq(service.id))
                     .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
-                    .filter(
-                        external_services::Column::UpdatedAt.lt(now - CLUSTER_CLAIM_STALE_AFTER),
-                    )
+                    // The abandoned claim that was read, still stale: a
+                    // member restart that claimed it since is left alone.
+                    .filter(cluster_claim_token_is(service.claim_token))
+                    .filter(cluster_claim_refreshed_before(
+                        now - CLUSTER_CLAIM_STALE_AFTER,
+                    ))
                     .exec(self.db.as_ref())
                     .await;
                 match recovered {
@@ -1191,7 +1200,7 @@ impl ExternalServiceManager {
                         warn!(
                             service_id = service.id,
                             cluster = %service.name,
-                            claimed_at = %service.updated_at,
+                            claimed_at = %cluster_claim_refreshed_at(service),
                             "Cluster was left 'restarting' by a member restart that did not \
                              finish; returned it to 'running' so its members are checked again"
                         );
@@ -1218,7 +1227,7 @@ impl ExternalServiceManager {
                 warn!(
                     service_id = service.id,
                     cluster = %service.name,
-                    claimed_at = %service.updated_at,
+                    claimed_at = %cluster_claim_refreshed_at(service),
                     "Cluster was left 'starting' by a Start that did not finish; finishing it"
                 );
                 match self.resume_abandoned_cluster_start(service.id).await {
@@ -1260,15 +1269,20 @@ impl ExternalServiceManager {
                 sea_orm::sea_query::Expr::value("running"),
             )
             .col_expr(
+                external_services::Column::ClaimToken,
+                sea_orm::sea_query::Expr::value(Option::<uuid::Uuid>::None),
+            )
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
+            )
+            .col_expr(
                 external_services::Column::UpdatedAt,
                 sea_orm::sea_query::Expr::value(Utc::now()),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
-            .filter(
-                external_services::Column::UpdatedAt
-                    .lt(claim.written_at + CLUSTER_CLAIM_STALE_AFTER),
-            )
+            .filter(cluster_claim_token_is(Some(claim.token)))
             .exec(self.db.as_ref())
             .await
             .map(|result| result.rows_affected > 0)
@@ -1286,25 +1300,20 @@ impl ExternalServiceManager {
         if !claim.is_current(now) {
             return Ok(false);
         }
-        let written_at = Utc::now();
         let refreshed = external_services::Entity::update_many()
             .col_expr(
-                external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(written_at),
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(Utc::now())),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
-            .filter(
-                external_services::Column::UpdatedAt
-                    .lt(claim.written_at + CLUSTER_CLAIM_STALE_AFTER),
-            )
+            .filter(cluster_claim_token_is(Some(claim.token)))
             .exec(self.db.as_ref())
             .await?
             .rows_affected
             > 0;
         if refreshed {
             claim.refreshed_at = now;
-            claim.written_at = written_at;
         }
         Ok(refreshed)
     }
@@ -1334,15 +1343,24 @@ impl ExternalServiceManager {
             if service.status != "running" {
                 return Ok(None);
             }
-            let written_at = Utc::now();
+            let token = uuid::Uuid::new_v4();
+            let now = Utc::now();
             external_services::Entity::update_many()
                 .col_expr(
                     external_services::Column::Status,
                     sea_orm::sea_query::Expr::value(MEMBER_RESTART_CLAIM_STATUS),
                 )
                 .col_expr(
+                    external_services::Column::ClaimToken,
+                    sea_orm::sea_query::Expr::value(Some(token)),
+                )
+                .col_expr(
+                    external_services::Column::ClaimHeartbeatAt,
+                    sea_orm::sea_query::Expr::value(Some(now)),
+                )
+                .col_expr(
                     external_services::Column::UpdatedAt,
-                    sea_orm::sea_query::Expr::value(written_at),
+                    sea_orm::sea_query::Expr::value(now),
                 )
                 .filter(external_services::Column::Id.eq(service_id))
                 .exec(&txn)
@@ -1350,7 +1368,7 @@ impl ExternalServiceManager {
             Ok(Some(MemberRestartClaim {
                 service_id,
                 refreshed_at: claimed_at,
-                written_at,
+                token,
             }))
         }
         .await;

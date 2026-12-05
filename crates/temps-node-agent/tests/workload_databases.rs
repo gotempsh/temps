@@ -365,6 +365,8 @@ fn row(id: i32, name: &str, node_id: Option<i32>) -> external_services::Model {
         healthcheck_start_period_secs: None,
         healthcheck_timeout_secs: None,
         healthcheck_retries: None,
+        claim_token: None,
+        claim_heartbeat_at: None,
     }
 }
 

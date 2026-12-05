@@ -431,22 +431,61 @@ pub(super) fn cluster_lifecycle_order<'a>(
 /// claim whose process died gets this old.
 pub(super) const CLUSTER_CLAIM_STALE_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 
-/// Whether a cluster whose status is `status`, last changed at
-/// `updated_at`, is held by a Stop, a Start or a member restart (see
-/// `MEMBER_RESTART_CLAIM_STATUS`) that is still making progress.
+/// When the claim on cluster `service` was last refreshed: its
+/// `claim_heartbeat_at`, or `updated_at` for a claim taken by a binary
+/// older than that column. Never `updated_at` otherwise: health results and
+/// settings saves stamp it too, which would make an abandoned claim look
+/// alive.
+pub fn cluster_claim_refreshed_at(service: &external_services::Model) -> chrono::DateTime<Utc> {
+    service.claim_heartbeat_at.unwrap_or(service.updated_at)
+}
+
+/// Rows whose claim is `token` (`None`: no token, as left by a binary
+/// older than the column). Every claim and takeover writes a fresh token,
+/// so a holder's write filtered by its own token matches nothing once
+/// another action took the cluster over.
+pub(super) fn cluster_claim_token_is(token: Option<uuid::Uuid>) -> sea_orm::Condition {
+    let column = external_services::Column::ClaimToken;
+    sea_orm::Condition::all().add(match token {
+        Some(token) => column.eq(token),
+        None => column.is_null(),
+    })
+}
+
+/// Rows whose claim was last refreshed before `cutoff`, judged as
+/// [`cluster_claim_refreshed_at`] does.
+pub(super) fn cluster_claim_refreshed_before(cutoff: chrono::DateTime<Utc>) -> sea_orm::Condition {
+    use external_services::Column;
+    sea_orm::Condition::any()
+        .add(
+            sea_orm::Condition::all()
+                .add(Column::ClaimHeartbeatAt.is_not_null())
+                .add(Column::ClaimHeartbeatAt.lt(cutoff)),
+        )
+        .add(
+            sea_orm::Condition::all()
+                .add(Column::ClaimHeartbeatAt.is_null())
+                .add(Column::UpdatedAt.lt(cutoff)),
+        )
+}
+
+/// Whether a cluster whose status is `status`, its claim last refreshed at
+/// `refreshed_at` (see [`cluster_claim_refreshed_at`]), is held by a Stop,
+/// a Start or a member restart (see `MEMBER_RESTART_CLAIM_STATUS`) that is
+/// still making progress.
 pub(super) fn cluster_claim_is_held(
     status: &str,
-    updated_at: chrono::DateTime<Utc>,
+    refreshed_at: chrono::DateTime<Utc>,
     now: chrono::DateTime<Utc>,
 ) -> bool {
     matches!(
         status,
         "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
-    ) && now - updated_at < CLUSTER_CLAIM_STALE_AFTER
+    ) && now - refreshed_at < CLUSTER_CLAIM_STALE_AFTER
 }
 
-/// Whether `action` may claim a cluster whose status is `status`, last
-/// changed at `updated_at`.
+/// Whether `action` may claim a cluster whose status is `status`, its
+/// claim last refreshed at `updated_at` (see [`cluster_claim_refreshed_at`]).
 pub(super) fn cluster_claim_decision(
     service_id: i32,
     status: &str,

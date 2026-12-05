@@ -1468,7 +1468,11 @@ impl ExternalServiceManager {
                 .one(&txn)
                 .await?
                 .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
-            if cluster_claim_is_held(&service.status, service.updated_at, Utc::now()) {
+            if cluster_claim_is_held(
+                &service.status,
+                cluster_claim_refreshed_at(&service),
+                Utc::now(),
+            ) {
                 return Err(ExternalServiceError::ClusterBusy {
                     service_id,
                     action: "remove a member from",

@@ -213,6 +213,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterClaimTakenOver { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
         | E::Engine { .. } => None,
@@ -281,6 +282,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterClaimTakenOver { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
         | E::Engine { .. }
@@ -308,6 +310,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterMemberProvisioning { .. } => "Cluster Member Still Provisioning",
         E::ClusterNotSettled { .. } => "Cluster Not Ready",
         E::ClusterBusy { .. } => "Cluster Busy",
+        E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
         E::LockTimeout { .. } => "Service Busy",
         E::HealthcheckSettingsBusy { .. } => "Healthcheck Settings Busy",
         // The service's container cannot resolve the overlay address its
@@ -4646,6 +4649,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let linked_service = project_services::Model {
             id: 1,
@@ -4767,6 +4772,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
             workload_mode: Default::default(),
         };
         let linked_service = project_services::Model {
@@ -5546,6 +5553,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -5723,6 +5732,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let link = project_services::Model {
             id: 1,

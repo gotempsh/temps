@@ -54,6 +54,8 @@ fn target_all_expansion_excludes_destination_backing_service() {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 
@@ -1338,6 +1340,8 @@ async fn integration_attach_list_detach_round_trip() {
         healthcheck_start_period_secs: Set(None),
         healthcheck_timeout_secs: Set(None),
         healthcheck_retries: Set(None),
+        claim_token: Set(None),
+        claim_heartbeat_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     };
@@ -1535,6 +1539,8 @@ async fn integration_flip_to_all_clears_membership() {
         healthcheck_start_period_secs: Set(None),
         healthcheck_timeout_secs: Set(None),
         healthcheck_retries: Set(None),
+        claim_token: Set(None),
+        claim_heartbeat_at: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
