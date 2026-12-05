@@ -2024,12 +2024,11 @@ impl DeployImageJob {
     async fn available_image_platforms(&self, image_output: &BuildImageOutput) -> Vec<String> {
         // A multi-arch build records one tag per platform; those keys are the
         // authoritative answer and need no Docker round-trip.
-        if !image_output.image_tags_by_platform.is_empty() {
-            return image_output
-                .image_tags_by_platform
-                .keys()
-                .cloned()
-                .collect();
+        let recorded = crate::services::placement_settings::recorded_image_platforms(
+            &image_output.image_tags_by_platform,
+        );
+        if !recorded.is_empty() {
+            return recorded;
         }
 
         let Some(image_builder) = self.image_builder.as_ref() else {

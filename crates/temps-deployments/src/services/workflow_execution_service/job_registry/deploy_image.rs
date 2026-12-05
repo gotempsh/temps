@@ -3,7 +3,7 @@
 
 //! Build a [`DeployImageJob`] from its `deployment_jobs` row.
 
-use super::super::resolve_placement_constraints;
+use crate::services::placement_settings::{outgoing_replica_nodes, PlacementSettings};
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
 use crate::jobs::{
     DeployImageJob, DeployImageJobBuilder, DeploymentTarget, PullExternalImageJob, ResourceUsage,
@@ -42,17 +42,17 @@ impl FromJobRecord for DeployImageJob {
             .and_then(|v| v.as_i64())
             .map(|p| p as u16);
 
+        // Where and how many replicas go, resolved as a node drain predicts
+        // them (`PlacementSettings`), so the two can't disagree.
+        let placement = PlacementSettings::resolve(
+            environment.deployment_config.as_ref(),
+            project.deployment_config.as_ref(),
+        );
+
         // Get replicas with priority: environment > project > job config > default (1)
-        let replicas = environment
-            .deployment_config
-            .as_ref()
-            .map(|c| c.replicas as u32)
-            .or_else(|| {
-                project
-                    .deployment_config
-                    .as_ref()
-                    .map(|c| c.replicas as u32)
-            })
+        let replicas = placement
+            .replicas
+            .map(|replicas| replicas as u32)
             .or_else(|| {
                 config
                     .get("replicas")
@@ -127,11 +127,6 @@ impl FromJobRecord for DeployImageJob {
             None
         };
 
-        // Same constraints the pre-build placement check used
-        let (target_nodes, target_labels) = resolve_placement_constraints(
-            environment.deployment_config.as_ref(),
-            project.deployment_config.as_ref(),
-        );
 
         // Resolve CPU/memory limits + requests from environment first,
         // then project. Each field is resolved independently so an
@@ -261,28 +256,14 @@ impl FromJobRecord for DeployImageJob {
         // Inject image builder for transferring images to remote nodes
         builder = builder.image_builder(service.image_builder.clone());
 
-        // Set target nodes if configured
-        if let Some(nodes) = target_nodes {
+        // The same constraints the pre-build placement check used
+        if let Some(nodes) = placement.target_nodes {
             builder = builder.target_nodes(nodes);
         }
-
-        // Set target labels for label-based node scheduling
-        if let Some(labels) = target_labels {
+        if let Some(labels) = placement.target_labels {
             builder = builder.target_labels(labels);
         }
-
-        // Resolve anti-affinity from environment or project config
-        let anti_affinity = environment
-            .deployment_config
-            .as_ref()
-            .map(|c| c.anti_affinity)
-            .unwrap_or_else(|| {
-                project
-                    .deployment_config
-                    .as_ref()
-                    .map(|c| c.anti_affinity)
-                    .unwrap_or(true)
-            });
+        let anti_affinity = placement.anti_affinity;
         builder = builder.anti_affinity(anti_affinity);
 
         builder = apply_workload_mode(record, builder, &deployment).await?;
@@ -465,12 +446,7 @@ async fn exclude_outgoing_nodes(
             .await
             .unwrap_or_default();
 
-        let exclude_ids: Vec<i32> = existing_containers
-            .iter()
-            .filter_map(|c| c.node_id)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
+        let exclude_ids = outgoing_replica_nodes(&existing_containers);
 
         if !exclude_ids.is_empty() {
             debug!(
