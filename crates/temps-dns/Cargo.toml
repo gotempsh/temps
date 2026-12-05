@@ -39,7 +39,7 @@ sea-orm = { workspace = true }
 reqwest = { workspace = true }
 
 # Cloudflare API client
-cloudflare = "0.14"
+cloudflare = { version = "0.14", default-features = false, features = ["rustls-tls"] }
 
 # AWS Signature V4 signing for Route53
 hmac = { workspace = true }

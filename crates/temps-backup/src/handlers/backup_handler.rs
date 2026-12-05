@@ -23,7 +23,7 @@ use crate::services::{
     ScheduleRunListResponse, ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList,
 };
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, patch, post},
@@ -39,7 +39,7 @@ use temps_core::secret_string::SecretString;
 use temps_core::RequestMetadata;
 use temps_core::SensitiveAction;
 use tracing::{error, warn};
-use utoipa::{OpenApi, ToSchema};
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 impl From<ResolveEngineError> for Problem {
     fn from(error: ResolveEngineError) -> Self {
@@ -371,6 +371,7 @@ impl From<BackupCapabilityError> for Problem {
             ExternalServiceBackupPreflightResponse,
             S3SourceResponse,
             S3ConnectionTestResponse,
+            S3ConnectionCheckOrigin,
             BackupScheduleResponse,
             BackupResponse,
             BackupList,
@@ -416,16 +417,27 @@ pub struct CreateS3SourceRequest {
     pub bucket_name: String,
     pub bucket_path: String,
     /// Access key ID of the bucket's credentials, for example `AKIA...` on AWS.
+    /// Required, except with `backing_service_id`: left out together with
+    /// `secret_key`, the managed service's own keys are used.
     // A credential type, so the assistant collects it in the same private form
     // as the secret key and never sees either.
+    #[serde(default)]
     pub access_key_id: SecretString,
     /// Secret access key that goes with the access key ID. Shown once by the
-    /// provider; stored encrypted and never returned.
+    /// provider; stored encrypted and never returned. Left out with
+    /// `access_key_id` when `backing_service_id` supplies them.
+    #[serde(default)]
     pub secret_key: SecretString,
+    /// Region of the bucket. Required, except with `backing_service_id`,
+    /// where it defaults to `us-east-1` (what Temps-managed stores answer to).
+    #[serde(default)]
     pub region: String,
     /// Optional endpoint for S3-compatible services like MinIO or RustFS,
     /// with or without a scheme. Stored with an explicit scheme: without
     /// one, `use_tls` decides it (plain `http://` when that is unset too).
+    /// With `backing_service_id` and no endpoint, the address the control
+    /// plane reaches the managed service at is used; backups that run in a
+    /// container on another host reach it by its internal name instead.
     #[schema(example = "http://minio.example.com:9000")]
     pub endpoint: Option<String>,
     /// Whether the endpoint is reached over TLS. Only needed for an endpoint
@@ -443,7 +455,8 @@ pub struct CreateS3SourceRequest {
     #[schema(example = false)]
     pub is_default: Option<bool>,
     /// Managed RustFS/S3 service that supplies this destination. When set,
-    /// schedules using this source can never target that service itself.
+    /// schedules using this source can never target that service itself,
+    /// and a missing endpoint, region and key pair are taken from it.
     pub backing_service_id: Option<i32>,
     /// What a worker node receives when it backs up or restores one of its
     /// services into this source. Default `scoped`.
@@ -851,10 +864,38 @@ pub struct S3SourceResponse {
 /// Response body for an S3 connection test.
 #[derive(Serialize, ToSchema)]
 pub struct S3ConnectionTestResponse {
-    /// Whether the connection and credentials worked.
+    /// Whether the connection and credentials worked, from everywhere that
+    /// was checked.
     pub ok: bool,
-    /// Human-readable message (success confirmation or error detail).
+    /// Human-readable message (success confirmation or error detail),
+    /// saying where the connection was checked from.
     pub message: String,
+    /// Where the connection was checked from.
+    pub checked_from: S3ConnectionCheckOrigin,
+    /// With `service_id`: the endpoint that service's backups use, which is
+    /// the managed store's internal name when it runs on another host.
+    pub service_endpoint: Option<String>,
+}
+
+/// Where an S3 connection test ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum S3ConnectionCheckOrigin {
+    /// The control plane's own process only. A backup of a service on a
+    /// worker node connects from that node, which this does not prove.
+    ControlPlane,
+    /// The control plane (credentials and bucket) and, for the connection,
+    /// the service's own container on its node, where its backups run.
+    ServiceContainer,
+}
+
+/// Query of the S3 source connection test.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct TestS3SourceQuery {
+    /// Also check the connection from inside this PostgreSQL service's
+    /// container, on its node: where its WAL-G backups connect from. Other
+    /// engines upload from the control plane and are refused with 400.
+    pub service_id: Option<i32>,
 }
 
 /// Response type for backup schedule
@@ -2059,11 +2100,16 @@ async fn set_default_s3_source(
     tag = "Backups",
     post,
     path = "/backups/s3-sources/{id}/test",
+    params(
+        ("id" = i32, Path, description = "S3 source ID"),
+        TestS3SourceQuery
+    ),
     responses(
         (status = 200, description = "Connection test result", body = S3ConnectionTestResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 404, description = "S3 source not found", body = ProblemDetails),
+        (status = 400, description = "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)", body = ProblemDetails),
+        (status = 404, description = "S3 source or service not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -2072,14 +2118,31 @@ async fn test_s3_source_connection(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<BackupAppState>>,
     Path(id): Path<i32>,
+    Query(query): Query<TestS3SourceQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsRead);
     require_global_backup_admin(&app_state, &auth, "test an S3 backup source")?;
 
+    if let Some(service_id) = query.service_id {
+        let report = app_state
+            .backup_service
+            .test_s3_source_connection_from_service(id, service_id)
+            .await
+            .map_err(Problem::from)?;
+        return Ok(Json(S3ConnectionTestResponse {
+            ok: report.ok,
+            message: report.message,
+            checked_from: S3ConnectionCheckOrigin::ServiceContainer,
+            service_endpoint: report.service_endpoint,
+        }));
+    }
+
     match app_state.backup_service.test_s3_source_connection(id).await {
         Ok(()) => Ok(Json(S3ConnectionTestResponse {
             ok: true,
-            message: "Connection successful".to_string(),
+            message: CONTROL_PLANE_ONLY_SUCCESS.to_string(),
+            checked_from: S3ConnectionCheckOrigin::ControlPlane,
+            service_endpoint: None,
         })),
         Err(BackupError::NotFound { .. }) => Err(Problem::from(BackupError::NotFound {
             resource: "S3Source".to_string(),
@@ -2088,9 +2151,18 @@ async fn test_s3_source_connection(
         Err(e) => Ok(Json(S3ConnectionTestResponse {
             ok: false,
             message: e.to_string(),
+            checked_from: S3ConnectionCheckOrigin::ControlPlane,
+            service_endpoint: None,
         })),
     }
 }
+
+/// What a passed test without `service_id` proves, and what it does not.
+const CONTROL_PLANE_ONLY_SUCCESS: &str =
+    "Connection successful from the control plane, where MongoDB, Redis and MariaDB backups \
+     upload from. PostgreSQL backups upload from inside the database's container, on its \
+     node, which this does not check: test again with that PostgreSQL service's ID to check \
+     from there";
 
 /// Test S3 connectivity against a prospective source configuration (before creating it).
 /// The credentials are NOT persisted. Useful for validating the form in the UI.
@@ -2123,12 +2195,16 @@ async fn test_s3_connection_preview(
     {
         Ok(()) => Ok(Json(S3ConnectionTestResponse {
             ok: true,
-            message: "Credentials valid and bucket reachable".to_string(),
+            message: "Credentials valid and bucket reachable from the control plane".to_string(),
+            checked_from: S3ConnectionCheckOrigin::ControlPlane,
+            service_endpoint: None,
         })),
         Err(BackupError::Validation(msg)) => Err(Problem::from(BackupError::Validation(msg))),
         Err(e) => Ok(Json(S3ConnectionTestResponse {
             ok: false,
             message: e.to_string(),
+            checked_from: S3ConnectionCheckOrigin::ControlPlane,
+            service_endpoint: None,
         })),
     }
 }
@@ -3727,6 +3803,17 @@ async fn list_backup_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass without a service tells MongoDB, Redis and MariaDB users it
+    /// covers their backups, and sends only PostgreSQL users to the check
+    /// from a service, which refuses the other engines.
+    #[test]
+    fn the_control_plane_pass_sends_only_postgres_to_the_service_check() {
+        let message = CONTROL_PLANE_ONLY_SUCCESS;
+        assert!(message.contains("MongoDB, Redis and MariaDB"), "{message}");
+        assert!(message.contains("PostgreSQL service's ID"), "{message}");
+        assert!(!message.contains("worker node"), "{message}");
+    }
 
     /// ADR-102: the worker credentials policy is a snake_case enum on the
     /// wire, absent means unchanged, the stored column reads back safely, and

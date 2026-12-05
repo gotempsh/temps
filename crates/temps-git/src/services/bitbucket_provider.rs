@@ -70,7 +70,7 @@ impl BitbucketProvider {
 
     /// Standard API client: 30-second timeout, no redirects (SSRF defense).
     fn get_client(&self) -> Result<reqwest::Client, GitProviderError> {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
             // SSRF defense-in-depth: never follow redirects automatically.
@@ -85,7 +85,7 @@ impl BitbucketProvider {
 
     /// Archive download client: 15-minute total timeout, no redirects.
     fn get_archive_client(&self) -> Result<reqwest::Client, GitProviderError> {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(15 * 60))
             .connect_timeout(std::time::Duration::from_secs(30))

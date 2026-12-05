@@ -22,7 +22,7 @@ yaml_serde = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 chrono = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -65,6 +65,11 @@ time = { workspace = true }
 # reserved server name rather than by the address it is reached at
 # (`node_pki::control_plane_client_config`).
 rustls = { workspace = true }
+# Outbound HTTP clients share one TLS configuration (`http_client`): the
+# system's roots plus the bundled public ones, as reqwest itself loads them.
+reqwest = { workspace = true }
+rustls-native-certs = { workspace = true }
+webpki-roots = { workspace = true }
 # The process-wide Docker client handle (`docker_handle`) lives here because
 # every plugin resolves it from the shared service registry, and it must be
 # resolvable in a process that has no daemon at all.

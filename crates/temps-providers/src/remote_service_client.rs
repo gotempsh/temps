@@ -221,14 +221,16 @@ impl RemoteServiceClient {
                 ),
             }
         })?;
-        let cluster_ca =
-            reqwest::Certificate::from_pem(cluster_ca_pem.as_bytes()).map_err(|e| {
-                ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Failed to parse cluster CA certificate for node {}: {}",
-                        node_name, e
-                    ),
-                }
+        let cluster_ca = temps_core::tls::check_root_certificates_pem(cluster_ca_pem.as_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                reqwest::Certificate::from_pem(cluster_ca_pem.as_bytes()).map_err(|e| e.to_string())
+            })
+            .map_err(|e| ExternalServiceError::InternalError {
+                reason: format!(
+                    "Failed to parse cluster CA certificate for node {}: {}",
+                    node_name, e
+                ),
             })?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))

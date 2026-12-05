@@ -833,6 +833,7 @@ pub(super) fn create_deployment_service_for_test(
                                         environment_id: Some(env.id),
                                         deployment_id: Some(dep_id),
                                         route_count: 1,
+                                        request_id: None,
                                     },
                                 ))
                                 .await;

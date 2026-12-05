@@ -446,7 +446,7 @@ mod tests {
             control_plane_url: url.to_string(),
             node_id: 7,
             node_token: "node-token".to_string(),
-            http: reqwest::Client::new(),
+            http: temps_core::http_client::client(),
             private_key_b64: private_key,
             key_file: None,
             uploader: UploaderSettings::default(),

@@ -229,26 +229,23 @@ impl ExternalServiceManager {
             return None;
         }
 
-        let req = bollard::models::NetworkConnectRequest {
-            container: container_ref.to_string(),
-            ..Default::default()
-        };
-        match docker.connect_network(&overlay, req).await {
-            Ok(()) => {
-                info!(
-                    container = container_ref,
-                    overlay = %overlay,
-                    "Attached managed service container to overlay"
-                );
-            }
-            // 403 from /networks/<id>/connect means "already connected".
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 403, ..
-            }) => {
+        // A fixed address, so a restart or a reboot cannot hand it to
+        // another container while the service's record still names it. A
+        // container already on the overlay is left as it is.
+        match temps_network::static_address::connect_with_stable_address(
+            docker,
+            &overlay,
+            container_ref,
+            None,
+        )
+        .await
+        {
+            Ok(address) => {
                 debug!(
                     container = container_ref,
                     overlay = %overlay,
-                    "Managed service container already attached to overlay"
+                    address = ?address,
+                    "Managed service container is on the overlay"
                 );
             }
             Err(e) => {
@@ -394,7 +391,7 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<crate::service_dns::ServiceCrossNodeLink, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
-        let (container_name, _internal_port, _host_port) =
+        let (container_name, internal_port, _host_port) =
             self.get_service_effective_address(service_id).await?;
 
         let fqdn =
@@ -423,6 +420,7 @@ impl ExternalServiceManager {
             service_id,
             service_name: service.name,
             container_name,
+            internal_port,
             node_id: service.node_id,
             fqdn,
             dns_record_published: published,

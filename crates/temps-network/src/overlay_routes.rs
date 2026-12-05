@@ -207,11 +207,123 @@ async fn add_route(
     Ok(())
 }
 
+/// What a sweep or a single-container reconcile installs routes for: the
+/// overlay's Docker network, this node's bridge address on it (the
+/// containers' gateway) and the peers whose subnets go through it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSweep {
+    /// The overlay's Docker network.
+    pub overlay_network: String,
+    /// This node's overlay bridge address, the containers' gateway.
+    pub bridge_gateway: String,
+    /// The peers whose subnets are routed through the gateway.
+    pub peers: Vec<Peer>,
+}
+
+/// Why installing one container's overlay routes failed.
+#[derive(Debug, thiserror::Error)]
+pub enum OverlayRouteError {
+    /// Docker could not inspect the container (gone, or the daemon failed).
+    #[error("inspecting container {container_id} to install its overlay routes failed: {reason}")]
+    Inspect {
+        container_id: String,
+        reason: String,
+    },
+    /// Docker could not list the containers on the overlay network.
+    #[error("listing the containers on overlay network {network} failed: {reason}")]
+    List { network: String, reason: String },
+    /// The routes could not be written into the container's netns.
+    #[error(
+        "installing overlay peer routes in container {container_id} (pid {pid}, gateway \
+         {gateway}) failed: {source}"
+    )]
+    Install {
+        container_id: String,
+        pid: i32,
+        gateway: String,
+        #[source]
+        source: Box<NetworkError>,
+    },
+}
+
+/// What [`install_container_routes`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerRoutes {
+    /// The container runs on the overlay: its peer routes are in place.
+    Installed,
+    /// The container is not running (any more): it has no netns to enter.
+    NotRunning,
+    /// The container is not attached to the overlay, or has no gateway on it.
+    NotOnOverlay,
+    /// No peers are known yet: there is nothing to route.
+    NoPeers,
+}
+
+/// Install the peer routes in one container, the unit of work of both the
+/// sweep and the event-driven reconcile (a container that just started has
+/// a new netns without them). Idempotent: routes are `ip route replace`d.
+pub async fn install_container_routes(
+    docker: &bollard::Docker,
+    container_id: &str,
+    target: &RouteSweep,
+) -> Result<ContainerRoutes, OverlayRouteError> {
+    use bollard::query_parameters::InspectContainerOptions;
+
+    if target.peers.is_empty() {
+        return Ok(ContainerRoutes::NoPeers);
+    }
+    let inspect = docker
+        .inspect_container(container_id, None::<InspectContainerOptions>)
+        .await
+        .map_err(|e| OverlayRouteError::Inspect {
+            container_id: container_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    let Some(pid) = inspect
+        .state
+        .as_ref()
+        .and_then(|s| s.pid)
+        .filter(|p| *p > 0)
+        .and_then(|p| i32::try_from(p).ok())
+    else {
+        return Ok(ContainerRoutes::NotRunning);
+    };
+    // Only for containers that have an overlay gateway recorded: a
+    // stopped or half-attached container may have a network entry
+    // without one.
+    let has_overlay_gw = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|ns| ns.networks.as_ref())
+        .and_then(|nets| nets.get(&target.overlay_network))
+        .and_then(|n| n.gateway.as_deref())
+        .is_some_and(|g| !g.is_empty());
+    if !has_overlay_gw {
+        return Ok(ContainerRoutes::NotOnOverlay);
+    }
+    install_peer_routes_in_container(
+        pid,
+        "eth1", // hint only; actual iface is discovered by IP match
+        &target.bridge_gateway,
+        &target.peers,
+    )
+    .await
+    .map_err(|source| OverlayRouteError::Install {
+        container_id: container_id.to_string(),
+        pid,
+        gateway: target.bridge_gateway.clone(),
+        source: Box::new(source),
+    })?;
+    Ok(ContainerRoutes::Installed)
+}
+
 /// Walk every container currently attached to `overlay_network` and
 /// re-install the per-peer routes inside their netns. Run on every overlay
 /// reconcile tick, by worker agents and by the control plane alike, to
 /// cover containers attached since the last tick, routes lost across
-/// container restarts, and peers that joined since.
+/// container restarts, and peers that joined since. A container that
+/// starts between ticks gets its routes at once from
+/// [`crate::overlay_route_events`]; this pass is the fallback.
 ///
 /// These routes are what gives a container attached to another network
 /// first (whose default route is not the overlay) a return path to remote
@@ -235,34 +347,40 @@ pub async fn sweep_container_routes(
     bridge_gateway: &str,
     peers: &[Peer],
     routed: &mut std::collections::HashSet<String>,
-) -> Result<(), String> {
-    use bollard::query_parameters::{InspectContainerOptions, ListContainersOptions};
+) -> Result<(), OverlayRouteError> {
+    use bollard::query_parameters::ListContainersOptions;
 
     if peers.is_empty() {
         return Ok(());
     }
 
-    // network=temps0 filter narrows the list to containers that are
-    // actually on the overlay. Includes stopped containers (filters
-    // are OR'd on status by default), but `inspect.state.pid > 0` will
-    // skip those before we try to nsenter.
-    let overlay_name = overlay_network.to_string();
+    // network=temps0 filter narrows the list to running containers that
+    // are actually on the overlay.
     let mut filters = std::collections::HashMap::new();
-    filters.insert("network".to_string(), vec![overlay_name.clone()]);
+    filters.insert("network".to_string(), vec![overlay_network.to_string()]);
     let opts = ListContainersOptions {
         all: false,
         filters: Some(filters),
         ..Default::default()
     };
 
-    let containers = docker
-        .list_containers(Some(opts))
-        .await
-        .map_err(|e| format!("list_containers: {}", e))?;
+    let containers =
+        docker
+            .list_containers(Some(opts))
+            .await
+            .map_err(|e| OverlayRouteError::List {
+                network: overlay_network.to_string(),
+                reason: e.to_string(),
+            })?;
 
     let listed: std::collections::HashSet<String> =
         containers.iter().filter_map(|c| c.id.clone()).collect();
     routed.retain(|id| listed.contains(id));
+    let target = RouteSweep {
+        overlay_network: overlay_network.to_string(),
+        bridge_gateway: bridge_gateway.to_string(),
+        peers: peers.to_vec(),
+    };
     for c in containers {
         let Some(id) = c.id.as_deref() else {
             continue;
@@ -270,51 +388,11 @@ pub async fn sweep_container_routes(
         if routed.contains(id) {
             continue;
         }
-        let inspect = match docker
-            .inspect_container(id, None::<InspectContainerOptions>)
-            .await
-        {
-            Ok(i) => i,
-            Err(e) => {
-                debug!(container = %id, error = %e, "Inspect failed during route sweep");
-                continue;
-            }
-        };
-        let pid = match inspect
-            .state
-            .as_ref()
-            .and_then(|s| s.pid)
-            .filter(|p| *p > 0)
-        {
-            Some(p) => p as i32,
-            None => continue,
-        };
-        // Only attempt for containers that actually have an overlay
-        // gateway recorded — stopped/half-attached containers may
-        // have a network entry without a gateway IP.
-        let has_overlay_gw = inspect
-            .network_settings
-            .as_ref()
-            .and_then(|ns| ns.networks.as_ref())
-            .and_then(|nets| nets.get(&overlay_name))
-            .and_then(|n| n.gateway.as_deref())
-            .filter(|g| !g.is_empty())
-            .is_some();
-        if !has_overlay_gw {
-            continue;
-        }
-
-        match install_peer_routes_in_container(
-            pid,
-            "eth1", // hint only; actual iface is discovered by IP match
-            bridge_gateway,
-            peers,
-        )
-        .await
-        {
-            Ok(()) => {
+        match install_container_routes(docker, id, &target).await {
+            Ok(ContainerRoutes::Installed) => {
                 routed.insert(id.to_string());
             }
+            Ok(_) => {}
             Err(e) => debug!(
                 container = %id,
                 error = %e,

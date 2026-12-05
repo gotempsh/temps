@@ -171,7 +171,7 @@ impl PermissionDenialRecorder {
             window: config.window,
             max_detail_rows: config.max_detail_rows,
             max_detail_rows_per_actor: config.max_detail_rows_per_actor,
-            pending: HashMap::with_capacity(config.max_aggregations),
+            pending: HashMap::new(),
         };
         tokio::spawn(worker.run());
 

@@ -23,6 +23,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
+mod member_addresses;
 mod member_watch;
 mod networking;
 mod persistence;
@@ -31,6 +32,7 @@ mod readiness;
 mod remote;
 mod restored_databases;
 mod runtime_limits;
+mod s3_reach;
 mod server_tls;
 mod stats_poll;
 mod wal_health;
@@ -47,10 +49,12 @@ pub use member_watch::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use s3_reach::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

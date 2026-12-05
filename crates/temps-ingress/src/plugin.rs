@@ -85,7 +85,7 @@ impl TempsPlugin for IngressPlugin {
             // ADR 065 D9: saved Cloudflare Access tokens. The server
             // registers the key service, which refreshes their signing
             // keys, before plugins register theirs.
-            let access_http = reqwest::Client::builder()
+            let access_http = temps_core::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .map_err(|e| PluginError::PluginRegistrationFailed {

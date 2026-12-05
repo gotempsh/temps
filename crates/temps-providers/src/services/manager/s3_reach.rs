@@ -1,0 +1,789 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! How backups reach a Temps-managed S3 service, from where they run.
+//!
+//! A backup client such as WAL-G runs inside the database's container. When
+//! the S3 source is a Temps-managed object store on another host, the
+//! source's endpoint is that host's address, and a container's new
+//! connection to another node's mesh address is dropped by the mesh
+//! lockdown (`temps_mesh`). The lockdown is a security boundary and stays.
+//! Instead, a container on another host addresses the store by its overlay
+//! name (`<service>.temps.local`, ADR-011), which resolves to the store's
+//! overlay IP that containers reach directly: the approach HA PostgreSQL
+//! cluster members use.
+
+use crate::externalsvc::exec_util::run_exec;
+use crate::externalsvc::tcp_probe::{
+    connect_probe_script, endpoint_host_port, probe_env, ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS,
+};
+use crate::remote_service_client::RemoteExecParams;
+use crate::services::*;
+use sea_orm::EntityTrait;
+use std::collections::HashMap;
+use std::time::Duration;
+use temps_entities::{external_services, s3_sources, settings};
+use tracing::{info, warn};
+
+/// Service types that can back an S3 source.
+const S3_SERVICE_TYPES: [&str; 2] = ["rustfs", "s3"];
+
+/// Where a container on a given host sends its S3 requests for a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerS3Endpoint {
+    /// The source's configured endpoint: it is not backed by a standalone
+    /// Temps-managed object store, or that store runs on the same host as
+    /// the container.
+    Configured,
+    /// The backing store's overlay name, reached container to container.
+    Overlay { endpoint: String },
+    /// The backing store is on another host but its overlay name cannot be
+    /// used, so the configured endpoint is kept. Containers on this host
+    /// usually cannot connect to it; `reason` says why and what to do.
+    OverlayUnavailable { reason: String },
+}
+
+impl ContainerS3Endpoint {
+    /// The endpoint a container uses, given the source's `configured` one.
+    pub fn endpoint(&self, configured: Option<&str>) -> Option<String> {
+        match self {
+            Self::Overlay { endpoint } => Some(endpoint.clone()),
+            Self::Configured | Self::OverlayUnavailable { .. } => configured.map(str::to_string),
+        }
+    }
+
+    /// Whether the endpoint was changed from the configured one.
+    pub fn is_overlay(&self) -> bool {
+        matches!(self, Self::Overlay { .. })
+    }
+}
+
+/// The overlay endpoint of a store whose overlay name is `fqdn` and whose
+/// container listens on `internal_port`, keeping the scheme of the
+/// `configured` endpoint (plain HTTP when it has none, as stored sources are
+/// read).
+pub(crate) fn overlay_s3_endpoint(configured: Option<&str>, fqdn: &str, port: &str) -> String {
+    let https = configured
+        .map(temps_core::s3_endpoint::endpoint_url)
+        .is_some_and(|url| url.starts_with("https://"));
+    let scheme = if https { "https" } else { "http" };
+    format!("{scheme}://{fqdn}:{port}")
+}
+
+/// The host a container on `node` runs on: `None` for the control plane,
+/// however it is spelled.
+fn host_of(node: Option<i32>) -> Option<i32> {
+    node.filter(|id| *id != ExternalServiceManager::CONTROL_PLANE_NODE_ID)
+}
+
+/// Decide where a container on `client_node` reaches the store `backing`
+/// (a standalone managed S3 service on `backing.node_id`), given the store's
+/// cross-node `link` and whether cluster DNS is on. Pure.
+/// Only an endpoint that names the store's published listener
+/// (`published_port`) is replaced: one that points somewhere else, such as a
+/// TLS proxy in front of the store, is the operator's choice and is kept.
+pub(crate) fn select_container_s3_endpoint(
+    configured: Option<&str>,
+    published_port: &str,
+    backing: &external_services::Model,
+    client_node: Option<i32>,
+    link: &crate::service_dns::ServiceCrossNodeLink,
+    cluster_dns_enabled: bool,
+) -> ContainerS3Endpoint {
+    if host_of(backing.node_id) == host_of(client_node)
+        || !names_published_listener(configured, published_port)
+    {
+        return ContainerS3Endpoint::Configured;
+    }
+    match link.rewrite_target(cluster_dns_enabled) {
+        Ok(fqdn) => ContainerS3Endpoint::Overlay {
+            endpoint: overlay_s3_endpoint(configured, fqdn, &link.internal_port),
+        },
+        Err(blocker) => ContainerS3Endpoint::OverlayUnavailable {
+            reason: format!(
+                "object store '{}' runs on {} and the backup runs on {}, but {} {}",
+                backing.name,
+                describe_host(backing.node_id),
+                describe_host(client_node),
+                blocker.detail(&backing.name),
+                blocker.remedy()
+            ),
+        },
+    }
+}
+
+/// Whether `configured` reaches the store on the port it publishes on its
+/// host, the address [`control_plane_s3_endpoint`] fills in.
+fn names_published_listener(configured: Option<&str>, published_port: &str) -> bool {
+    configured
+        .and_then(endpoint_host_port)
+        .is_some_and(|(_, port)| port.to_string() == published_port)
+}
+
+fn describe_host(node: Option<i32>) -> String {
+    match host_of(node) {
+        Some(id) => format!("node {id}"),
+        None => "the control plane".to_string(),
+    }
+}
+
+/// What an S3 source backed by a managed store needs and the request left
+/// out: the endpoint the control plane reaches the store at and the store's
+/// own keys.
+#[derive(Clone)]
+pub struct ManagedS3SourceDefaults {
+    pub endpoint: String,
+    pub access_key_id: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for ManagedS3SourceDefaults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedS3SourceDefaults")
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &"***")
+            .field("secret_key", &"***")
+            .finish()
+    }
+}
+
+/// The endpoint the control plane reaches a store's published `host_port`
+/// at: loopback for a store on this host, the node's data address for one on
+/// a worker.
+pub(crate) fn control_plane_s3_endpoint(
+    node_address: Option<&str>,
+    host_port: &str,
+    use_tls: bool,
+) -> String {
+    let scheme = if use_tls { "https" } else { "http" };
+    let host = match node_address {
+        Some(address) if address.contains(':') => format!("[{address}]"),
+        Some(address) => address.to_string(),
+        None => "127.0.0.1".to_string(),
+    };
+    format!("{scheme}://{host}:{host_port}")
+}
+
+/// The result of a connection probe run inside a service's container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceContainerProbe {
+    pub service_id: i32,
+    /// `None`: the control plane.
+    pub node_id: Option<i32>,
+    pub container: String,
+    pub endpoint: String,
+    pub probe: ConnectProbe,
+    /// One sentence: where it ran and what it found.
+    pub summary: String,
+}
+
+impl ExternalServiceManager {
+    /// Where a container on `client_node` (`None`: the control plane) sends
+    /// S3 requests for `source`. See [`ContainerS3Endpoint`]. A source whose
+    /// backing service no longer exists keeps its endpoint.
+    pub async fn container_s3_endpoint(
+        &self,
+        source: &s3_sources::Model,
+        client_node: Option<i32>,
+    ) -> Result<ContainerS3Endpoint, ExternalServiceError> {
+        let Some(backing_id) = source.backing_service_id else {
+            return Ok(ContainerS3Endpoint::Configured);
+        };
+        let backing = match self.get_service(backing_id).await {
+            Ok(backing) => backing,
+            Err(ExternalServiceError::ServiceNotFound { .. }) => {
+                return Ok(ContainerS3Endpoint::Configured)
+            }
+            Err(error) => return Err(error),
+        };
+        if backing.topology == "cluster"
+            || !S3_SERVICE_TYPES.contains(&backing.service_type.as_str())
+            || host_of(backing.node_id) == host_of(client_node)
+        {
+            return Ok(ContainerS3Endpoint::Configured);
+        }
+        let link = self.get_service_cross_node_link(backing_id).await?;
+        let (_container, _internal_port, published_port) =
+            self.get_service_effective_address(backing_id).await?;
+        let cluster_dns_enabled = settings::Entity::find_by_id(1)
+            .one(self.db.as_ref())
+            .await?
+            .map(|row| {
+                temps_config::AppSettings::from_json(row.data)
+                    .cluster_dns
+                    .enabled
+            })
+            .unwrap_or(false);
+        let decision = select_container_s3_endpoint(
+            source.endpoint.as_deref(),
+            &published_port,
+            &backing,
+            client_node,
+            &link,
+            cluster_dns_enabled,
+        );
+        match &decision {
+            ContainerS3Endpoint::Overlay { endpoint } => info!(
+                s3_source_id = source.id,
+                backing_service_id = backing_id,
+                client_node = ?client_node,
+                %endpoint,
+                "Containers on another host reach the S3 source's managed store by its overlay name"
+            ),
+            ContainerS3Endpoint::OverlayUnavailable { reason } => warn!(
+                s3_source_id = source.id,
+                backing_service_id = backing_id,
+                client_node = ?client_node,
+                "Keeping the S3 source's configured endpoint for containers on another host: {reason}"
+            ),
+            ContainerS3Endpoint::Configured => {}
+        }
+        Ok(decision)
+    }
+
+    /// The endpoint and keys of managed object store `service_id`, for an S3
+    /// source it backs. The endpoint is where the control plane reaches the
+    /// store; containers on other hosts are given its overlay name per job
+    /// ([`Self::container_s3_endpoint`]).
+    pub async fn managed_s3_source_defaults(
+        &self,
+        service_id: i32,
+        use_tls: bool,
+    ) -> Result<ManagedS3SourceDefaults, ExternalServiceError> {
+        let service = self.managed_s3_store(service_id).await?;
+        let parameters = self.parameters_of(&service)?;
+        let key = |name: &str| {
+            parameters
+                .get(name)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason: format!(
+                        "service '{}' has no stored '{name}', so the S3 source needs its keys \
+                         given explicitly",
+                        service.name
+                    ),
+                })
+        };
+        let access_key_id = key("access_key")?;
+        let secret_key = key("secret_key")?;
+        Ok(ManagedS3SourceDefaults {
+            endpoint: self.managed_store_endpoint(&service, use_tls).await?,
+            access_key_id,
+            secret_key,
+        })
+    }
+
+    /// Where the control plane reaches managed object store `service_id`,
+    /// for an S3 source that brings its own keys: the store's stored keys
+    /// are not read, so a store without them can still back the source.
+    pub async fn managed_s3_source_endpoint(
+        &self,
+        service_id: i32,
+        use_tls: bool,
+    ) -> Result<String, ExternalServiceError> {
+        let service = self.managed_s3_store(service_id).await?;
+        self.managed_store_endpoint(&service, use_tls).await
+    }
+
+    /// Service `service_id`, refused unless it is an object store that can
+    /// back an S3 source.
+    async fn managed_s3_store(
+        &self,
+        service_id: i32,
+    ) -> Result<external_services::Model, ExternalServiceError> {
+        let service = self.get_service(service_id).await?;
+        if !S3_SERVICE_TYPES.contains(&service.service_type.as_str()) {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "service '{}' is a '{}' service and cannot back an S3 source",
+                    service.name, service.service_type
+                ),
+            });
+        }
+        Ok(service)
+    }
+
+    async fn managed_store_endpoint(
+        &self,
+        service: &external_services::Model,
+        use_tls: bool,
+    ) -> Result<String, ExternalServiceError> {
+        let (_container, _internal_port, host_port) =
+            self.get_service_effective_address(service.id).await?;
+        let node_address = self.worker_data_address(service).await?;
+        Ok(control_plane_s3_endpoint(
+            node_address.as_deref(),
+            &host_port,
+            use_tls,
+        ))
+    }
+
+    /// Try one TCP connection to `endpoint` from inside the container of
+    /// service `service_id`, on its own node: where that service's backup
+    /// clients connect from. Bounded by [`CONNECT_PROBE_TIMEOUT_SECS`].
+    pub async fn probe_from_service_container(
+        &self,
+        service_id: i32,
+        endpoint: &str,
+    ) -> Result<ServiceContainerProbe, ExternalServiceError> {
+        let service = self.get_service(service_id).await?;
+        if service.topology == "cluster" {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "service '{}' is a cluster; its members run on several nodes, so there is no \
+                     single container to check the connection from",
+                    service.name
+                ),
+            });
+        }
+        let node_id = host_of(service.node_id);
+        if node_id.is_none() && !self.local_workloads_enabled {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "service '{}' runs on this host, and this Temps runs with local workloads \
+                     disabled, so it does not run commands in local containers",
+                    service.name
+                ),
+            });
+        }
+        let (container, _internal_port, _host_port) =
+            self.get_service_effective_address(service_id).await?;
+        // A loopback endpoint names this host, not the container: the backup
+        // resolves it to the store's address on the container's network before
+        // it runs WAL-G there, so the check must dial the same address.
+        let resolved_locally = match node_id {
+            None => {
+                let docker = self.require_docker()?;
+                loopback_probe_credentials(endpoint)
+                    .resolve_endpoint_for_container(&docker, &container)
+                    .await
+            }
+            Some(_) => None,
+        };
+        let endpoint = endpoint_seen_from_container(node_id, endpoint, resolved_locally);
+        let (host, port) = endpoint_host_port(&endpoint).ok_or_else(|| {
+            ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!("the endpoint '{endpoint}' cannot be parsed"),
+            }
+        })?;
+        let script = connect_probe_script(CONNECT_PROBE_TIMEOUT_SECS);
+        let command = vec!["sh".to_string(), "-c".to_string(), script];
+        let env = probe_env(&host, port);
+        let (exit_code, output) = match node_id {
+            Some(node_id) => {
+                let environment: HashMap<String, String> = env
+                    .iter()
+                    .filter_map(|line| line.split_once('='))
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                let result = self
+                    .get_remote_client(node_id)
+                    .await?
+                    .exec_in_service(RemoteExecParams {
+                        container_name: container.clone(),
+                        command,
+                        environment,
+                        user: None,
+                        detach: false,
+                    })
+                    .await?;
+                (
+                    result.exit_code,
+                    format!("{}{}", result.stdout, result.stderr),
+                )
+            }
+            None => {
+                let docker = self.require_docker()?;
+                let result = run_exec(
+                    &docker,
+                    &container,
+                    command,
+                    Some(env),
+                    Duration::from_secs(CONNECT_PROBE_TIMEOUT_SECS + 15),
+                )
+                .await
+                .map_err(|error| ExternalServiceError::DockerError {
+                    id: service_id,
+                    reason: format!(
+                        "could not run the connection check in container '{container}': {error}"
+                    ),
+                })?;
+                (result.exit_code, result.output)
+            }
+        };
+        let probe = ConnectProbe::from_exit(exit_code, &output, CONNECT_PROBE_TIMEOUT_SECS);
+        let summary = format!(
+            "From container '{container}' of service '{}' on {}: {}",
+            service.name,
+            describe_host(node_id),
+            probe.describe(&host, port)
+        );
+        Ok(ServiceContainerProbe {
+            service_id,
+            node_id,
+            container,
+            endpoint,
+            probe,
+            summary,
+        })
+    }
+}
+
+/// The endpoint a probe from a service's container dials: on this host, what
+/// [`crate::S3Credentials::resolve_endpoint_for_container`] made of a loopback
+/// endpoint; on a worker, the endpoint as given.
+fn endpoint_seen_from_container(
+    node_id: Option<i32>,
+    endpoint: &str,
+    resolved_locally: Option<String>,
+) -> String {
+    match (node_id, resolved_locally) {
+        (None, Some(resolved)) => resolved,
+        _ => endpoint.to_string(),
+    }
+}
+
+/// Just enough of a source to resolve `endpoint` for a container: the
+/// resolution reads only the endpoint.
+fn loopback_probe_credentials(endpoint: &str) -> crate::S3Credentials {
+    crate::S3Credentials {
+        access_key_id: String::new(),
+        secret_key: String::new(),
+        session_token: None,
+        region: String::new(),
+        endpoint: Some(endpoint.to_string()),
+        bucket_name: String::new(),
+        bucket_path: String::new(),
+        force_path_style: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service_dns::{CrossNodeBlockReason, ServiceCrossNodeLink};
+
+    fn store(node_id: Option<i32>) -> external_services::Model {
+        let mut store =
+            crate::services::test_support::encrypted_service_model(4, serde_json::json!({}));
+        store.name = "archive".to_string();
+        store.service_type = "rustfs".to_string();
+        store.node_id = node_id;
+        store
+    }
+
+    fn link(published: bool) -> ServiceCrossNodeLink {
+        ServiceCrossNodeLink {
+            service_id: 4,
+            service_name: "archive".to_string(),
+            container_name: "rustfs-archive".to_string(),
+            internal_port: "9000".to_string(),
+            node_id: Some(2),
+            fqdn: Some("archive.temps.local".to_string()),
+            dns_record_published: published,
+        }
+    }
+
+    /// The reported failure: a database on one worker backing up to a
+    /// managed store on another, whose configured endpoint is that worker's
+    /// mesh address. The container is given the store's overlay name on
+    /// its internal port instead.
+    #[test]
+    fn a_store_on_another_host_is_reached_by_its_overlay_name() {
+        let decision = select_container_s3_endpoint(
+            Some("http://10.100.0.7:9100"),
+            "9100",
+            &store(Some(2)),
+            Some(1),
+            &link(true),
+            true,
+        );
+        assert_eq!(
+            decision,
+            ContainerS3Endpoint::Overlay {
+                endpoint: "http://archive.temps.local:9000".to_string()
+            }
+        );
+        assert_eq!(
+            decision.endpoint(Some("http://10.100.0.7:9100")).as_deref(),
+            Some("http://archive.temps.local:9000")
+        );
+    }
+
+    /// A store on the control plane publishes on loopback only, which no
+    /// worker can use; its overlay name works.
+    #[test]
+    fn a_control_plane_store_is_reached_from_a_worker_by_its_overlay_name() {
+        let decision = select_container_s3_endpoint(
+            Some("http://127.0.0.1:9101"),
+            "9101",
+            &store(None),
+            Some(1),
+            &link(true),
+            true,
+        );
+        assert!(decision.is_overlay(), "{decision:?}");
+    }
+
+    #[test]
+    fn the_same_host_keeps_the_configured_endpoint() {
+        for (store_node, client) in [(Some(2), Some(2)), (None, None), (None, Some(0))] {
+            assert_eq!(
+                select_container_s3_endpoint(
+                    Some("http://10.100.0.7:9100"),
+                    "9100",
+                    &store(store_node),
+                    client,
+                    &link(true),
+                    true,
+                ),
+                ContainerS3Endpoint::Configured
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_usable_overlay_name_the_configured_endpoint_is_kept_and_why_is_said() {
+        let unpublished = select_container_s3_endpoint(
+            Some("http://10.100.0.7:9100"),
+            "9100",
+            &store(Some(2)),
+            Some(1),
+            &link(false),
+            true,
+        );
+        let ContainerS3Endpoint::OverlayUnavailable { reason } = &unpublished else {
+            panic!("expected OverlayUnavailable, got {unpublished:?}");
+        };
+        assert!(reason.contains("node 2"), "{reason}");
+        assert!(reason.contains("node 1"), "{reason}");
+        assert!(
+            reason.contains(&CrossNodeBlockReason::DnsRecordMissing.detail("archive")),
+            "{reason}"
+        );
+        assert_eq!(
+            unpublished
+                .endpoint(Some("http://10.100.0.7:9100"))
+                .as_deref(),
+            Some("http://10.100.0.7:9100")
+        );
+        let dns_off = select_container_s3_endpoint(
+            Some("http://10.100.0.7:9100"),
+            "9100",
+            &store(Some(2)),
+            None,
+            &link(true),
+            false,
+        );
+        let ContainerS3Endpoint::OverlayUnavailable { reason } = &dns_off else {
+            panic!("expected OverlayUnavailable, got {dns_off:?}");
+        };
+        assert!(reason.contains("the control plane"), "{reason}");
+        assert!(reason.contains("Cluster DNS is disabled"), "{reason}");
+    }
+
+    #[test]
+    fn the_overlay_endpoint_keeps_the_configured_scheme() {
+        assert_eq!(
+            overlay_s3_endpoint(Some("https://10.0.0.5:9000"), "a.temps.local", "9000"),
+            "https://a.temps.local:9000"
+        );
+        assert_eq!(
+            overlay_s3_endpoint(Some("10.0.0.5:9000"), "a.temps.local", "9000"),
+            "http://a.temps.local:9000"
+        );
+        assert_eq!(
+            overlay_s3_endpoint(None, "a.temps.local", "9000"),
+            "http://a.temps.local:9000"
+        );
+    }
+
+    #[test]
+    fn the_control_plane_reaches_a_store_where_its_port_is_published() {
+        assert_eq!(
+            control_plane_s3_endpoint(None, "9101", false),
+            "http://127.0.0.1:9101"
+        );
+        assert_eq!(
+            control_plane_s3_endpoint(Some("10.100.0.7"), "9100", false),
+            "http://10.100.0.7:9100"
+        );
+        assert_eq!(
+            control_plane_s3_endpoint(Some("fd00::3"), "9100", true),
+            "https://[fd00::3]:9100"
+        );
+    }
+
+    fn worker_store(parameters: serde_json::Value) -> external_services::Model {
+        let mut store = crate::services::test_support::encrypted_service_model(4, parameters);
+        store.name = "archive".to_string();
+        store.service_type = "rustfs".to_string();
+        store.node_id = Some(2);
+        store
+    }
+
+    fn manager_with(
+        store: external_services::Model,
+        nodes: Vec<temps_entities::nodes::Model>,
+    ) -> ExternalServiceManager {
+        // The store is read for its keys, then for its address (twice).
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![store.clone()], vec![store.clone()], vec![store]])
+            .append_query_results([nodes])
+            .into_connection();
+        crate::services::test_support::control_plane_manager_with_db(std::sync::Arc::new(db))
+    }
+
+    /// `backups sources create --backing-service-id` needed the operator to
+    /// read the store's keys out of its container. They come from the store,
+    /// with the address its port is published on, where the control plane
+    /// reaches it.
+    #[tokio::test]
+    async fn a_worker_store_supplies_its_keys_and_published_address() {
+        let manager = manager_with(
+            worker_store(serde_json::json!({
+                "access_key": "store-access",
+                "secret_key": "store-secret",
+                "port": "9100",
+                "container_name": "rustfs-archive",
+            })),
+            vec![crate::services::test_support::nodes_test_model(2)],
+        );
+        let defaults = manager
+            .managed_s3_source_defaults(4, false)
+            .await
+            .expect("a store with keys supplies them");
+        assert_eq!(defaults.endpoint, "http://10.0.0.2:9100");
+        assert_eq!(defaults.access_key_id, "store-access");
+        assert_eq!(defaults.secret_key, "store-secret");
+    }
+
+    #[tokio::test]
+    async fn a_store_without_stored_keys_says_to_give_them() {
+        let manager = manager_with(
+            worker_store(serde_json::json!({ "port": "9100" })),
+            Vec::new(),
+        );
+        let error = manager
+            .managed_s3_source_defaults(4, false)
+            .await
+            .expect_err("no keys to supply");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ParameterValidationFailed { service_id: 4, reason }
+                    if reason.contains("'access_key'") && reason.contains("'archive'")
+            ),
+            "{error}"
+        );
+    }
+
+    /// A source that brings its own keys needs only the store's address, so
+    /// a store without stored keys can still back it.
+    #[tokio::test]
+    async fn a_source_with_its_own_keys_reads_only_the_store_address() {
+        let manager = manager_with(
+            worker_store(serde_json::json!({ "port": "9100" })),
+            vec![crate::services::test_support::nodes_test_model(2)],
+        );
+        let endpoint = manager
+            .managed_s3_source_endpoint(4, false)
+            .await
+            .expect("the address does not need the store's keys");
+        assert_eq!(endpoint, "http://10.0.0.2:9100");
+    }
+
+    #[tokio::test]
+    async fn only_an_object_store_can_back_a_source() {
+        let mut database = worker_store(serde_json::json!({}));
+        database.service_type = "postgres".to_string();
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![database]])
+            .into_connection();
+        let manager =
+            crate::services::test_support::control_plane_manager_with_db(std::sync::Arc::new(db));
+        let error = manager
+            .managed_s3_source_defaults(4, false)
+            .await
+            .expect_err("a database cannot back an S3 source");
+        assert!(error.to_string().contains("'postgres'"), "{error}");
+    }
+
+    #[test]
+    fn defaults_never_print_their_keys() {
+        let defaults = ManagedS3SourceDefaults {
+            endpoint: "http://127.0.0.1:9101".to_string(),
+            access_key_id: "AKIDVISIBLE".to_string(),
+            secret_key: "very-secret".to_string(),
+        };
+        let printed = format!("{defaults:?}");
+        assert!(!printed.contains("AKIDVISIBLE"), "{printed}");
+        assert!(!printed.contains("very-secret"), "{printed}");
+    }
+
+    /// A store on this host is stored as a loopback address, which inside the
+    /// database container is the container itself: the probe dials what the
+    /// backup resolves it to, as WAL-G does.
+    #[test]
+    fn a_local_probe_dials_the_address_the_backup_resolves() {
+        assert_eq!(
+            endpoint_seen_from_container(
+                None,
+                "http://127.0.0.1:9101",
+                Some("http://rustfs-store:9000".to_string())
+            ),
+            "http://rustfs-store:9000"
+        );
+        assert_eq!(
+            endpoint_seen_from_container(None, "https://s3.example.com", None),
+            "https://s3.example.com"
+        );
+        assert_eq!(
+            endpoint_seen_from_container(
+                Some(2),
+                "http://store.temps.local:9000",
+                Some("ignored".to_string())
+            ),
+            "http://store.temps.local:9000"
+        );
+        assert_eq!(
+            loopback_probe_credentials("http://127.0.0.1:9101")
+                .endpoint
+                .as_deref(),
+            Some("http://127.0.0.1:9101")
+        );
+    }
+
+    /// An endpoint that does not name the store's published listener, such
+    /// as a TLS proxy in front of it, or AWS S3 itself, is kept: the overlay
+    /// name would bypass what the operator put in between.
+    #[test]
+    fn an_endpoint_pointing_elsewhere_than_the_store_is_kept() {
+        for configured in [
+            Some("https://archive.example.com"),
+            Some("https://10.100.0.7:8443"),
+            None,
+        ] {
+            assert_eq!(
+                select_container_s3_endpoint(
+                    configured,
+                    "9100",
+                    &store(Some(2)),
+                    Some(1),
+                    &link(true),
+                    true
+                ),
+                ContainerS3Endpoint::Configured,
+                "{configured:?}"
+            );
+        }
+    }
+}

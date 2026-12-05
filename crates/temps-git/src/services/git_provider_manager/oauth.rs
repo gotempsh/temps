@@ -295,7 +295,7 @@ impl GitProviderManager {
                 };
 
                 // Exchange code for access token
-                let client = reqwest::Client::builder()
+                let client = temps_core::http_client::client_builder()
                     .timeout(std::time::Duration::from_secs(30))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()

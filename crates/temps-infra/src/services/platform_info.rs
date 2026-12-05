@@ -171,7 +171,7 @@ impl PlatformInfoService {
         info!("Fetching public IP address from external service");
 
         // Create HTTP client with timeout to prevent hanging
-        let client = match reqwest::Client::builder()
+        let client = match temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()

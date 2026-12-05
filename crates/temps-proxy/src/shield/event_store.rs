@@ -155,7 +155,7 @@ impl ShieldEventWriter {
     /// Write batches until every sender is gone, then flush what is left.
     pub async fn run(mut self) {
         debug!(backend = self.backend.name(), "Shield event writer started");
-        let mut batch = Vec::with_capacity(MAX_BATCH);
+        let mut batch = Vec::new();
         loop {
             // Idle until the first event; then at most FLUSH_INTERVAL until
             // the batch is written.

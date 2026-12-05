@@ -13,6 +13,7 @@ import {
   type RetentionCleanupReport,
 } from './index.js'
 import { registerBackupsCommands } from './index.js'
+import { registerBackupsEndpoints } from './endpoints.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
 describe('formatBytes', () => {
@@ -266,5 +267,41 @@ describe('backups sources create credential sources', () => {
       { stdin: CREDENTIAL_SENTINEL })
     expect(run.error).toBeUndefined()
     expect(credentialBody(run, 'POST /backups/s3-sources').secret_key).toBe(CREDENTIAL_SENTINEL)
+  })
+})
+
+describe('backups sources create from a managed store', () => {
+  const created = { id: 2, name: 'store', bucket_name: 'b', region: 'us-east-1', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }
+
+  test('--backing-service-id leaves the endpoint, keys and region to the server, without prompting', async () => {
+    const run = await runWithApi(registerBackupsCommands,
+      ['backups', 'sources', 'create', '-n', 'store', '--bucket', 'b', '--backing-service-id', '5', '--prefix', 'pg', '-y'],
+      { 'POST /backups/s3-sources': created },
+      { stdin: '' })
+    expect(run.error).toBeUndefined()
+    const body = credentialBody(run, 'POST /backups/s3-sources')
+    expect(body.backing_service_id).toBe(5)
+    for (const key of ['access_key_id', 'secret_key', 'region', 'endpoint']) expect(body[key]).toBeUndefined()
+  })
+
+  test('given keys still win over the backing service', async () => {
+    const run = await runWithApi(registerBackupsCommands,
+      ['backups', 'sources', 'create', '-n', 'store', '--bucket', 'b', '--backing-service-id', '5', '--access-key', 'AKIAEXAMPLE', '--secret-key-stdin', '-y'],
+      { 'POST /backups/s3-sources': created },
+      { stdin: CREDENTIAL_SENTINEL })
+    expect(run.error).toBeUndefined()
+    const body = credentialBody(run, 'POST /backups/s3-sources')
+    expect(body.access_key_id).toBe('AKIAEXAMPLE')
+    expect(body.secret_key).toBe(CREDENTIAL_SENTINEL)
+  })
+})
+
+describe('backups test-s3-source-connection', () => {
+  test('--service-id checks from the database service container', async () => {
+    const run = await runWithApi(registerBackupsEndpoints,
+      ['backups', 'test-s3-source-connection', '3', '--service-id', '7', '--json'],
+      { 'POST /backups/s3-sources/3/test': { success: true, checked_from: 'service_container' } })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['POST /backups/s3-sources/3/test?service_id=7'])
   })
 })
