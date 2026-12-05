@@ -5,7 +5,7 @@
 //! promoting members.
 
 use super::cluster_provisioning::{
-    cluster_member_fqdn, control_plane_address_for_members, select_member_addressing,
+    cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
 use crate::externalsvc::{
@@ -853,17 +853,16 @@ impl ExternalServiceManager {
             existing_members.iter().any(|m| m.node_id.is_some()) || node_id.is_some();
         let has_any_local =
             existing_members.iter().any(|m| m.node_id.is_none()) || node_id.is_none();
-        let control_plane_address: Option<std::net::IpAddr> = if !(has_any_remote && has_any_local)
-        {
-            None
-        } else {
-            // As at creation: over the overlay a host address is only a fallback.
-            control_plane_address_for_members(
-                &service.name,
-                self.control_plane_member_address(&service.name).await,
+        // As at creation: members on overlay names never dial a host address.
+        let control_plane_address: Option<std::net::IpAddr> =
+            if control_plane_members_publish_on_host_address(
+                has_any_remote && has_any_local,
                 use_overlay_names,
-            )?
-        };
+            ) {
+                Some(self.control_plane_member_address(&service.name).await?)
+            } else {
+                None
+            };
 
         // A worker member must be able to reach every control-plane member
         // (the monitor to register, a local primary to replicate from). A

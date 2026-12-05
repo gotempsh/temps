@@ -37,33 +37,29 @@ fn member_container_ready(running: bool, health: Option<&str>) -> bool {
     }
 }
 
-/// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
-/// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
-/// The host address control-plane members publish on for members on
-/// workers, from `lookup` (`control_plane_member_address`). Members that
-/// reach each other by overlay names only fall back to it, so without one
-/// they are not published on a host address rather than refused; with host
-/// addressing it is required and its error stands.
-pub(super) fn control_plane_address_for_members(
-    cluster_name: &str,
-    lookup: Result<std::net::IpAddr, ExternalServiceError>,
+/// Whether the control-plane members of a cluster publish their port on a
+/// host address (the operator's private address or the control plane's
+/// mesh address, `control_plane_member_address`) besides loopback.
+///
+/// Only when the cluster spans the control plane and workers *and* its
+/// members address each other by host addresses. Members that use their
+/// overlay names (`*.temps.local`) dial each other's overlay IPs, container
+/// to container, and Temps reaches a control-plane member over loopback, so
+/// nothing dials the host address. Publishing on it anyway made the member
+/// depend on that address existing whenever Docker starts the container:
+/// the mesh address only exists once Temps has brought the WireGuard
+/// interface up, so after a reboot Docker could not bind the port, left
+/// the container exited and never retried, and the cluster ran without its
+/// monitor.
+pub(super) fn control_plane_members_publish_on_host_address(
+    spans_control_plane_and_workers: bool,
     overlay_names: bool,
-) -> Result<Option<std::net::IpAddr>, ExternalServiceError> {
-    match lookup {
-        Ok(address) => Ok(Some(address)),
-        Err(error) if overlay_names => {
-            debug!(
-                cluster = cluster_name,
-                %error,
-                "Not publishing control-plane cluster members on a host address; \
-                 members use their overlay names"
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+) -> bool {
+    spans_control_plane_and_workers && !overlay_names
 }
 
+/// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
+/// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
 pub(super) fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
     format!("{service_name}-{ordinal}.{service_name}.temps.local")
 }
@@ -541,14 +537,13 @@ impl ExternalServiceManager {
         let placements: Vec<Option<i32>> = member_requests.iter().map(|m| m.node_id).collect();
         let addressing = self.member_addressing(&placements).await?;
         let control_plane_address: Option<std::net::IpAddr> =
-            if !Self::cluster_spans_control_plane_and_workers(member_requests) {
-                None
+            if control_plane_members_publish_on_host_address(
+                Self::cluster_spans_control_plane_and_workers(member_requests),
+                addressing == MemberAddressing::OverlayNames,
+            ) {
+                Some(self.control_plane_member_address(&service.name).await?)
             } else {
-                control_plane_address_for_members(
-                    &service.name,
-                    self.control_plane_member_address(&service.name).await,
-                    addressing == MemberAddressing::OverlayNames,
-                )?
+                None
             };
         let local_private_ip = control_plane_address.map(|ip| ip.to_string());
         match &addressing {
