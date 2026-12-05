@@ -51,3 +51,17 @@ export function clusterDnsWarning(
       return null
   }
 }
+
+/**
+ * Whether the service's cluster DNS status must be read again after its
+ * status changed from `previous` to `current`: once it is running again, its
+ * container may be a new one (Stop then Start recreates a container that
+ * lacked the resolver), so the cached answer may be stale. Only a change into
+ * `running` counts, so a Start that waits for readiness is read once it is up.
+ */
+export function clusterDnsNeedsRecheck(
+  previous: string | undefined,
+  current: string | undefined
+): boolean {
+  return previous !== undefined && previous !== current && current === 'running'
+}

@@ -3,7 +3,10 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { ServiceClusterDnsStatus } from '@/api/client'
-import { clusterDnsWarning } from './cluster-dns-warning'
+import {
+  clusterDnsNeedsRecheck,
+  clusterDnsWarning,
+} from './cluster-dns-warning'
 
 function status(
   overrides: Partial<ServiceClusterDnsStatus>
@@ -86,5 +89,19 @@ describe('clusterDnsWarning', () => {
         )
       ).toBeNull()
     }
+  })
+})
+
+describe('clusterDnsNeedsRecheck', () => {
+  test('a service that is running again is read again', () => {
+    expect(clusterDnsNeedsRecheck('stopped', 'running')).toBe(true)
+    expect(clusterDnsNeedsRecheck('starting', 'running')).toBe(true)
+  })
+
+  test('nothing else reads it again', () => {
+    expect(clusterDnsNeedsRecheck(undefined, 'running')).toBe(false)
+    expect(clusterDnsNeedsRecheck('running', 'running')).toBe(false)
+    expect(clusterDnsNeedsRecheck('running', 'stopped')).toBe(false)
+    expect(clusterDnsNeedsRecheck('stopped', 'starting')).toBe(false)
   })
 })
