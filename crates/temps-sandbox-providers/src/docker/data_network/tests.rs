@@ -502,6 +502,21 @@ async fn a_membership_change_waits_out_a_sweep_of_its_sandbox() {
         .expect("the change task");
     assert!(!sent(&requests).is_empty());
 
+    // A sweep that does not finish in time refuses the change with a
+    // conflict instead of holding it forever, and nothing is sent.
+    let before = sent(&requests).len();
+    let claim = ReapClaim::try_new(&provider.creates_in_flight, SANDBOX).expect("no create");
+    let refused = provider
+        .claim_for_membership_change(SANDBOX, std::time::Duration::from_millis(200))
+        .await;
+    drop(claim);
+    assert!(
+        matches!(&refused, Err(AgentError::SandboxConflictOnNode { sandbox, .. }) if sandbox == SANDBOX),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(sent(&requests).len(), before);
+
     // And a sweep skips a sandbox whose membership is changing.
     let changing = CreateInFlight::try_new(&provider.creates_in_flight, SANDBOX).expect("no reap");
     assert!(ReapClaim::try_new(&provider.creates_in_flight, SANDBOX).is_none());

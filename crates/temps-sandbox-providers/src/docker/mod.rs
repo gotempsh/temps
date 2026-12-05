@@ -70,7 +70,10 @@ pub use image::{
 pub(crate) use create::{HOME_VOLUME_PREFIX, HOME_VOLUME_SCHEME};
 pub use network::{sandbox_network_name, SANDBOX_PREVIEW_GATEWAY_LABEL};
 
-use data_network::{sandbox_data_network_request, DataNetworkRemoval, SANDBOX_DATA_NETWORK_LABEL};
+use data_network::{
+    sandbox_data_network_request, DataNetworkRemoval, MEMBERSHIP_CHANGE_CLAIM_DEADLINE,
+    SANDBOX_DATA_NETWORK_LABEL,
+};
 use egress::{
     recovered_container_matches_egress_policy, sandbox_container_environment,
     sandbox_egress_proxy_name, sandbox_mcp_relay_url, SANDBOX_EGRESS_POLICY_LABEL,

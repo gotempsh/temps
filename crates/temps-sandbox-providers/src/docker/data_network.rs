@@ -128,6 +128,12 @@ pub(super) fn data_networks_of(info: &bollard::models::ContainerInspectResponse)
     names
 }
 
+/// How long a change of who is on a sandbox's data network waits for a sweep
+/// of that sandbox to finish. Removing one network takes a few Docker calls,
+/// so a wait this long means the daemon is not answering.
+pub(super) const MEMBERSHIP_CHANGE_CLAIM_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
 /// What [`DockerSandboxProvider::remove_data_network_if_unused`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DataNetworkRemoval {
@@ -148,6 +154,36 @@ pub(super) enum DataNetworkRemoval {
 }
 
 impl DockerSandboxProvider {
+    /// Claim the sandbox `container_name` for a change of who is on its data
+    /// network, waiting at most `deadline` for a sweep of it to finish. The
+    /// claim is the one a create holds, so a sweep skips the sandbox while it
+    /// is held. Past the deadline the change is refused with a conflict that
+    /// says why, and nothing was changed.
+    pub(super) async fn claim_for_membership_change(
+        &self,
+        container_name: &str,
+        deadline: std::time::Duration,
+    ) -> Result<CreateInFlight<'_>, AgentError> {
+        let give_up = tokio::time::Instant::now() + deadline;
+        loop {
+            if let Some(guard) = CreateInFlight::try_new(&self.creates_in_flight, container_name) {
+                return Ok(guard);
+            }
+            if tokio::time::Instant::now() >= give_up {
+                return Err(AgentError::SandboxConflictOnNode {
+                    sandbox: container_name.to_string(),
+                    node_name: "this node".to_string(),
+                    reason: format!(
+                        "the sandbox's leftover networks were still being cleaned up after {}s, \
+                         so its data network was not changed; try again",
+                        deadline.as_secs()
+                    ),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// The data networks of the sandbox `handle`, read before its container
     /// is removed (afterwards Docker no longer says which networks it was on),
     /// plus the one Temps names after its container, which covers a container
