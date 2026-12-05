@@ -29827,6 +29827,40 @@ export type PrimaryAddress = {
 };
 
 /**
+ * One cluster's stable primary endpoint as a worker serves it.
+ */
+export type PrimaryEndpointResponse = {
+    /**
+     * The fixed port the endpoint listens on, on every node.
+     */
+    listen_port: number;
+    service_id: number;
+    upstream?: PrimaryUpstreamResponse | null;
+};
+
+export type PrimaryEndpointsResponse = {
+    endpoints: Array<PrimaryEndpointResponse>;
+};
+
+/**
+ * Where one cluster's connections go from a worker.
+ */
+export type PrimaryUpstreamResponse = {
+    /**
+     * The address a worker dials: the member's node address.
+     */
+    host: string;
+    /**
+     * The primary member's container name.
+     */
+    member: string;
+    /**
+     * The member's published port.
+     */
+    port: number;
+};
+
+/**
  * What a `tailnet_users` entry names (ADR 065 D6).
  */
 export type PrincipalKind = 'login' | 'tag';
@@ -71760,6 +71794,38 @@ export type WireguardMeshHandshakesReportResponses = {
 };
 
 export type WireguardMeshHandshakesReportResponse = WireguardMeshHandshakesReportResponses[keyof WireguardMeshHandshakesReportResponses];
+
+export type ListPrimaryEndpointsData = {
+    body?: never;
+    path: {
+        /**
+         * Node ID
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/internal/nodes/{node_id}/postgres/primary-endpoints';
+};
+
+export type ListPrimaryEndpointsErrors = {
+    /**
+     * Missing or invalid node token
+     */
+    401: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+};
+
+export type ListPrimaryEndpointsResponses = {
+    /**
+     * Every cluster's endpoint port and current primary
+     */
+    200: PrimaryEndpointsResponse;
+};
+
+export type ListPrimaryEndpointsResponse = ListPrimaryEndpointsResponses[keyof ListPrimaryEndpointsResponses];
 
 export type AdminSetNodePublicIngressData = {
     body: SetNodePublicIngressRequest;
