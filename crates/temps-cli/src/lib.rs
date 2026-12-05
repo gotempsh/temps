@@ -895,6 +895,7 @@ mod command_tree_tests {
             "deploy git",
             "deploy image",
             "deploy static",
+            "doctor docker-pools",
             "doctor mesh",
             "domain add",
             "domain cert-status",
