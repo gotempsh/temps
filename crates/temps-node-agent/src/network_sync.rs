@@ -629,6 +629,10 @@ async fn run(
     // container scan repeats for the containers it started.
     let (route_sweep_tx, route_sweep_rx) =
         tokio::sync::watch::channel(None::<crate::stranded_start::RouteSweep>);
+    // Installs a container's overlay routes as soon as it starts, and runs
+    // the full route pass each tick publishes. Started before the first
+    // apply, and again on a later tick if Docker could not be reached.
+    let mut route_events: Option<temps_network::overlay_route_events::RouteEvents> = None;
     let slots = SharedSlots {
         route_sweep: &route_sweep_tx,
         overlay_bridge_address: &overlay_bridge_address,
@@ -1057,6 +1061,9 @@ async fn run(
                         }
                     },
                 };
+                if route_events.is_none() && OVERLAY_SUPPORTED {
+                    route_events = start_route_events(&route_sweep_rx);
+                }
                 let snapshot = (!offline).then(|| payload.clone());
                 let payload_peer_subnets = peer_subnets.clone();
                 if let Err(e) = apply(
@@ -2376,14 +2383,16 @@ async fn apply(
         }
     }
 
-    // Re-inject per-peer routes inside every overlay-attached
-    // container's netns. The routes don't survive a container netns
-    // recreate (Docker auto-restart on crash, worker reboot, image
-    // update), so a sync-loop sweep is the simplest way to heal
-    // automatically. `ip route replace` is idempotent — re-running
-    // when nothing changed is a no-op.
-    // Published first, so a stranded-container scan that starts containers
-    // after this sweep listed the running ones installs their routes too.
+    // Re-inject per-peer routes inside every overlay-attached container's
+    // netns. The routes don't survive a container netns recreate (Docker
+    // auto-restart on crash, a stopped service started, worker reboot,
+    // image update). Publishing the inputs runs that full pass in the
+    // overlay route reconciler (`temps_network::overlay_route_events`),
+    // which also installs them the moment a container starts; this tick is
+    // its fallback. `ip route replace` is idempotent, so repeating it when
+    // nothing changed is a no-op.
+    // Also read by a stranded-container scan, which installs the routes of
+    // the containers it starts itself.
     slots
         .route_sweep
         .send_replace(Some(crate::stranded_start::RouteSweep {
@@ -2391,28 +2400,33 @@ async fn apply(
             bridge_gateway: bridge_v4.clone(),
             peers: peers.clone(),
         }));
-    let swept = match Docker::connect_with_local_defaults() {
-        Ok(docker) => {
-            temps_network::overlay_routes::sweep_container_routes(
-                &docker,
-                &overlay_name::current().docker_network,
-                &bridge_v4,
-                &peers,
-                // A full pass every sync, as before.
-                &mut std::collections::HashSet::new(),
-            )
-            .await
-        }
-        Err(e) => Err(format!("connect_with_local_defaults: {e}")),
-    };
-    if let Err(e) = swept {
-        debug!(
-            error = %e,
-            "Container route sweep skipped (will retry next tick)"
-        );
-    }
 
     Ok(())
+}
+
+/// Start the overlay route reconciler on this host's Docker daemon. `None`
+/// (retried on the next tick) when no Docker client can be built; until
+/// then no route pass runs, as before when the tick's own sweep could not
+/// connect.
+fn start_route_events(
+    targets: &tokio::sync::watch::Receiver<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<temps_network::overlay_route_events::RouteEvents> {
+    match Docker::connect_with_local_defaults() {
+        Ok(docker) => {
+            debug!("overlay route reconciler started on Docker container events");
+            Some(temps_network::overlay_route_events::spawn(
+                docker,
+                targets.clone(),
+            ))
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                "cannot reach Docker to install overlay routes; retrying on the next tick"
+            );
+            None
+        }
+    }
 }
 
 fn validate_cluster_topology(
