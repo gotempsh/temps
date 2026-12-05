@@ -74,6 +74,14 @@ const BUN_VERSION: &str = "1.4.5";
 /// GitLab CLI release installed on every preset.
 const GLAB_VERSION: &str = "1.135.0";
 
+/// Where the preset base images keep their toolchains: the golang image's
+/// GOPATH bin and Go install, the rust image's cargo and rustup proxies, and
+/// the system-wide Bun install. The images extend their base's PATH, but a
+/// caller that sets PATH in the container env replaces the image's, so such
+/// a caller must include these or `go`, `cargo` and `bun` go missing.
+pub const SANDBOX_TOOLCHAIN_PATH: &str =
+    "/go/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bun/bin";
+
 /// Installs Node.js from NodeSource's repository for [`NODE_LTS_MAJOR`].
 fn nodesource_install() -> String {
     format!(
