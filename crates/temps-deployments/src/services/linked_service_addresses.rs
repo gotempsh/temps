@@ -73,7 +73,16 @@ fn replace_service_host(
     if container_name.is_empty() {
         return None;
     }
-    let (hosts_start, hosts_end) = match value.find("://") {
+    // A URL starts with its scheme (`postgresql://`, `jdbc:postgresql://`);
+    // a `://` later on, say inside a quoted password, does not make one.
+    let url_scheme_end = value.find("://").filter(|&scheme_end| {
+        let scheme = &value[..scheme_end];
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | ':'))
+    });
+    let (hosts_start, hosts_end) = match url_scheme_end {
         Some(scheme_end) => {
             let authority_start = scheme_end + 3;
             let authority_end = value[authority_start..]
@@ -116,16 +125,23 @@ const HOST_KEYS: &[&str] = &[
 
 /// A key/value connection string with the container name replaced in the
 /// value of every host key, or `None` when no host key names it. Other keys
-/// (passwords, database names) and the separators are kept exactly.
+/// (passwords, database names) and the separators are kept exactly, and a
+/// separator inside a quoted value does not split it (see
+/// [`split_outside_quotes`]).
 fn replace_in_key_value_string(
     value: &str,
     container_name: &str,
     replacement_host: &str,
 ) -> Option<String> {
-    let separator = if value.contains(';') { ";" } else { " " };
+    let mut separator = ';';
+    let mut fields = split_outside_quotes(value, separator);
+    if fields.len() == 1 {
+        separator = ' ';
+        fields = split_outside_quotes(value, separator);
+    }
     let mut replaced_any = false;
-    let fields: Vec<String> = value
-        .split(separator)
+    let fields: Vec<String> = fields
+        .into_iter()
         .map(|field| {
             let Some(equals) = field.find('=') else {
                 return field.to_string();
@@ -138,8 +154,17 @@ fn replace_in_key_value_string(
                 return field.to_string();
             }
             let raw = &field[equals + 1..];
-            let hosts_start = raw.len() - raw.trim_start().len();
-            let hosts_end = hosts_start + raw.trim().len();
+            let mut hosts_start = raw.len() - raw.trim_start().len();
+            let mut hosts_end = hosts_start + raw.trim().len();
+            // A quoted host keeps its quotes around the replacement.
+            let trimmed = &raw[hosts_start..hosts_end];
+            if trimmed.len() >= 2
+                && (trimmed.starts_with('"') && trimmed.ends_with('"')
+                    || trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            {
+                hosts_start += 1;
+                hosts_end -= 1;
+            }
             match replace_in_host_list(
                 &raw[hosts_start..hosts_end],
                 container_name,
@@ -159,7 +184,57 @@ fn replace_in_key_value_string(
             }
         })
         .collect();
-    replaced_any.then(|| fields.join(separator))
+    replaced_any.then(|| fields.join(&separator.to_string()))
+}
+
+/// `value` split at every `separator` that is not inside a quoted value.
+///
+/// A value is quoted when it starts, right after its `=` and any spaces,
+/// with `"` or `'`; it ends at the matching quote. Inside it a doubled quote
+/// (`""`, as .NET drivers escape one) does not end it, nor, within single
+/// quotes, a backslash escape (`\'`, as libpq takes it); within double
+/// quotes a backslash is an ordinary character. A quote anywhere else, such as an apostrophe
+/// inside an unquoted value, is an ordinary character. An unterminated quote
+/// runs to the end of the string.
+fn split_outside_quotes(value: &str, separator: char) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut field_start = 0;
+    let mut quote: Option<char> = None;
+    let mut at_value_start = false;
+    let mut chars = value.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if let Some(open) = quote {
+            if character == '\\' && open == '\'' {
+                chars.next();
+            } else if character == open {
+                if chars.peek().is_some_and(|&(_, next)| next == open) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if at_value_start {
+            if character == '"' || character == '\'' {
+                quote = Some(character);
+                at_value_start = false;
+                continue;
+            }
+            if character != ' ' {
+                at_value_start = false;
+            }
+        }
+        if character == '=' {
+            at_value_start = true;
+        } else if character == separator {
+            fields.push(&value[field_start..index]);
+            field_start = index + character.len_utf8();
+            at_value_start = false;
+        }
+    }
+    fields.push(&value[field_start..]);
+    fields
 }
 
 /// A comma-separated `host[:port]` list with every host equal to
@@ -458,6 +533,41 @@ pub(crate) mod tests {
             ("Host=db.example.net;Password=postgres-orders-db", None),
             ("Host=postgres-orders-db.example.net;Port=5432", None),
             ("dbname=postgres-orders-db host=db.example.net", None),
+            // A separator or a host key inside a quoted password does not
+            // split it, so the password is never changed.
+            (
+                "Host=postgres-orders-db;Password=\"abc;Host=postgres-orders-db;def\"",
+                Some("Host=orders-db.temps.local;Password=\"abc;Host=postgres-orders-db;def\""),
+            ),
+            (
+                "Host=db.example.net;Password=\"a\"\";Host=postgres-orders-db\"",
+                None,
+            ),
+            (
+                "host=postgres-orders-db password='x host=postgres-orders-db; \\' y'",
+                Some("host=orders-db.temps.local password='x host=postgres-orders-db; \\' y'"),
+            ),
+            // Within double quotes a backslash is literal, so the quote
+            // after it still closes the password.
+            (
+                "Password=\"a\\\";Host=postgres-orders-db",
+                Some("Password=\"a\\\";Host=orders-db.temps.local"),
+            ),
+            // A `://` inside a quoted password does not make a URL.
+            (
+                "Host=postgres-orders-db;Password=\"a://b@c\"",
+                Some("Host=orders-db.temps.local;Password=\"a://b@c\""),
+            ),
+            // A quoted host keeps its quotes.
+            (
+                "Server=\"postgres-orders-db\";Port=3306",
+                Some("Server=\"orders-db.temps.local\";Port=3306"),
+            ),
+            // An apostrophe inside an unquoted value is not a quote.
+            (
+                "Password=it's;Host=postgres-orders-db",
+                Some("Password=it's;Host=orders-db.temps.local"),
+            ),
             // A JDBC URL is a URL.
             (
                 "jdbc:postgresql://postgres-orders-db:5432/orders",
