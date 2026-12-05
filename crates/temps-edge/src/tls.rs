@@ -292,6 +292,23 @@ impl TlsAccept for EdgeTlsAccept {
     }
 }
 
+/// The TLS settings of the edge listener: certificates come from
+/// `cert_store` per handshake, and HTTP/2 is offered through ALPN.
+///
+/// No key exchange group list is set, on purpose: the listener then offers
+/// what the linked OpenSSL offers by default, which for the vendored OpenSSL
+/// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
+/// (ADR-126). The tests below hold both halves of that against a real
+/// listener.
+pub(crate) fn listener_tls_settings(
+    cert_store: Arc<EdgeCertStore>,
+) -> pingora_core::Result<pingora_core::listeners::tls::TlsSettings> {
+    let callbacks: Box<dyn TlsAccept + Send + Sync> = Box::new(EdgeTlsAccept::new(cert_store));
+    let mut settings = pingora_core::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
+    settings.enable_h2();
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +394,146 @@ mod tests {
         assert_eq!(short_fingerprint("0123456789abcdef"), "0123456789ab");
         assert_eq!(short_fingerprint("abc"), "abc");
         assert_eq!(short_fingerprint("ééééééééééé"), "éééééé");
+    }
+
+    /// Finishes the TLS handshake and closes the connection.
+    struct CloseAfterHandshake;
+
+    #[async_trait]
+    impl pingora_core::apps::ServerApp for CloseAfterHandshake {
+        async fn process_new(
+            self: &Arc<Self>,
+            _session: pingora_core::protocols::Stream,
+            _shutdown: &pingora_core::server::ShutdownWatch,
+        ) -> Option<pingora_core::protocols::Stream> {
+            None
+        }
+    }
+
+    const HOST: &str = "app.example.test";
+
+    /// Handshake with a real listener built from [`listener_tls_settings`],
+    /// serving a certificate for [`HOST`] out of the store, as a client on
+    /// `provider`. Returns the TLS version and key exchange group agreed.
+    async fn key_exchange(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (rustls::ProtocolVersion, rustls::NamedGroup) {
+        use pingora_core::services::Service as _;
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use std::time::Duration;
+
+        let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
+        let sans = [HOST.to_string()];
+        let csr = temps_core::node_pki::generate_node_keypair_csr(HOST, &sans).unwrap();
+        let leaf =
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .unwrap();
+        let store = Arc::new(EdgeCertStore::new());
+        store.inner.store(Arc::new(HashMap::from([(
+            HOST.to_string(),
+            Arc::new(CertEntry {
+                certs_der: vec![CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes())
+                    .unwrap()
+                    .to_vec()],
+                key_der: PrivateKeyDer::from_pem_slice(csr.key_pem.as_bytes())
+                    .unwrap()
+                    .secret_der()
+                    .to_vec(),
+                fingerprint: "test".to_string(),
+            }),
+        )])));
+
+        // Pingora binds the address itself and does not report the port, so
+        // a free one is picked first.
+        let address = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let mut service = pingora_core::services::listening::Service::new(
+            "edge TLS test".to_string(),
+            CloseAfterHandshake,
+        );
+        service.add_tls_with_settings(
+            &address.to_string(),
+            None,
+            listener_tls_settings(store).unwrap(),
+        );
+        let (shutdown, watch) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move { service.start_service(None, watch, 1).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the listener never came up on {address}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).unwrap())
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let agreed = tokio::task::spawn_blocking(move || {
+            let mut connection = rustls::ClientConnection::new(
+                Arc::new(config),
+                ServerName::try_from(HOST).unwrap(),
+            )
+            .unwrap();
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            while connection.is_handshaking() {
+                connection
+                    .complete_io(&mut socket)
+                    .expect("the listener completes the handshake");
+            }
+            (
+                connection.protocol_version().expect("a version is agreed"),
+                connection
+                    .negotiated_key_exchange_group()
+                    .expect("a group is agreed")
+                    .name(),
+            )
+        })
+        .await
+        .unwrap();
+        let _ = shutdown.send(true);
+        task.abort();
+        agreed
+    }
+
+    /// A visitor that offers the post-quantum hybrid, as current browsers
+    /// do, gets it from the edge listener.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_edge_listener_agrees_on_the_hybrid_key_exchange_when_the_visitor_offers_it() {
+        assert_eq!(
+            key_exchange(temps_core::tls_provider::crypto_provider()).await,
+            (
+                rustls::ProtocolVersion::TLSv1_3,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+    }
+
+    /// The hybrid is preferred, not required: a visitor with classical key
+    /// exchange only is served as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_edge_listener_still_serves_a_classical_only_visitor() {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "ring is the classical-only client: it has no ML-KEM"
+        )]
+        let classical = Arc::new(rustls::crypto::ring::default_provider());
+        assert_eq!(
+            key_exchange(classical).await,
+            (rustls::ProtocolVersion::TLSv1_3, rustls::NamedGroup::X25519)
+        );
     }
 }

@@ -144,6 +144,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
 | [124](./124-worker-labels-need-approval.md) | A worker asks for labels, an operator approves them | Accepted | amends [091](./091-change-worker-labels-after-join.md) |
 | [125](./125-plugins-read-any-api-data-by-permission-and-project.md) | Plugins read any API data, by permission and by project | Proposed | amends [120](./120-plugin-tiers-permissions-builds-and-controls.md) |
+| [126](./126-post-quantum-cryptography-migration.md) | Post-quantum cryptography migration | Proposed |  |
 
 ## Supporting documents
 

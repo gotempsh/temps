@@ -2613,7 +2613,7 @@ mod tests {
     /// A TLS acceptor with a self-signed certificate for `hostname`, and the
     /// root a client needs to trust it.
     fn test_tls_acceptor(hostname: &str) -> (tokio_rustls::TlsAcceptor, reqwest::Certificate) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![hostname.to_string()])
                 .expect("generate test TLS certificate");
@@ -4303,7 +4303,7 @@ mod tests {
     /// The proxy's own upgrade to HTTPS is Temps', not the application's: a
     /// monitor that accepts only 200 judges what answered over HTTPS.
     #[tokio::test]
-    async fn only_200_judges_the_answer_behind_the_proxys_https_upgrade() {
+    async fn only_200_judges_the_answer_behind_the_https_upgrade_of_the_proxy() {
         let hostname = "proj-env-1.localho.st";
         for (status_line, expected) in [("200 OK", "operational"), ("404 Not Found", "degraded")] {
             let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0")

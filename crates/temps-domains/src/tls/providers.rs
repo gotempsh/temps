@@ -41,21 +41,18 @@ pub fn build_http_client_for_test(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, 
 /// Ensure a process-level rustls `CryptoProvider` is installed before we build
 /// any `rustls::ClientConfig`.
 ///
-/// instant-acme 0.8.5 enables hyper-rustls's `aws-lc-rs` backend by default,
-/// while the rest of this workspace standardises on `ring` (via
-/// testcontainers/bollard and our own `hyper-rustls`/`rustls` feature flags).
-/// With BOTH the `ring` and `aws-lc-rs` rustls features compiled in, rustls can
-/// no longer auto-pick a process-level provider, and `ClientConfig::builder()`
+/// With BOTH the `ring` and `aws-lc-rs` rustls features compiled in (reqwest
+/// 0.12 enables the first, instant-acme and the AWS SDK the second), rustls
+/// cannot auto-pick a process-level provider, and `ClientConfig::builder()`
 /// panics with "Could not automatically determine the process-level
-/// CryptoProvider". The server binary already installs `ring` at startup
+/// CryptoProvider". The server binary already installs one at startup
 /// (`temps-cli`), so this only bites in standalone test/library contexts.
 ///
-/// We pin `ring` here to match the workspace and call this before constructing
-/// any client config. `install_default` returns `Err` if a provider is already
-/// installed; that is fine — we ignore it (idempotent), mirroring the lazy
-/// install pattern in `temps-providers-postgres` and `temps-cli`.
+/// The provider is the workspace's (`temps_core::tls_provider`, ADR-126), and
+/// installing it is idempotent, mirroring the lazy install in
+/// `temps-providers-postgres` and `temps-cli`.
 fn ensure_crypto_provider_installed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
 }
 
 fn build_http_client_with_ca(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, ProviderError> {
@@ -95,9 +92,9 @@ fn build_http_client_with_ca(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, Provi
         })?;
     }
 
-    // Pin the rustls crypto provider (ring) so `ClientConfig::builder()` does
-    // not panic when both `ring` and `aws-lc-rs` are compiled in (the latter is
-    // pulled in transitively by instant-acme 0.8.5). See the helper docs.
+    // Install the rustls crypto provider so `ClientConfig::builder()` does
+    // not panic when both `ring` and `aws-lc-rs` are compiled in. See the
+    // helper docs.
     ensure_crypto_provider_installed();
 
     let tls_config = rustls::ClientConfig::builder()
@@ -199,18 +196,18 @@ fn build_insecure_http_client() -> Result<Box<dyn HttpClient>, ProviderError> {
     use hyper_rustls::HttpsConnectorBuilder;
     use hyper_util::{client::legacy::Client as HyperClient, rt::TokioExecutor};
 
-    // Pull the supported signature schemes from the default (ring) crypto
+    // Pull the supported signature schemes from the workspace's crypto
     // provider so the no-verify verifier still advertises a correct scheme
     // list during the handshake.
-    let supported_schemes = rustls::crypto::ring::default_provider()
+    let supported_schemes = temps_core::tls_provider::crypto_provider()
         .signature_verification_algorithms
         .supported_schemes();
 
     let verifier = std::sync::Arc::new(NoCertVerifier { supported_schemes });
 
-    // Pin the rustls crypto provider (ring) so `ClientConfig::builder()` does
-    // not panic when both `ring` and `aws-lc-rs` are compiled in (the latter is
-    // pulled in transitively by instant-acme 0.8.5). See the helper docs.
+    // Install the rustls crypto provider so `ClientConfig::builder()` does
+    // not panic when both `ring` and `aws-lc-rs` are compiled in. See the
+    // helper docs.
     ensure_crypto_provider_installed();
 
     // DANGER: `.dangerous().with_custom_certificate_verifier(..)` installs the

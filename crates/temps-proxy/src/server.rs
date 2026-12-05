@@ -946,11 +946,8 @@ pub fn setup_proxy_server(
         });
 
         // Create TLS settings with dynamic certificate callback and HTTP/2 support
-        let mut tls_settings = TlsSettings::with_callbacks(tls_callbacks)
+        let tls_settings = public_tls_settings(tls_callbacks)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS settings: {}", e))?;
-
-        // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
-        tls_settings.enable_h2();
 
         proxy_service.add_tls_with_settings(tls_address, None, tls_settings);
         // Runs only on TLS endpoints: Pingora calls it before the handshake.
@@ -993,6 +990,27 @@ pub fn setup_proxy_server(
 
     Ok(())
 }
+
+/// The TLS settings of the public HTTPS listener: the certificate is chosen
+/// per handshake by `callbacks`, and HTTP/2 is offered through ALPN.
+///
+/// No key exchange group list is set, on purpose: the listener then offers
+/// what the linked OpenSSL offers by default, which for the vendored OpenSSL
+/// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
+/// (ADR-126). `public_tls_tests` holds both halves of that against a real
+/// listener, so setting a group list here, or linking an OpenSSL without the
+/// hybrid, fails a test instead of silently dropping it.
+fn public_tls_settings(
+    callbacks: Box<dyn TlsAccept + Send + Sync>,
+) -> pingora::Result<TlsSettings> {
+    let mut tls_settings = TlsSettings::with_callbacks(callbacks)?;
+    // HTTP/2 via ALPN (Application-Layer Protocol Negotiation).
+    tls_settings.enable_h2();
+    Ok(tls_settings)
+}
+
+#[cfg(test)]
+mod public_tls_tests;
 
 /// Bind every configured proxy listener address, holding all of them open
 /// simultaneously until every check has run, so a port conflict is reported
@@ -1659,7 +1677,7 @@ mod preflight_bind_tests {
     /// TLS listener (or the console's) is configured on, wildcard included:
     /// they are bound after the choice, so the probe would find them free.
     #[test]
-    fn the_tunnel_origin_never_takes_the_proxys_own_listener_ports() {
+    fn the_tunnel_origin_never_takes_the_listener_ports_of_the_proxy() {
         let candidates: Vec<std::net::SocketAddr> = (7480..=7485)
             .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();

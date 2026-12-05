@@ -5166,12 +5166,12 @@ mod tests {
         use testcontainers::core::{IntoContainerPort, WaitFor};
         use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-        // ── Install rustls ring provider ──────────────────────────────────────
+        // ── Install the rustls crypto provider ────────────────────────────────
         // rustls 0.23 requires an explicit process-level CryptoProvider when no
-        // single default-feature crate provides one automatically. `ring` is used
-        // by hyper-rustls here; install it idempotently so parallel test runs
-        // don't fail with "CryptoProvider already installed".
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // single default-feature crate provides one automatically. Installing
+        // the workspace's is idempotent, so parallel test runs don't fail with
+        // "CryptoProvider already installed".
+        temps_core::tls_provider::install_default();
 
         // ── 0. Guard: skip gracefully when Docker is not available ────────────
         let docker = match docker_available().await {
@@ -5641,11 +5641,11 @@ mod tests {
         use testcontainers::core::{IntoContainerPort, WaitFor};
         use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-        // ── Install rustls ring provider (idempotent) ─────────────────────────
+        // ── Install the rustls crypto provider (idempotent) ───────────────────
         // See the HTTP-01 test for the full rationale: with both `ring` and
         // `aws-lc-rs` compiled into rustls 0.23, the process-level CryptoProvider
         // must be installed explicitly or `ClientConfig::builder()` panics.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
 
         // ── 0. Guard: skip gracefully when Docker is not available ────────────
         let docker = match docker_available().await {
