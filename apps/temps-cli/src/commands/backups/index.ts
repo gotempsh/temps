@@ -685,23 +685,27 @@ async function createSource(options: CreateSourceOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
+  // A source backed by a managed store gets its endpoint, keys and region
+  // from that service, so they are only asked for when given no service.
+  const backed = typeof extra.backing_service_id === 'number'
   let name: string
   let bucketName: string
-  let region: string
-  let endpoint: string | null = null
-  let accessKeyId: string
-  let secretKey: string
+  let region: string | undefined
+  let endpoint: string | null | undefined
+  let accessKeyId: string | undefined
+  let secretKey: string | undefined
   let bucketPath: string
 
-  const isAutomation = options.yes && options.name && options.bucket && options.region && options.accessKey && options.secretKey
+  const isAutomation =
+    options.yes && options.name && options.bucket && (backed || (options.region && options.accessKey && options.secretKey))
 
   if (isAutomation) {
     name = options.name!
     bucketName = options.bucket!
-    region = options.region!
-    endpoint = options.endpoint || null
-    accessKeyId = options.accessKey!
-    secretKey = options.secretKey!
+    region = options.region || undefined
+    endpoint = options.endpoint || (backed ? undefined : null)
+    accessKeyId = options.accessKey || undefined
+    secretKey = options.secretKey || undefined
     bucketPath = options.prefix || ''
   } else {
     name = options.name || await promptText({
@@ -714,26 +718,33 @@ async function createSource(options: CreateSourceOptions): Promise<void> {
       required: true,
     })
 
-    region = options.region || await promptText({
-      message: 'S3 region',
-      default: 'us-east-1',
-      required: true,
-    })
+    if (backed) {
+      region = options.region || undefined
+      endpoint = options.endpoint || undefined
+      accessKeyId = options.accessKey || undefined
+      secretKey = options.secretKey || undefined
+    } else {
+      region = options.region || await promptText({
+        message: 'S3 region',
+        default: 'us-east-1',
+        required: true,
+      })
 
-    endpoint = options.endpoint || await promptText({
-      message: 'S3 endpoint (optional, for S3-compatible services)',
-      default: '',
-    }) || null
+      endpoint = options.endpoint || await promptText({
+        message: 'S3 endpoint (optional, for S3-compatible services)',
+        default: '',
+      }) || null
 
-    accessKeyId = options.accessKey || await promptText({
-      message: 'Access key ID',
-      required: true,
-    })
+      accessKeyId = options.accessKey || await promptText({
+        message: 'Access key ID',
+        required: true,
+      })
 
-    secretKey = options.secretKey || await promptText({
-      message: 'Secret access key',
-      required: true,
-    })
+      secretKey = options.secretKey || await promptText({
+        message: 'Secret access key',
+        required: true,
+      })
+    }
 
     bucketPath = options.prefix || await promptText({
       message: 'Bucket path/prefix (optional)',

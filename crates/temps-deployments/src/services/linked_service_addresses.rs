@@ -261,27 +261,14 @@ fn replace_in_host_list(
 }
 
 /// Decide what a linked service's container name should be rewritten to for
-/// a container on another node — or why nothing valid exists.
-///
-/// Pure: the whole cross-node addressing decision is exercised in unit tests
-/// without Docker, a cluster, or a database.
+/// a container on another node — or why nothing valid exists
+/// ([`temps_providers::ServiceCrossNodeLink::rewrite_target`], which backups
+/// use too).
 fn cross_node_rewrite_target(
     link: &temps_providers::ServiceCrossNodeLink,
     cluster_dns_enabled: bool,
 ) -> Result<String, temps_providers::CrossNodeBlockReason> {
-    let Some(fqdn) = link.fqdn.as_deref() else {
-        return Err(temps_providers::CrossNodeBlockReason::NoDnsName);
-    };
-    if !cluster_dns_enabled {
-        // Without the per-node resolver in the container's resolv.conf the
-        // FQDN is just an unresolvable string. There is no fallback: the
-        // service's host port is bound to loopback on its own node.
-        return Err(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled);
-    }
-    if !link.dns_record_published {
-        return Err(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
-    }
-    Ok(fqdn.to_string())
+    link.rewrite_target(cluster_dns_enabled).map(str::to_string)
 }
 
 /// Connection strings for each place a replica can run, derived from the
@@ -394,6 +381,7 @@ pub(crate) mod tests {
             service_id: 7,
             service_name: "orders-db".to_string(),
             container_name: "postgres-orders-db".to_string(),
+            internal_port: "5432".to_string(),
             node_id: Some(3),
             fqdn: fqdn.map(str::to_string),
             dns_record_published: published,
@@ -632,6 +620,7 @@ pub(crate) mod tests {
             service_id: 8,
             service_name: "cache".to_string(),
             container_name: "redis-cache".to_string(),
+            internal_port: "6379".to_string(),
             node_id,
             fqdn: Some("cache.temps.local".to_string()),
             dns_record_published: true,

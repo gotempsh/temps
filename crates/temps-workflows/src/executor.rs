@@ -94,7 +94,7 @@ pub struct ExecutorClient {
 
 impl ExecutorClient {
     pub fn new() -> Result<Self, ExecutorCallError> {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .connect_timeout(CONNECT_TIMEOUT)
             // Executors are internal addresses; never follow a redirect off them.
             .redirect(reqwest::redirect::Policy::none())

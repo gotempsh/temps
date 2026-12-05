@@ -172,7 +172,7 @@ impl DatabaseCronConfigService {
     ) -> Result<Self, CronServiceError> {
         // A 3xx answer is recorded as the cron's result. Following it would
         // send the request, and the deployment token, wherever the app points.
-        let http_client = reqwest::Client::builder()
+        let http_client = temps_core::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| CronServiceError::HttpClient {

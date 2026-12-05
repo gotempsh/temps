@@ -370,7 +370,7 @@ mod tests {
 
     fn source_over(base_url: String, token: &str) -> GitLabSource {
         GitLabSource::new(
-            Arc::new(reqwest::Client::new()),
+            Arc::new(temps_core::http_client::client()),
             base_url,
             "42".to_string(),
             "main".to_string(),

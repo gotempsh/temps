@@ -26,8 +26,8 @@ pub mod record_service;
 
 pub use deployment_publisher::DeploymentDnsPublisher;
 pub use dns_registry::{
-    ChangeSet, DnsRegistry, DnsRegistryError, EndpointDraft, OwnerKind, RecordType, ResolverHealth,
-    StaleResolver, ZoneSnapshot,
+    cluster_member_fqdn, ChangeSet, DnsRegistry, DnsRegistryError, EndpointDraft, MemberFollow,
+    OwnerKind, RecordType, ResolverHealth, StaleResolver, ZoneSnapshot, CLUSTER_MEMBER_RECORD_TTL,
 };
 pub use hostname_sync::{HostChange, HostnameModeResult, RecordChange};
 pub use managed_records::{

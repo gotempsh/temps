@@ -284,8 +284,10 @@ impl ProxyLogBatchWriter {
             FLUSH_INTERVAL.as_millis()
         );
 
-        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::with_capacity(MAX_BATCH_SIZE);
-        let mut tracking_batch: Vec<TrackingEvent> = Vec::with_capacity(MAX_TRACKING_BATCH_SIZE);
+        // Grown to what the traffic needs: full-size batches are 2.5 MB that a
+        // quiet instance never fills.
+        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::new();
+        let mut tracking_batch: Vec<TrackingEvent> = Vec::new();
         let mut interval = tokio::time::interval(FLUSH_INTERVAL);
         // Skip the first (immediate) tick so we don't flush an empty batch on startup.
         interval.reset();

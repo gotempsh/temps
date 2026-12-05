@@ -171,7 +171,54 @@ pub async fn scoped_destination(
     operation: &'static str,
 ) -> Result<WorkerS3Destination, BackupError> {
     let source = v2_common::load_s3_source(db, s3_source_id).await?;
-    if let Some(endpoint) = source.endpoint.as_ref().filter(|e| is_loopback_endpoint(e)) {
+    mint_destination(scoper, &source, None, grant, operation).await
+}
+
+/// [`scoped_destination`] for a client that runs inside a container on the
+/// grant's node (WAL-G in the database's container). When the source is a
+/// Temps-managed object store on another host, the destination names the
+/// store by its overlay name, which that container can reach; the store's
+/// configured address is another node's, which the mesh lockdown drops
+/// from containers ([`temps_providers::ContainerS3Endpoint`]). A store on
+/// the control plane, published on its loopback only, is reachable this way
+/// too.
+pub async fn scoped_container_destination(
+    manager: &temps_providers::ExternalServiceManager,
+    scoper: &WorkerCredentialScoper,
+    db: &DatabaseConnection,
+    s3_source_id: i32,
+    grant: WorkerS3Grant,
+    operation: &'static str,
+) -> Result<WorkerS3Destination, BackupError> {
+    let source = v2_common::load_s3_source(db, s3_source_id).await?;
+    let reach = manager
+        .container_s3_endpoint(&source, Some(grant.node_id))
+        .await
+        .map_err(|error| BackupError::Failed {
+            reason: format!(
+                "could not work out how node {} reaches S3 source {s3_source_id} for the \
+                 {operation} of service {}: {error}",
+                grant.node_id, grant.service_id
+            ),
+        })?;
+    mint_destination(scoper, &source, Some(&reach), grant, operation).await
+}
+
+async fn mint_destination(
+    scoper: &WorkerCredentialScoper,
+    source: &temps_entities::s3_sources::Model,
+    reach: Option<&temps_providers::ContainerS3Endpoint>,
+    grant: WorkerS3Grant,
+    operation: &'static str,
+) -> Result<WorkerS3Destination, BackupError> {
+    let s3_source_id = source.id;
+    // The endpoint the node is given: a loopback one is only refused when
+    // it is what the node would dial.
+    let endpoint = match reach {
+        Some(reach) => reach.endpoint(source.endpoint.as_deref()),
+        None => source.endpoint.clone(),
+    };
+    if let Some(endpoint) = endpoint.as_ref().filter(|e| is_loopback_endpoint(e)) {
         return Err(DatabaseJobError::EndpointUnreachable {
             service_id: grant.service_id,
             operation,
@@ -183,13 +230,17 @@ pub async fn scoped_destination(
     }
     let node_id = grant.node_id;
     let scoped = scoper
-        .destination(&source, grant)
+        .destination(source, grant)
         .await
         .map_err(credential_error)?;
     if let Some(warning) = scoped.warning(&source.name, node_id) {
         tracing::warn!(s3_source_id, node_id, "{warning}");
     }
-    Ok(scoped.destination)
+    let mut destination = scoped.destination;
+    if reach.is_some_and(temps_providers::ContainerS3Endpoint::is_overlay) {
+        destination.endpoint = endpoint;
+    }
+    Ok(destination)
 }
 
 /// A credential that could not be derived, as the job's failure: retried

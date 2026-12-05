@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn a_tunnel_spec_trusts_exactly_what_its_origin_declares() {
         let registry = ProviderRegistry::builtin();
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         for kind in registry.kinds(true) {
             let factory = registry.get(&kind).expect("registered");
             let provider = registry

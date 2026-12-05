@@ -253,7 +253,7 @@ mod tests {
         let endpoint = format!("http://127.0.0.1:{port}");
 
         // Wait for readiness — LocalStack answers /_localstack/health once up.
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         for _ in 0..60 {
             if let Ok(resp) = client
                 .get(format!("{endpoint}/_localstack/health"))

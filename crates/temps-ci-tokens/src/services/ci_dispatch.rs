@@ -221,7 +221,7 @@ impl CiDispatchService {
         encryption: Arc<EncryptionService>,
         data_dir: PathBuf,
     ) -> Result<Self, CiError> {
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("temps-ci-dispatch")

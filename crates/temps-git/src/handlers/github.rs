@@ -334,7 +334,7 @@ async fn fetch_manifest_app(api_url: &str, code: &str) -> Result<serde_json::Val
         urlencoding::encode(code)
     );
 
-    let response = reqwest::Client::new()
+    let response = temps_core::http_client::client()
         .post(&conversions_url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "Temps")

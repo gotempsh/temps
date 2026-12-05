@@ -742,7 +742,7 @@ fn github_identity_from_response(
 }
 
 async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let probe_response = client
         .get("https://api.github.com/rate_limit")
         .header("Authorization", format!("Bearer {}", token))
@@ -796,7 +796,7 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
@@ -958,7 +958,7 @@ async fn download_geolite2_database(data_dir: &Path) -> anyhow::Result<()> {
     println!();
 
     // Create HTTP client
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(GEOLITE2_DOWNLOAD_URL)
         .send()
