@@ -1770,6 +1770,76 @@ async fn test_step_up_session_expiration_migration_up_and_down() -> anyhow::Resu
     Ok(())
 }
 
+async fn dns_generation(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT current FROM dns_generation WHERE id = 1".to_string(),
+        ))
+        .await?
+        .expect("dns_generation singleton row");
+    Ok(row.try_get("", "current")?)
+}
+
+/// Workers already at the current DNS generation get nothing from the long
+/// poll, so the upgrade that narrows internal names to each node's proxy
+/// bumps the counter once; rolling back never lowers it.
+#[tokio::test]
+async fn test_scoped_dns_refresh_migration_bumps_the_generation_once() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!(
+            "⏭️  Skipping test_scoped_dns_refresh_migration_bumps_the_generation_once: using external database via TEMPS_TEST_DATABASE_URL"
+        );
+        return Ok(());
+    }
+
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "⏭️  Skipping test_scoped_dns_refresh_migration_bumps_the_generation_once: Docker unavailable ({error})"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db_url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&db_url).await?;
+
+    let target = "m20261205_000001_refresh_worker_dns_for_scoped_names";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not found in Migrator"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+
+    // A cluster whose workers all applied generation 41.
+    db.execute_unprepared("UPDATE dns_generation SET current = 41 WHERE id = 1")
+        .await?;
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(dns_generation(&db).await?, 42);
+
+    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    assert_eq!(dns_generation(&db).await?, 42, "down never lowers it");
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_snapshot_digest_index_migration_up_and_down() -> anyhow::Result<()> {
     if external_db_configured() {
