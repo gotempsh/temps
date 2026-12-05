@@ -479,7 +479,7 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
         findings.extend(lazy_variants(source.rel, stripped_text, masked, open_index, close))
 
     if source.rel != _SHARED_HTTP_CLIENT:
-        own_tls = reqwest_own_tls_pattern(stripped_text)
+        own_tls = reqwest_own_tls_pattern(masked)
         for idx, line in enumerate(lines, start=1):
             if own_tls.search(line):
                 findings.append(Finding("reqwest_client_own_tls", source.rel, idx, line.strip()[:80]))

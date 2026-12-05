@@ -238,8 +238,13 @@ class RuleTests(unittest.TestCase):
                     "use reqwest::Client as Http;\nuse reqwest::ClientBuilder;\n"
                     "fn own() {\n    let _ = Http::new();\n    let _ = ClientBuilder::new();\n}\n"
                 ),
-                # Another library's `Client` is not reqwest's.
-                "src/other.rs": "use aws_sdk_s3::Client;\nfn other() { let _ = Client::new(); }\n",
+                # Another library's `Client` is not reqwest's, even next to
+                # a comment or string that mentions reqwest's.
+                "src/other.rs": (
+                    "use aws_sdk_s3::Client;\n// Not this: use reqwest::Client;\n"
+                    'const DOC: &str = "use reqwest::ClientBuilder;";\n'
+                    "fn other() {\n    let _ = Client::new();\n    let _ = ClientBuilder::new();\n}\n"
+                ),
             },
         )
         self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 5)
