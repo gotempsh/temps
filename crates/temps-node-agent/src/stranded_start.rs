@@ -311,6 +311,9 @@ impl ContainerEngine for Docker {
             &routes.overlay_network,
             &routes.bridge_gateway,
             &routes.peers,
+            // Departed peers' routes are the reconciler's to withdraw; the
+            // containers started here have a new netns without them.
+            &[],
             // A full pass, like the sync loop's.
             &mut HashSet::new(),
         )

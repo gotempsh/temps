@@ -29,12 +29,17 @@
 //! - A burst is coalesced: the first event opens a [`DEBOUNCE`] window,
 //!   every container started in it is reconciled once. More distinct
 //!   containers than [`MAX_BATCH`] in one window become one full pass.
+//! - A full pass that fails (Docker could not list the containers) stays
+//!   owed and is retried with a backoff of up to 30 s.
+//! - When the owner publishes a different target (a peer left, the overlay
+//!   was retired), route work still running with the old one is dropped and
+//!   a full pass with the new one runs, removing departed peers' routes.
 //! - The full pass also runs every time the owner publishes a target (the
 //!   sync loop does so on each tick), so the periodic repair keeps running
 //!   in this one task, ahead of queued events, and route work for a
 //!   container is never done by two tasks at once.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +52,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::overlay_routes::{ContainerRoutes, OverlayRouteError, RouteSweep};
+use ipnet::Ipv4Net;
 
 /// Events waiting for the reconciler. A boot that starts every container at
 /// once fits; beyond it events are dropped and a full pass runs instead.
@@ -87,8 +93,13 @@ pub trait RouteInstaller: Send + Sync {
         container_id: &str,
         target: &RouteSweep,
     ) -> Result<ContainerRoutes, OverlayRouteError>;
-    /// Install the peer routes in every running container on the overlay.
-    async fn install_all(&self, target: &RouteSweep) -> Result<(), OverlayRouteError>;
+    /// Install the peer routes in every running container on the overlay,
+    /// removing the routes of `withdrawn` subnets (no longer peers).
+    async fn install_all(
+        &self,
+        target: &RouteSweep,
+        withdrawn: &[Ipv4Net],
+    ) -> Result<(), OverlayRouteError>;
 }
 
 #[async_trait]
@@ -98,15 +109,22 @@ impl RouteInstaller for bollard::Docker {
         container_id: &str,
         target: &RouteSweep,
     ) -> Result<ContainerRoutes, OverlayRouteError> {
-        crate::overlay_routes::install_container_routes(self, container_id, target).await
+        // A container that just started has a new netns: no departed
+        // peer's route to remove.
+        crate::overlay_routes::install_container_routes(self, container_id, target, &[]).await
     }
 
-    async fn install_all(&self, target: &RouteSweep) -> Result<(), OverlayRouteError> {
+    async fn install_all(
+        &self,
+        target: &RouteSweep,
+        withdrawn: &[Ipv4Net],
+    ) -> Result<(), OverlayRouteError> {
         crate::overlay_routes::sweep_container_routes(
             self,
             &target.overlay_network,
             &target.bridge_gateway,
             &target.peers,
+            withdrawn,
             // A full pass: a restarted container keeps its id.
             &mut HashSet::new(),
         )
@@ -279,6 +297,13 @@ async fn forward_events(
 /// The reconciler: a full pass for each published target and each missed
 /// event, a targeted install for each container in a debounced batch.
 /// Ends when the target's owner or every event sender is gone.
+///
+/// A full pass that fails stays owed and is retried after
+/// [`RETRY_MIN`]..[`RETRY_MAX`] with the latest target, also when nothing
+/// else would publish one (a worker running from its offline snapshot).
+/// Route work in flight when the owner publishes another target (a peer
+/// removed, the overlay retired) is abandoned, and a full pass with the new
+/// target runs next; that pass also removes the departed peers' routes.
 pub async fn reconcile(
     installer: Arc<dyn RouteInstaller>,
     mut events: mpsc::Receiver<String>,
@@ -286,54 +311,172 @@ pub async fn reconcile(
     missed: Arc<Notify>,
     stats: Arc<RouteEventStats>,
 ) {
-    let mut pass_failures = FailureStreak::default();
+    let mut state = Reconciler::new(stats, targets.borrow().as_ref());
+    let mut next: Option<Work> = None;
     loop {
-        // Biased: the periodic pass and a missed-events pass go first, so a
-        // steady stream of events can never starve the fallback.
-        let batch = tokio::select! {
+        let work = match next.take() {
+            Some(work) => work,
+            None => {
+                let retry_at = state.retry_at;
+                // Biased: the periodic pass and a missed-events pass go
+                // first, so a steady stream of events can never starve the
+                // fallback.
+                tokio::select! {
+                    biased;
+                    changed = targets.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        Work::Pass("periodic")
+                    }
+                    () = missed.notified() => Work::Pass("missed events"),
+                    () = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)),
+                        if retry_at.is_some() => Work::Pass("retry"),
+                    first = events.recv() => match first {
+                        Some(id) => Work::Batch(collect_batch(id, &mut events).await),
+                        None => return,
+                    },
+                }
+            }
+        };
+        let (target, fresh) = {
+            let current = targets.borrow_and_update();
+            (current.clone(), current.has_changed())
+        };
+        state.follow(target.as_ref());
+        let work = match work {
+            Work::Batch(batch) if batch.overflowed => Work::Pass("event burst"),
+            work => work,
+        };
+        let batch_ran = matches!(work, Work::Batch(_));
+        // The work runs with the target read above. If the owner publishes
+        // a different one meanwhile, the work is dropped at its next await:
+        // it would keep installing routes the new target no longer has (a
+        // departed peer's, or through a retired overlay). The same target
+        // published again (a worker does so every tick) lets it finish.
+        let mut republished = false;
+        let finished = tokio::select! {
             biased;
-            changed = targets.changed() => {
+            changed = other_target(&mut targets, target.as_ref(), &mut republished) => {
                 if changed.is_err() {
                     return;
                 }
-                let target = targets.borrow_and_update().clone();
-                let pass = FullPass { reason: "periodic", stats: &stats, failures: &mut pass_failures };
-                pass.run(installer.as_ref(), target.as_ref(), &mut events).await;
-                continue;
+                false
             }
-            () = missed.notified() => {
-                let target = targets.borrow().clone();
-                let pass = FullPass { reason: "missed events", stats: &stats, failures: &mut pass_failures };
-                pass.run(installer.as_ref(), target.as_ref(), &mut events).await;
-                continue;
-            }
-            first = events.recv() => match first {
-                Some(id) => collect_batch(id, &mut events).await,
-                None => return,
-            },
+            () = state.run(installer.as_ref(), work, target.as_ref(), &mut events) => true,
         };
-        let target = targets.borrow().clone();
+        if !finished {
+            debug!("the overlay route target changed during route work; running a full pass with the new one");
+            next = Some(Work::Pass("target changed"));
+        } else if batch_ran && (fresh || republished) {
+            // A target was published while the batch was collected or
+            // installed: its periodic pass is still owed.
+            next = Some(Work::Pass("periodic"));
+        }
+    }
+}
+
+/// Wait until the owner publishes a target other than `current`. The same
+/// target published again only sets `republished`; `Err` once the owner is
+/// gone.
+async fn other_target(
+    targets: &mut watch::Receiver<Option<RouteSweep>>,
+    current: Option<&RouteSweep>,
+    republished: &mut bool,
+) -> Result<(), watch::error::RecvError> {
+    loop {
+        targets.changed().await?;
+        if targets.borrow_and_update().as_ref() != current {
+            return Ok(());
+        }
+        *republished = true;
+    }
+}
+
+/// What the reconciler does next.
+enum Work {
+    /// A full pass over every container on the overlay, for this reason.
+    Pass(&'static str),
+    /// A targeted install for each container in a debounce window.
+    Batch(Batch),
+}
+
+/// Retry delays of a failed full pass.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The reconciler's state between work items.
+struct Reconciler {
+    stats: Arc<RouteEventStats>,
+    failures: FailureStreak,
+    /// When the owed full pass is retried, after one failed.
+    retry_at: Option<tokio::time::Instant>,
+    retry_delay: Duration,
+    /// The peer subnets of the last target followed.
+    peers: HashSet<Ipv4Net>,
+    /// Subnets that stopped being peers and whose routes a successful full
+    /// pass has not removed yet.
+    withdrawn: BTreeSet<Ipv4Net>,
+}
+
+impl Reconciler {
+    fn new(stats: Arc<RouteEventStats>, initial: Option<&RouteSweep>) -> Self {
+        let mut state = Self {
+            stats,
+            failures: FailureStreak::default(),
+            retry_at: None,
+            retry_delay: RETRY_MIN,
+            peers: HashSet::new(),
+            withdrawn: BTreeSet::new(),
+        };
+        state.follow(initial);
+        state
+    }
+
+    /// Track the peers of `target`: a subnet that stopped being a peer is
+    /// owed a withdrawal, one that came back is not. `None` (no overlay)
+    /// keeps the last peers, so a later target can still withdraw them.
+    fn follow(&mut self, target: Option<&RouteSweep>) {
+        let Some(target) = target else {
+            return;
+        };
+        let peers: HashSet<Ipv4Net> = target.peers.iter().map(|peer| peer.compute_cidr).collect();
+        self.withdrawn
+            .extend(self.peers.difference(&peers).copied());
+        self.withdrawn.retain(|cidr| !peers.contains(cidr));
+        self.peers = peers;
+    }
+
+    async fn run(
+        &mut self,
+        installer: &dyn RouteInstaller,
+        work: Work,
+        target: Option<&RouteSweep>,
+        events: &mut mpsc::Receiver<String>,
+    ) {
+        match work {
+            Work::Pass(reason) => self.full_pass(reason, installer, target, events).await,
+            Work::Batch(batch) => self.install_batch(installer, batch, target).await,
+        }
+    }
+
+    async fn install_batch(
+        &self,
+        installer: &dyn RouteInstaller,
+        batch: Batch,
+        target: Option<&RouteSweep>,
+    ) {
         let Some(target) = target else {
             debug!(
                 containers = batch.ids.len(),
                 "overlay not up yet; started containers get their routes from the first full pass"
             );
-            continue;
+            return;
         };
-        if batch.overflowed {
-            let pass = FullPass {
-                reason: "event burst",
-                stats: &stats,
-                failures: &mut pass_failures,
-            };
-            pass.run(installer.as_ref(), Some(&target), &mut events)
-                .await;
-            continue;
-        }
         for id in &batch.ids {
-            match installer.install_one(id, &target).await {
+            match installer.install_one(id, target).await {
                 Ok(ContainerRoutes::Installed) => {
-                    stats.targeted.fetch_add(1, Ordering::Relaxed);
+                    self.stats.targeted.fetch_add(1, Ordering::Relaxed);
                     debug!(
                         container = %id,
                         peers = target.peers.len(),
@@ -347,6 +490,85 @@ pub async fn reconcile(
                     "could not install overlay peer routes in a container that just started; \
                      the next periodic pass retries"
                 ),
+            }
+        }
+    }
+
+    /// Install the routes in every container on the overlay, and remove the
+    /// departed peers' routes. The events queued so far are dropped first:
+    /// their containers have started, so the listing that follows includes
+    /// them, and installing them again one by one (or, for a still-full
+    /// queue, passing again for each) would only repeat the work.
+    async fn full_pass(
+        &mut self,
+        reason: &'static str,
+        installer: &dyn RouteInstaller,
+        target: Option<&RouteSweep>,
+        events: &mut mpsc::Receiver<String>,
+    ) {
+        let Some(target) = target else {
+            // No overlay: nothing to pass over. The next target published
+            // runs its own pass.
+            self.retry_at = None;
+            return;
+        };
+        let mut covered = 0usize;
+        while events.try_recv().is_ok() {
+            covered += 1;
+        }
+        self.stats.full_passes.fetch_add(1, Ordering::Relaxed);
+        let withdrawn: Vec<Ipv4Net> = self.withdrawn.iter().copied().collect();
+        match installer.install_all(target, &withdrawn).await {
+            Ok(()) => {
+                for cidr in &withdrawn {
+                    self.withdrawn.remove(cidr);
+                }
+                self.retry_at = None;
+                self.retry_delay = RETRY_MIN;
+                let after = self.failures.succeeded();
+                if after > 0 {
+                    info!(
+                        reason,
+                        failed_passes = after,
+                        overlay = %target.overlay_network,
+                        "overlay route pass works again"
+                    );
+                } else if reason != "periodic" {
+                    info!(
+                        reason,
+                        queued_events_covered = covered,
+                        withdrawn_subnets = withdrawn.len(),
+                        overlay = %target.overlay_network,
+                        "ran a full overlay route pass instead of per-container installs"
+                    );
+                }
+            }
+            Err(error) => {
+                // The queued events were dropped for this pass: it stays
+                // owed until one succeeds.
+                let delay = self.retry_delay;
+                self.retry_at = Some(tokio::time::Instant::now() + delay);
+                self.retry_delay = (delay * 2).min(RETRY_MAX);
+                let consecutive = self.failures.failed();
+                if FailureStreak::reports(consecutive) {
+                    warn!(
+                        reason,
+                        consecutive_failures = consecutive,
+                        retry_in_ms = delay.as_millis() as u64,
+                        overlay = %target.overlay_network,
+                        %error,
+                        "overlay route pass failed; containers started meanwhile may not reach \
+                         other nodes until a later pass succeeds"
+                    );
+                } else {
+                    debug!(
+                        reason,
+                        consecutive_failures = consecutive,
+                        retry_in_ms = delay.as_millis() as u64,
+                        %error,
+                        "overlay route pass failed again"
+                    );
+                }
             }
         }
     }
@@ -394,76 +616,6 @@ async fn collect_batch(first: String, events: &mut mpsc::Receiver<String>) -> Ba
     batch
 }
 
-/// One full route pass and what it reports to.
-struct FullPass<'a> {
-    reason: &'static str,
-    stats: &'a RouteEventStats,
-    failures: &'a mut FailureStreak,
-}
-
-impl FullPass<'_> {
-    /// Install the routes in every container on the overlay. The events
-    /// queued so far are dropped first: their containers have started, so
-    /// the listing that follows includes them, and installing them again
-    /// one by one (or, for a still-full queue, passing again for each)
-    /// would only repeat the work.
-    async fn run(
-        self,
-        installer: &dyn RouteInstaller,
-        target: Option<&RouteSweep>,
-        events: &mut mpsc::Receiver<String>,
-    ) {
-        let Some(target) = target else {
-            return;
-        };
-        let mut covered = 0usize;
-        while events.try_recv().is_ok() {
-            covered += 1;
-        }
-        self.stats.full_passes.fetch_add(1, Ordering::Relaxed);
-        match installer.install_all(target).await {
-            Ok(()) => {
-                let after = self.failures.succeeded();
-                if after > 0 {
-                    info!(
-                        reason = self.reason,
-                        failed_passes = after,
-                        overlay = %target.overlay_network,
-                        "overlay route pass works again"
-                    );
-                } else if self.reason != "periodic" {
-                    info!(
-                        reason = self.reason,
-                        queued_events_covered = covered,
-                        overlay = %target.overlay_network,
-                        "ran a full overlay route pass instead of per-container installs"
-                    );
-                }
-            }
-            Err(error) => {
-                let consecutive = self.failures.failed();
-                if FailureStreak::reports(consecutive) {
-                    warn!(
-                        reason = self.reason,
-                        consecutive_failures = consecutive,
-                        overlay = %target.overlay_network,
-                        %error,
-                        "overlay route pass failed; containers started meanwhile may not reach \
-                         other nodes until a later pass succeeds"
-                    );
-                } else {
-                    debug!(
-                        reason = self.reason,
-                        consecutive_failures = consecutive,
-                        %error,
-                        "overlay route pass failed again"
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// Consecutive failures of something retried in a loop, so the first one
 /// and every [`FailureStreak::EVERY`]th after it are reported at `warn`
 /// while the rest stay at `debug`: an outage is visible at normal log
@@ -508,13 +660,25 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         calls: Mutex<Vec<Call>>,
+        /// Each full pass's peers and withdrawn subnets, in order.
+        passes: Mutex<Vec<(Vec<Ipv4Net>, Vec<Ipv4Net>)>>,
+        /// Full passes that ran to their end.
+        finished_passes: AtomicU64,
         /// How long a full pass takes.
         pass_takes: Duration,
+        /// How long one container's install takes.
+        install_takes: Duration,
+        /// How many full passes fail (listing fails) before they work.
+        failing_passes: AtomicU64,
     }
 
     impl Recorder {
         fn calls(&self) -> Vec<Call> {
             self.calls.lock().expect("recorder lock").clone()
+        }
+
+        fn passes(&self) -> Vec<(Vec<Ipv4Net>, Vec<Ipv4Net>)> {
+            self.passes.lock().expect("recorder lock").clone()
         }
     }
 
@@ -529,13 +693,74 @@ mod tests {
                 .lock()
                 .expect("recorder lock")
                 .push(Call::One(container_id.to_string()));
+            tokio::time::sleep(self.install_takes).await;
             Ok(ContainerRoutes::Installed)
         }
 
-        async fn install_all(&self, _target: &RouteSweep) -> Result<(), OverlayRouteError> {
+        async fn install_all(
+            &self,
+            target: &RouteSweep,
+            withdrawn: &[Ipv4Net],
+        ) -> Result<(), OverlayRouteError> {
             self.calls.lock().expect("recorder lock").push(Call::All);
+            self.passes.lock().expect("recorder lock").push((
+                target.peers.iter().map(|peer| peer.compute_cidr).collect(),
+                withdrawn.to_vec(),
+            ));
             tokio::time::sleep(self.pass_takes).await;
+            self.finished_passes.fetch_add(1, Ordering::Relaxed);
+            let failing = self.failing_passes.load(Ordering::Relaxed);
+            if failing > 0 {
+                self.failing_passes.store(failing - 1, Ordering::Relaxed);
+                return Err(OverlayRouteError::List {
+                    network: target.overlay_network.clone(),
+                    reason: "the Docker daemon is restarting".into(),
+                });
+            }
             Ok(())
+        }
+    }
+
+    fn cidr(text: &str) -> Ipv4Net {
+        text.parse().expect("cidr")
+    }
+
+    /// The test target with these peer subnets.
+    fn target_with(peers: &[&str]) -> RouteSweep {
+        RouteSweep {
+            peers: peers
+                .iter()
+                .enumerate()
+                .map(|(n, subnet)| Peer {
+                    node_id: uuid::Uuid::from_u128(n as u128 + 1),
+                    compute_cidr: cidr(subnet),
+                    underlay_address: "192.0.2.2".parse().expect("ip"),
+                })
+                .collect(),
+            ..target()
+        }
+    }
+
+    /// A reconciler on `recorder`, its overlay up with `initial`.
+    fn spawn_on(recorder: Arc<Recorder>, initial: Option<RouteSweep>) -> Harness {
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let (targets, targets_rx) = watch::channel(initial);
+        let missed = Arc::new(Notify::new());
+        let stats = Arc::new(RouteEventStats::default());
+        let task = tokio::spawn(reconcile(
+            recorder.clone(),
+            rx,
+            targets_rx,
+            missed.clone(),
+            stats.clone(),
+        ));
+        Harness {
+            recorder,
+            tx,
+            targets,
+            missed,
+            stats,
+            task,
         }
     }
 
@@ -562,27 +787,9 @@ mod tests {
 
     /// A reconciler whose overlay is already up (its first target seen).
     async fn harness() -> Harness {
-        let recorder = Arc::new(Recorder::default());
-        let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-        let (targets, targets_rx) = watch::channel(Some(target()));
-        let missed = Arc::new(Notify::new());
-        let stats = Arc::new(RouteEventStats::default());
-        let task = tokio::spawn(reconcile(
-            recorder.clone(),
-            rx,
-            targets_rx,
-            missed.clone(),
-            stats.clone(),
-        ));
+        let h = spawn_on(Arc::new(Recorder::default()), Some(target()));
         settle().await;
-        Harness {
-            recorder,
-            tx,
-            targets,
-            missed,
-            stats,
-            task,
-        }
+        h
     }
 
     /// Let every runnable task run, then move past a debounce window.
@@ -786,6 +993,173 @@ mod tests {
         task.abort();
     }
 
+    /// Docker listing fails once while a full queue's pass runs: the
+    /// queued events are gone, so the pass stays owed and is retried with
+    /// backoff until it works, even though no target is published again
+    /// (a worker on its offline snapshot publishes none).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_full_pass_is_retried_until_it_works() {
+        let recorder = Arc::new(Recorder {
+            failing_passes: AtomicU64::new(2),
+            ..Default::default()
+        });
+        let h = spawn_on(recorder.clone(), Some(target()));
+        settle().await;
+        h.tx.send("c1".into()).await.expect("send");
+        h.missed.notify_one();
+        settle().await;
+        assert_eq!(recorder.calls(), vec![Call::All], "the pass drained c1");
+        tokio::time::sleep(RETRY_MIN / 2).await;
+        settle().await;
+        assert_eq!(recorder.calls().len(), 1, "no retry before the delay");
+        tokio::time::sleep(RETRY_MIN).await;
+        settle().await;
+        assert_eq!(recorder.calls().len(), 2, "first retry, which fails too");
+        // The delay doubles.
+        tokio::time::sleep(RETRY_MIN * 2 + Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(recorder.calls().len(), 3, "second retry works");
+        tokio::time::sleep(RETRY_MAX * 3).await;
+        settle().await;
+        assert_eq!(recorder.calls().len(), 3, "nothing is owed after it worked");
+        h.task.abort();
+    }
+
+    /// A peer leaves: the next full pass removes its routes from every
+    /// container, keeps owing that until a pass works, and a peer that comes
+    /// back before then is not withdrawn.
+    #[tokio::test(start_paused = true)]
+    async fn a_departed_peer_is_withdrawn_by_the_next_full_pass_that_works() {
+        let recorder = Arc::new(Recorder {
+            failing_passes: AtomicU64::new(1),
+            ..Default::default()
+        });
+        let h = spawn_on(
+            recorder.clone(),
+            Some(target_with(&["10.0.2.0/24", "10.0.3.0/24", "10.0.4.0/24"])),
+        );
+        settle().await;
+        h.targets.send_replace(Some(target_with(&["10.0.2.0/24"])));
+        settle().await;
+        // That pass failed, so both are still owed; 10.0.4.0/24 is a peer
+        // again before the retry, so only 10.0.3.0/24 is withdrawn.
+        h.targets
+            .send_replace(Some(target_with(&["10.0.2.0/24", "10.0.4.0/24"])));
+        settle().await;
+        // That pass worked: nothing is owed any more, and no retry runs.
+        h.targets
+            .send_replace(Some(target_with(&["10.0.2.0/24", "10.0.4.0/24"])));
+        settle().await;
+        tokio::time::sleep(RETRY_MAX * 2).await;
+        settle().await;
+        let withdrawn: Vec<Vec<Ipv4Net>> = recorder
+            .passes()
+            .into_iter()
+            .map(|(_, withdrawn)| withdrawn)
+            .collect();
+        assert_eq!(
+            withdrawn,
+            vec![
+                vec![cidr("10.0.3.0/24"), cidr("10.0.4.0/24")],
+                vec![cidr("10.0.3.0/24")],
+                vec![],
+            ]
+        );
+        h.task.abort();
+    }
+
+    /// A pass still running with the old peers when a peer is removed is
+    /// abandoned, and the next pass runs with the new peers and withdraws
+    /// the departed one: the old pass cannot finish installing it in a
+    /// container that restarted meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_in_flight_is_abandoned_when_the_target_changes() {
+        let recorder = Arc::new(Recorder {
+            pass_takes: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let h = spawn_on(
+            recorder.clone(),
+            Some(target_with(&["10.0.2.0/24", "10.0.3.0/24"])),
+        );
+        settle().await;
+        h.missed.notify_one();
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        h.targets.send_replace(Some(target_with(&["10.0.2.0/24"])));
+        settle().await;
+        // Long enough for both passes to end, had the first not been dropped.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        settle().await;
+        assert_eq!(
+            recorder.passes(),
+            vec![
+                (vec![cidr("10.0.2.0/24"), cidr("10.0.3.0/24")], vec![]),
+                (vec![cidr("10.0.2.0/24")], vec![cidr("10.0.3.0/24")]),
+            ]
+        );
+        assert_eq!(
+            recorder.finished_passes.load(Ordering::Relaxed),
+            1,
+            "the pass with the old peers never finished"
+        );
+        h.task.abort();
+    }
+
+    /// A worker publishes its unchanged target every tick: that lets the
+    /// batch being installed finish, and its periodic pass runs after it.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_target_published_again_lets_the_work_finish() {
+        let recorder = Arc::new(Recorder {
+            install_takes: Duration::from_secs(1),
+            ..Default::default()
+        });
+        let h = spawn_on(recorder.clone(), Some(target()));
+        settle().await;
+        for id in ["c1", "c2"] {
+            h.tx.send(id.into()).await.expect("send");
+        }
+        past_window().await;
+        h.targets.send_replace(Some(target()));
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(
+            recorder.calls(),
+            vec![Call::One("c1".into()), Call::One("c2".into()), Call::All]
+        );
+        assert_eq!(h.stats.targeted.load(Ordering::Relaxed), 2);
+        h.task.abort();
+    }
+
+    /// The owner retires the overlay (its name changed) while a batch is
+    /// being installed: the rest of the batch is dropped, and a container
+    /// starting before the replacement is published gets no routes through
+    /// the retired overlay.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawn_target_stops_installs_through_the_retired_overlay() {
+        let recorder = Arc::new(Recorder {
+            install_takes: Duration::from_secs(1),
+            ..Default::default()
+        });
+        let h = spawn_on(recorder.clone(), Some(target()));
+        settle().await;
+        for id in ["c1", "c2", "c3"] {
+            h.tx.send(id.into()).await.expect("send");
+        }
+        past_window().await;
+        assert_eq!(recorder.calls(), vec![Call::One("c1".into())]);
+        h.targets.send_replace(None);
+        settle().await;
+        h.tx.send("c4".into()).await.expect("send");
+        past_window().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        settle().await;
+        assert_eq!(recorder.calls(), vec![Call::One("c1".into())]);
+        assert_eq!(h.stats.targeted.load(Ordering::Relaxed), 0);
+        h.task.abort();
+    }
+
     #[test]
     fn a_failure_streak_warns_on_the_first_failure_and_every_tenth() {
         let mut streak = FailureStreak::default();
@@ -874,12 +1248,16 @@ mod tests {
         Some(docker)
     }
 
-    /// Against a real daemon: starting a container reaches the reconciler
-    /// as that container's id, and a container off the overlay is left
-    /// alone rather than failing.
+    /// Against a real daemon: starting a container reaches the reconciler,
+    /// which installs that container's routes, and a container off the
+    /// overlay is left alone rather than failing.
+    ///
+    /// The container shares another container's network namespace, so
+    /// Docker emits only `container start` for it (no `network connect`,
+    /// which also carries its id): the install can only come from the start.
     #[tokio::test]
     async fn a_real_container_start_reaches_the_reconciler() {
-        use bollard::models::ContainerCreateBody;
+        use bollard::models::{ContainerCreateBody, HostConfig};
         use bollard::query_parameters::{
             CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptionsBuilder,
         };
@@ -905,24 +1283,63 @@ mod tests {
             "temps-route-events-it-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        let created = docker
-            .create_container(
-                Some(CreateContainerOptionsBuilder::new().name(&name).build()),
-                ContainerCreateBody {
-                    image: Some(image.into()),
-                    cmd: Some(vec!["sleep".into(), "30".into()]),
-                    ..Default::default()
-                },
-            )
+        let create = |name: String, network_mode: String| {
+            let docker = docker.clone();
+            async move {
+                docker
+                    .create_container(
+                        Some(CreateContainerOptionsBuilder::new().name(&name).build()),
+                        ContainerCreateBody {
+                            image: Some(image.into()),
+                            cmd: Some(vec!["sleep".into(), "30".into()]),
+                            host_config: Some(HostConfig {
+                                network_mode: Some(network_mode),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        };
+        let holder = create(format!("{name}-netns"), "none".into())
             .await
-            .expect("create the test container");
+            .expect("create the netns holder");
+        let created = match create(name.clone(), format!("container:{}", holder.id)).await {
+            Ok(created) => created,
+            Err(e) => {
+                let _ = docker
+                    .remove_container(
+                        &holder.id,
+                        Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+                    )
+                    .await;
+                panic!("create the test container: {e}");
+            }
+        };
+        let holder_started = docker
+            .start_container(
+                &holder.id,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await;
 
-        let (tx, mut rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let recorder = Arc::new(Recorder::default());
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let (_targets, targets_rx) = watch::channel(Some(target()));
+        let missed = Arc::new(Notify::new());
         let stats = Arc::new(RouteEventStats::default());
         let forward = tokio::spawn(forward_events(
             docker.clone(),
             tx,
-            Arc::new(Notify::new()),
+            missed.clone(),
+            stats.clone(),
+        ));
+        let reconciler = tokio::spawn(reconcile(
+            recorder.clone(),
+            rx,
+            targets_rx,
+            missed,
             stats.clone(),
         ));
         // Let the stream open before the start.
@@ -934,16 +1351,14 @@ mod tests {
             )
             .await;
         // Other containers may start on this host meanwhile: wait for ours.
-        let seen = tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(id) = rx.recv().await {
-                if id == created.id {
-                    return true;
-                }
+        let ours = Call::One(created.id.clone());
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            while !recorder.calls().contains(&ours) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            false
         })
         .await
-        .unwrap_or(false);
+        .is_ok();
         let outcome = docker
             .install_one(
                 &created.id,
@@ -955,14 +1370,22 @@ mod tests {
             )
             .await;
         forward.abort();
-        let _ = docker
-            .remove_container(
-                &created.id,
-                Some(RemoveContainerOptionsBuilder::new().force(true).build()),
-            )
-            .await;
+        reconciler.abort();
+        for id in [&created.id, &holder.id] {
+            let _ = docker
+                .remove_container(
+                    id,
+                    Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+                )
+                .await;
+        }
+        holder_started.expect("start the netns holder");
         started.expect("start the test container");
-        assert!(seen, "the start event of {} reached the queue", created.id);
+        assert!(
+            reached,
+            "the start of {} reached the reconciler, which installed its routes",
+            created.id
+        );
         assert_eq!(
             outcome.expect("inspect works"),
             ContainerRoutes::NotOnOverlay
