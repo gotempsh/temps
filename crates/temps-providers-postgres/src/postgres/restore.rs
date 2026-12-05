@@ -569,6 +569,81 @@ impl PostgresService {
         .await
     }
 
+    /// Check, from `container_name`, that WAL-G can open a TCP connection to
+    /// the store a restore reads: `endpoint`, or AWS S3 in `region` without
+    /// one. Bounded by [`CONNECT_PROBE_TIMEOUT_SECS`]; an unreachable store
+    /// fails the restore before anything is fetched or changed. An image
+    /// without bash or nc cannot tell, and the restore goes ahead.
+    ///
+    /// [`CONNECT_PROBE_TIMEOUT_SECS`]: crate::externalsvc::tcp_probe::CONNECT_PROBE_TIMEOUT_SECS
+    pub(super) async fn require_restore_store_reachable(
+        &self,
+        container_name: &str,
+        endpoint: Option<&str>,
+        region: &str,
+    ) -> Result<()> {
+        use crate::externalsvc::tcp_probe::{
+            connect_probe_fragment, endpoint_host_port, probe_env, ConnectProbe,
+            CONNECT_PROBE_TIMEOUT_SECS,
+        };
+        let endpoint = endpoint
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let node_id = self.node.as_ref().map(|node| node.node_id);
+        let Some((host, port)) = endpoint_host_port(&endpoint) else {
+            return Err(EngineError::OperationFailed {
+                service: self.name.clone(),
+                reason: format!(
+                    "the restore cannot check its S3 store from container '{container_name}' on \
+                     {}: the endpoint '{endpoint}' cannot be parsed",
+                    describe_restore_node(node_id)
+                ),
+            });
+        };
+        let output = crate::externalsvc::exec_util::run_exec(
+            &self.docker,
+            container_name,
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                // The exec fails on a non-zero exit, so the probe's status is
+                // printed instead.
+                format!(
+                    "{} echo \"{RESTORE_PROBE_MARKER}$reach\"",
+                    connect_probe_fragment(CONNECT_PROBE_TIMEOUT_SECS)
+                ),
+            ],
+            Some(probe_env(&host, port)),
+            Duration::from_secs(CONNECT_PROBE_TIMEOUT_SECS + 15),
+        )
+        .await?;
+        let probe = restore_probe_from_output(&output.output, CONNECT_PROBE_TIMEOUT_SECS)
+            .ok_or_else(|| EngineError::OperationFailed {
+                service: self.name.clone(),
+                reason: format!(
+                    "the restore's check of its S3 store at {endpoint} from container \
+                     '{container_name}' on {} reported no result: {}",
+                    describe_restore_node(node_id),
+                    output.output.trim()
+                ),
+            })?;
+        if probe == ConnectProbe::Unavailable {
+            warn!(
+                service = %self.name,
+                container = %container_name,
+                "{}; starting the restore",
+                probe.describe(&host, port)
+            );
+        }
+        match store_unreachable_reason(container_name, node_id, &endpoint, &probe, &host, port) {
+            Some(reason) => Err(EngineError::OperationFailed {
+                service: self.name.clone(),
+                reason,
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Restore from a WAL-G backup stored in S3.
     ///
     /// WAL-G restore requires stopping PostgreSQL, clearing PGDATA, fetching the backup,
@@ -696,12 +771,21 @@ impl PostgresService {
         walg_env.extend(s3_credentials.session_token_env());
 
         // Resolve S3 endpoint for use inside the Docker container.
-        if let Some(resolved_endpoint) = s3_credentials
+        let resolved_endpoint = s3_credentials
             .resolve_endpoint_for_container(&self.docker, &container_name)
-            .await
-        {
+            .await;
+        if let Some(resolved_endpoint) = &resolved_endpoint {
             walg_env.push(format!("AWS_ENDPOINT={}", resolved_endpoint));
         }
+        // Before fetching anything: WAL-G against a store this container
+        // cannot reach retries for a long time, and the restore hung with
+        // nothing to say why.
+        self.require_restore_store_reachable(
+            &container_name,
+            resolved_endpoint.as_deref(),
+            &s3_credentials.region,
+        )
+        .await?;
         if s3_credentials.uses_path_style() {
             walg_env.push("AWS_S3_FORCE_PATH_STYLE=true".to_string());
         }
@@ -1130,9 +1214,116 @@ pub(super) fn postgres_recovery_target_setting(
     }
 }
 
+/// The line the restore's store check ends with: `<marker><probe status>`.
+const RESTORE_PROBE_MARKER: &str = "temps-restore-probe-exit:";
+
+/// The probe's finding from the check's output, or `None` when it reported
+/// no status.
+fn restore_probe_from_output(
+    output: &str,
+    timeout_secs: u64,
+) -> Option<crate::externalsvc::tcp_probe::ConnectProbe> {
+    let (before, status) = output.rsplit_once(RESTORE_PROBE_MARKER)?;
+    let exit_code = status.trim().parse().ok()?;
+    Some(crate::externalsvc::tcp_probe::ConnectProbe::from_exit(
+        exit_code,
+        before,
+        timeout_secs,
+    ))
+}
+
+/// Where a restore runs, for its messages.
+fn describe_restore_node(node_id: Option<i32>) -> String {
+    match node_id {
+        Some(node_id) => format!("node {node_id}"),
+        None => "the control plane".to_string(),
+    }
+}
+
+/// Why a restore whose container found `probe` for the store at `endpoint`
+/// cannot go on, naming the container, the node and the store; `None` when
+/// it can.
+fn store_unreachable_reason(
+    container_name: &str,
+    node_id: Option<i32>,
+    endpoint: &str,
+    probe: &crate::externalsvc::tcp_probe::ConnectProbe,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    let node = describe_restore_node(node_id);
+    probe.is_unreachable().then(|| {
+        format!(
+            "the restore cannot reach its S3 store at {endpoint} from container \
+             '{container_name}' on {node}: {}. Nothing was fetched or changed; make the store \
+             reachable from {node} and restore again",
+            probe.describe(host, port)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reported failure: a restore whose container could not reach the
+    /// store hung, with nothing saying why. It now fails at once, naming the
+    /// container, the node and the store.
+    #[test]
+    fn an_unreachable_store_fails_the_restore_naming_the_store_and_node() {
+        use crate::externalsvc::tcp_probe::ConnectProbe;
+        let timed_out = ConnectProbe::TimedOut { timeout_secs: 10 };
+        let reason = store_unreachable_reason(
+            "postgres-orders-copy",
+            None,
+            "http://archive.temps.local:9000",
+            &timed_out,
+            "archive.temps.local",
+            9000,
+        )
+        .expect("an unreachable store stops the restore");
+        assert!(
+            reason.contains("http://archive.temps.local:9000"),
+            "{reason}"
+        );
+        assert!(reason.contains("'postgres-orders-copy'"), "{reason}");
+        assert!(reason.contains("on the control plane"), "{reason}");
+        assert!(reason.contains("within 10 seconds"), "{reason}");
+
+        let refused = ConnectProbe::Failed {
+            detail: "Connection refused".to_string(),
+        };
+        let reason = store_unreachable_reason("c", Some(4), "http://s3:9000", &refused, "s3", 9000)
+            .expect("a refused connection stops the restore");
+        assert!(reason.contains("on node 4"), "{reason}");
+        assert!(reason.contains("Connection refused"), "{reason}");
+
+        assert_eq!(
+            restore_probe_from_output("temps-restore-probe-exit:0\n", 10),
+            Some(ConnectProbe::Connected)
+        );
+        assert_eq!(
+            restore_probe_from_output(
+                "bash: connect: Connection refused\ntemps-restore-probe-exit:1\n",
+                10
+            ),
+            Some(ConnectProbe::Failed {
+                detail: "bash: connect: Connection refused".to_string()
+            })
+        );
+        assert_eq!(
+            restore_probe_from_output("temps-restore-probe-exit:124", 10),
+            Some(ConnectProbe::TimedOut { timeout_secs: 10 })
+        );
+        assert_eq!(restore_probe_from_output("killed", 10), None);
+
+        for fine in [ConnectProbe::Connected, ConnectProbe::Unavailable] {
+            assert_eq!(
+                store_unreachable_reason("c", None, "http://s3:9000", &fine, "s3", 9000),
+                None
+            );
+        }
+    }
 
     #[cfg(feature = "docker-tests")]
     use bollard::Docker;
@@ -1537,6 +1728,118 @@ mod tests {
     // image-required library (e.g. TimescaleDB requires "timescaledb" to be
     // preloaded for hypertables' background workers, continuous aggregates,
     // and compression policies to function at all).
+
+    /// The check runs in the restoring container itself, before anything is
+    /// fetched: a closed port fails it within seconds with the store named;
+    /// a listening one lets the restore go on.
+    #[tokio::test]
+    #[cfg(feature = "docker-tests")]
+    async fn a_restore_checks_the_store_from_its_container_before_fetching() {
+        let Ok(docker) = Docker::connect_with_local_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let image = "postgres:17-alpine";
+        if crate::utils::pull_image_with_retry(&docker, image, None)
+            .await
+            .is_err()
+        {
+            println!("Could not pull {image}, skipping");
+            return;
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let container = format!("temps-restore-reach-test-{suffix}");
+        if docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::new()
+                        .name(&container)
+                        .build(),
+                ),
+                bollard::models::ContainerCreateBody {
+                    image: Some(image.to_string()),
+                    env: Some(vec!["POSTGRES_PASSWORD=reach-test".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        {
+            println!("Could not create the test Postgres, skipping");
+            return;
+        }
+        let docker = Arc::new(docker);
+        let outcome = async {
+            docker
+                .start_container(
+                    &container,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+                .map_err(|error| format!("start: {error}"))?;
+            let service = PostgresService::new("orders-copy".to_string(), docker.clone());
+            let started = std::time::Instant::now();
+            let refused = service
+                .require_restore_store_reachable(
+                    &container,
+                    Some("http://127.0.0.1:1"),
+                    "us-east-1",
+                )
+                .await
+                .err()
+                .ok_or("a closed port must stop the restore")?
+                .to_string();
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(format!("the check took {:?}", started.elapsed()));
+            }
+            for expected in [
+                "orders-copy",
+                "127.0.0.1:1",
+                &container,
+                "the control plane",
+            ] {
+                if !refused.contains(expected) {
+                    return Err(format!("'{expected}' missing from: {refused}"));
+                }
+            }
+            // The server's own port, once it listens.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match service
+                    .require_restore_store_reachable(
+                        &container,
+                        Some("http://127.0.0.1:5432"),
+                        "us-east-1",
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) if std::time::Instant::now() > deadline => {
+                        return Err(format!("a listening port must pass: {error}"))
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                }
+            }
+        }
+        .await;
+        let _ = docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        if let Err(error) = outcome {
+            panic!("{error}");
+        }
+    }
 
     /// pg_dump restores (the in-place path for every non-WAL-G Postgres
     /// backup) stream the staged dump into the container: constant memory,
