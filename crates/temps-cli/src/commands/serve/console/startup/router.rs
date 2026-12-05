@@ -139,7 +139,13 @@ pub(super) async fn build_router(
     // AiChatPlugin::register_services(); all adapters (OSS ChatTool, EE rig
     // Tool) retrieved it at that time and hold clones that share the same
     // OnceLock.
-    install_ai_api_tools(plugin_manager, &split.admin);
+    //
+    // The document takes about 100 MB, so it is built once, for this and the
+    // documentation routes below, and dropped as soon as both have read it.
+    let api_doc = create_openapi(plugin_manager)?;
+    install_ai_api_tools(plugin_manager, &split.admin, &api_doc);
+    let api_docs_router = create_swagger_router(plugin_manager, &api_doc)?;
+    drop(api_doc);
 
     // Agent-facing node + route-sync routes are public (workers anywhere on
     // the internet POST to them with bearer tokens).
@@ -182,10 +188,7 @@ pub(super) async fn build_router(
 
     // Swagger UI + the embedded SPA only live on the admin surface. So do
     // the admin-gate management routes.
-    let admin_router = split
-        .admin
-        .merge(create_swagger_router(plugin_manager)?)
-        .merge(admin_gate_routes);
+    let admin_router = split.admin.merge(api_docs_router).merge(admin_gate_routes);
 
     // Wrap each surface in /api like the original single-router did, except
     // for the SPA fallback which serves the dashboard at the document root.
