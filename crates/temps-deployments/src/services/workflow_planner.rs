@@ -335,6 +335,31 @@ fn plan_linked_service_addresses(
     plan
 }
 
+/// The variables a replica on the control plane starts with.
+///
+/// The plan's control-plane map is a snapshot of `env_vars` taken before the
+/// source-specific planner adds its own variables (a Git deployment adds
+/// `SENTRY_RELEASE` and the Sentry upload settings). Every name `env_vars`
+/// has and the snapshot lacks was added after it, so it is carried over; a
+/// name the snapshot has keeps its value, which may hold a linked service's
+/// rewritten host. Without a control-plane map (single node) `env_vars` is
+/// used as it is.
+fn control_plane_deploy_variables(
+    plan: &RemoteEnvironmentPlan,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let Some(control_plane) = plan.control_plane_variables.as_ref() else {
+        return env_vars.clone();
+    };
+    let mut variables = control_plane.clone();
+    for (name, value) in env_vars {
+        variables
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
+    }
+    variables
+}
+
 /// Shared slot type for the optional [`temps_core::SecretsManagerResolver`].
 ///
 /// Mirrors the two-phase wiring pattern of
@@ -2218,10 +2243,7 @@ impl WorkflowPlanner {
 
             // A replica on the control plane reaches a linked service on a
             // worker by its internal DNS name, not its container name.
-            let mut deploy_env_vars = remote_env_plan
-                .control_plane_variables
-                .clone()
-                .unwrap_or_else(|| env_vars.clone());
+            let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
             deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
 
             let remote_deploy_env_vars = remote_env_plan.variables.as_ref().map(|rv| {
@@ -2889,10 +2911,7 @@ impl WorkflowPlanner {
 
         // A replica on the control plane reaches a linked service on a
         // worker by its internal DNS name, not its container name.
-        let mut deploy_env_vars = remote_env_plan
-            .control_plane_variables
-            .clone()
-            .unwrap_or_else(|| env_vars.clone());
+        let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
         deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
         deploy_env_vars
             .entry("SENTRY_RELEASE".to_string())
@@ -3532,6 +3551,43 @@ mod tests {
             .find(|blocker| blocker.service_id == 8)
             .expect("the control-plane cache is blocked for workers");
         assert!(!cache.blocks_control_plane_replica());
+    }
+
+    /// A Git deployment adds `SENTRY_RELEASE` and the Sentry upload settings
+    /// after the plan's snapshot: a control-plane replica must still get
+    /// them, along with the linked service's rewritten host.
+    #[test]
+    fn control_plane_deploy_variables_keep_values_added_after_the_plan() {
+        let local = env_with_db_and_cache();
+        let addresses = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true)],
+            true,
+        );
+        let plan = RemoteEnvironmentPlan {
+            variables: Some(addresses.worker),
+            control_plane_variables: Some(addresses.control_plane),
+            blockers: addresses.blockers,
+        };
+        let mut env_vars = local;
+        env_vars.insert("SENTRY_RELEASE".to_string(), "abc123".to_string());
+        env_vars.insert("SENTRY_PROJECT".to_string(), "orders".to_string());
+
+        let deploy = control_plane_deploy_variables(&plan, &env_vars);
+
+        assert_eq!(deploy["SENTRY_RELEASE"], "abc123");
+        assert_eq!(deploy["SENTRY_PROJECT"], "orders");
+        assert_eq!(
+            deploy["POSTGRES_URL"],
+            "postgresql://app:pw@orders-db.temps.local:5432/orders"
+        );
+        assert_eq!(deploy.len(), env_vars.len());
+
+        // Single node: no control-plane map, the variables are used as-is.
+        assert_eq!(
+            control_plane_deploy_variables(&RemoteEnvironmentPlan::default(), &env_vars),
+            env_vars
+        );
     }
 
     /// A linked service no variable references can't break a replica, so it
