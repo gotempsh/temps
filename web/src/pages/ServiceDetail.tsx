@@ -6,7 +6,10 @@ import {
   type MemberProgressInput,
 } from '@/lib/cluster-member-progress'
 import { linkedResourceCopy } from '@/lib/service-link-copy'
-import { describeClusterMember } from '@/lib/cluster-member-status'
+import {
+  clusterDownMembers,
+  describeClusterMember,
+} from '@/lib/cluster-member-status'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
   deleteServiceMutation,
@@ -736,10 +739,21 @@ export function ServiceDetail() {
     starting: { tone: 'running', label: 'Starting' },
     failed: { tone: 'error', label: 'Failed' },
   }
-  const verdict = SERVICE_STATUS_VERDICT[service.service.status] ?? {
-    tone: 'idle' as StatusTone,
-    label: service.service.status,
-  }
+  // A running cluster with a member whose container is not running is not
+  // "Running": that is how a cluster without its monitor looked healthy.
+  const downMembers =
+    service.service.topology === 'cluster'
+      ? clusterDownMembers(
+          service.service.status,
+          service.service.members ?? []
+        )
+      : undefined
+  const verdict = downMembers
+    ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+    : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+        tone: 'idle' as StatusTone,
+        label: service.service.status,
+      })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -1137,6 +1151,15 @@ export function ServiceDetail() {
                 onMonitoringChange={() => refetch()}
                 cluster={service.service.topology === 'cluster'}
               />
+            )}
+
+            {downMembers && (
+              <Callout tone="warning" title="Cluster member not running">
+                {downMembers.join(', ')}{' '}
+                {downMembers.length === 1 ? 'is' : 'are'} down. Temps is
+                starting {downMembers.length === 1 ? 'it' : 'them'} again; the
+                health history shows each attempt.
+              </Callout>
             )}
 
             {/* Cluster Creation Progress */}
