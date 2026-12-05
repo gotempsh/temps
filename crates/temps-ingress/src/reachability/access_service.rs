@@ -478,7 +478,7 @@ mod tests {
             db.clone(),
             Arc::new(EncryptionService::new_from_password("access-test")),
             Arc::new(AccessKeyService::new(db)),
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
         )
     }
 

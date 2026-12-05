@@ -156,7 +156,7 @@ impl TelemetryService {
 
         let anonymous_id = Self::load_or_create_anonymous_id(data_dir, stateless_anonymous_id)?;
 
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(SEND_TIMEOUT)
             .user_agent(format!("temps-telemetry/{version}"))
             .build()

@@ -538,7 +538,7 @@ mod tests {
 
     fn source(addr: std::net::SocketAddr) -> AgentPolicySource {
         AgentPolicySource::new(
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
             &format!("http://{addr}"),
             4,
             "token".into(),
@@ -724,7 +724,7 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
         let source = AgentPolicySource::new(
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
             &format!("http://{addr}"),
             4,
             "token".into(),

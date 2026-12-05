@@ -202,7 +202,7 @@ impl DeployCommand {
 
         rt.block_on(async {
             // Create HTTP client
-            let client = reqwest::Client::new();
+            let client = temps_core::http_client::client();
 
             println!();
             println!(
@@ -416,7 +416,7 @@ impl DeployCommand {
 
         rt.block_on(async {
             // Create HTTP client
-            let client = reqwest::Client::new();
+            let client = temps_core::http_client::client();
 
             println!();
             println!(
@@ -701,7 +701,7 @@ impl DeployCommand {
         let rt = tokio::runtime::Runtime::new()?;
 
         rt.block_on(async {
-            let client = reqwest::Client::new();
+            let client = temps_core::http_client::client();
 
             // Determine what we're deploying for display
             let ref_display = if let Some(ref commit) = args.commit {

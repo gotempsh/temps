@@ -34,6 +34,7 @@ pub mod executor_endpoints;
 pub mod feature_maturity;
 pub mod gate;
 pub mod gate_access;
+pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
 pub mod jobs;

@@ -1628,7 +1628,7 @@ impl CachedPeerTable {
         let _started = StartedGuard(&self.probe_started);
         let client = crate::replica_policy::probe_client_with_retry(
             || {
-                reqwest::Client::builder()
+                temps_core::http_client::client_builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()

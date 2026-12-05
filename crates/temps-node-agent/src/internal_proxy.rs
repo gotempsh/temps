@@ -364,7 +364,7 @@ pub(crate) async fn spawn(
     let listener = TcpListener::bind(addr).await?;
     info!(%addr, "internal edge proxy listening");
 
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(UPSTREAM_TIMEOUT)
         // No redirect-following: internal traffic should be
         // self-contained, and following a redirect to a public URL
@@ -1405,7 +1405,7 @@ pub async fn spawn_serve_socket(
     }
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .connect_timeout(PUBLIC_UPSTREAM_CONNECT_TIMEOUT)
         .read_timeout(PUBLIC_UPSTREAM_IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -1481,7 +1481,7 @@ struct RouterOptions {
 }
 
 fn router_with(store: SharedRouteStore, options: RouterOptions) -> std::io::Result<axum::Router> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .connect_timeout(options.connect_timeout)
         // Reqwest applies this between successful reads, rather than to the
         // whole response. Active uploads, SSE responses, and streamed bodies
@@ -2894,7 +2894,7 @@ mod tests {
         let store = Arc::new(RouteStore::new(dir.path().join("routes.json")));
         store.apply_snapshot(1, routes);
         let state = Arc::new(ProxyState {
-            client: reqwest::Client::new(),
+            client: temps_core::http_client::client(),
             connect_timeout: UPSTREAM_TIMEOUT,
             store,
             docker: None,

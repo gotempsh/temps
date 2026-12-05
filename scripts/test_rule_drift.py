@@ -210,6 +210,20 @@ class RuleTests(unittest.TestCase):
         self.assertNotIn("anyhow_in_library", got)
         self.assertEqual(got.get("ignore_with_reason"), 1)
 
+    def test_reqwest_clients_with_their_own_tls_are_counted(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "fn own() {\n    let _ = reqwest::Client::builder();\n    let _ = reqwest::Client::new();\n}\n"
+                    "fn shared() { let _ = temps_core::http_client::client_builder(); }\n"
+                    "#[cfg(test)]\nmod tests { fn t() { let _ = reqwest::Client::new(); } }\n"
+                )
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 2)
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))

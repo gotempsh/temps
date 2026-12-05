@@ -641,7 +641,7 @@ async fn run_check(node: &nodes::Model, settings: &PublicIngressSettings) -> Pub
         hex::encode(bytes)
     };
     let http_target = SocketAddr::new(ip, 80);
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))

@@ -302,7 +302,7 @@ mod tests {
     }
 
     async fn read_json(url: String) -> reqwest::Error {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_millis(300))
             .build()
             .expect("a client")

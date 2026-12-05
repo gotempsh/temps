@@ -384,7 +384,7 @@ mod tests {
 
     fn source_over(base_url: String, token: &str) -> GiteaSource {
         GiteaSource::new(
-            Arc::new(reqwest::Client::new()),
+            Arc::new(temps_core::http_client::client()),
             base_url,
             "owner".to_string(),
             "repo".to_string(),
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn test_api_base_strips_trailing_slash() {
         let source = GiteaSource::new(
-            Arc::new(reqwest::Client::new()),
+            Arc::new(temps_core::http_client::client()),
             "https://git.example.com/".to_string(),
             "owner".to_string(),
             "repo".to_string(),

@@ -116,7 +116,7 @@ impl GateChannel {
         control_plane_ca: Option<crate::ControlPlaneCa>,
     ) -> Result<GateChannel, reqwest::Error> {
         let http = crate::with_control_plane_trust(
-            reqwest::Client::builder()
+            temps_core::http_client::client_builder()
                 .timeout(CHANNEL_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none()),
             control_plane_ca,
