@@ -133,6 +133,7 @@ const NO_API_LIMITS: SandboxApiLimitsDraft = {
   max_memory_limit_mb: undefined,
   max_pids_limit: undefined,
   max_sandboxes_per_user: undefined,
+  stopped_sandbox_retention_days: undefined,
 }
 
 function getResourcePresetLabel(cpu: number, memory: number): string {
@@ -227,6 +228,8 @@ export function SandboxRuntimeSettings() {
         max_memory_limit_mb: s.max_memory_limit_mb ?? undefined,
         max_pids_limit: s.max_pids_limit ?? undefined,
         max_sandboxes_per_user: s.max_sandboxes_per_user ?? undefined,
+        stopped_sandbox_retention_days:
+          s.stopped_sandbox_retention_days ?? undefined,
       })
     }
     if (settings?.ai_config) {
@@ -591,6 +594,9 @@ export function SandboxRuntimeSettings() {
               than the host has. Sandboxes already created are not changed, and
               the per-user cap counts a user&apos;s sandboxes that are not
               destroyed; workspace-owned sandboxes and autofix runs are exempt.
+              Ephemeral sandboxes stopped for longer than the retention are
+              destroyed with their files; 0 keeps them. Workspace sandboxes
+              are never destroyed.
             </p>
           </CardContent>
         </Card>

@@ -1436,7 +1436,25 @@ pub struct AgentSandboxSettings {
     #[serde(default)]
     #[schema(example = 10, minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+    /// counted from when it stopped (idle expiry or an explicit stop). An
+    /// ephemeral sandbox cannot be used while stopped, only resumed, so one
+    /// left stopped keeps its container, volumes and work directory for
+    /// nothing. Workspace sandboxes, AI application workspaces and agent-run
+    /// sandboxes are never destroyed by this. `None` = the built-in default
+    /// ([`DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS`]); `0` = never destroy
+    /// stopped sandboxes.
+    #[serde(default)]
+    #[schema(example = 7, minimum = 0, maximum = 3650)]
+    pub stopped_sandbox_retention_days: Option<u32>,
 }
+
+/// How long a stopped ephemeral sandbox is kept when
+/// `agent_sandbox.stopped_sandbox_retention_days` is not set.
+pub const DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 7;
+
+/// Highest `agent_sandbox.stopped_sandbox_retention_days` a save accepts.
+pub const MAX_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 3650;
 
 /// Global AI configuration settings. Controls the default config repo
 /// containing `.claude/` directory (skills, MCP servers, plugins) that
@@ -1497,11 +1515,22 @@ impl Default for AgentSandboxSettings {
             max_memory_limit_mb: None,
             max_pids_limit: None,
             max_sandboxes_per_user: None,
+            stopped_sandbox_retention_days: None,
         }
     }
 }
 
 impl AgentSandboxSettings {
+    /// How long a stopped ephemeral sandbox is kept before it is destroyed;
+    /// `None` when stopped sandboxes are kept forever (`0` days).
+    pub fn stopped_sandbox_retention(&self) -> Option<chrono::Duration> {
+        let days = self
+            .stopped_sandbox_retention_days
+            .unwrap_or(DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS)
+            .min(MAX_STOPPED_SANDBOX_RETENTION_DAYS);
+        (days > 0).then(|| chrono::Duration::days(i64::from(days)))
+    }
+
     /// Returns the per-provider config, falling back to the deprecated flat
     /// `auth_type` / `api_key_encrypted` fields when the provider entry is
     /// missing. New code reads through this helper so legacy settings rows

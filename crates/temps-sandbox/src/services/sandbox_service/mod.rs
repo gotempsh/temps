@@ -62,6 +62,7 @@ mod node_placement;
 mod preview;
 mod reconcile;
 mod records;
+mod retention;
 mod source_import;
 
 use agent_run::{ensure_not_agent_run, run_status_is_terminal};

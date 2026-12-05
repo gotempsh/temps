@@ -331,6 +331,11 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Limit Settings Unavailable")
                     .with_detail(error.to_string())
             }
+            SandboxError::RetentionSettings { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Sandbox Retention Settings Unavailable")
+                    .with_detail(error.to_string())
+            }
             SandboxError::UserSandboxLimitReached { .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
                     .with_type("https://temps.sh/probs/sandbox-limit-reached")
