@@ -3,7 +3,11 @@
 
 //! Database connection management
 
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, SqlxPostgresConnector, Statement,
+};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions as _, Connection as _};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_core::{ServiceError, ServiceResult};
@@ -374,6 +378,28 @@ impl PoolSettings {
     }
 }
 
+/// The server pool's options.
+///
+/// A connection's I/O buffers grow to the largest statement it has sent and
+/// the largest result it has read, and sqlx keeps them that size for as long
+/// as the connection lives. Batch writers send megabytes at a time and the
+/// pool hands its connections out in turn, so every one of them ended up
+/// holding buffers for the largest batch. Giving the excess back on release
+/// leaves an idle connection with 8 KiB each way.
+fn pool_options(settings: &PoolSettings) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(settings.max_connections)
+        .min_connections(settings.min_connections)
+        .acquire_timeout(Duration::from_secs(settings.acquire_timeout_secs))
+        .idle_timeout(Duration::from_secs(settings.idle_timeout_secs))
+        .after_release(|connection, _metadata| {
+            Box::pin(async move {
+                connection.shrink_buffers();
+                Ok(true)
+            })
+        })
+}
+
 /// Open the server's connection pool, sized by `TEMPS_DB_*`, without touching
 /// the schema. `temps_schema::establish_connection` builds on this.
 pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
@@ -392,15 +418,23 @@ pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
     )]
     let settings = PoolSettings::from_lookup(|name| std::env::var(name).ok());
 
-    let mut opt = connect_options(database_url);
-    opt.max_connections(settings.max_connections)
-        .min_connections(settings.min_connections)
-        .connect_timeout(Duration::from_secs(settings.acquire_timeout_secs))
-        .idle_timeout(Duration::from_secs(settings.idle_timeout_secs));
+    // The same SQL logging policy as `connect_options`.
+    let pg_options = database_url
+        .parse::<PgConnectOptions>()
+        .map_err(|e| {
+            ServiceError::Database(format!("Invalid database URL for {host}:{port}: {e}"))
+        })?
+        .log_statements(log::LevelFilter::Trace)
+        .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
 
     // Connect with timeout
-    match timeout(CONNECTION_TIMEOUT, Database::connect(opt)).await {
-        Ok(Ok(db)) => Ok(db),
+    match timeout(
+        CONNECTION_TIMEOUT,
+        pool_options(&settings).connect_with(pg_options),
+    )
+    .await
+    {
+        Ok(Ok(pool)) => Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool)),
         Ok(Err(e)) => Err(ServiceError::Database(format!(
             "Failed to connect to database: {}",
             e
