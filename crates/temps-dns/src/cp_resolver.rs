@@ -23,6 +23,7 @@ use temps_node_dns::observe::DnsObserver;
 use temps_node_dns::{DnsPolicySlot, ResolverConfig, ResolverHandle, ResolverView, ZoneRecord};
 use tracing::{info, warn};
 
+use crate::services::deployment_publisher::{scope_internal_names, ResolverScope};
 use crate::services::DnsRegistry;
 
 /// Defined in `temps-node-dns` so the deployer can share the slot without
@@ -147,7 +148,8 @@ pub async fn start_control_plane_resolver(
     observer: Option<Arc<DnsObserver>>,
 ) -> Option<ControlPlaneResolver> {
     // node_id 0 is conventional for the control plane; the DB-direct feeder
-    // ignores it (it serves the full zone, not a per-node slice). `new_local_feed`
+    // ignores it (it serves the full zone, with environment names narrowed to
+    // the control plane's own records, `node_id` NULL). `new_local_feed`
     // binds ONLY the bridge gateway (not 127.0.0.53, which systemd-resolved owns)
     // and disables the HTTP sync loop.
     let config = ResolverConfig::new_local_feed(0, bridge_gateway, snapshot_dir);
@@ -204,8 +206,13 @@ async fn start_resolver(
             match registry.get_full_zone().await {
                 Ok(snapshot) => {
                     if snapshot.generation != last_generation {
+                        // The control plane's containers get its own
+                        // internal proxy for environment names (ADR-104 D6).
                         let records: Vec<ZoneRecord> =
-                            snapshot.records.into_iter().map(to_zone_record).collect();
+                            scope_internal_names(snapshot.records, ResolverScope::ControlPlane)
+                                .into_iter()
+                                .map(to_zone_record)
+                                .collect();
                         zone.replace(snapshot.generation, records);
                         last_generation = snapshot.generation;
                     }

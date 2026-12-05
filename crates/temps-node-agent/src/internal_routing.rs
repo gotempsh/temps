@@ -39,7 +39,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::internal_redirect::{
-    removal_ruleset, NftApply, NftCommand, Redirect, RedirectError, CONTAINER_HTTP_PORT,
+    removal_ruleset, NftApply, NftCommand, Redirect, RedirectError, CONTAINER_HTTP_PORT, TABLE,
 };
 use crate::route_store::SharedRouteStore;
 
@@ -290,6 +290,9 @@ pub(crate) struct Routing<L, N> {
     redirect: Result<Redirect, String>,
     listeners: L,
     nft: N,
+    /// The nftables table this supervisor owns: [`TABLE`] on a worker,
+    /// [`crate::internal_redirect::CONTROL_PLANE_TABLE`] on the control plane.
+    table: &'static str,
     fallback: DirectFallback,
     proxy: Option<Running>,
     direct: Option<Running>,
@@ -327,6 +330,7 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
             redirect,
             listeners,
             nft,
+            table: TABLE,
             fallback: DirectFallback::Allowed,
             proxy: None,
             direct: None,
@@ -344,6 +348,13 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
     /// Keep off the bridge's port 80 when `fallback` says it is taken.
     pub(crate) fn with_fallback(mut self, fallback: DirectFallback) -> Self {
         self.fallback = fallback;
+        self
+    }
+
+    /// Install, refresh and remove the redirect in `table` only.
+    pub(crate) fn in_table(mut self, table: &'static str) -> Self {
+        self.table = table;
+        self.redirect = self.redirect.map(|redirect| redirect.in_table(table));
         self
     }
 
@@ -472,7 +483,10 @@ impl<L: ListenerSpawner, N: NftApply> Routing<L, N> {
     async fn remove_redirect(&self) -> bool {
         match self
             .nft
-            .apply("remove the internal proxy's redirect", &removal_ruleset())
+            .apply(
+                "remove the internal proxy's redirect",
+                &removal_ruleset(self.table),
+            )
             .await
         {
             Ok(()) | Err(RedirectError::NftMissing) => true,
@@ -662,13 +676,16 @@ fn redirect_missing(bridge_ip: IpAddr, error: &RedirectError) -> String {
 /// delivered to whatever holds port 80.
 ///
 /// `fallback` says whether the bridge's port 80 may be bound while the
-/// redirect is missing; see [`DirectFallback`].
+/// redirect is missing; see [`DirectFallback`]. `table` is the nftables table
+/// this caller owns ([`TABLE`] for an agent,
+/// [`crate::internal_redirect::CONTROL_PLANE_TABLE`] for the control plane).
 pub async fn supervise(
     bridge_ip: IpAddr,
     store: SharedRouteStore,
     docker: bollard::Docker,
     shutdown: Arc<Notify>,
     fallback: DirectFallback,
+    table: &'static str,
 ) {
     let routing = Routing::new(
         bridge_ip,
@@ -676,7 +693,8 @@ pub async fn supervise(
         ProxyListeners { store, docker },
         NftCommand::default(),
     )
-    .with_fallback(fallback);
+    .with_fallback(fallback)
+    .in_table(table);
     run(routing, shutdown).await;
 }
 
@@ -979,6 +997,36 @@ mod tests {
         );
     }
 
+    /// The control plane's supervisor installs and removes only its own
+    /// table, so it never deletes the redirect of an agent on the same host.
+    #[tokio::test]
+    async fn a_supervisor_in_another_table_never_touches_the_agents() {
+        use crate::internal_redirect::CONTROL_PLANE_TABLE;
+        let listeners = FakeListeners::default();
+        let nft = FakeNft::default();
+        let mut routing = routing(&listeners, &nft).in_table(CONTROL_PLANE_TABLE);
+        let status = routing.pass().await;
+        assert_eq!(status.mode, RoutingMode::Redirect);
+        assert!(
+            nft.last()
+                .starts_with("add table ip temps_internal_proxy_cp\n"),
+            "{}",
+            nft.last()
+        );
+
+        // Proxy port lost: the removal is of its own table too.
+        listeners.crash(INTERNAL_PROXY_PORT).await;
+        listeners.refuse(INTERNAL_PROXY_PORT, std::io::ErrorKind::AddrInUse);
+        routing.pass().await;
+        assert_eq!(nft.last(), removal_ruleset(CONTROL_PLANE_TABLE));
+        for applied in nft.applied.lock().unwrap().iter() {
+            assert!(
+                !applied.contains(&format!("ip {TABLE}\n")),
+                "touched the agent's table: {applied}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_held_proxy_port_removes_any_redirect_and_falls_back() {
         let listeners = FakeListeners::default();
@@ -989,7 +1037,7 @@ mod tests {
         let status = routing.pass().await;
         // A redirect to a port this agent does not hold would deliver every
         // internal request to whoever holds it.
-        assert_eq!(nft.last(), removal_ruleset());
+        assert_eq!(nft.last(), removal_ruleset(TABLE));
         assert!(!nft
             .applied
             .lock()
@@ -1083,7 +1131,7 @@ mod tests {
 
         let status = routing.pass().await;
         // Whatever an earlier agent installed is gone; nothing is installed.
-        assert_eq!(*nft.applied.lock().unwrap(), vec![removal_ruleset()]);
+        assert_eq!(*nft.applied.lock().unwrap(), vec![removal_ruleset(TABLE)]);
         assert_eq!(status.mode, RoutingMode::Direct);
         assert_eq!(status.redirect, RedirectState::Missing);
         assert!(status.redirect_error.unwrap().contains("is not IPv4"));
@@ -1124,7 +1172,7 @@ mod tests {
         listeners.crash(INTERNAL_PROXY_PORT).await;
         listeners.refuse(INTERNAL_PROXY_PORT, std::io::ErrorKind::AddrInUse);
         let status = routing.pass().await;
-        assert_eq!(nft.last(), removal_ruleset());
+        assert_eq!(nft.last(), removal_ruleset(TABLE));
         assert_eq!(status.mode, RoutingMode::Direct);
         assert_eq!(status.proxy_address, None);
         assert_eq!(listeners.serving(), vec![80]);

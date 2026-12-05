@@ -227,3 +227,62 @@ own change.
   expose internal routes beyond the app network. Rejected.
 - **A column to opt in.** Cluster DNS on is already the opt-in. A second
   switch would only add a state in which the names resolve to nothing.
+
+## Amendment (2026-12-05): with workers, each node answers with its own proxy
+
+A multi-node test found that same-project calls by internal name were refused
+(`403 internal route is not accessible from this workload`) unless they
+happened to reach the caller's own node, and always from replicas on the
+control plane. Two parts of the original design caused it:
+
+- the names were one multi-A set of every worker's bridge, in the same order
+  on every node, so which proxy answered depended on the client's resolver
+  library (sorting, rotation, happy eyeballs), not on where the caller ran;
+- every proxy identifies callers through its own host's Docker daemon, so a
+  container on another host is an unknown workload, and the control plane ran
+  no proxy at all once a worker had a bridge (D1).
+
+### D9. Each resolver answers an environment's name with its own node's proxy
+
+The registry still holds one record per node, with its `node_id`. Resolvers do
+not serve that set as it is: `scope_internal_names` narrows each environment
+name (and its subdomain alias) to the asking node's own record. A worker gets
+its bridge address, from the sync endpoint, so an agent that predates this
+amendment gets it too. The control plane's feeder keeps the record with
+`node_id` `NULL`. A node without a record of its own (no bridge yet, or its
+proxy not serving) gets the other workers' addresses as before, never the
+control plane's app-network gateway, which workers cannot route to. Every
+other record (service members and roles) is unchanged.
+
+### D10. The control plane serves its containers' names with workers too
+
+D1's "no worker has a bridge" condition is dropped. While its resolver
+answers, the control plane runs the same supervisor, and D3 publishes its
+gateway beside the workers' bridges. Its redirect moves to a table of its own,
+`ip temps_internal_proxy_cp`, so a `temps agent` on the same host, which
+replaces `ip temps_internal_proxy` on every pass, never deletes it, nor the
+reverse. A control plane upgraded from a single-server release leaves the old
+table to expire after 90 s (ADR-098 D3); until then both redirect the same
+address to the same port.
+
+### Why not identify callers from other nodes by overlay source address
+
+The alternative was to keep the multi-A answer and let each proxy admit a
+caller from another node by its overlay source address, looked up in the
+route snapshot's backends. It was rejected: the snapshot is seconds to a
+minute old and cannot be re-checked against the remote Docker daemon, so a
+recycled overlay address would carry its previous owner's project, which
+weakens ADR-101's check. Answering with the local proxy keeps every decision
+on the host whose Docker daemon can confirm it, and it also keeps same-node
+calls off the overlay.
+
+### Host firewall
+
+A worker's internal proxy (and the control plane's) is reached on port 591 of
+the bridge address after the redirect, through the host's `INPUT` chain. The
+narrowly scoped accept that `temps_network::resolver_access` keeps for the
+resolver (UDP and TCP 53) now also covers TCP 591, with the same idempotent
+install and removal, so a default-drop host firewall (ufw on common cloud
+images) no longer drops every call while the names resolve. On a node,
+`temps doctor mesh` calls the proxy from inside a container on the overlay
+network and fails, with the rule to add, when it cannot reach it.
