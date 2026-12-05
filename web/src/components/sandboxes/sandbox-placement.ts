@@ -94,15 +94,21 @@ export function sandboxCountLabel(
   return parts.join(' · ')
 }
 
+/**
+ * Why no allowed node would take a sandbox created without a node:
+ * - `dedicated`: every allowed node is a dedicated worker, which only takes
+ *   sandboxes that name it;
+ * - `mixed`: some allowed nodes are dedicated and the others cannot take
+ *   sandboxes right now (offline, build-only, a control plane that runs no
+ *   workloads), so naming one of those would fail too;
+ * - `unavailable`: no allowed node is dedicated and none can take sandboxes
+ *   right now.
+ */
+export type AutomaticPlacementFailure = 'dedicated' | 'mixed' | 'unavailable'
+
 /** Where a sandbox created without a node would go under a draft allow-list. */
 export type AutomaticPlacementPreview =
-  | { available: true }
-  | {
-      available: false
-      /** Some allowed node is a dedicated worker, which only takes
-       * sandboxes that name it. */
-      dedicatedOnly: boolean
-    }
+  { available: true } | { available: false; cause: AutomaticPlacementFailure }
 
 /**
  * Whether sandboxes created without a node could still be placed if
@@ -124,8 +130,12 @@ export function automaticPlacementPreview(
   if (allowed.some((node) => node.takes_unrequested_sandboxes)) {
     return { available: true }
   }
-  return {
-    available: false,
-    dedicatedOnly: allowed.some((node) => node.dedicated === true),
-  }
+  const dedicated = allowed.filter((node) => node.dedicated === true).length
+  const cause: AutomaticPlacementFailure =
+    dedicated === 0
+      ? 'unavailable'
+      : dedicated === allowed.length
+        ? 'dedicated'
+        : 'mixed'
+  return { available: false, cause }
 }

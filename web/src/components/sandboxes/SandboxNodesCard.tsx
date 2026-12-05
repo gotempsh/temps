@@ -46,6 +46,7 @@ import {
   sandboxCountLabel,
   sandboxPlacementFormSchema,
   sortedIds,
+  type AutomaticPlacementFailure,
   type SandboxPlacementFormValues,
 } from './sandbox-placement'
 
@@ -208,23 +209,14 @@ export function SandboxNodesCard() {
                   With no node selected, nobody can create new sandboxes.
                 </p>
               )}
-              {!automatic.available ? (
+              {(!automatic.available || savedAutomaticReason) && (
                 <UnrequestedSandboxesFailWarning
-                  dedicatedOnly={automatic.dedicatedOnly}
+                  cause={automatic.available ? null : automatic.cause}
+                  savedReason={savedAutomaticReason}
                 />
-              ) : (
-                excludesControlPlane && <ControlPlaneExcludedWarning />
               )}
-              {automatic.available && savedAutomaticReason && (
-                <Alert variant="destructive">
-                  <AlertTriangle className="h-4 w-4" />
-                  <AlertTitle>
-                    New sandboxes created without a node will fail
-                  </AlertTitle>
-                  <AlertDescription className="text-xs">
-                    {savedAutomaticReason}
-                  </AlertDescription>
-                </Alert>
+              {automatic.available && excludesControlPlane && (
+                <ControlPlaneExcludedWarning />
               )}
               {onlyControlPlane && (
                 <p className="text-xs text-muted-foreground">
@@ -348,23 +340,40 @@ function SandboxNodeRow({
  * without a node: saving is allowed (creates that name a node still work),
  * but every other create fails.
  */
+const UNREQUESTED_FAILURE_MESSAGE: Record<AutomaticPlacementFailure, string> = {
+  dedicated:
+    'The allowed workers are dedicated: they only take sandboxes that name them, with ',
+  mixed:
+    'Some allowed workers are dedicated and only take sandboxes that name them; the other allowed nodes cannot take sandboxes right now, so naming one of them fails too. Name a dedicated worker with ',
+  unavailable:
+    'None of the allowed nodes can take a sandbox right now. Sandboxes that name a node still need it to be active, with ',
+}
+
+/**
+ * Shown when sandboxes created without a node would fail. `savedReason` is
+ * the server's explanation for the saved list, which also knows which nodes
+ * are down; `cause` is the preview of an unsaved selection.
+ */
 export function UnrequestedSandboxesFailWarning({
-  dedicatedOnly,
+  cause,
+  savedReason,
 }: {
-  dedicatedOnly: boolean
+  cause: AutomaticPlacementFailure | null
+  savedReason?: string | null
 }) {
   return (
     <Alert variant="destructive">
       <AlertTriangle className="h-4 w-4" />
       <AlertTitle>New sandboxes created without a node will fail</AlertTitle>
       <AlertDescription className="space-y-1 text-xs">
-        <p>
-          {dedicatedOnly
-            ? 'The allowed workers are dedicated: they only take sandboxes that name them, with '
-            : 'None of the allowed nodes can take a sandbox right now. Sandboxes that name a node still need it to be active, with '}
-          <code className="font-mono">--node &lt;worker&gt;</code> or{' '}
-          <code className="font-mono">node: &quot;&lt;worker&gt;&quot;</code>.
-        </p>
+        {savedReason && <p>{savedReason}</p>}
+        {cause && (!savedReason || cause !== 'unavailable') && (
+          <p>
+            {UNREQUESTED_FAILURE_MESSAGE[cause]}
+            <code className="font-mono">--node &lt;worker&gt;</code> or{' '}
+            <code className="font-mono">node: &quot;&lt;worker&gt;&quot;</code>.
+          </p>
+        )}
         <p>
           Allow the control plane or another worker to keep creating sandboxes
           without a node.

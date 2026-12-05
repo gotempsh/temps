@@ -13,7 +13,10 @@ import type {
 } from '@/api/client'
 import { getSandboxPlacementQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
-import { SandboxNodesCard } from './SandboxNodesCard'
+import {
+  SandboxNodesCard,
+  UnrequestedSandboxesFailWarning,
+} from './SandboxNodesCard'
 import { SandboxNodeBadge, SandboxNodeValue } from './SandboxNode'
 import {
   allowedNodeIdsFromForm,
@@ -205,6 +208,21 @@ describe('SandboxNodesCard', () => {
     expect(html).not.toContain('will go to the allowed worker')
   })
 
+  test('shows the server reason for the saved list when the preview fails too', () => {
+    const reason =
+      'worker-1 is offline, and the control plane runs no workloads'
+    const html = renderCard({
+      allowed_node_ids: [3],
+      nodes: [
+        controlPlane,
+        { ...worker, status: 'offline', takes_unrequested_sandboxes: false },
+      ],
+      automatic_placement: { available: false, reason },
+    })
+    expect(html).toContain('New sandboxes created without a node will fail')
+    expect(html).toContain(reason)
+  })
+
   test('loads with skeleton rows, not text', () => {
     const html = renderCard(undefined)
     expect(html).not.toContain('Loading nodes')
@@ -300,7 +318,7 @@ describe('automatic placement preview', () => {
         allowAll: false,
         selected: [3],
       })
-    ).toEqual({ available: false, dedicatedOnly: true })
+    ).toEqual({ available: false, cause: 'dedicated' })
   })
 
   test('the control plane or an ordinary worker takes them', () => {
@@ -333,7 +351,50 @@ describe('automatic placement preview', () => {
         [controlPlane, { ...worker, takes_unrequested_sandboxes: false }],
         { allowAll: false, selected: [3] }
       )
-    ).toEqual({ available: false, dedicatedOnly: false })
+    ).toEqual({ available: false, cause: 'unavailable' })
+  })
+
+  test('a dedicated worker with an offline ordinary worker is not "all dedicated"', () => {
+    const offline = { ...worker, id: 4, takes_unrequested_sandboxes: false }
+    expect(
+      automaticPlacementPreview([controlPlane, dedicated, offline], {
+        allowAll: false,
+        selected: [3, 4],
+      })
+    ).toEqual({ available: false, cause: 'mixed' })
+  })
+})
+
+describe('unrequested sandboxes warning', () => {
+  const render = (node: ReactElement) => renderToStaticMarkup(node)
+
+  test('mixed selections say naming the offline node fails too', () => {
+    const html = render(<UnrequestedSandboxesFailWarning cause="mixed" />)
+    expect(html).toContain('Name a dedicated worker')
+    expect(html).not.toContain('The allowed workers are dedicated')
+  })
+
+  test('the saved reason is shown even when the preview also fails', () => {
+    const reason = 'worker-2 is offline and the control plane runs no workloads'
+    const html = render(
+      <UnrequestedSandboxesFailWarning
+        cause="unavailable"
+        savedReason={reason}
+      />
+    )
+    expect(html).toContain(reason)
+    // The server's reason replaces the generic one, not the other way round.
+    expect(html).not.toContain('None of the allowed nodes can take')
+  })
+
+  test('the saved reason stands alone when the preview would succeed', () => {
+    const html = render(
+      <UnrequestedSandboxesFailWarning
+        cause={null}
+        savedReason="worker-2 is offline"
+      />
+    )
+    expect(html).toContain('worker-2 is offline')
   })
 })
 
