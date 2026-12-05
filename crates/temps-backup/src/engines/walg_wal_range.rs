@@ -104,6 +104,15 @@ pub(crate) enum WalRangeError {
         prefix: String,
         detail: String,
     },
+    #[error(
+        "could not read the metadata of the WAL-G repository at s3://{bucket}/{key}, which says \
+         whether it holds an HA cluster's backups: {detail}"
+    )]
+    Metadata {
+        bucket: String,
+        key: String,
+        detail: String,
+    },
 }
 
 impl From<WalRangeError> for BackupError {
@@ -111,7 +120,9 @@ impl From<WalRangeError> for BackupError {
     /// without the fields never will.
     fn from(error: WalRangeError) -> Self {
         match error {
-            WalRangeError::Sentinel { .. } | WalRangeError::List { .. } => BackupError::Failed {
+            WalRangeError::Sentinel { .. }
+            | WalRangeError::List { .. }
+            | WalRangeError::Metadata { .. } => BackupError::Failed {
                 reason: error.to_string(),
             },
             WalRangeError::BackupName { .. } | WalRangeError::SentinelFields { .. } => {
@@ -213,6 +224,72 @@ fn compare(
 /// Reads one sentinel and lists `wal_005/` from the first needed segment to
 /// the last, so the work is bounded by the backup's own WAL, not by the
 /// repository's.
+/// Largest repository `metadata.json` read; the engines write well under a
+/// kilobyte.
+const MAX_REPOSITORY_METADATA_BYTES: u64 = 64 * 1024;
+
+/// Whether the WAL-G repository under `walg_key_prefix` holds a PostgreSQL HA
+/// cluster's backups, from the `metadata.json` the cluster engine writes
+/// beside them (`"engine": "postgres_cluster"`, `"topology": "cluster"`).
+/// `false` when there is none: a repository written before Temps recorded
+/// it, or by a standalone service.
+pub(crate) async fn repository_is_cluster(
+    client: &S3Client,
+    bucket: &str,
+    walg_key_prefix: &str,
+) -> Result<bool, WalRangeError> {
+    use tokio::io::AsyncReadExt;
+    let key = format!("{walg_key_prefix}metadata.json");
+    let failed = |detail: String| WalRangeError::Metadata {
+        bucket: bucket.to_string(),
+        key: key.clone(),
+        detail,
+    };
+    let response = match client.get_object().bucket(bucket).key(&key).send().await {
+        Ok(response) => response,
+        Err(error)
+            if error
+                .as_service_error()
+                .is_some_and(|error| error.is_no_such_key()) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => {
+            return Err(failed(
+                aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            ))
+        }
+    };
+    let mut body = Vec::new();
+    response
+        .body
+        .into_async_read()
+        .take(MAX_REPOSITORY_METADATA_BYTES + 1)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
+    if body.len() as u64 > MAX_REPOSITORY_METADATA_BYTES {
+        return Err(failed(format!(
+            "it is over the {MAX_REPOSITORY_METADATA_BYTES} byte limit"
+        )));
+    }
+    Ok(metadata_is_cluster(&body))
+}
+
+/// Whether a repository `metadata.json` was written by the cluster engine.
+/// Unreadable metadata says nothing: not a cluster's.
+fn metadata_is_cluster(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct RepositoryMetadata {
+        engine: Option<String>,
+        topology: Option<String>,
+    }
+    serde_json::from_slice::<RepositoryMetadata>(body).is_ok_and(|metadata| {
+        metadata.engine.as_deref() == Some(crate::engines::postgres_cluster::ENGINE_KEY)
+            || metadata.topology.as_deref() == Some("cluster")
+    })
+}
+
 pub(crate) async fn check_wal_range(
     client: &S3Client,
     bucket: &str,
@@ -287,6 +364,18 @@ pub(crate) async fn check_wal_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repository_is_a_clusters_when_its_metadata_says_so() {
+        assert!(metadata_is_cluster(
+            br#"{"engine":"postgres_cluster","topology":"cluster"}"#
+        ));
+        assert!(metadata_is_cluster(br#"{"engine":"postgres_cluster"}"#));
+        assert!(metadata_is_cluster(br#"{"topology":"cluster"}"#));
+        assert!(!metadata_is_cluster(br#"{"engine":"postgres_walg"}"#));
+        assert!(!metadata_is_cluster(b"{}"));
+        assert!(!metadata_is_cluster(b"not json"));
+    }
 
     #[test]
     fn segment_names_follow_postgres() {

@@ -50,10 +50,11 @@ pub enum RestoreError {
     )]
     BackupNotRestorable { backup_id: i32, state: String },
 
-    /// A completed backup that cannot be restored: what it needs is not in
-    /// its repository.
-    #[error("Backup {backup_id} cannot be restored: {reason}")]
-    BackupIncomplete { backup_id: i32, reason: String },
+    /// A backup that cannot be restored: what it needs is not in its
+    /// repository. `backup` is the backup's id, or the location a backup
+    /// found in S3 was selected by.
+    #[error("Backup {backup} cannot be restored: {reason}")]
+    BackupIncomplete { backup: String, reason: String },
 
     #[error("External service {service_id} not found")]
     ServiceNotFound { service_id: i32 },
@@ -908,10 +909,21 @@ impl RestoreService {
             .filter(|backup| is_cluster_backup(&backup.metadata))
         {
             if is_pitr {
-                errors.push(cluster_backup_has_no_pitr(backup.id).to_string());
+                errors.push(cluster_backup_has_no_pitr(&backup.id.to_string()).to_string());
             }
             if let Err(error) = self
                 .require_cluster_backup_wal(backup.id, &backup_location, s3_source_id)
+                .await
+            {
+                errors.push(error.to_string());
+            }
+        }
+        // A WAL-G snapshot found in S3 has no row saying where it came from:
+        // its repository says whether it is a cluster's, and its WAL is
+        // checked whatever produced it.
+        if backup_row.is_none() && target.service_type.eq_ignore_ascii_case("postgres") {
+            if let Err(error) = self
+                .admit_untracked_walg_snapshot(&backup_location, &mode, s3_source_id)
                 .await
             {
                 errors.push(error.to_string());
@@ -1342,6 +1354,56 @@ impl RestoreService {
         Ok((cluster_capabilities(&service, capabilities), identity))
     }
 
+    /// Check a PITR `recovery_target` against the backup's start: the start
+    /// its row records, or, for an `untracked_postgres` snapshot selected by
+    /// its location, the start its WAL-G stop sentinel records.
+    async fn validate_pitr_target(
+        &self,
+        recovery_target: &RecoveryTarget,
+        untracked_postgres: bool,
+        location: &str,
+        s3_source_id: i32,
+        backup_started_at: Option<chrono::DateTime<Utc>>,
+    ) -> Result<(), RestoreError> {
+        if !untracked_postgres {
+            return validate_pitr_recovery_target(recovery_target, backup_started_at);
+        }
+        let snapshot_started_at = if matches!(recovery_target, RecoveryTarget::Time { .. }) {
+            self.untracked_snapshot_start(location, s3_source_id)
+                .await?
+        } else {
+            None
+        };
+        validate_untracked_pitr_target(recovery_target, snapshot_started_at, location)
+    }
+
+    /// The WAL-G admission of a restore: of tracked backup `backup_id` when
+    /// it is an HA `cluster_backup` ([`Self::admit_cluster_backup`]), or of a
+    /// snapshot selected by its `location` (no `backup_id`) onto a PostgreSQL
+    /// `target` ([`Self::admit_untracked_walg_snapshot`]). Nothing for the
+    /// rest.
+    async fn admit_walg_snapshot(
+        &self,
+        backup_id: Option<i32>,
+        cluster_backup: bool,
+        target: &temps_entities::external_services::Model,
+        mode: &RestoreRequestMode,
+        location: &str,
+        s3_source_id: i32,
+    ) -> Result<(), RestoreError> {
+        match backup_id {
+            Some(backup_id) if cluster_backup => {
+                self.admit_cluster_backup(backup_id, mode, location, s3_source_id)
+                    .await
+            }
+            None if target.service_type.eq_ignore_ascii_case("postgres") => {
+                self.admit_untracked_walg_snapshot(location, mode, s3_source_id)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Admit a restore of PostgreSQL HA cluster backup `backup_id` in
     /// `mode`: never to a point in time, and only with its WAL.
     async fn admit_cluster_backup(
@@ -1352,32 +1414,53 @@ impl RestoreService {
         s3_source_id: i32,
     ) -> Result<(), RestoreError> {
         if matches!(mode, RestoreRequestMode::Pitr { .. }) {
-            return Err(cluster_backup_has_no_pitr(backup_id));
+            return Err(cluster_backup_has_no_pitr(&backup_id.to_string()));
         }
         self.require_cluster_backup_wal(backup_id, location, s3_source_id)
             .await
     }
 
-    /// Refuse a backup of a PostgreSQL HA cluster that cannot be restored:
-    /// its stop sentinel names the WAL the restore replays, and every segment
-    /// of it must be in the repository. Backups taken before Temps pushed
-    /// that WAL along with them have none.
-    async fn require_cluster_backup_wal(
+    /// Admit a restore of a WAL-G snapshot selected by its location in S3,
+    /// which has no row saying what took it: a snapshot in an HA cluster's
+    /// repository (its `metadata.json` says so) is never restored to a point
+    /// in time, and any identifiable snapshot needs its WAL in the
+    /// repository. A location that names no snapshot is left to the
+    /// restore.
+    async fn admit_untracked_walg_snapshot(
         &self,
-        backup_id: i32,
         location: &str,
+        mode: &RestoreRequestMode,
         s3_source_id: i32,
     ) -> Result<(), RestoreError> {
-        let incomplete = |reason: String| RestoreError::BackupIncomplete { backup_id, reason };
         let Some((repository, snapshot)) =
             temps_providers::externalsvc::postgres::walg_snapshot(location)
         else {
-            return Err(incomplete(format!(
-                "it is a PostgreSQL HA cluster backup with no recorded WAL-G snapshot at \
-                 {location}, so the WAL it needs cannot be checked. Take a new backup of the \
-                 cluster."
-            )));
+            return Ok(());
         };
+        let store = self
+            .walg_repository_store(location, repository, s3_source_id)
+            .await?;
+        let cluster = crate::engines::walg_wal_range::repository_is_cluster(
+            &store.client,
+            &store.bucket,
+            &store.key_prefix,
+        )
+        .await
+        .map_err(|error| store.lookup_error(error.into()))?;
+        if cluster && matches!(mode, RestoreRequestMode::Pitr { .. }) {
+            return Err(cluster_backup_has_no_pitr(location));
+        }
+        walg_wal_in(&store, location, repository, snapshot, cluster).await
+    }
+
+    /// The S3 client, bucket and key prefix of the WAL-G `repository` that
+    /// `location`, on S3 source `s3_source_id`, is in.
+    async fn walg_repository_store(
+        &self,
+        location: &str,
+        repository: &str,
+        s3_source_id: i32,
+    ) -> Result<WalgRepositoryStore, RestoreError> {
         let source = temps_entities::s3_sources::Entity::find_by_id(s3_source_id)
             .one(self.db.as_ref())
             .await?
@@ -1391,41 +1474,53 @@ impl RestoreService {
                      from the correct S3 source."
                 ),
             })?;
-        let lookup_error = |source| RestoreError::SnapshotLookupFailed {
-            backup_id: location.to_string(),
-            s3_source_id,
-            source,
-        };
         let client = crate::engines::v2_common::build_s3_client(
             &source,
             &self.encryption_service,
             "temps-backup",
         )
-        .map_err(lookup_error)?;
-        let range = crate::engines::walg_wal_range::check_wal_range(
-            &client,
-            &source.bucket_name,
-            &key_prefix,
-            snapshot,
-        )
-        .await;
-        match range {
-            Ok(range) if range.is_complete() => Ok(()),
-            Ok(range) => Err(incomplete(format!(
-                "{}. HA cluster members run without continuous archiving, and this backup was \
-                 taken before Temps pushed the WAL along with it. Take a new backup of the \
-                 cluster.",
-                range.gap(repository)
-            ))),
-            Err(error @ crate::engines::walg_wal_range::WalRangeError::Sentinel { .. })
-            | Err(error @ crate::engines::walg_wal_range::WalRangeError::List { .. }) => {
-                Err(lookup_error(error.into()))
-            }
-            Err(
-                error @ (crate::engines::walg_wal_range::WalRangeError::BackupName { .. }
-                | crate::engines::walg_wal_range::WalRangeError::SentinelFields { .. }),
-            ) => Err(incomplete(error.to_string())),
-        }
+        .map_err(|source| RestoreError::SnapshotLookupFailed {
+            backup_id: location.to_string(),
+            s3_source_id,
+            source,
+        })?;
+        Ok(WalgRepositoryStore {
+            client,
+            bucket: source.bucket_name,
+            key_prefix,
+            location: location.to_string(),
+            s3_source_id,
+        })
+    }
+
+    /// Refuse a backup of a PostgreSQL HA cluster that cannot be restored:
+    /// its stop sentinel names the WAL the restore replays, and every segment
+    /// of it must be in the repository. Backups taken before Temps pushed
+    /// that WAL along with them have none.
+    async fn require_cluster_backup_wal(
+        &self,
+        backup_id: i32,
+        location: &str,
+        s3_source_id: i32,
+    ) -> Result<(), RestoreError> {
+        let backup = backup_id.to_string();
+        let incomplete = |reason: String| RestoreError::BackupIncomplete {
+            backup: backup.clone(),
+            reason,
+        };
+        let Some((repository, snapshot)) =
+            temps_providers::externalsvc::postgres::walg_snapshot(location)
+        else {
+            return Err(incomplete(format!(
+                "it is a PostgreSQL HA cluster backup with no recorded WAL-G snapshot at \
+                 {location}, so the WAL it needs cannot be checked. Take a new backup of the \
+                 cluster."
+            )));
+        };
+        let store = self
+            .walg_repository_store(location, repository, s3_source_id)
+            .await?;
+        walg_wal_in(&store, &backup, repository, snapshot, true).await
     }
 
     /// Validate a restore request, insert a `restore_runs` row, spawn the
@@ -1590,31 +1685,27 @@ impl RestoreService {
                         message: "new_service_name is required when to_new_service=true".into(),
                     });
                 }
-                if resolved_backup_id.is_none()
-                    && target.service_type.eq_ignore_ascii_case("postgres")
-                {
-                    let snapshot_started_at =
-                        if matches!(recovery_target, RecoveryTarget::Time { .. }) {
-                            self.untracked_snapshot_start(&backup_location, s3_source_id)
-                                .await?
-                        } else {
-                            None
-                        };
-                    validate_untracked_pitr_target(
-                        recovery_target,
-                        snapshot_started_at,
-                        &backup_location,
-                    )?;
-                } else {
-                    validate_pitr_recovery_target(recovery_target, backup_started_at)?;
-                }
+                self.validate_pitr_target(
+                    recovery_target,
+                    resolved_backup_id.is_none()
+                        && target.service_type.eq_ignore_ascii_case("postgres"),
+                    &backup_location,
+                    s3_source_id,
+                    backup_started_at,
+                )
+                .await?;
             }
         }
 
-        if let (true, Some(backup_id)) = (cluster_backup, resolved_backup_id) {
-            self.admit_cluster_backup(backup_id, &mode, &backup_location, s3_source_id)
-                .await?;
-        }
+        self.admit_walg_snapshot(
+            resolved_backup_id,
+            cluster_backup,
+            &target,
+            &mode,
+            &backup_location,
+            s3_source_id,
+        )
+        .await?;
 
         let (target_name, recovery_target_json) = match &mode {
             RestoreRequestMode::InPlace => (None, None),
@@ -2005,10 +2096,78 @@ fn cluster_capabilities(
     capabilities
 }
 
-fn cluster_backup_has_no_pitr(backup_id: i32) -> RestoreError {
+/// Where a WAL-G repository is, for reading it during restore admission.
+struct WalgRepositoryStore {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    /// The repository's key prefix in `bucket`, ending in `/`.
+    key_prefix: String,
+    /// The location the backup was selected by, for errors.
+    location: String,
+    s3_source_id: i32,
+}
+
+impl WalgRepositoryStore {
+    fn lookup_error(&self, source: crate::execution::engine_v2::BackupError) -> RestoreError {
+        RestoreError::SnapshotLookupFailed {
+            backup_id: self.location.clone(),
+            s3_source_id: self.s3_source_id,
+            source,
+        }
+    }
+}
+
+/// Refuse WAL-G snapshot `snapshot` of `repository` (`backup`: its id, or
+/// the location it was selected by) unless every WAL segment its stop
+/// sentinel names is in the repository.
+async fn walg_wal_in(
+    store: &WalgRepositoryStore,
+    backup: &str,
+    repository: &str,
+    snapshot: &str,
+    cluster: bool,
+) -> Result<(), RestoreError> {
+    use crate::engines::walg_wal_range::WalRangeError;
+    let incomplete = |reason: String| RestoreError::BackupIncomplete {
+        backup: backup.to_string(),
+        reason,
+    };
+    let range = crate::engines::walg_wal_range::check_wal_range(
+        &store.client,
+        &store.bucket,
+        &store.key_prefix,
+        snapshot,
+    )
+    .await;
+    match range {
+        Ok(range) if range.is_complete() => Ok(()),
+        Ok(range) if cluster => Err(incomplete(format!(
+            "{}. HA cluster members run without continuous archiving, and this backup was \
+             taken before Temps pushed the WAL along with it. Take a new backup of the \
+             cluster.",
+            range.gap(repository)
+        ))),
+        Ok(range) => Err(incomplete(format!(
+            "{}. Without it PostgreSQL cannot reach a consistent state from this snapshot; \
+             pick another snapshot of the repository.",
+            range.gap(repository)
+        ))),
+        Err(
+            error @ (WalRangeError::Sentinel { .. }
+            | WalRangeError::List { .. }
+            | WalRangeError::Metadata { .. }),
+        ) => Err(store.lookup_error(error.into())),
+        Err(error @ (WalRangeError::BackupName { .. } | WalRangeError::SentinelFields { .. })) => {
+            Err(incomplete(error.to_string()))
+        }
+    }
+}
+
+/// `backup` is the backup's id, or the location it was selected by.
+fn cluster_backup_has_no_pitr(backup: &str) -> RestoreError {
     RestoreError::Validation {
         message: format!(
-            "Backup {backup_id} is a PostgreSQL HA cluster backup. It carries the WAL to restore \
+            "Backup {backup} is a PostgreSQL HA cluster backup. It carries the WAL to restore \
              to the moment it ended, but the cluster keeps no continuous WAL archive, so it has \
              no point-in-time recovery. Restore it in place or into a new service."
         ),
@@ -7153,7 +7312,7 @@ mod tests {
 
     #[test]
     fn a_cluster_backup_pitr_refusal_says_what_to_do_instead() {
-        let message = cluster_backup_has_no_pitr(42).to_string();
+        let message = cluster_backup_has_no_pitr("42").to_string();
         assert!(message.contains("Backup 42"), "{message}");
         assert!(message.contains("no point-in-time recovery"), "{message}");
         assert!(
@@ -7835,30 +7994,6 @@ mod tests {
         }
     }
 
-    /// REGRESSION (Greptile findings on PR #878, two rounds):
-    ///
-    /// 1. A legacy MariaDB *physical* backup row with an empty `s3_location`
-    ///    was undiscoverable, because the extension allowlist in
-    ///    `resolve_backup_location_from_s3` did not include `.mbstream.gz`.
-    ///    That made the backup permanently unrestorable through the repair
-    ///    path — a data-safety bug, not a cosmetic one.
-    /// 2. After (1) was fixed, the resolver still picked the *newest matching
-    ///    object of any format* under the service prefix — so a service with
-    ///    both a physical base and a later logical dump would silently
-    ///    substitute the dump for a physical backup row, restoring the wrong
-    ///    snapshot and format. The fix scopes every non-WAL-G lookup to the
-    ///    calling backup's own `<backup_uuid>/` path segment (`backups.backup_id`,
-    ///    the same uuid every engine already writes its artifact under —
-    ///    see `v2_common::build_external_service_s3_key`), so the resolver can
-    ///    only ever return that specific backup's own object.
-    ///
-    /// This seeds the exact key shape a physical base occupies in a real
-    /// bucket and asserts the resolver now finds it; seeds a logical
-    /// `dump.sql.gz` under a *different* service prefix and asserts that one
-    /// still resolves (the extension fix is additive, not a swap); and seeds
-    /// a physical base and a NEWER logical dump under the SAME service
-    /// prefix with different backup uuids, asserting each backup's own uuid
-    /// resolves to its own artifact rather than the newer one winning.
     /// The reported failure: HA cluster backups were completed and offered
     /// for restore with none of the WAL they need, and every restore of one
     /// failed on the target. Admission now checks the repository against the
@@ -7916,10 +8051,7 @@ mod tests {
             .await
             .expect_err("a cluster backup without its WAL cannot be restored");
         match &error {
-            RestoreError::BackupIncomplete {
-                backup_id: 7,
-                reason,
-            } => {
+            RestoreError::BackupIncomplete { backup, reason } if backup == "7" => {
                 assert!(reason.contains(snapshot), "{reason}");
                 assert!(reason.contains("000000010000000000000004"), "{reason}");
                 assert!(reason.contains("Take a new backup"), "{reason}");
@@ -7953,6 +8085,137 @@ mod tests {
         Ok(())
     }
 
+    /// The reported gap: a snapshot selected by its location in S3 has no
+    /// row, so neither the cluster refusals nor the WAL check ran, and PITR
+    /// of a cluster's snapshot, or a restore of one without its WAL, started
+    /// and failed on the target. Its repository now says whether it is a
+    /// cluster's, and its WAL is checked whatever produced it.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_selected_by_location_is_admitted_like_a_tracked_one(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((port, _s3_guard)) = boot_location_test_s3().await else {
+            return Ok(());
+        };
+        let bucket = "untracked-wal-test";
+        let enc = EncryptionService::new(TEST_ENCRYPTION_KEY)?;
+        let mut source = location_test_s3_source(port, bucket);
+        source.access_key_id = enc.encrypt_string(LOCATION_TEST_S3_ACCESS_KEY)?;
+        source.secret_key = enc.encrypt_string(LOCATION_TEST_S3_SECRET_KEY)?;
+        let client = build_s3_client(&S3Credentials {
+            access_key_id: LOCATION_TEST_S3_ACCESS_KEY.to_string(),
+            secret_key: LOCATION_TEST_S3_SECRET_KEY.to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+            endpoint: source.endpoint.clone(),
+            bucket_name: bucket.to_string(),
+            bucket_path: String::new(),
+            force_path_style: true,
+        });
+        client.create_bucket().bucket(bucket).send().await?;
+        let repository = "external_services/postgres/orders/walg";
+        let snapshot = "base_000000010000000000000004";
+        let put = |key: String, body: &'static [u8]| {
+            client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .body(aws_sdk_s3::primitives::ByteStream::from_static(body))
+                .send()
+        };
+        put(
+            format!("{repository}/basebackups_005/{snapshot}_backup_stop_sentinel.json"),
+            br#"{"LSN":67108904,"FinishLSN":67109152,"CompressedSize":1}"#,
+        )
+        .await?;
+        let location = format!(
+            "s3://{bucket}/{repository}/basebackups_005/{snapshot}_backup_stop_sentinel.json"
+        );
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results((0..4).map(|_| vec![source.clone()]))
+                .into_connection(),
+        );
+        let service = build_restore_service(db);
+        let pitr = RestoreRequestMode::Pitr {
+            to_new_service: true,
+            new_service_name: Some("orders-restored".to_string()),
+            target: RecoveryTarget::Lsn {
+                lsn: "0/4000120".to_string(),
+            },
+        };
+
+        // No WAL, in a standalone service's repository: refused, naming the
+        // location and the missing segment.
+        let error = service
+            .admit_untracked_walg_snapshot(&location, &RestoreRequestMode::InPlace, 1)
+            .await
+            .expect_err("a snapshot without its WAL cannot be restored");
+        match &error {
+            RestoreError::BackupIncomplete { backup, reason } if *backup == location => {
+                assert!(reason.contains("000000010000000000000004"), "{reason}");
+                assert!(reason.contains("another snapshot"), "{reason}");
+            }
+            other => panic!("expected BackupIncomplete for {location}, got {other:?}"),
+        }
+
+        // With its WAL, a standalone's snapshot may be restored to a point.
+        put(
+            format!("{repository}/wal_005/000000010000000000000004.lz4"),
+            b"wal",
+        )
+        .await?;
+        service
+            .admit_untracked_walg_snapshot(&location, &pitr, 1)
+            .await
+            .map_err(|error| format!("a standalone snapshot with its WAL is admitted: {error}"))?;
+
+        // A cluster's repository: no point-in-time recovery, in place is fine.
+        put(
+            format!("{repository}/metadata.json"),
+            br#"{"engine":"postgres_cluster","topology":"cluster"}"#,
+        )
+        .await?;
+        let error = service
+            .admit_untracked_walg_snapshot(&location, &pitr, 1)
+            .await
+            .expect_err("a cluster's snapshot has no point-in-time recovery");
+        assert!(
+            matches!(&error, RestoreError::Validation { message }
+                if message.contains("HA cluster") && message.contains(&location)),
+            "{error:?}"
+        );
+        service
+            .admit_untracked_walg_snapshot(&location, &RestoreRequestMode::InPlace, 1)
+            .await
+            .map_err(|error| format!("a cluster snapshot with its WAL is admitted: {error}"))?;
+        Ok(())
+    }
+
+    /// REGRESSION (Greptile findings on PR #878, two rounds):
+    ///
+    /// 1. A legacy MariaDB *physical* backup row with an empty `s3_location`
+    ///    was undiscoverable, because the extension allowlist in
+    ///    `resolve_backup_location_from_s3` did not include `.mbstream.gz`.
+    ///    That made the backup permanently unrestorable through the repair
+    ///    path — a data-safety bug, not a cosmetic one.
+    /// 2. After (1) was fixed, the resolver still picked the *newest matching
+    ///    object of any format* under the service prefix — so a service with
+    ///    both a physical base and a later logical dump would silently
+    ///    substitute the dump for a physical backup row, restoring the wrong
+    ///    snapshot and format. The fix scopes every non-WAL-G lookup to the
+    ///    calling backup's own `<backup_uuid>/` path segment (`backups.backup_id`,
+    ///    the same uuid every engine already writes its artifact under —
+    ///    see `v2_common::build_external_service_s3_key`), so the resolver can
+    ///    only ever return that specific backup's own object.
+    ///
+    /// This seeds the exact key shape a physical base occupies in a real
+    /// bucket and asserts the resolver now finds it; seeds a logical
+    /// `dump.sql.gz` under a *different* service prefix and asserts that one
+    /// still resolves (the extension fix is additive, not a swap); and seeds
+    /// a physical base and a NEWER logical dump under the SAME service
+    /// prefix with different backup uuids, asserting each backup's own uuid
+    /// resolves to its own artifact rather than the newer one winning.
     #[cfg(feature = "docker-tests")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolve_backup_location_from_s3_finds_mariadb_physical_and_logical_backups(

@@ -23,7 +23,11 @@
 # Inputs (environment): PGDATA, the libpq PG* variables, WAL-G's settings,
 # TEMPS_BACKUP_SLOT (the slot's name) and TEMPS_BACKUP_PIDFILE (where this
 # shell's pid is written, so a cancelled backup can be stopped: TERM ends the
-# running WAL-G and the session, and removes the file).
+# running WAL-G and the session, and removes the file). The running WAL-G's
+# pid is in "$TEMPS_BACKUP_PIDFILE.child", for a stop that has to kill.
+#
+# No child gets the session's descriptor (3): closing it in this shell ends
+# the session, and with it the slot, whatever a child is doing.
 
 set -u
 work=$(mktemp -d /tmp/temps-walg-backup.XXXXXX) || exit 70
@@ -33,16 +37,27 @@ child=""
 session=""
 cleanup() {
   status=$?
+  # Closing the descriptor ends the session, which drops the slot.
+  exec 3>&- 2>/dev/null
   if [ -n "$child" ]; then
     kill "$child" 2>/dev/null
+    # A WAL-G that ignores TERM is killed after 10 seconds. Polled here, not
+    # by a background killer: nothing this script starts may outlive it, or
+    # the container's init reaps it (a postmaster run as PID 1 takes a
+    # signalled stray for a crashed backend and restarts).
+    tries=0
+    while kill -0 "$child" 2>/dev/null && [ "$tries" -lt 100 ]; do
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    kill -KILL "$child" 2>/dev/null
     wait "$child" 2>/dev/null
   fi
-  exec 3>&- 2>/dev/null
   if [ -n "$session" ]; then
     wait "$session" 2>/dev/null
   fi
   rm -rf "$work"
-  rm -f "$TEMPS_BACKUP_PIDFILE"
+  rm -f "$TEMPS_BACKUP_PIDFILE" "$TEMPS_BACKUP_PIDFILE.child"
   exit "$status"
 }
 trap cleanup EXIT
@@ -52,6 +67,19 @@ mkfifo "$session_in" || exit 70
 psql -X -At -v ON_ERROR_STOP=1 <"$session_in" >"$session_out" 2>&1 &
 session=$!
 exec 3>"$session_in"
+
+# run_child COMMAND...: run COMMAND, stoppable, without the session's
+# descriptor; returns its status.
+run_child() {
+  "$@" 3>&- &
+  child=$!
+  echo "$child" > "$TEMPS_BACKUP_PIDFILE.child"
+  wait "$child"
+  ran=$?
+  child=""
+  rm -f "$TEMPS_BACKUP_PIDFILE.child"
+  return "$ran"
+}
 
 # ask TAG SQL: run SQL (one value) in the held session and print its answer.
 ask() {
@@ -75,12 +103,7 @@ ask() {
 
 start=$(ask start "SELECT file_name FROM pg_walfile_name_offset((SELECT lsn FROM pg_create_physical_replication_slot('$TEMPS_BACKUP_SLOT', true, true)))") || exit $?
 
-wal-g backup-push "$PGDATA" &
-child=$!
-wait "$child"
-pushed=$?
-child=""
-[ "$pushed" -eq 0 ] || exit "$pushed"
+run_child wal-g backup-push "$PGDATA" || exit $?
 
 end=$(ask end "SELECT file_name FROM pg_walfile_name_offset(pg_current_wal_lsn())") || exit $?
 timeline=$(printf '%s' "$start" | cut -c1-8)
@@ -100,15 +123,9 @@ if [ "$count" -eq 0 ] || [ "$first" != "$start" ]; then
   exit 73
 fi
 if [ "$timeline" != "00000001" ] && [ -f "$PGDATA/pg_wal/$timeline.history" ]; then
-  wal-g wal-push "$PGDATA/pg_wal/$timeline.history" &
-  child=$!
-  wait "$child" || exit $?
-  child=""
+  run_child wal-g wal-push "$PGDATA/pg_wal/$timeline.history" || exit $?
 fi
 while read -r segment; do
-  wal-g wal-push "$PGDATA/pg_wal/$segment" &
-  child=$!
-  wait "$child" || exit $?
-  child=""
+  run_child wal-g wal-push "$PGDATA/pg_wal/$segment" || exit $?
 done < "$work/segments"
 echo "temps-wal-range: $start $last $count"

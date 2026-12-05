@@ -200,9 +200,12 @@ async fn require_store_reachable(
 }
 
 /// Stop the backup `backup_uuid` that [`CLUSTER_BACKUP_SCRIPT`] runs in
-/// `container_name`: `TERM` (its trap stops WAL-G and closes the session that
-/// holds the slot), then `KILL` after [`STOP_GRACE_SECS`]. Best effort and
-/// bounded; nothing to do when it already ended.
+/// `container_name`: `TERM` (its trap closes the session that holds the slot
+/// and stops WAL-G, killing it if it ignores `TERM`), then, after
+/// [`STOP_GRACE_SECS`], `KILL` for its running WAL-G and then (once the
+/// script, still alive, has reaped it) for the script. Killing the script
+/// also ends the session: only it holds the session's input.
+/// Best effort and bounded; nothing to do when it already ended.
 pub async fn stop_backup(
     docker: &Docker,
     service_id: i32,
@@ -216,7 +219,11 @@ pub async fn stop_backup(
          while [ -f \"$TEMPS_BACKUP_PIDFILE\" ] && [ \"$waited\" -lt {ticks} ]; do \
            sleep 0.2; waited=$((waited + 1)); \
          done; \
-         if [ -f \"$TEMPS_BACKUP_PIDFILE\" ]; then kill -KILL \"$pid\" 2>/dev/null; echo killed; \
+         if [ -f \"$TEMPS_BACKUP_PIDFILE\" ]; then \
+           kill -KILL \"$(cat \"$TEMPS_BACKUP_PIDFILE.child\" 2>/dev/null)\" 2>/dev/null; \
+           sleep 0.5; \
+           kill -KILL \"$pid\" 2>/dev/null; \
+           rm -f \"$TEMPS_BACKUP_PIDFILE\" \"$TEMPS_BACKUP_PIDFILE.child\"; echo killed; \
          else echo stopped; fi",
         ticks = STOP_GRACE_SECS * 5
     );
@@ -260,6 +267,46 @@ pub async fn stop_backup(
             "Stopping the cancelled cluster WAL-G backup did not finish in time; it may run to \
              its end"
         ),
+    }
+}
+
+/// Stops a cluster backup's script in its container ([`stop_backup`]) when
+/// dropped armed: the future running it was dropped, so nothing else will.
+struct StopOnDrop {
+    stop: Option<(Docker, i32, String, String)>,
+}
+
+impl StopOnDrop {
+    fn disarm(mut self) {
+        self.stop = None;
+    }
+
+    async fn stop_now(mut self) {
+        if let Some((docker, service_id, container, backup_uuid)) = self.stop.take() {
+            stop_backup(&docker, service_id, &container, &backup_uuid).await;
+        }
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let Some((docker, service_id, container, backup_uuid)) = self.stop.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    stop_backup(&docker, service_id, &container, &backup_uuid).await;
+                });
+            }
+            Err(_) => warn!(
+                service_id,
+                container = %container,
+                backup_uuid,
+                "A cluster WAL-G backup was abandoned outside a runtime and cannot be stopped; \
+                 it runs to its end in the member's container"
+            ),
+        }
     }
 }
 
@@ -310,14 +357,27 @@ pub async fn cluster_walg_base_backup(
         prefix = %prefix,
         "Running a self-contained WAL-G base backup on the cluster's primary"
     );
-    let output =
-        match run_walg_exec(docker, &container_name, CLUSTER_BACKUP_SCRIPT, &env, cancel).await {
-            Err(WalgBaseBackupError::Cancelled { container }) => {
-                stop_backup(docker, service_id, &container_name, &backup_uuid).await;
-                return Err(WalgBaseBackupError::Cancelled { container });
-            }
-            other => other?,
-        };
+    // Stops the backup in the container if this future is dropped before
+    // it returns (the caller's own cancel or deadline won the race).
+    let stop_on_drop = StopOnDrop {
+        stop: Some((
+            docker.clone(),
+            service_id,
+            container_name.clone(),
+            backup_uuid.clone(),
+        )),
+    };
+    let ran = run_walg_exec(docker, &container_name, CLUSTER_BACKUP_SCRIPT, &env, cancel).await;
+    let output = match ran {
+        Err(WalgBaseBackupError::Cancelled { container }) => {
+            stop_on_drop.stop_now().await;
+            return Err(WalgBaseBackupError::Cancelled { container });
+        }
+        other => {
+            stop_on_drop.disarm();
+            other?
+        }
+    };
     if output.exit_code != 0 {
         let or_empty = |text: &str| match text.trim() {
             "" => "<empty>".to_string(),
@@ -1047,37 +1107,52 @@ mod docker_tests {
         fixture.finish(body).await;
     }
 
-    /// The reported failure: cancelling a backup left WAL-G uploading in
-    /// the member's container, and the node's backup slot stayed taken until
-    /// it ended. Cancelling now stops it there, closes the session that holds
-    /// the temporary slot, and removes the pid file.
-    #[tokio::test]
-    async fn a_cancelled_cluster_backup_stops_in_the_members_container() {
+    /// How a test ends a running backup.
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        /// Its cancellation token fires.
+        Cancel,
+        /// Its future is dropped, as the executor drops an engine whose
+        /// cancel or deadline won the race.
+        Drop,
+    }
+
+    /// Run a backup whose `wal-g backup-push` uploads until stopped (and,
+    /// with `ignores_term`, ignores `TERM`), end it with `ending`, and check
+    /// that nothing of it is left in the member's container: no WAL-G, no
+    /// slot, no pid file.
+    async fn a_backup_ended_by(ending: Ending, ignores_term: bool) {
         let Some(fixture) = fixture().await else {
             return;
         };
         let body = async {
             let store = start_store(&fixture).await?;
-            // A `wal-g` whose backup-push uploads until it is stopped.
             let member = start_member(&fixture, Some("/tmp/fakebin")).await?;
             let docker = fixture.docker.clone();
+            let on_term = if ignores_term {
+                r#"trap '' TERM"#
+            } else {
+                r#"trap 'kill \$s; wait \$s; exit 143' TERM"#
+            };
             let (code, output) = shell(
                 &docker,
                 &member,
-                r#"set -e
+                &format!(
+                    r#"set -e
 mkdir -p /tmp/fakebin
-real=$(PATH=${PATH#/tmp/fakebin:}; command -v wal-g)
+real=$(PATH=${{PATH#/tmp/fakebin:}}; command -v wal-g)
 cat > /tmp/fakebin/wal-g <<SCRIPT
 #!/bin/sh
 if [ "\$1" = backup-push ]; then
-  trap 'kill \$s; exit 143' TERM
+  {on_term}
   sleep 600 & s=\$!
   wait \$s
   exit 143
 fi
 exec $real "\$@"
 SCRIPT
-chmod +x /tmp/fakebin/wal-g"#,
+chmod +x /tmp/fakebin/wal-g"#
+                ),
             )
             .await?;
             assert_eq!(code, 0, "{output}");
@@ -1090,23 +1165,27 @@ chmod +x /tmp/fakebin/wal-g"#,
                 let cancel = cancel.clone();
                 async move { cluster_walg_base_backup(&docker, request, &cancel).await }
             });
-            // Wait until the slot is held and the upload runs.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                let probe = super::super::postgres_walg_backup::probe_backup_push(
+            let probe = || async {
+                super::super::postgres_walg_backup::probe_backup_push(
                     &docker,
                     &member,
                     &CancellationToken::new(),
                 )
                 .await
-                .map_err(|error| error.to_string())?;
-                let slots = sql(
+                .map_err(|error| error.to_string())
+            };
+            let slots = || {
+                sql(
                     &docker,
                     &member,
                     "SELECT count(*) FROM pg_replication_slots",
                     Duration::ZERO,
                 )
-                .await?;
+            };
+            // Wait until the slot is held and the upload runs.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (probe, slots) = (probe().await?, slots().await?);
                 if probe == super::super::postgres_walg_backup::BackupPushProbe::Running
                     && slots == "1"
                 {
@@ -1120,50 +1199,70 @@ chmod +x /tmp/fakebin/wal-g"#,
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
 
-            cancel.cancel();
-            let ended = tokio::time::timeout(Duration::from_secs(60), running)
-                .await
-                .map_err(|_| "the cancelled backup did not return".to_string())?
-                .map_err(|error| error.to_string())?;
-            assert!(
-                matches!(ended, Err(WalgBaseBackupError::Cancelled { .. })),
-                "{:?}",
-                ended.map(|outcome| outcome.stdout)
-            );
-            assert_eq!(
-                super::super::postgres_walg_backup::probe_backup_push(
+            match ending {
+                Ending::Cancel => {
+                    cancel.cancel();
+                    let ended = tokio::time::timeout(Duration::from_secs(60), running)
+                        .await
+                        .map_err(|_| "the cancelled backup did not return".to_string())?
+                        .map_err(|error| error.to_string())?;
+                    assert!(
+                        matches!(ended, Err(WalgBaseBackupError::Cancelled { .. })),
+                        "{:?}",
+                        ended.map(|outcome| outcome.stdout)
+                    );
+                }
+                Ending::Drop => running.abort(),
+            }
+            // Dropped, the stop runs on its own task: wait for it, bounded.
+            let deadline = Instant::now() + STOP_EXEC_TIMEOUT + Duration::from_secs(5);
+            loop {
+                let (probe, slots) = (probe().await?, slots().await?);
+                let (pidfile_left, _) = shell(
                     &docker,
                     &member,
-                    &CancellationToken::new()
+                    &format!("test -e {}", backup_pidfile(&backup_uuid)),
                 )
-                .await
-                .map_err(|error| error.to_string())?,
-                super::super::postgres_walg_backup::BackupPushProbe::Idle,
-                "WAL-G still uploads after the cancel"
-            );
-            assert_eq!(
-                sql(
-                    &docker,
-                    &member,
-                    "SELECT count(*) FROM pg_replication_slots",
-                    Duration::ZERO
-                )
-                .await?,
-                "0",
-                "the cancelled backup's slot is still held"
-            );
-            let (pidfile_left, _) = shell(
-                &docker,
-                &member,
-                &format!("test -e {}", backup_pidfile(&backup_uuid)),
-            )
-            .await?;
-            assert_ne!(
-                pidfile_left, 0,
-                "the cancelled backup's pid file is still there"
-            );
-            Ok::<(), String>(())
+                .await?;
+                if probe == super::super::postgres_walg_backup::BackupPushProbe::Idle
+                    && slots == "0"
+                    && pidfile_left != 0
+                {
+                    return Ok(());
+                }
+                if Instant::now() > deadline {
+                    return Err(format!(
+                        "after {ending:?} the backup is still there: WAL-G {probe:?}, slots \
+                         {slots}, pid file left: {}",
+                        pidfile_left == 0
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         };
         fixture.finish(body).await;
+    }
+
+    /// The reported failure: cancelling a backup left WAL-G uploading in
+    /// the member's container, and the node's backup slot stayed taken until
+    /// it ended. Cancelling now stops it there, closes the session that holds
+    /// the temporary slot, and removes the pid file.
+    #[tokio::test]
+    async fn a_cancelled_cluster_backup_stops_in_the_members_container() {
+        a_backup_ended_by(Ending::Cancel, false).await;
+    }
+
+    /// A WAL-G that ignores `TERM` is killed, and the slot is dropped even
+    /// so: WAL-G never holds the session's input.
+    #[tokio::test]
+    async fn a_cancelled_backup_whose_walg_ignores_term_is_still_stopped() {
+        a_backup_ended_by(Ending::Cancel, true).await;
+    }
+
+    /// The executor drops the engine's future when its cancel or deadline
+    /// wins the race; the backup is stopped in the container all the same.
+    #[tokio::test]
+    async fn a_dropped_cluster_backup_is_stopped_in_the_members_container() {
+        a_backup_ended_by(Ending::Drop, false).await;
     }
 }

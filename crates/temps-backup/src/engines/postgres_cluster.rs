@@ -45,6 +45,7 @@ use super::postgres_walg::{
 use super::v2_common;
 use super::walg_size::load_backup_size_bytes;
 use crate::execution::engine_v2::{BackupContext, BackupEngine, BackupError, BackupOutcome};
+use crate::execution::stop_on_drop::StopOnDrop;
 
 pub(crate) const ENGINE_KEY: &str = "postgres_cluster";
 
@@ -365,11 +366,67 @@ async fn backup_on_this_host(
 }
 
 /// The node half, on the worker that runs the primary, by its agent.
+///
+/// A cancelled backup is stopped on the node, and so is one whose future is
+/// dropped (the executor drops it when the cancel or the runtime limit wins
+/// its race): the node would otherwise run `backup-push` to its end and keep
+/// its backup slot taken until then.
 #[allow(
     clippy::too_many_arguments,
     reason = "one argument per input of the worker's request; a struct would only rename them"
 )]
 async fn backup_on_worker(
+    deps: &PostgresClusterDeps,
+    ctx: &BackupContext,
+    service: &temps_entities::external_services::Model,
+    primary: &ServiceMemberInfo,
+    node_id: i32,
+    s3_source_id: i32,
+    bucket_path: &str,
+    backup_uuid: &str,
+) -> Result<WalgBaseBackupOutcome, BackupError> {
+    let stop = StopOnDrop::arm(
+        format!(
+            "cluster WAL-G backup {backup_uuid} of service {} on node {node_id}",
+            service.id
+        ),
+        stop_worker_backup(
+            Arc::clone(&deps.external_service_manager),
+            service.id,
+            node_id,
+            backup_uuid.to_string(),
+        ),
+    );
+    let ran = run_backup_on_worker(
+        deps,
+        ctx,
+        service,
+        primary,
+        node_id,
+        s3_source_id,
+        bucket_path,
+        backup_uuid,
+    )
+    .await;
+    match ran {
+        Err(BackupError::Cancelled) => {
+            stop.stop_now().await;
+            Err(BackupError::Cancelled)
+        }
+        other => {
+            stop.disarm();
+            other
+        }
+    }
+}
+
+/// [`backup_on_worker`] without its stop: a cancel returns
+/// [`BackupError::Cancelled`] and leaves the node's run to the caller.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per input of the worker's request; a struct would only rename them"
+)]
+async fn run_backup_on_worker(
     deps: &PostgresClusterDeps,
     ctx: &BackupContext,
     service: &temps_entities::external_services::Model,
@@ -421,10 +478,7 @@ async fn backup_on_worker(
         |wait| super::worker_agent::wait_for_node_slot_minting(ctx.backup_id, service.id, wait),
     );
     let result = tokio::select! {
-        _ = ctx.cancel.cancelled() => {
-            stop_worker_backup(deps, service, node_id, backup_uuid).await;
-            return Err(BackupError::Cancelled);
-        }
+        _ = ctx.cancel.cancelled() => return Err(BackupError::Cancelled),
         result = request => result?,
     };
     let result = match result {
@@ -441,7 +495,7 @@ async fn backup_on_worker(
                 "The cluster WAL-G backup request to the primary's node went unanswered \
                  ({detail}); following the node's backup until it ends"
             );
-            let outcome = await_worker_backup(
+            await_worker_backup(
                 &BACKUP_OUTCOME_WAIT,
                 &ctx.cancel,
                 service,
@@ -456,14 +510,7 @@ async fn backup_on_worker(
                         )
                 },
             )
-            .await;
-            match outcome {
-                Err(BackupError::Cancelled) => {
-                    stop_worker_backup(deps, service, node_id, backup_uuid).await;
-                    return Err(BackupError::Cancelled);
-                }
-                outcome => outcome?,
-            }
+            .await?
         }
         Err(e) => {
             return Err(BackupError::Failed {
@@ -483,51 +530,56 @@ async fn backup_on_worker(
 const STOP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Ask the node to stop the cluster backup it runs under `backup_uuid`, for
-/// a cancelled backup. Best effort and bounded: the cancel stands whatever
+/// a backup cancelled or out of time here. Best effort and bounded: the end stands whatever
 /// the node answers, and what became of the run there is logged.
 async fn stop_worker_backup(
-    deps: &PostgresClusterDeps,
-    service: &temps_entities::external_services::Model,
+    manager: Arc<temps_providers::ExternalServiceManager>,
+    service_id: i32,
     node_id: i32,
-    backup_uuid: &str,
+    backup_uuid: String,
 ) {
+    let backup_uuid = backup_uuid.as_str();
     use temps_providers::remote_service_client::PostgresWalgBackupCancel;
     let asked = tokio::time::timeout(
         STOP_REQUEST_TIMEOUT,
-        deps.external_service_manager
-            .cancel_walg_backup_worker_postgres_cluster(service.id, node_id, backup_uuid),
+        manager.cancel_walg_backup_worker_postgres_cluster(service_id, node_id, backup_uuid),
     )
     .await;
     match asked {
         Ok(Ok(PostgresWalgBackupCancel::Cancelling)) => info!(
-            service_id = service.id,
+            service_id,
             node_id,
             backup_uuid,
-            "Cluster WAL-G backup cancelled; the node is stopping it and frees its backup slot              when it has"
+            "Cluster WAL-G backup ended here (cancelled or out of time); the node is stopping it and frees its backup slot \
+             when it has"
         ),
         Ok(Ok(PostgresWalgBackupCancel::NotRunning)) => info!(
-            service_id = service.id,
+            service_id,
             node_id,
             backup_uuid,
-            "Cluster WAL-G backup cancelled; it no longer runs on the node"
+            "Cluster WAL-G backup ended here (cancelled or out of time); it no longer runs on the node"
         ),
         Ok(Ok(PostgresWalgBackupCancel::NotCancellable { reason })) => warn!(
-            service_id = service.id,
+            service_id,
             node_id,
             backup_uuid,
-            "Cluster WAL-G backup cancelled, but the node cannot stop it ({reason}); it runs to              its end there, and the node takes no other backup of the service until then"
+            "Cluster WAL-G backup ended here (cancelled or out of time), but the node cannot stop it ({reason}); it runs to \
+             its end there, and the node takes no other backup of the service until then"
         ),
         Ok(Err(error)) => warn!(
-            service_id = service.id,
+            service_id,
             node_id,
             backup_uuid,
-            "Cluster WAL-G backup cancelled, but the node could not be asked to stop it              ({error}); an agent without the stop endpoint runs it to its end, and takes no              other backup of the service until then"
+            "Cluster WAL-G backup ended here (cancelled or out of time), but the node could not be asked to stop it \
+             ({error}); an agent without the stop endpoint runs it to its end, and takes no \
+             other backup of the service until then"
         ),
         Err(_) => warn!(
-            service_id = service.id,
+            service_id,
             node_id,
             backup_uuid,
-            "Cluster WAL-G backup cancelled, but the node did not answer the stop request              within {} s; it may run to its end there",
+            "Cluster WAL-G backup ended here (cancelled or out of time), but the node did not answer the stop request \
+             within {} s; it may run to its end there",
             STOP_REQUEST_TIMEOUT.as_secs()
         ),
     }
