@@ -69,7 +69,11 @@ pub(crate) fn spawn(
     encryption_service: Arc<EncryptionService>,
     api: Router,
 ) {
-    let app = api.layer(axum::middleware::from_fn(only_node_routes));
+    // Wraps the shared router instead of layering it, which would copy every
+    // route of the console API for a listener most installs never bind.
+    let app = Router::new()
+        .fallback_service(api)
+        .layer(axum::middleware::from_fn(only_node_routes));
     tokio::spawn(async move {
         let mut connections = ConnectionLimits::default();
         loop {

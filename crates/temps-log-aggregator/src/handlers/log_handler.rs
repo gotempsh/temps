@@ -2260,7 +2260,7 @@ mod tests {
             project_id,
         );
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(&url)
             .timeout(std::time::Duration::from_secs(5))

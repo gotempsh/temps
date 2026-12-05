@@ -704,7 +704,7 @@ impl DockerDiskUsageService {
         path_and_query: &str,
     ) -> Result<(u16, Option<String>, Vec<u8>), DockerDiskUsageError> {
         let host = self.host.display();
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(self.timeout)
             .build()
             .map_err(|e| DockerDiskUsageError::Unavailable {

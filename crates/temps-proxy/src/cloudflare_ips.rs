@@ -130,7 +130,7 @@ impl CloudflareIpTrust {
 }
 
 async fn refresh_loop(ranges: Arc<ArcSwap<Vec<IpNetwork>>>) {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = temps_core::http_client::client_builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|e| warn!("Cloudflare IP refresher disabled (HTTP client init failed): {e}"))

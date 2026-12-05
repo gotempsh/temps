@@ -555,9 +555,11 @@ mod tests {
             || {
                 attempts += 1;
                 if attempts < 4 {
-                    reqwest::Client::builder().user_agent("\n").build()
+                    temps_core::http_client::client_builder()
+                        .user_agent("\n")
+                        .build()
                 } else {
-                    reqwest::Client::builder().build()
+                    temps_core::http_client::client_builder().build()
                 }
             },
             temps_core::retry::RetryConfig::new(2)
@@ -624,7 +626,12 @@ mod tests {
             config,
         };
         probe
-            .check(&reqwest::Client::builder().no_proxy().build().unwrap())
+            .check(
+                &temps_core::http_client::client_builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+            )
             .await;
         assert_eq!(probe.state.health.load(Ordering::Relaxed), 2);
         server.abort();

@@ -315,7 +315,7 @@ impl BunnyApi {
     fn with_base_url(base_url: String) -> Self {
         // Never follow redirects: reqwest forwards custom headers such as
         // `AccessKey` to the redirect target, which could leak the key.
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
