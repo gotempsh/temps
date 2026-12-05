@@ -473,6 +473,12 @@ impl PostgresService {
             ..Default::default()
         };
         resource_limits.apply_to_host_config(&mut host_config);
+        // The cluster resolver, so WAL-G reaches a managed store on a worker
+        // by its overlay name; Docker's embedded DNS when there is none.
+        temps_providers_core::cluster_dns::apply_to_host_config(
+            &mut host_config,
+            temps_providers_core::cluster_dns::local_container_dns(),
+        );
 
         ensure_network_exists(docker).await.map_err(|e| {
             EngineError::failed(
@@ -723,6 +729,34 @@ impl PostgresService {
                 .host_config
                 .as_ref()
                 .is_some_and(host_config_missing_init),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether the container was created without the cluster resolver this
+    /// host now has (see `temps_providers_core::cluster_dns`). Returns false
+    /// when it can't be determined, like the drift checks above.
+    pub(super) async fn container_missing_cluster_resolver(
+        &self,
+        container: &bollard::models::ContainerSummary,
+    ) -> bool {
+        let Some(dns) = temps_providers_core::cluster_dns::local_container_dns() else {
+            return false;
+        };
+        let Some(id) = container.id.as_deref() else {
+            return false;
+        };
+        match self
+            .docker
+            .inspect_container(
+                id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(info) => info.host_config.as_ref().is_some_and(|host_config| {
+                temps_providers_core::cluster_dns::missing_resolver(host_config, Some(&dns))
+            }),
             Err(_) => false,
         }
     }

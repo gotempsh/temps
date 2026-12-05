@@ -571,6 +571,10 @@ impl ExternalService for PostgresService {
             // postmaster as PID 1 with the old healthcheck; both are fixed
             // at creation, so only a recreate applies them.
             let init_drift = self.container_missing_init(container).await;
+            // A container created before the control plane gave its local
+            // PostgreSQL the cluster resolver cannot resolve a managed
+            // store's overlay name; DNS is fixed at creation.
+            let dns_drift = self.container_missing_cluster_resolver(container).await;
             // ADR 093: server TLS is baked into the CMD (and the certificate
             // into a label), so turning it on or off, or a renewed
             // certificate, takes a recreate. Only decided with a hydrated
@@ -595,18 +599,23 @@ impl ExternalService for PostgresService {
                 }
                 None => None,
             };
-            let drift =
-                archive_drift || preload_drift || init_drift || tls_drift || env_drift.is_some();
+            let drift = archive_drift
+                || preload_drift
+                || init_drift
+                || dns_drift
+                || tls_drift
+                || env_drift.is_some();
             if drift {
                 info!(
                     "Container {} has config drift (archive_mode drift={}, \
                      shared_preload_libraries drift={}, init process drift={}, \
-                     server TLS drift={}, environment drift={}, desired archive_mode={}). \
-                     Recreating to apply correct config.",
+                     cluster resolver drift={}, server TLS drift={}, environment drift={}, \
+                     desired archive_mode={}). Recreating to apply correct config.",
                     container_name,
                     archive_drift,
                     preload_drift,
                     init_drift,
+                    dns_drift,
                     tls_drift,
                     env_drift.as_deref().unwrap_or("none"),
                     desired_enable_archiving
