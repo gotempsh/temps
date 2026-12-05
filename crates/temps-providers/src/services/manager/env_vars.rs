@@ -26,8 +26,13 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<HashMap<String, String>>, ExternalServiceError> {
-        self.build_cluster_env_vars_for_resource(service, parameters, None)
-            .await
+        self.build_cluster_env_vars_for_resource(
+            service,
+            parameters,
+            None,
+            ClusterEnvPurpose::Preview,
+        )
+        .await
     }
 
     /// Build cluster env vars, optionally provisioning a per-tenant
@@ -41,11 +46,15 @@ impl ExternalServiceManager {
     /// When `resource_name` is `None`, fall back to the cluster's
     /// configured `database` parameter — kept for the legacy callers
     /// that want a generic cluster-level view.
+    ///
+    /// `purpose` decides whether the monitor is asked which member is
+    /// primary (see [`ClusterEnvPurpose`]).
     async fn build_cluster_env_vars_for_resource(
         &self,
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
         resource_name: Option<&str>,
+        purpose: ClusterEnvPurpose,
     ) -> Result<Option<HashMap<String, String>>, ExternalServiceError> {
         if service.topology != "cluster" {
             return Ok(None);
@@ -97,10 +106,9 @@ impl ExternalServiceManager {
         }
 
         // The single-host URL should name the writable member. Only a
-        // deployment (a resource is being provisioned) asks the monitor:
-        // previews and name listings must not wait on it, and the deployment
-        // is what bakes the value in.
-        let primary = if resource_name.is_some() {
+        // deployment asks the monitor: previews and name listings must not
+        // wait on it, and the deployment is what bakes the value in.
+        let primary = if purpose == ClusterEnvPurpose::Deployment {
             let health = self.cluster_health(service).await;
             let primary = healthy_writable_primary_nodename(&health).map(str::to_string);
             if primary.is_none() {
@@ -260,7 +268,12 @@ impl ExternalServiceManager {
         // standalone path.
         if service.topology == "cluster" && service.service_type == "postgres" {
             if let Some(cluster_vars) = self
-                .build_cluster_env_vars_for_resource(&service, &parameters, Some(&resource_name))
+                .build_cluster_env_vars_for_resource(
+                    &service,
+                    &parameters,
+                    Some(&resource_name),
+                    ClusterEnvPurpose::Deployment,
+                )
                 .await?
             {
                 return Ok(cluster_vars);
@@ -679,7 +692,12 @@ impl ExternalServiceManager {
 
         if service.topology == "cluster" && service.service_type == "postgres" {
             if let Some(cluster_vars) = self
-                .build_cluster_env_vars_for_resource(&service, &parameters, Some(&resource_name))
+                .build_cluster_env_vars_for_resource(
+                    &service,
+                    &parameters,
+                    Some(&resource_name),
+                    ClusterEnvPurpose::Preview,
+                )
                 .await?
             {
                 return Ok(cluster_vars);
@@ -1184,6 +1202,17 @@ impl temps_core::SandboxRuntimeCredentialsProvider for ExternalServiceManager {
                 },
             })
     }
+}
+
+/// Who the cluster variables are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterEnvPurpose {
+    /// A deployment or sandbox that bakes the values in: asks the monitor
+    /// which member is primary, so `POSTGRES_PRIMARY_URL` names it.
+    Deployment,
+    /// A preview or listing: never waits on the monitor, so
+    /// `POSTGRES_PRIMARY_URL` names the first running member.
+    Preview,
 }
 
 /// The variables an app linked to a PostgreSQL HA cluster gets, from its
