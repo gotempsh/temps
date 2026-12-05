@@ -50,6 +50,19 @@ pub enum MemberAddressError {
 
     #[error("could not update the DNS records of the control plane's cluster members: {0}")]
     Registry(#[from] temps_dns::DnsRegistryError),
+
+    #[error(
+        "could not give the stopped cluster member(s) {members} a free address on the control \
+         plane's overlay network '{network}', so they may fail to start; their DNS records \
+         were still updated: {source}"
+    )]
+    Repin {
+        network: String,
+        members: String,
+        /// Boxed: `NetworkError` is large and this is a rare path.
+        #[source]
+        source: Box<temps_network::NetworkError>,
+    },
 }
 
 /// The members, by container name, that are stopped while another running
@@ -105,23 +118,19 @@ impl ExternalServiceManager {
             .map_err(overlay_error)?;
 
         let stranded = members_to_repin(&occupancy, &members);
-        if !stranded.is_empty() {
-            let repinned = static_address::repin_taken(docker, &network, |name| {
+        let repair = if stranded.is_empty() {
+            Ok(Vec::new())
+        } else {
+            static_address::repin_taken(docker, &network, |name| {
                 stranded.iter().any(|member| member == name)
             })
             .await
-            .map_err(overlay_error)?;
-            for moved in repinned {
-                warn!(
-                    container = %moved.container_name,
-                    previous = %moved.previous,
-                    holder = %moved.holder,
-                    address = %moved.address,
-                    "a stopped cluster member's overlay address is held by another container; \
-                     gave the member a new one so it can start"
-                );
-            }
-        }
+            .map_err(|source| MemberAddressError::Repin {
+                network: network.clone(),
+                members: stranded.join(", "),
+                source: Box::new(source),
+            })
+        };
 
         // Re-pinning only touches stopped containers, so the running ones
         // read above are still what is running.
@@ -130,12 +139,48 @@ impl ExternalServiceManager {
             .into_iter()
             .map(|(name, address)| (name, IpAddr::V4(address)))
             .collect();
-        Ok(Some(
-            self.dns_registry
-                .follow_member_addresses(None, &observed)
-                .await?,
-        ))
+        follow_despite_repair(
+            repair,
+            self.dns_registry.follow_member_addresses(None, &observed),
+        )
+        .await
+        .map(Some)
     }
+}
+
+/// Update the members' DNS records whatever the re-pin did, then report the
+/// re-pin's outcome. A failed re-pin must not keep a stopped member's record
+/// naming the container that now holds its address: the follow withdraws it
+/// while the member is not running. When both fail the DNS error is
+/// returned, since it is the one that leaves records wrong, and the re-pin
+/// error is logged.
+async fn follow_despite_repair<F>(
+    repair: Result<Vec<static_address::Repinned>, MemberAddressError>,
+    follow: F,
+) -> Result<temps_dns::MemberFollow, MemberAddressError>
+where
+    F: std::future::Future<Output = Result<temps_dns::MemberFollow, temps_dns::DnsRegistryError>>,
+{
+    let followed = follow.await;
+    let repinned = match (repair, &followed) {
+        (Ok(repinned), _) => repinned,
+        (Err(repair), Ok(_)) => return Err(repair),
+        (Err(repair), Err(_)) => {
+            warn!(error = %repair, "re-pinning the control plane's cluster members failed too");
+            return Ok(followed?);
+        }
+    };
+    for moved in repinned {
+        warn!(
+            container = %moved.container_name,
+            previous = %moved.previous,
+            holder = %moved.holder,
+            address = %moved.address,
+            "a stopped cluster member's overlay address is held by another container; \
+             gave the member a new one so it can start"
+        );
+    }
+    Ok(followed?)
 }
 
 #[cfg(test)]
@@ -195,6 +240,75 @@ mod tests {
             members_to_repin(&occupancy, &members),
             vec!["postgres-orders-monitor".to_string()]
         );
+    }
+
+    fn repin_failure() -> MemberAddressError {
+        MemberAddressError::Repin {
+            network: "overlay-test".into(),
+            members: "postgres-orders-monitor".into(),
+            source: Box::new(temps_network::NetworkError::NoFreeAddress {
+                network: "overlay-test".into(),
+                subnet: "10.20.30.0/29".parse().unwrap(),
+                container: "postgres-orders-monitor".into(),
+                reason: "every usable address is held or pinned".into(),
+            }),
+        }
+    }
+
+    /// A failed re-pin (a full subnet, a refused disconnect) must not stop
+    /// the DNS update: the stopped member's record still names the address
+    /// another container now holds until the follow withdraws it. The
+    /// re-pin failure is reported afterwards, naming the member.
+    #[tokio::test]
+    async fn a_failed_repin_still_updates_the_dns_records() {
+        let followed = std::sync::atomic::AtomicBool::new(false);
+        let result = follow_despite_repair(Err(repin_failure()), async {
+            followed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(temps_dns::MemberFollow {
+                withdrawn: 1,
+                ..Default::default()
+            })
+        })
+        .await;
+        assert!(
+            followed.load(std::sync::atomic::Ordering::SeqCst),
+            "the DNS follow ran despite the re-pin failure"
+        );
+        let error = result.expect_err("the re-pin failure is still reported");
+        assert!(
+            matches!(&error, MemberAddressError::Repin { members, .. } if members == "postgres-orders-monitor"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("overlay-test"), "{message}");
+        assert!(message.contains("were still updated"), "{message}");
+    }
+
+    /// When both fail, the DNS error is the one returned: it is what leaves
+    /// records wrong.
+    #[tokio::test]
+    async fn when_both_fail_the_dns_error_is_returned() {
+        let result = follow_despite_repair(Err(repin_failure()), async {
+            Err(temps_dns::DnsRegistryError::Validation {
+                message: "registry unavailable".into(),
+            })
+        })
+        .await;
+        assert!(
+            matches!(result, Err(MemberAddressError::Registry(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_repin_returns_what_the_follow_changed() {
+        let change = temps_dns::MemberFollow {
+            moved: 1,
+            records_moved: 2,
+            ..Default::default()
+        };
+        let result = follow_despite_repair(Ok(Vec::new()), async { Ok(change) }).await;
+        assert_eq!(result.expect("both succeeded"), change);
     }
 
     /// A `--profile control-plane` server runs no containers: nothing to

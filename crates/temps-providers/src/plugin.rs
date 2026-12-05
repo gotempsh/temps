@@ -269,9 +269,8 @@ impl TempsPlugin for ProvidersPlugin {
                             if last_failure.as_deref() != Some(message.as_str()) {
                                 tracing::warn!(
                                     error = %message,
-                                    "could not follow the control plane's cluster member \
-                                     addresses; their DNS records may name stale addresses \
-                                     until this succeeds"
+                                    "could not follow or repair the control plane's cluster \
+                                     member addresses; retrying every interval"
                                 );
                             } else {
                                 tracing::debug!(error = %message, "member address follow still failing");
