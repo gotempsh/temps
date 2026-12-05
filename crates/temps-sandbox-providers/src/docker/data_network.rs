@@ -16,14 +16,17 @@
 //! running or stopped, is still on is left alone, since a stopped sandbox
 //! gets its endpoint back from it when it starts.
 //!
-//! Each new data network is also labelled with this Temps instance's preview
-//! gateway ([`SANDBOX_PREVIEW_GATEWAY_LABEL`]), the instance scope isolated
-//! sandbox networks already carry. The start-up sweep only removes networks
-//! with that label for this instance, so it never races another instance on
-//! the same Docker daemon that is (re)attaching one of its sandboxes, and no
-//! removal touches a network labelled for another instance. Within this
-//! process, a membership change and a sweep of the same sandbox exclude each
-//! other through the same claim a create holds.
+//! Deleting a sandbox removes its own data network. The sweep for networks
+//! left behind ([`DockerSandboxProvider::release_orphaned_data_networks`])
+//! can only infer that a sandbox is gone, so it also needs positive evidence:
+//! - the network is labelled with this Temps instance's preview gateway
+//!   ([`SANDBOX_PREVIEW_GATEWAY_LABEL`], the instance scope isolated sandbox
+//!   networks already carry), so it never races another instance on the same
+//!   Docker daemon that is (re)attaching one of its sandboxes;
+//! - the sandbox's home volume is gone: a rebuild or restore keeps it, and the
+//!   data network with it, while the container is replaced;
+//! - nothing in this process is creating the sandbox or changing who is on its
+//!   data network (the claim a create holds).
 
 use super::*;
 
@@ -134,6 +137,13 @@ pub(super) fn data_networks_of(info: &bollard::models::ContainerInspectResponse)
 pub(super) const MEMBERSHIP_CHANGE_CLAIM_DEADLINE: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+/// How long deleting a sandbox waits for a change of who is on its data
+/// network to finish before leaving the network to the sweep.
+const DELETE_CLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often a claim is tried again while something else holds it.
+const CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// What [`DockerSandboxProvider::remove_data_network_if_unused`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DataNetworkRemoval {
@@ -143,9 +153,6 @@ pub(super) enum DataNetworkRemoval {
     Absent,
     /// The network exists but Temps did not create it; it was not touched.
     NotManaged,
-    /// The network is labelled for another Temps instance's preview gateway
-    /// (another instance on the same Docker daemon); it was not touched.
-    OtherInstance(String),
     /// A sandbox container (running or stopped) is still on the network, so
     /// it was left as it was. Holds the containers' names.
     InUse(Vec<String>),
@@ -155,10 +162,10 @@ pub(super) enum DataNetworkRemoval {
 
 impl DockerSandboxProvider {
     /// Claim the sandbox `container_name` for a change of who is on its data
-    /// network, waiting at most `deadline` for a sweep of it to finish. The
-    /// claim is the one a create holds, so a sweep skips the sandbox while it
-    /// is held. Past the deadline the change is refused with a conflict that
-    /// says why, and nothing was changed.
+    /// network, waiting at most `deadline` for a sweep or delete of it to
+    /// finish. The claim is the one a create holds, so a sweep skips the
+    /// sandbox while it is held. Past the deadline the change is refused with
+    /// a conflict that says why, and nothing was changed.
     pub(super) async fn claim_for_membership_change(
         &self,
         container_name: &str,
@@ -169,18 +176,41 @@ impl DockerSandboxProvider {
             if let Some(guard) = CreateInFlight::try_new(&self.creates_in_flight, container_name) {
                 return Ok(guard);
             }
-            if tokio::time::Instant::now() >= give_up {
+            let now = tokio::time::Instant::now();
+            if now >= give_up {
                 return Err(AgentError::SandboxConflictOnNode {
                     sandbox: container_name.to_string(),
                     node_name: "this node".to_string(),
                     reason: format!(
-                        "the sandbox's leftover networks were still being cleaned up after {}s, \
+                        "the sandbox's networks were still being cleaned up after {}s, \
                          so its data network was not changed; try again",
                         deadline.as_secs()
                     ),
                 });
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Never sleep past the deadline: the last try is at it.
+            tokio::time::sleep(CLAIM_POLL.min(give_up - now)).await;
+        }
+    }
+
+    /// Wait at most `deadline` to claim the sandbox `container_name` for
+    /// removing its data networks, so no change of who is on them runs at the
+    /// same time. `None` when the deadline passed.
+    async fn claim_for_data_network_removal(
+        &self,
+        container_name: &str,
+        deadline: std::time::Duration,
+    ) -> Option<ReapClaim<'_>> {
+        let give_up = tokio::time::Instant::now() + deadline;
+        loop {
+            if let Some(claim) = ReapClaim::try_new(&self.creates_in_flight, container_name) {
+                return Some(claim);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= give_up {
+                return None;
+            }
+            tokio::time::sleep(CLAIM_POLL.min(give_up - now)).await;
         }
     }
 
@@ -203,8 +233,7 @@ impl DockerSandboxProvider {
                 tracing::warn!(
                     sandbox = %handle.sandbox_name,
                     "Could not read the data networks of a sandbox before removing it; \
-                     only the one named after it is removed now, the start-up sweep \
-                     removes any other: {error}"
+                     only the one named after it is removed now: {error}"
                 );
                 Vec::new()
             }
@@ -215,19 +244,51 @@ impl DockerSandboxProvider {
         networks
     }
 
-    /// Remove the sandbox data network `name`, if Temps created it and no
-    /// sandbox container, running or stopped, is on it any more.
+    /// Remove the data networks `networks` of the deleted sandbox
+    /// `container_name`, once no change of who is on them is running (one
+    /// that started before the delete finishes first; one that starts after
+    /// finds the container gone and changes nothing). Best effort: what cannot
+    /// be removed is logged and never fails the delete.
+    pub(super) async fn remove_deleted_sandbox_data_networks(
+        &self,
+        container_name: &str,
+        networks: &[String],
+    ) {
+        if networks.is_empty() {
+            return;
+        }
+        let Some(_claim) = self
+            .claim_for_data_network_removal(container_name, DELETE_CLAIM_DEADLINE)
+            .await
+        else {
+            tracing::warn!(
+                sandbox = container_name,
+                networks = ?networks,
+                "A change of the deleted sandbox's data network did not finish within {}s; \
+                 leaving its data networks",
+                DELETE_CLAIM_DEADLINE.as_secs()
+            );
+            return;
+        };
+        for network in networks {
+            self.remove_data_network_if_unused(network).await;
+        }
+    }
+
+    /// Remove the sandbox data network `target` (its name or ID), if Temps
+    /// created it and no sandbox container, running or stopped, is on it any
+    /// more.
     ///
     /// The other containers on it are the data services Temps attached for
     /// that sandbox; they are detached first (as when a service is taken off
     /// a sandbox) and keep running. Idempotent: a network that is already
     /// gone is [`DataNetworkRemoval::Absent`]. Never fails the caller; every
     /// outcome but `Removed` and `Absent` is logged with its reason.
-    pub(super) async fn remove_data_network_if_unused(&self, name: &str) -> DataNetworkRemoval {
+    pub(super) async fn remove_data_network_if_unused(&self, target: &str) -> DataNetworkRemoval {
         let network = match self
             .docker
             .inspect_network(
-                name,
+                target,
                 None::<bollard::query_parameters::InspectNetworkOptions>,
             )
             .await
@@ -235,9 +296,9 @@ impl DockerSandboxProvider {
             Ok(network) => network,
             Err(error) if docker_error_is_not_found(&error) => return DataNetworkRemoval::Absent,
             Err(error) => {
-                let reason = format!("inspect sandbox data network '{name}': {error}");
+                let reason = format!("inspect sandbox data network '{target}': {error}");
                 tracing::warn!(
-                    network = name,
+                    network = target,
                     "Could not remove a sandbox data network: {reason}"
                 );
                 return DataNetworkRemoval::Failed(reason);
@@ -245,26 +306,13 @@ impl DockerSandboxProvider {
         };
         if !is_temps_data_network(network.name.as_deref(), network.labels.as_ref()) {
             tracing::warn!(
-                network = name,
+                network = target,
                 "Leaving a network named like a sandbox data network that Temps did not create \
                  (it lacks the {SANDBOX_DATA_NETWORK_LABEL}=true label)"
             );
             return DataNetworkRemoval::NotManaged;
         }
-        let gateway = self
-            .config
-            .preview_gateway_container_name
-            .read()
-            .await
-            .clone();
-        if let Some(labelled) = network_labelled_for_another_gateway(&network, &gateway) {
-            tracing::warn!(
-                network = name,
-                network_gateway = %labelled,
-                "Leaving a sandbox data network that belongs to another Temps instance's preview gateway"
-            );
-            return DataNetworkRemoval::OtherInstance(labelled.to_string());
-        }
+        let name = network.name.clone().unwrap_or_else(|| target.to_string());
 
         // Stopped containers keep their endpoint configuration, and are not
         // in the network's own list, so ask for every container on it.
@@ -274,7 +322,7 @@ impl DockerSandboxProvider {
                 all: true,
                 filters: Some(HashMap::from([(
                     "network".to_string(),
-                    vec![name.to_string()],
+                    vec![target.to_string()],
                 )])),
                 ..Default::default()
             }))
@@ -285,7 +333,7 @@ impl DockerSandboxProvider {
                 let reason =
                     format!("list the containers on sandbox data network '{name}': {error}");
                 tracing::warn!(
-                    network = name,
+                    network = %name,
                     "Could not remove a sandbox data network: {reason}"
                 );
                 return DataNetworkRemoval::Failed(reason);
@@ -312,7 +360,7 @@ impl DockerSandboxProvider {
             .collect();
         if !sandboxes.is_empty() {
             tracing::info!(
-                network = name,
+                network = %name,
                 sandboxes = ?sandboxes,
                 "Leaving a sandbox data network that a sandbox is still on"
             );
@@ -332,7 +380,7 @@ impl DockerSandboxProvider {
             match self
                 .docker
                 .disconnect_network(
-                    name,
+                    target,
                     bollard::models::NetworkDisconnectRequest {
                         container: container.clone(),
                         force: Some(true),
@@ -346,7 +394,7 @@ impl DockerSandboxProvider {
                     // Docker refuses the removal below while it is attached,
                     // which is reported there.
                     tracing::warn!(
-                        network = name,
+                        network = %name,
                         container = %container,
                         "Could not detach a service from the data network of a removed sandbox: {error}"
                     );
@@ -354,10 +402,10 @@ impl DockerSandboxProvider {
             }
         }
 
-        match self.docker.remove_network(name).await {
+        match self.docker.remove_network(target).await {
             Ok(()) => {
                 tracing::info!(
-                    network = name,
+                    network = %name,
                     "Removed the data network of a removed sandbox"
                 );
                 DataNetworkRemoval::Removed
@@ -366,26 +414,45 @@ impl DockerSandboxProvider {
             Err(error) => {
                 let reason = format!("remove sandbox data network '{name}': {error}");
                 tracing::warn!(
-                    network = name,
+                    network = %name,
                     "Could not remove the data network of a removed sandbox; it is still in \
-                     use, and the start-up sweep tries again: {reason}"
+                     use: {reason}"
                 );
                 DataNetworkRemoval::Failed(reason)
             }
         }
     }
 
-    /// Remove the sandbox data networks at least `min_age` old that no
-    /// sandbox container is on: those whose removal with their sandbox failed,
-    /// or whose sandbox was removed behind Temps' back. Only networks Temps
-    /// created ([`is_temps_data_network`]) *and* labelled for this instance's
-    /// preview gateway are candidates: another instance on the same daemon may
-    /// be attaching one of its sandboxes right now, which this instance cannot
-    /// see. A sandbox of this instance whose network is being reconfigured,
-    /// or which is being created, holds a claim that makes the sweep skip it,
-    /// and the age keeps a network that is being set up right now. Returns how
-    /// many were removed. Best effort: failures are logged and never block
-    /// the caller.
+    /// Remove the sandbox data networks left behind by sandboxes that no
+    /// longer exist (deleted before data networks were removed with them,
+    /// whose removal failed, or removed behind Temps' back), and log how many.
+    /// Run it in the background after start-up: it is best effort, and each
+    /// network takes a few Docker calls.
+    pub async fn release_orphaned_data_networks(&self) -> usize {
+        let reaped = self
+            .reap_orphaned_data_networks(ORPHANED_NETWORK_MIN_AGE)
+            .await;
+        if reaped > 0 {
+            tracing::info!(
+                networks = reaped,
+                "Released data networks of sandboxes that no longer exist"
+            );
+        }
+        reaped
+    }
+
+    /// Remove the sandbox data networks at least `min_age` old that nothing
+    /// needs any more. A candidate must be one Temps created
+    /// ([`is_temps_data_network`]) for this instance (labelled with its
+    /// preview gateway: another instance on the same daemon may be attaching
+    /// one of its sandboxes right now, which this instance cannot see); its
+    /// sandbox must have no home volume (a rebuild or restore keeps the volume
+    /// and the data network while it replaces the container); and nothing in
+    /// this process may be creating that sandbox or changing who is on its
+    /// data network. The age keeps a network that is being set up right now.
+    /// Each is removed by the ID it was listed with, so a network created
+    /// under the same name since is not. Returns how many were removed. Best
+    /// effort: failures are logged and never block the caller.
     pub(super) async fn reap_orphaned_data_networks(&self, min_age: std::time::Duration) -> usize {
         let networks = match self
             .docker
@@ -425,17 +492,40 @@ impl DockerSandboxProvider {
             {
                 continue;
             }
-            let Some(name) = network.name.as_deref() else {
+            let (Some(name), Some(id)) = (network.name.as_deref(), network.id.as_deref()) else {
+                continue;
+            };
+            let Some(owner) = container_for_data_network(name) else {
                 continue;
             };
             // A create of the sandbox this network is named for, or a change
             // of who is on its data network, waits for the reap, and the reap
             // skips a sandbox that is in either right now.
-            let owner = container_for_data_network(name).unwrap_or_default();
             let Some(_claim) = ReapClaim::try_new(&self.creates_in_flight, &owner) else {
                 continue;
             };
-            if self.remove_data_network_if_unused(name).await == DataNetworkRemoval::Removed {
+            let home_volume = Self::home_volume_name(&owner);
+            match self.docker.inspect_volume(&home_volume).await {
+                Err(error) if docker_error_is_not_found(&error) => {}
+                Ok(_) => {
+                    tracing::debug!(
+                        network = name,
+                        volume = %home_volume,
+                        "Keeping a sandbox data network: its sandbox's home volume still exists"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        network = name,
+                        volume = %home_volume,
+                        "Could not check whether the sandbox of a data network was kept; \
+                         leaving the network: {error}"
+                    );
+                    continue;
+                }
+            }
+            if self.remove_data_network_if_unused(id).await == DataNetworkRemoval::Removed {
                 reaped += 1;
             }
         }

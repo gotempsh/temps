@@ -259,6 +259,33 @@ impl SandboxProvider for DockerSandboxProvider {
         let _membership_change = self
             .claim_for_membership_change(&handle.sandbox_name, MEMBERSHIP_CHANGE_CLAIM_DEADLINE)
             .await?;
+        // A delete of the sandbox that ran while this waited removed its data
+        // network: creating it again now would leave it behind.
+        match self
+            .docker
+            .inspect_container(
+                &handle.sandbox_id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if docker_error_is_not_found(&error) => {
+                return Err(AgentError::SandboxNotFound {
+                    run_id: 0,
+                    sandbox: format!("container {}", handle.sandbox_name),
+                });
+            }
+            Err(error) => {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "docker".to_string(),
+                    reason: format!(
+                        "inspect sandbox '{}' before changing its data network '{network_name}': {error}",
+                        handle.sandbox_name
+                    ),
+                });
+            }
+        }
         let networks = self
             .docker
             .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
@@ -623,10 +650,9 @@ impl SandboxProvider for DockerSandboxProvider {
             .await;
         // Each data network holds a subnet from Docker's finite address
         // pools. Best effort: one that cannot be removed now is logged and
-        // left for the start-up sweep, and never fails the destroy.
-        for network in &data_networks {
-            self.remove_data_network_if_unused(network).await;
-        }
+        // never fails the destroy.
+        self.remove_deleted_sandbox_data_networks(&handle.sandbox_name, &data_networks)
+            .await;
 
         // Only remove the named home volume when the caller asks for a
         // full purge (session *delete*, or ephemeral agent runs). On a
@@ -1285,15 +1311,15 @@ impl SandboxProvider for DockerSandboxProvider {
                 return Ok(());
             }
         }
-        let mut errors = self.remove_isolated_sandbox_network(&full_name).await;
+        let errors = self.remove_isolated_sandbox_network(&full_name).await;
         // A create that failed after the sandbox was joined to its services,
         // or a container removed behind Temps' back, leaves the data network.
+        // This release is how a delete of such a sandbox finishes, so a
+        // network Docker will not remove is logged (by the removal) and does
+        // not stop the rest of the delete. The claim held above already keeps
+        // changes of who is on the network out.
         if let Some(network) = data_network::data_network_for_container(&full_name) {
-            if let DataNetworkRemoval::Failed(reason) =
-                self.remove_data_network_if_unused(&network).await
-            {
-                errors.push(reason);
-            }
+            self.remove_data_network_if_unused(&network).await;
         }
         if errors.is_empty() {
             return Ok(());
