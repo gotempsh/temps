@@ -77,8 +77,35 @@ mod tests {
         value
     }
 
+    /// Set on the copy of this test binary that checks the settings.
+    const CLEAN_PROCESS: &str = "TEMPS_TEST_ALLOCATOR_DEFAULTS";
+    const CHECK: &str = "tests::jemalloc_runs_with_the_compiled_in_settings";
+
+    /// jemalloc reads `_RJEM_MALLOC_CONF` before `main`, so a developer's
+    /// override (heap profiling) would change what this process reports.
+    /// The check runs in a copy of the test binary started without it.
     #[test]
     fn the_compiled_in_allocator_settings_are_the_ones_jemalloc_runs_with() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHECK, "--nocapture", "--test-threads=1"])
+            .env_remove("_RJEM_MALLOC_CONF")
+            .env(CLEAN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Run by the test above, in a process without `_RJEM_MALLOC_CONF`.
+    #[test]
+    fn jemalloc_runs_with_the_compiled_in_settings() {
+        if std::env::var_os(CLEAN_PROCESS).is_none() {
+            return;
+        }
         assert_eq!(super::MALLOC_CONF.last(), Some(&0));
         assert_eq!(option::<u32>(c"opt.narenas"), 4);
         assert!(option::<bool>(c"opt.background_thread"));
