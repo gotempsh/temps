@@ -1649,14 +1649,23 @@ fn entry_from_route(host: String, info: &RouteInfo) -> Option<RouteEntryDto> {
     // Internal zone is always proxied to live containers; static-dir
     // routes don't make sense here and are skipped.
     let backends = match &info.backend {
-        BackendType::Upstream { backends, .. } => backends
-            .iter()
-            .map(|b| RouteBackendDto {
-                address: b.address.clone(),
-                container_id: b.container_id.clone(),
-                container_name: b.container_name.clone(),
-            })
-            .collect(),
+        BackendType::Upstream { backends, .. } => {
+            // A worker's proxy has no view of node heartbeats: replicas on a
+            // silent node are left out of what it is sent while any other
+            // replica can serve, and sent again once the node is back (the
+            // reload that notices either bumps the generation). A route whose
+            // every replica is on a silent node keeps them all.
+            let any_reachable = backends.iter().any(|b| !b.state.node_unreachable());
+            backends
+                .iter()
+                .filter(|b| !any_reachable || !b.state.node_unreachable())
+                .map(|b| RouteBackendDto {
+                    address: b.address.clone(),
+                    container_id: b.container_id.clone(),
+                    container_name: b.container_name.clone(),
+                })
+                .collect()
+        }
         BackendType::StaticDir { .. } => return None,
     };
     Some(RouteEntryDto {
@@ -2091,6 +2100,68 @@ pub(crate) mod tests {
                 Some("global rate limiting is enabled")
             );
         }
+    }
+
+    fn upstream_route(nodes: &[Option<i32>]) -> RouteInfo {
+        RouteInfo {
+            backend: BackendType::Upstream {
+                backends: nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, node_id)| BackendEntry {
+                        address: format!("192.0.2.{}:32000", i + 1),
+                        container_id: Some(format!("replica-{i}")),
+                        container_name: Some(format!("replica-{i}")),
+                        pinned: None,
+                        compose_service: None,
+                        node_id: *node_id,
+                        state: Default::default(),
+                        tier: 0,
+                        capacity: None,
+                        check_health: false,
+                    })
+                    .collect(),
+                round_robin_counter: Arc::new(AtomicUsize::new(0)),
+            },
+            redirect_to: None,
+            status_code: None,
+            project: None,
+            environment: None,
+            deployment: None,
+            cert_eligible: false,
+        }
+    }
+
+    fn silence(route: &RouteInfo, index: usize) {
+        if let BackendType::Upstream { backends, .. } = &route.backend {
+            backends[index].state.set_node_unreachable(true);
+        }
+    }
+
+    #[test]
+    fn a_worker_is_not_sent_replicas_on_a_silent_node_while_another_can_serve() {
+        let route = upstream_route(&[Some(7), Some(8), None]);
+        silence(&route, 1);
+        let entry = entry_from_route("app.temps.local".into(), &route).expect("upstream route");
+        let names: Vec<_> = entry
+            .backends
+            .iter()
+            .filter_map(|b| b.container_name.as_deref())
+            .collect();
+        assert_eq!(names, ["replica-0", "replica-2"]);
+    }
+
+    #[test]
+    fn a_worker_keeps_every_replica_when_all_are_on_silent_nodes() {
+        let route = upstream_route(&[Some(7), Some(8)]);
+        silence(&route, 0);
+        silence(&route, 1);
+        let entry = entry_from_route("app.temps.local".into(), &route).expect("upstream route");
+        assert_eq!(
+            entry.backends.len(),
+            2,
+            "fails open rather than routing nowhere"
+        );
     }
 
     pub(crate) fn test_node(public_ingress_enabled: bool) -> nodes::Model {

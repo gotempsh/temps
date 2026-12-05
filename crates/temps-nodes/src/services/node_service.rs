@@ -740,8 +740,8 @@ pub enum ServingContainers {
 
 /// How long a node may go without a heartbeat before the control plane
 /// treats it as unreachable. The health check marks an `active` node
-/// `offline` after this long.
-pub const NODE_HEARTBEAT_STALE_SECS: i64 = 90;
+/// `offline` after this long. Shared with the proxy and the DNS publisher.
+pub use temps_core::node_liveness::NODE_HEARTBEAT_STALE_SECS;
 
 /// Environments listed by name when a removal reports the ones serving from
 /// a node; the rest are counted.
