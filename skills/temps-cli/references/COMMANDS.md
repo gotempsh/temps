@@ -4315,7 +4315,7 @@ Test connectivity to an existing S3 source using its stored credentials
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--service-id <n>` | Also check from this database service's container, where its backups run | - | No |
+| `--service-id <n>` | Also check from this PostgreSQL service's container, where its WAL-G backups run | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `backups cancel-schedule-run`

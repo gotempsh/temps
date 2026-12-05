@@ -211,9 +211,32 @@ pub struct ArchiveTargetCheckError {
     /// WAL-G's own error, credentials redacted.
     pub message: String,
     /// The container could not connect to the endpoint at all (no TCP
-    /// connection, or no answer within the check's bound), as opposed to a
-    /// target that answered and refused. A retry would only wait again.
+    /// connection within the connection probe's bound), as opposed to a
+    /// target that answered, refused or stalled. A retry would only wait
+    /// again.
     pub unreachable: bool,
+}
+
+/// Whether a failed archive target check is final: only when the
+/// container could not connect at all. A target that answered, refused or
+/// stalled mid-upload (`timeout`'s 124) may accept the next attempt.
+fn check_exit_is_final(exit_code: i64) -> bool {
+    exit_code == UNREACHABLE_EXIT
+}
+
+/// What a failed check reports, from its exit status and redacted output.
+fn check_failure_message(exit_code: i64, output: &str, target: Option<&(String, u16)>) -> String {
+    match exit_code {
+        UNREACHABLE_EXIT => match target {
+            Some((host, port)) => unreachable_probe(output).describe(host, *port),
+            None => "the endpoint could not be connected to".to_string(),
+        },
+        124 => format!(
+            "no answer within {ARCHIVE_TARGET_CHECK_TIMEOUT_SECS} seconds ({})",
+            summarize_walg_output(output)
+        ),
+        _ => summarize_walg_output(output),
+    }
 }
 
 /// Boxed where it is returned: it carries six strings, too large to pass
@@ -1496,26 +1519,9 @@ impl PostgresService {
                 );
                 Ok(settings)
             }
-            UNREACHABLE_EXIT => {
-                let probe = unreachable_probe(&redact.redact(&result.output));
-                let message = match &target {
-                    Some((host, port)) => probe.describe(host, *port),
-                    None => "the endpoint could not be connected to".to_string(),
-                };
-                warn!(
-                    service = %self.name,
-                    endpoint = %settings.endpoint,
-                    error = %message,
-                    "WAL archive target is unreachable from the service's container"
-                );
-                Err(unreachable(message))
-            }
-            124 => Err(unreachable(format!(
-                "no answer within {ARCHIVE_TARGET_CHECK_TIMEOUT_SECS} seconds ({})",
-                summarize_walg_output(&redact.redact(&result.output))
-            ))),
             code => {
-                let message = summarize_walg_output(&redact.redact(&result.output));
+                let message =
+                    check_failure_message(code, &redact.redact(&result.output), target.as_ref());
                 warn!(
                     service = %self.name,
                     endpoint = %settings.endpoint,
@@ -1525,7 +1531,11 @@ impl PostgresService {
                     error = %message,
                     "WAL archive target refused a WAL-G write check"
                 );
-                Err(failure(message))
+                if check_exit_is_final(code) {
+                    Err(unreachable(message))
+                } else {
+                    Err(failure(message))
+                }
             }
         }
     }

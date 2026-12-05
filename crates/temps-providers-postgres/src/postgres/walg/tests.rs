@@ -534,7 +534,7 @@ mod target_check_tests {
         archive_target_check_exec_deadline, archive_target_check_script, archive_target_settings,
         summarize_walg_output, ArchiveTargetCheckError, ARCHIVE_CHECK_PROBE_KEY,
         ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS, ARCHIVE_TARGET_CHECK_TIMEOUT_SECS, CHECK_EXIT_MARKER,
-        CONNECT_EXIT_MARKER, UNREACHABLE_EXIT,
+        check_exit_is_final, check_failure_message, CONNECT_EXIT_MARKER, UNREACHABLE_EXIT,
     };
     use crate::externalsvc::S3Credentials;
     use temps_providers_core::externalsvc::tcp_probe::{ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS};
@@ -754,6 +754,25 @@ mod target_check_tests {
     /// An unreachable target is final: the backup fails once, naming the
     /// endpoint, instead of four attempts and three backoffs (about eight
     /// minutes for a 60-second bound).
+    #[test]
+    fn only_a_failed_connection_ends_the_check_for_good() {
+        assert!(check_exit_is_final(UNREACHABLE_EXIT));
+        assert!(!check_exit_is_final(124), "a stalled upload may pass next time");
+        assert!(!check_exit_is_final(1));
+        let target = ("10.0.0.5".to_string(), 9000);
+        let unreachable = check_failure_message(
+            UNREACHABLE_EXIT,
+            &format!("bash: connect: Connection refused\n{CONNECT_EXIT_MARKER}1\n"),
+            Some(&target),
+        );
+        assert!(unreachable.contains("10.0.0.5:9000"), "{unreachable}");
+        let stalled = check_failure_message(124, "", Some(&target));
+        assert!(
+            stalled.contains(&format!("{ARCHIVE_TARGET_CHECK_TIMEOUT_SECS} seconds")),
+            "{stalled}"
+        );
+    }
+
     #[test]
     fn an_unreachable_target_is_final_and_a_refusal_is_not() {
         let error = |unreachable: bool| {

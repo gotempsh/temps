@@ -117443,7 +117443,7 @@
             }
           },
           {
-            "description": "Also check the connection from inside this service's container, on\nits node: where the service's backups connect from.",
+            "description": "Also check the connection from inside this PostgreSQL service's\ncontainer, on its node: where its WAL-G backups connect from. Other\nengines upload from the control plane and are refused with 400.",
             "in": "query",
             "name": "service_id",
             "required": false,
@@ -117475,7 +117475,7 @@
                 }
               }
             },
-            "description": "The service cannot be checked from (a cluster, or local workloads are disabled)"
+            "description": "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)"
           },
           "401": {
             "content": {

@@ -884,8 +884,11 @@ impl ExternalServiceManager {
             warn!(service_id, node_id, "{warning}");
         }
         // Rewrites `walg.env`, which `archive_command` reads in the
-        // database's container: keep the endpoint that container reaches,
-        // or a refresh would point archiving back at an address it cannot.
+        // database's container. A managed store on another host is written
+        // as its overlay name, which that container reaches; otherwise (no
+        // cluster DNS, no published DNS record, or an endpoint that is not
+        // the store's own listener) the configured endpoint is written, as
+        // before, and `container_s3_endpoint` has logged why.
         let mut destination = scoped.destination;
         let reach = self
             .container_s3_endpoint(&s3_source, Some(node_id))

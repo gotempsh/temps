@@ -56966,8 +56966,9 @@ export type TestS3SourceConnectionData = {
     };
     query?: {
         /**
-         * Also check the connection from inside this service's container, on
-         * its node: where the service's backups connect from.
+         * Also check the connection from inside this PostgreSQL service's
+         * container, on its node: where its WAL-G backups connect from. Other
+         * engines upload from the control plane and are refused with 400.
          */
         service_id?: number | null;
     };
@@ -56976,7 +56977,7 @@ export type TestS3SourceConnectionData = {
 
 export type TestS3SourceConnectionErrors = {
     /**
-     * The service cannot be checked from (a cluster, or local workloads are disabled)
+     * The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)
      */
     400: ProblemDetails;
     /**

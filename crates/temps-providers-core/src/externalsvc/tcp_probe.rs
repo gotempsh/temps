@@ -51,12 +51,19 @@ pub fn probe_env(host: &str, port: u16) -> Vec<String> {
 /// [`PROBE_TIMED_OUT_EXIT`] no answer in time, [`PROBE_UNAVAILABLE_EXIT`]
 /// nothing to probe with, anything else refused or not resolved (its error
 /// is printed).
+///
+/// An `nc` built without `-z` (some BusyBox builds) answers with its usage
+/// and a non-zero status; that is nothing to probe with, not a refusal.
 pub fn connect_probe_fragment(timeout_secs: u64) -> String {
     format!(
         "if command -v bash >/dev/null 2>&1; then \
            timeout {timeout_secs} bash -c 'exec 3<>\"/dev/tcp/${PROBE_HOST_VAR}/${PROBE_PORT_VAR}\"' 2>&1; reach=$?; \
          elif command -v nc >/dev/null 2>&1; then \
-           timeout {timeout_secs} nc -z -w {timeout_secs} \"${PROBE_HOST_VAR}\" \"${PROBE_PORT_VAR}\" 2>&1; reach=$?; \
+           probe_out=$(timeout {timeout_secs} nc -z -w {timeout_secs} \"${PROBE_HOST_VAR}\" \"${PROBE_PORT_VAR}\" 2>&1); reach=$?; \
+           if [ \"$reach\" -ne 0 ]; then case \"$probe_out\" in \
+             *'invalid option'*|*'unrecognized option'*|*'illegal option'*|*'Usage:'*|*'usage:'*) reach={PROBE_UNAVAILABLE_EXIT};; \
+           esac; fi; \
+           if [ -n \"$probe_out\" ]; then printf '%s\\n' \"$probe_out\"; fi; \
          else reach={PROBE_UNAVAILABLE_EXIT}; fi;"
     )
 }
@@ -218,6 +225,79 @@ mod tests {
         assert!(ConnectProbe::Connected
             .describe("fd00::5", 9000)
             .contains("[fd00::5]:9000"));
+    }
+
+    /// Run the probe script in `sh` against `127.0.0.1:port`, with `path`
+    /// as `PATH` when given. `None` when this host cannot run it.
+    fn run_probe(port: u16, path: Option<&std::path::Path>) -> Option<ConnectProbe> {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(connect_probe_script(2))
+            .env(PROBE_HOST_VAR, "127.0.0.1")
+            .env(PROBE_PORT_VAR, port.to_string());
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().ok()?;
+        let code = i64::from(output.status.code().unwrap_or(-1));
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        Some(ConnectProbe::from_exit(code, &text, 2))
+    }
+
+    /// A port something listens on is reported as connected, so the probe
+    /// cannot fail every backup by mistake.
+    #[test]
+    fn an_open_port_is_reported_as_connected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let Some(probe) = run_probe(port, None) else {
+            eprintln!("skipping: no /bin/sh on this host");
+            return;
+        };
+        if probe == ConnectProbe::Unavailable {
+            eprintln!("skipping: no timeout, bash or nc on this host");
+            return;
+        }
+        assert_eq!(probe, ConnectProbe::Connected);
+        drop(listener);
+    }
+
+    /// An `nc` without `-z` prints its usage and fails: the image has nothing
+    /// to probe with, which must not read as the target refusing.
+    #[test]
+    fn an_nc_without_z_is_nothing_to_probe_with() {
+        let dir = std::env::temp_dir().join(format!(
+            "temps-probe-nc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.join(name);
+            std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).expect("write");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        };
+        // No bash on this PATH, a `timeout` that just runs its command, and a
+        // BusyBox-like `nc` that rejects `-z`.
+        script("timeout", "shift; exec \"$@\"");
+        script(
+            "nc",
+            "echo \"nc: invalid option -- 'z'\" >&2; echo 'Usage: nc [OPTIONS] HOST PORT' >&2; exit 1",
+        );
+        let probe = run_probe(1, Some(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+        let Some(probe) = probe else {
+            eprintln!("skipping: no /bin/sh on this host");
+            return;
+        };
+        assert_eq!(probe, ConnectProbe::Unavailable);
     }
 
     /// The probe runs for real in a shell when one is available here: an

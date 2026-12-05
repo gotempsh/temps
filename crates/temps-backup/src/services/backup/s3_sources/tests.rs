@@ -1639,6 +1639,17 @@ async fn a_complete_backed_source_only_gets_a_default_region() {
     assert_eq!(request.endpoint.as_deref(), Some("http://10.0.0.5:9000"));
 }
 
+/// The preview used to normalise the endpoint of the request as sent, which
+/// dropped the one filled in from the backing service.
+#[test]
+fn an_endpoint_filled_from_the_backing_service_is_the_one_normalised() {
+    let mut request = keyless_request(Some(4));
+    request.endpoint = Some("10.0.0.2:9100".to_string());
+    request.use_tls = Some(false);
+    normalize_filled_endpoint(&mut request).expect("a valid endpoint");
+    assert_eq!(request.endpoint.as_deref(), Some("http://10.0.0.2:9100"));
+}
+
 fn container_probe(
     probe: temps_providers::externalsvc::tcp_probe::ConnectProbe,
 ) -> temps_providers::ServiceContainerProbe {
@@ -1720,4 +1731,53 @@ fn a_store_out_of_the_containers_reach_fails_the_test_from_the_service() {
         "{}",
         refused_by_store.message
     );
+}
+
+/// Only WAL-G uploads from inside the database's container; the other
+/// engines upload from the control plane, so a check from their container
+/// would test a path their backups never take.
+#[test]
+fn only_a_postgres_service_is_checked_from_its_container() {
+    let service = |service_type: &str| temps_entities::external_services::Model {
+        id: 5,
+        name: "orders".to_string(),
+        service_type: service_type.to_string(),
+        topology: "standalone".to_string(),
+        status: "running".to_string(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        node_id: Some(2),
+        version: None,
+        slug: None,
+        config: None,
+        error_message: None,
+        health_status: None,
+        last_health_check_at: None,
+        last_health_error: None,
+        consecutive_health_failures: 0,
+        health_metadata: None,
+        metrics_enabled: false,
+        default_backup_provisioned: false,
+        created_by_user_id: None,
+        container_name: None,
+        continuous_archive_s3_source_id: None,
+        continuous_archive_pinned_at: None,
+        workload_mode: Default::default(),
+        log_ingest_lines_per_sec: None,
+        log_ingest_kib_per_sec: None,
+        healthcheck_interval_secs: None,
+        healthcheck_start_interval_secs: None,
+        healthcheck_start_period_secs: None,
+        healthcheck_timeout_secs: None,
+        healthcheck_retries: None,
+    };
+    assert!(require_container_upload(&service("postgres")).is_ok());
+    for engine in ["mongodb", "redis", "mariadb"] {
+        let error = require_container_upload(&service(engine)).expect_err(engine);
+        let message = error.to_string();
+        assert!(matches!(error, BackupError::Validation(_)), "{message}");
+        assert!(message.contains("service 5 ('orders')"), "{message}");
+        assert!(message.contains(&format!("'{engine}'")), "{message}");
+        assert!(message.contains("without a service"), "{message}");
+    }
 }

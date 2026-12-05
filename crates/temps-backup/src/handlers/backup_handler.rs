@@ -892,8 +892,9 @@ pub enum S3ConnectionCheckOrigin {
 /// Query of the S3 source connection test.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct TestS3SourceQuery {
-    /// Also check the connection from inside this service's container, on
-    /// its node: where the service's backups connect from.
+    /// Also check the connection from inside this PostgreSQL service's
+    /// container, on its node: where its WAL-G backups connect from. Other
+    /// engines upload from the control plane and are refused with 400.
     pub service_id: Option<i32>,
 }
 
@@ -2107,7 +2108,7 @@ async fn set_default_s3_source(
         (status = 200, description = "Connection test result", body = S3ConnectionTestResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 400, description = "The service cannot be checked from (a cluster, or local workloads are disabled)", body = ProblemDetails),
+        (status = 400, description = "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)", body = ProblemDetails),
         (status = 404, description = "S3 source or service not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),

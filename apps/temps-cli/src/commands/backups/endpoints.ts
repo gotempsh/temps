@@ -88,7 +88,7 @@ export function registerBackupsEndpoints(program: Command): void {
     description: "Test connectivity to an existing S3 source using its stored credentials",
     path: { id: 'int' },
     query: {
-      service_id: { kind: 'int', help: "Also check from this database service's container, where its backups run" },
+      service_id: { kind: 'int', help: "Also check from this PostgreSQL service's container, where its WAL-G backups run" },
     },
   })
 

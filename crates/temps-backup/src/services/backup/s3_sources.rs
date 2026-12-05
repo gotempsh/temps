@@ -131,11 +131,7 @@ impl BackupService {
         self.fill_from_backing_service(&mut request).await?;
         // Store, verify and hand out one string: the endpoint with its
         // scheme spelled out, so no client has to guess it.
-        request.endpoint = normalize_request_endpoint(
-            &request.name,
-            request.endpoint.as_deref(),
-            request.use_tls,
-        )?;
+        normalize_filled_endpoint(&mut request)?;
 
         if let Some(service_id) = request.backing_service_id {
             let backing_service = temps_entities::external_services::Entity::find_by_id(service_id)
@@ -304,11 +300,7 @@ impl BackupService {
         // Test exactly what saving would store.
         let mut normalized = request.clone();
         self.fill_from_backing_service(&mut normalized).await?;
-        normalized.endpoint = normalize_request_endpoint(
-            &request.name,
-            request.endpoint.as_deref(),
-            request.use_tls,
-        )?;
+        normalize_filled_endpoint(&mut normalized)?;
         let request = &normalized;
 
         // A missing bucket is not a failure: the credentials work, and
@@ -348,11 +340,22 @@ impl BackupService {
         if !keys && request.endpoint.is_some() {
             return Ok(());
         }
-        let defaults = self
-            .external_service_manager
-            .managed_s3_source_defaults(service_id, request.use_tls.unwrap_or(false))
-            .await
-            .map_err(|error| match error {
+        let use_tls = request.use_tls.unwrap_or(false);
+        let manager = &self.external_service_manager;
+        // The store's keys are read only when the request has none: a source
+        // with its own keys needs just the store's address.
+        let filled = if keys {
+            manager
+                .managed_s3_source_defaults(service_id, use_tls)
+                .await
+                .map(|defaults| (defaults.endpoint, Some((defaults.access_key_id, defaults.secret_key))))
+        } else {
+            manager
+                .managed_s3_source_endpoint(service_id, use_tls)
+                .await
+                .map(|endpoint| (endpoint, None))
+        };
+        let (endpoint, store_keys) = filled.map_err(|error| match error {
                 temps_providers::ExternalServiceError::ServiceNotFound { id } => {
                     BackupError::Validation(format!("Backing service {id} does not exist"))
                 }
@@ -368,16 +371,15 @@ impl BackupService {
                 )),
             })?;
         if request.endpoint.is_none() {
-            request.endpoint = Some(defaults.endpoint.clone());
+            request.endpoint = Some(endpoint);
         }
-        if keys {
-            request.access_key_id = SecretString::new(defaults.access_key_id);
-            request.secret_key = SecretString::new(defaults.secret_key);
+        if let Some((access_key_id, secret_key)) = store_keys {
+            request.access_key_id = SecretString::new(access_key_id);
+            request.secret_key = SecretString::new(secret_key);
         }
         debug!(
             source = %request.name,
             backing_service_id = service_id,
-            endpoint = ?request.endpoint,
             keys_from_service = keys,
             "Filled the S3 source from its backing service"
         );
@@ -927,12 +929,13 @@ fn aws_endpoint(region: &str) -> String {
 }
 
 impl BackupService {
-    /// Test S3 source `id` from where backups of service `service_id` run:
-    /// the credentials and bucket from the control plane, as
-    /// [`Self::test_s3_source_connection`] does, and a TCP connection to the
-    /// endpoint the service's backups use from inside its container, on its
+    /// Test S3 source `id` from where backups of PostgreSQL service
+    /// `service_id` run: the credentials and bucket from the control plane,
+    /// as [`Self::test_s3_source_connection`] does, and a TCP connection to
+    /// the endpoint WAL-G uses from inside the service's container, on its
     /// own node. A store reachable from the control plane can still be out of
-    /// reach of a worker's containers.
+    /// reach of a worker's containers. Other engines upload from the control
+    /// plane, which the plain test already checks, so they are refused.
     pub async fn test_s3_source_connection_from_service(
         &self,
         id: i32,
@@ -944,6 +947,7 @@ impl BackupService {
             .get_service(service_id)
             .await
             .map_err(|error| service_lookup_error(service_id, error))?;
+        require_container_upload(&service)?;
         let control_plane = self.test_s3_source_connection(id).await;
         let reach = self
             .external_service_manager
@@ -965,6 +969,26 @@ impl BackupService {
             &service_endpoint,
         ))
     }
+}
+
+/// Engines whose backups upload from inside the service's container
+/// (WAL-G), so a check from that container means something.
+const CONTAINER_UPLOAD_ENGINES: &[&str] = &["postgres"];
+
+/// Refuse a check from a service whose backups do not upload from its
+/// container: the control-plane test is the one that applies to it.
+fn require_container_upload(
+    service: &temps_entities::external_services::Model,
+) -> Result<(), BackupError> {
+    if CONTAINER_UPLOAD_ENGINES.contains(&service.service_type.as_str()) {
+        return Ok(());
+    }
+    Err(BackupError::Validation(format!(
+        "Cannot check the connection from service {} ('{}'): its '{}' backups upload from the \
+         control plane, not from its container, so test the source without a service to check \
+         the connection they use",
+        service.id, service.name, service.service_type
+    )))
 }
 
 /// A service lookup or probe that failed, as the caller's error: a missing
@@ -1052,6 +1076,16 @@ fn is_single_default_violation(error: &sea_orm::DbErr) -> bool {
         Some(sea_orm::SqlErr::UniqueConstraintViolation(ref message))
             if message.contains(SINGLE_DEFAULT_INDEX)
     )
+}
+
+/// Spell out the scheme of the endpoint `request` holds once
+/// [`BackupService::fill_from_backing_service`] ran, so a preview tests the
+/// endpoint the saved source will use, including one taken from the backing
+/// service.
+fn normalize_filled_endpoint(request: &mut CreateS3SourceRequest) -> Result<(), BackupError> {
+    request.endpoint =
+        normalize_request_endpoint(&request.name, request.endpoint.as_deref(), request.use_tls)?;
+    Ok(())
 }
 
 /// The endpoint a create/update request stores: with its scheme spelled out,
