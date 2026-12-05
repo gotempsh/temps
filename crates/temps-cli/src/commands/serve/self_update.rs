@@ -303,16 +303,13 @@ impl BinarySelfUpdater {
         if !still_ours {
             return;
         }
-        if let Err(e) = write_journal(&self.journal_path(), &attempt) {
-            warn!("Could not persist the self-update outcome: {}", e);
+        match write_journal(&self.journal_path(), &attempt) {
+            // Only once the outcome is on disk: otherwise the next boot
+            // retries within the window this one started, not a new one.
+            Ok(()) => self.forget_listener_check(),
+            Err(e) => warn!("Could not persist the self-update outcome: {}", e),
         }
         state.last_attempt = Some(attempt);
-        let check = self.data_dir.join(LISTENER_CHECK_FILE);
-        if let Err(e) = std::fs::remove_file(&check) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(path = %check.display(), "Could not remove the self-update listener check: {}", e);
-            }
-        }
     }
 
     /// When the check of `attempt`'s public ports began: as recorded by an
@@ -386,6 +383,17 @@ impl BinarySelfUpdater {
                     to = %running,
                     "Self-update completed: restarted on the new version"
                 );
+            } else if self.listener_window_spent(&attempt) {
+                // Earlier boots on this version used up the window without
+                // their ports ever answering: they kept dying first, for
+                // example on a port another program holds. Decided here,
+                // before this boot can die the same way.
+                record_listener_outcome(
+                    &mut attempt,
+                    Err(self.public_listeners.clone()),
+                    &self.binary_path,
+                    LISTENER_CONFIRM_DEADLINE,
+                );
             } else {
                 // Decided by `confirm_public_listeners` once the public ports
                 // answer, or not. Left `pending` on disk too, so a process that
@@ -434,10 +442,34 @@ impl BinarySelfUpdater {
             );
         }
 
-        if let Err(e) = write_journal(&path, &attempt) {
-            warn!("Could not persist resolved self-update journal: {}", e);
+        match write_journal(&path, &attempt) {
+            Ok(()) if attempt.status != SelfUpdateStatus::Pending => self.forget_listener_check(),
+            Ok(()) => {}
+            Err(e) => warn!("Could not persist resolved self-update journal: {}", e),
         }
         Some(attempt)
+    }
+
+    /// Whether the boots on `attempt`'s version have used up the window for
+    /// its public ports. Records the window's start on the first boot,
+    /// synchronously, so a process that dies before any task runs still
+    /// counts toward it.
+    fn listener_window_spent(&self, attempt: &SelfUpdateAttempt) -> bool {
+        let spent = (Utc::now() - self.listener_check_started(attempt))
+            .to_std()
+            .unwrap_or_default();
+        spent >= LISTENER_CONFIRM_DEADLINE
+    }
+
+    /// Drop the record of when the listener check began, once the attempt it
+    /// belongs to is decided on disk.
+    fn forget_listener_check(&self) {
+        let check = self.data_dir.join(LISTENER_CHECK_FILE);
+        if let Err(e) = std::fs::remove_file(&check) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %check.display(), "Could not remove the self-update listener check: {}", e);
+            }
+        }
     }
 
     /// The command an operator runs by hand when the API path is unavailable.
@@ -1618,9 +1650,10 @@ fn record_listener_outcome(
             attempt.status = SelfUpdateStatus::Failed;
             let rollback = match &attempt.previous_binary_path {
                 Some(previous) => format!(
-                    " To go back to the previous version, run `sudo mv {previous} {}` and \
-                     restart Temps.",
-                    binary_path.display()
+                    " To go back to the previous version, run `sudo mv {} {}` and restart \
+                     Temps.",
+                    shell_quote(previous),
+                    shell_quote(&binary_path.display().to_string())
                 ),
                 None => String::new(),
             };
@@ -1638,6 +1671,20 @@ fn record_listener_outcome(
                 "Self-update failed: the new version does not serve its public ports"
             );
         }
+    }
+}
+
+/// `value` as one shell word: as it is when it needs no quoting, otherwise in
+/// single quotes, so a path with a space can be pasted into a command.
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c));
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
     }
 }
 

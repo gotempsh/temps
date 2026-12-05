@@ -526,8 +526,9 @@ async fn test_public_ports_that_never_answer_fail_the_update_with_a_rollback() {
     assert_eq!(attempt.status, SelfUpdateStatus::Failed);
     let error = attempt.error.expect("a failure explains itself");
     assert!(error.contains(&closed), "{error}");
+    // Backticks included, so a longer destination cannot pass for this one.
     let rollback = format!(
-        "sudo mv /usr/local/bin/temps.bak {}",
+        "`sudo mv /usr/local/bin/temps.bak {}`",
         dir.join("temps").display()
     );
     assert!(error.contains(&rollback), "{error}");
@@ -665,23 +666,28 @@ async fn test_a_restarting_newer_update_is_not_overwritten_by_a_late_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The window counts from the first boot on the new version, not from each
-/// boot: a process that keeps dying before its ports answer must not leave
-/// the update pending forever. Here earlier boots already used it up, so
-/// this one fails the update at once.
-#[tokio::test]
-async fn test_the_window_is_shared_by_every_boot_on_the_new_version() {
-    let dir = temp_dir("journal-listeners-window");
-    let attempt = pending_on_this_version(&dir);
+/// Record that the check of `attempt` began `ago`, as an earlier boot did.
+fn check_began(dir: &Path, attempt: &SelfUpdateAttempt, ago: chrono::Duration) {
     std::fs::write(
         dir.join(LISTENER_CHECK_FILE),
         serde_json::to_vec(&ListenerCheckStart {
             attempt_started_at: attempt.started_at,
-            first_check_at: Utc::now() - chrono::Duration::minutes(10),
+            first_check_at: Utc::now() - ago,
         })
         .unwrap(),
     )
     .unwrap();
+}
+
+/// The window counts from the first boot on the new version, not from each
+/// boot: a process that keeps dying before its ports answer must not leave
+/// the update pending forever. Here earlier boots used up all but two
+/// seconds of it, so this one waits only that long before failing it.
+#[tokio::test]
+async fn test_the_window_is_shared_by_every_boot_on_the_new_version() {
+    let dir = temp_dir("journal-listeners-window");
+    let attempt = pending_on_this_version(&dir);
+    check_began(&dir, &attempt, chrono::Duration::seconds(178));
     let closed = {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         socket.local_addr().unwrap().to_string()
@@ -705,6 +711,84 @@ async fn test_the_window_is_shared_by_every_boot_on_the_new_version() {
         "a decided attempt leaves no check record behind"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A boot that finds the window already used up fails the update before it
+/// starts anything: with a port another program holds, every boot dies at
+/// startup, before any check could run.
+#[test]
+fn test_a_boot_after_the_window_fails_the_update_before_starting() {
+    let dir = temp_dir("journal-listeners-expired");
+    let attempt = pending_on_this_version(&dir);
+    check_began(&dir, &attempt, chrono::Duration::minutes(10));
+
+    let updater = serving(&dir, vec!["0.0.0.0:80".to_string()]);
+
+    let resolved = updater.state.read().unwrap().last_attempt.clone().unwrap();
+    assert_eq!(resolved.status, SelfUpdateStatus::Failed);
+    let error = resolved.error.expect("a failure explains itself");
+    assert!(error.contains("0.0.0.0:80"), "{error}");
+    assert!(
+        error.contains("sudo mv /usr/local/bin/temps.bak"),
+        "{error}"
+    );
+    let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
+        .expect("read")
+        .expect("entry");
+    assert_eq!(reread.status, SelfUpdateStatus::Failed);
+    assert!(!dir.join(LISTENER_CHECK_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first boot records the window's start at once, not in the check
+/// task: a process that dies before that task runs still uses up its share.
+#[test]
+fn test_the_first_boot_records_the_window_start_before_any_task_runs() {
+    let dir = temp_dir("journal-listeners-first-boot");
+    pending_on_this_version(&dir);
+    let updater = serving(&dir, vec!["0.0.0.0:80".to_string()]);
+    let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
+    assert_eq!(attempt.status, SelfUpdateStatus::Pending);
+    assert!(dir.join(LISTENER_CHECK_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When the outcome cannot be written, the window's start is kept, so the
+/// next boot retries within it instead of opening a new one.
+#[tokio::test]
+async fn test_the_window_start_is_kept_when_the_outcome_cannot_be_saved() {
+    let dir = temp_dir("journal-listeners-unsaved");
+    pending_on_this_version(&dir);
+    let closed = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().to_string()
+    };
+    let updater = serving(&dir, vec![closed]);
+    // The journal cannot be replaced once a directory stands in its place.
+    let journal = dir.join(SELF_UPDATE_JOURNAL_FILE);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+
+    updater
+        .confirm_public_listeners_within(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+
+    assert!(dir.join(LISTENER_CHECK_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_rollback_paths_are_quoted_only_when_they_need_it() {
+    assert_eq!(shell_quote("/usr/local/bin/temps"), "/usr/local/bin/temps");
+    assert_eq!(
+        shell_quote("/opt/Temps Server/temps"),
+        "'/opt/Temps Server/temps'"
+    );
+    assert_eq!(shell_quote("/opt/it's/temps"), r"'/opt/it'\''s/temps'");
+    assert_eq!(shell_quote(""), "''");
 }
 
 /// The first boot records when the check began; a later boot reads it back.
