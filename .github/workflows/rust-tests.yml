@@ -1289,6 +1289,40 @@ jobs:
           CARGO_INCREMENTAL: 0
           INTEGRATION_SUITE: ${{ needs.changes.outputs.integration }}
 
+      # Every other run of these tests is without root, where the ones below
+      # return early: what the deployment scratch sweep refuses on a path of
+      # another owner, and with mounts in the way (a mount namespace of their
+      # own). They run here as root, from the test binary the step above
+      # built, so nothing is compiled again; a step in this job rather than a
+      # job of its own, which would build the crate again on another runner.
+      # TEMPS_TEST_REQUIRE_ROOT makes one that still lacks root fail instead
+      # of passing without testing anything, and the count catches a test
+      # that was renamed or removed.
+      - name: Run the scratch tests that need root
+        run: |
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temps_deployments"
+            and .target.kind == ["lib"] and .profile.test and .executable != null) | .executable' \
+            cargo-messages-default.json)
+          if [ "$(printf '%s\n' "$binary" | grep -c .)" != 1 ] || [ ! -x "$binary" ]; then
+            echo "::error::Expected one temps-deployments lib test binary, found: '$binary'"
+            exit 1
+          fi
+          tests=(
+            scratch::tests::a_root_of_another_user_is_refused
+            scratch::sweep::guard::tests::another_owner_at_any_level_is_refused
+            scratch::sweep::guard::tests::a_mount_anywhere_is_refused
+            scratch::sweep::guard::tests::a_mount_made_while_it_is_removed_is_not_entered
+            scratch::sweep::guard::tests::a_tmp_that_is_its_own_filesystem_is_accepted_and_a_bind_mount_is_not
+            scratch::sweep::guard::tests::a_job_removes_its_directory_but_nothing_mounted_in_it
+          )
+          cd crates/temps-deployments
+          sudo env TEMPS_TEST_REQUIRE_ROOT=1 "$binary" --exact --test-threads=1 --nocapture "${tests[@]}" \
+            | tee "$RUNNER_TEMP/scratch-root-tests.log"
+          grep -q "^test result: ok. ${#tests[@]} passed; 0 failed" "$RUNNER_TEMP/scratch-root-tests.log" || {
+            echo "::error::Expected all ${#tests[@]} scratch tests that need root to run and pass"
+            exit 1
+          }
+
       # The archive above builds every target, the `temps` binary included,
       # with the feature set the whole workspace resolves to. Building it on
       # its own (`cargo build -p temps-cli`) resolves different features for
