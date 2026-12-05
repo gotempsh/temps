@@ -42,11 +42,25 @@ struct DrainFacts {
     can_place_elsewhere: bool,
     /// One of those can take this replica while honouring anti-affinity.
     has_spare_node: bool,
+    /// The scheduler places every replica of the deployment on those nodes, with
+    /// its anti-affinity setting: what the redeploy will ask for. Anti-affinity is
+    /// a preference, so replicas share a node when there are too few, but a node
+    /// excluded for a lasting reason (architecture, role, a socket grant) still
+    /// refuses a spread that cannot be met.
+    replicas_fit_elsewhere: bool,
 }
 
 fn decide(facts: DrainFacts, dep: &AffectedDeployment) -> DrainDecision {
-    if facts.has_spare_node || (facts.confirmed_elsewhere == 0 && facts.can_place_elsewhere) {
-        return DrainDecision::Redeploy;
+    if facts.has_spare_node {
+        return DrainDecision::Redeploy { shares_node: false };
+    }
+    // No node without one of its replicas: anti-affinity is a preference, so the
+    // replacement shares a node rather than the deployment running short.
+    if facts.can_place_elsewhere && facts.replicas_fit_elsewhere {
+        return DrainDecision::Redeploy { shares_node: true };
+    }
+    if facts.confirmed_elsewhere == 0 && facts.can_place_elsewhere {
+        return DrainDecision::Redeploy { shares_node: false };
     }
     if facts.confirmed_elsewhere > 0 {
         return DrainDecision::Retire {
@@ -210,24 +224,39 @@ impl DeploymentService {
             } else {
                 candidates.clone()
             };
+            let one = |nodes: Vec<i32>| PlacementAsk {
+                candidates: nodes,
+                labels: config.target_labels.as_ref(),
+                host_access_slug: config.host_access_slug.as_deref(),
+                replicas: 1,
+                anti_affinity: false,
+            };
+            let can_place_elsewhere =
+                can_place(scheduler, one(candidates.clone()), &mut placeable).await;
+            let has_spare_node = can_place(scheduler, one(spare), &mut placeable).await;
+            // Only asked when it decides something: a deployment with a spare
+            // node, or nowhere to go at all, doesn't need it.
+            let replicas_fit_elsewhere = if can_place_elsewhere && !has_spare_node {
+                let replicas =
+                    u32::try_from(dep.total_active_containers.max(1)).unwrap_or(u32::MAX);
+                can_place(
+                    scheduler,
+                    PlacementAsk {
+                        replicas,
+                        anti_affinity: config.anti_affinity,
+                        ..one(candidates)
+                    },
+                    &mut placeable,
+                )
+                .await
+            } else {
+                false
+            };
             let facts = DrainFacts {
                 confirmed_elsewhere: confirmed.get(&dep.deployment_id).copied().unwrap_or(0),
-                can_place_elsewhere: can_place(
-                    scheduler,
-                    &candidates,
-                    config.target_labels.as_ref(),
-                    config.host_access_slug.as_deref(),
-                    &mut placeable,
-                )
-                .await,
-                has_spare_node: can_place(
-                    scheduler,
-                    &spare,
-                    config.target_labels.as_ref(),
-                    config.host_access_slug.as_deref(),
-                    &mut placeable,
-                )
-                .await,
+                can_place_elsewhere,
+                has_spare_node,
+                replicas_fit_elsewhere,
             };
             dep.drain_decision = Some(decide(facts, dep));
         }
@@ -326,9 +355,19 @@ impl DeploymentService {
     }
 }
 
-/// Target nodes, labels and the slug of a project needing host Docker access: what
-/// makes one scheduling pass differ from another.
-type PlacementQuestion = (Vec<i32>, Option<String>, Option<String>);
+/// Target nodes, labels, the slug of a project needing host Docker access, the
+/// replica count and anti-affinity: what makes one scheduling pass differ from
+/// another.
+type PlacementQuestion = (Vec<i32>, Option<String>, Option<String>, u32, bool);
+
+/// One scheduling pass to ask about.
+struct PlacementAsk<'a> {
+    candidates: Vec<i32>,
+    labels: Option<&'a serde_json::Value>,
+    host_access_slug: Option<&'a str>,
+    replicas: u32,
+    anti_affinity: bool,
+}
 
 /// Where a replacement for this environment's replica may go, worked out the way a
 /// deployment works it out, so a drain can't approve a node the replacement can't use.
@@ -367,39 +406,40 @@ impl PlacementRules {
     }
 }
 
-/// Whether the scheduler would place one replica on these nodes under these labels.
+/// Whether the scheduler would place `ask.replicas` replicas on these nodes under
+/// these labels.
 async fn can_place(
     scheduler: &NodeScheduler,
-    candidates: &[i32],
-    labels: Option<&serde_json::Value>,
-    host_access_slug: Option<&str>,
+    ask: PlacementAsk<'_>,
     known: &mut HashMap<PlacementQuestion, bool>,
 ) -> bool {
     // Empty target ids mean "no constraint" to the scheduler, not "nowhere".
-    if candidates.is_empty() {
+    if ask.candidates.is_empty() {
         return false;
     }
     let key = (
-        candidates.to_vec(),
-        labels.map(|labels| labels.to_string()),
-        host_access_slug.map(str::to_string),
+        ask.candidates.clone(),
+        ask.labels.map(|labels| labels.to_string()),
+        ask.host_access_slug.map(str::to_string),
+        ask.replicas,
+        ask.anti_affinity,
     );
     if let Some(answer) = known.get(&key) {
         return *answer;
     }
     let answer = scheduler
         .schedule_placement(ReplicaPlacementRequest {
-            replica_count: 1,
-            labels,
-            target_node_ids: Some(candidates),
-            anti_affinity: false,
+            replica_count: ask.replicas,
+            labels: ask.labels,
+            target_node_ids: Some(&ask.candidates),
+            anti_affinity: ask.anti_affinity,
             exclude_node_ids: &[],
             image_platforms: &[],
-            project_slug: host_access_slug,
+            project_slug: ask.host_access_slug,
             exclude_control_plane: false,
         })
         .await
-        .is_ok_and(|outcome| !outcome.assignments.is_empty());
+        .is_ok_and(|outcome| outcome.assignments.len() >= ask.replicas as usize);
     known.insert(key, answer);
     answer
 }
@@ -476,6 +516,7 @@ mod tests {
             confirmed_elsewhere: confirmed,
             can_place_elsewhere: place,
             has_spare_node: spare,
+            replicas_fit_elsewhere: place,
         }
     }
 
@@ -495,11 +536,20 @@ mod tests {
     fn nothing_confirmed_with_somewhere_to_go_starts_a_replacement_first() {
         assert_eq!(
             decide(facts(0, true, false), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: true }
         );
         assert_eq!(
             decide(facts(0, true, true), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: false }
+        );
+        let lasting_exclusion = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(0, true, false)
+        };
+        assert_eq!(
+            decide(lasting_exclusion, &dep()),
+            DrainDecision::Redeploy { shares_node: false },
+            "with nothing else serving, the redeploy is the only way to keep it up"
         );
     }
 
@@ -507,20 +557,38 @@ mod tests {
     fn a_confirmed_replica_with_a_spare_node_keeps_the_replica_count() {
         assert_eq!(
             decide(facts(1, true, true), &dep()),
-            DrainDecision::Redeploy
+            DrainDecision::Redeploy { shares_node: false }
         );
     }
 
-    /// Every other eligible node already hosts one, and anti-affinity won't stack
-    /// them: run short for now, and restore it on undrain.
+    /// Every other eligible node already hosts one. Anti-affinity is a
+    /// preference, as placement treats it: the replacement shares a node and the
+    /// deployment keeps its replica count, rather than running short.
     #[test]
-    fn a_confirmed_replica_with_no_spare_node_retires_and_restores_on_undrain() {
+    fn a_confirmed_replica_with_no_spare_node_shares_a_node_instead_of_running_short() {
         assert_eq!(
             decide(facts(1, true, false), &dep()),
-            DrainDecision::Retire {
-                restore_after_undrain: true
-            }
+            DrainDecision::Redeploy { shares_node: true }
         );
+    }
+
+    /// The scheduler won't stack the replicas (a node is excluded for a lasting
+    /// reason, so the spread can't be met), or no other node can run it at all:
+    /// the confirmed replica keeps serving and this one is restored on undrain.
+    #[test]
+    fn a_confirmed_replica_that_cannot_be_replaced_retires_and_restores_on_undrain() {
+        let refused_spread = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(1, true, false)
+        };
+        for facts in [refused_spread, facts(1, false, false)] {
+            assert_eq!(
+                decide(facts, &dep()),
+                DrainDecision::Retire {
+                    restore_after_undrain: true
+                }
+            );
+        }
     }
 
     fn reachable(ids: &[i32]) -> ReachableNodes {

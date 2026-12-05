@@ -16,6 +16,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, require_sensitive_action, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
@@ -23,11 +24,14 @@ use temps_core::SensitiveAction;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use temps_nodes::handlers::audit::NodeDrainAudit;
 use temps_nodes::handlers::nodes::create_remote_deployer;
-use temps_nodes::services::node_service::{remove_owned_container, MAX_DESCRIBED_UNREMOVED};
+use temps_nodes::services::node_service::{
+    stop_and_remove_owned_container, MAX_DESCRIBED_UNREMOVED,
+};
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::types::AppState;
+use crate::jobs::mark_deployment_complete::superseded_stop_grace;
 use crate::services::MAX_REDEPLOY_PLAN_BATCH;
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -40,6 +44,11 @@ pub struct DrainNodeResponse {
     /// short of their configured count until this node is undrained.
     #[serde(default)]
     pub replica_shortfall: usize,
+    /// What the operator should know about how workloads moved: a replacement
+    /// that shares a node with another replica because every other eligible
+    /// node already runs one (anti-affinity is a preference).
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub message: String,
 }
 
@@ -125,89 +134,189 @@ fn drain_shortfall_note(replica_shortfall: usize) -> String {
     )
 }
 
-/// Remove a deployment's containers on a draining node and take them out of
-/// routing, returning how many were retired. Historical deployments (including
-/// failed ones whose container still exists) are never redeployed, and a current
-/// deployment reaches this only when another node has a confirmed running replica.
-/// Only a removal the agent confirmed is recorded as `removed`; anything else stays
-/// `retired` so cleanup still knows it may exist on this node.
+/// Graceful stops run at once on the draining node.
+const RETIRE_STOP_CONCURRENCY: usize = 8;
+
+/// What retiring a drained node's containers did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RetireOutcome {
+    /// Containers taken out of routing.
+    retired: usize,
+    /// Of those, replicas with no other node to run on: their deployments run
+    /// short until the node is undrained.
+    shortfall: usize,
+}
+
+/// Retire the containers `deps` have on a draining node without dropping the
+/// requests they serve: take them out of routing, wait for the proxy to confirm
+/// it reloaded, then stop each with its environment's stop grace period and
+/// remove it. Historical deployments (including failed ones whose container
+/// still exists) are never redeployed, and a current deployment reaches this
+/// only when another node has a confirmed running replica. Only a removal the
+/// agent confirmed is recorded as `removed`; anything else stays `retired` so
+/// cleanup still knows it may exist on this node.
 async fn retire_on_drain(
     app_state: &AppState,
     node: &temps_entities::nodes::Model,
-    dep: &crate::services::node_service::AffectedDeployment,
-) -> usize {
+    deps: &[&crate::services::node_service::AffectedDeployment],
+) -> RetireOutcome {
     let node_id = node.id;
-    let containers = app_state
-        .node_service
-        .list_containers_for_node_deployment(node_id, dep.deployment_id)
-        .await
-        .unwrap_or_default();
+    let mut outcome = RetireOutcome::default();
 
-    let mut confirmed_removed = HashSet::new();
-    if let Some(remote_deployer) = create_remote_deployer(
+    // Out of routing first: a container stopped while the proxy still routes
+    // to it fails the requests sent its way until the next reload.
+    let mut to_stop: Vec<(usize, String)> = Vec::new();
+    let mut retired_deps = Vec::new();
+    for dep in deps {
+        let containers = match app_state
+            .node_service
+            .list_containers_for_node_deployment(node_id, dep.deployment_id)
+            .await
+        {
+            Ok(containers) => containers,
+            Err(error) => {
+                warn!(
+                    node_id,
+                    deployment_id = dep.deployment_id,
+                    %error,
+                    "Drain: could not list the containers to stop; retiring them, cleanup removes them"
+                );
+                Vec::new()
+            }
+        };
+        match app_state
+            .node_service
+            .retire_containers_on_node(
+                node_id,
+                dep.deployment_id,
+                &HashSet::new(),
+                dep.retire_reason(),
+            )
+            .await
+        {
+            Ok(count) => {
+                info!(
+                    node_id,
+                    deployment_id = dep.deployment_id,
+                    project_id = dep.project_id,
+                    environment_id = dep.environment_id,
+                    is_current = dep.is_current,
+                    retired = count,
+                    remaining = dep
+                        .total_active_containers
+                        .saturating_sub(dep.containers_on_node),
+                    "Drain: took containers out of routing without starting another deployment"
+                );
+                outcome.retired += count;
+                if dep.retire_reason()
+                    == crate::services::node_service::RetireReason::DrainShortfall
+                {
+                    outcome.shortfall += count;
+                }
+                let index = retired_deps.len();
+                retired_deps.push(*dep);
+                to_stop.extend(
+                    containers
+                        .into_iter()
+                        .map(|container| (index, container.container_id)),
+                );
+            }
+            Err(error) => error!(
+                node_id,
+                deployment_id = dep.deployment_id,
+                "Drain: failed to retire containers, leaving them running: {}",
+                error
+            ),
+        }
+    }
+    let Some(first) = retired_deps.first() else {
+        return outcome;
+    };
+
+    // Every reload reads the whole table, so one confirmation covers them all.
+    if !app_state
+        .deployment_service
+        .confirm_routes_reloaded(
+            first.environment_id,
+            first.deployment_id,
+            crate::services::ROUTE_REMOVAL_CONFIRM_TIMEOUT,
+        )
+        .await
+    {
+        warn!(
+            node_id,
+            timeout_secs = crate::services::ROUTE_REMOVAL_CONFIRM_TIMEOUT.as_secs(),
+            "Drain: the proxy did not confirm it stopped routing to the retired containers in \
+             time; stopping them with their grace period anyway"
+        );
+    }
+
+    let Some(deployer) = create_remote_deployer(
         node,
         &app_state.config_service,
         &app_state.encryption_service,
     )
     .await
-    {
-        for container in &containers {
-            match remove_owned_container(
-                remote_deployer.as_ref(),
-                &container.container_id,
+    else {
+        warn!(
+            node_id,
+            "Drain: no agent connection to stop the retired containers; cleanup removes them"
+        );
+        return outcome;
+    };
+    let mut graces = Vec::with_capacity(retired_deps.len());
+    for dep in &retired_deps {
+        graces.push(superseded_stop_grace(app_state.db.as_ref(), dep.environment_id).await);
+    }
+    let stops = to_stop.into_iter().map(|(index, container_id)| {
+        let deployer = deployer.clone();
+        let dep = retired_deps[index];
+        let grace = graces[index];
+        async move {
+            match stop_and_remove_owned_container(
+                deployer.as_ref(),
+                &container_id,
                 dep.project_id,
+                grace,
             )
             .await
             {
-                Ok(()) => {
-                    confirmed_removed.insert(container.container_id.clone());
+                Ok(()) => Some((index, container_id)),
+                Err(error) => {
+                    warn!(
+                        node_id,
+                        container_id = %container_id,
+                        "Drain: could not remove container on agent (retired; cleanup retries): {}",
+                        error
+                    );
+                    None
                 }
-                Err(error) => warn!(
-                    node_id,
-                    container_id = %container.container_id,
-                    "Drain: could not remove container on agent (retiring it; cleanup retries): {}",
-                    error
-                ),
             }
         }
+    });
+    let removed: Vec<Option<(usize, String)>> = futures::stream::iter(stops)
+        .buffer_unordered(RETIRE_STOP_CONCURRENCY)
+        .collect()
+        .await;
+    let mut confirmed: Vec<HashSet<String>> = vec![HashSet::new(); retired_deps.len()];
+    for (index, container_id) in removed.into_iter().flatten() {
+        confirmed[index].insert(container_id);
     }
-
-    // Then soft-delete in DB so the proxy stops routing to them
-    match app_state
-        .node_service
-        .retire_containers_on_node(
-            node_id,
-            dep.deployment_id,
-            &confirmed_removed,
-            dep.retire_reason(),
-        )
-        .await
-    {
-        Ok(count) => {
-            info!(
+    for (dep, confirmed_removed) in retired_deps.iter().zip(&confirmed) {
+        if let Err(error) = app_state
+            .node_service
+            .record_retired_containers_removed(node_id, dep.deployment_id, confirmed_removed)
+            .await
+        {
+            warn!(
                 node_id,
                 deployment_id = dep.deployment_id,
-                project_id = dep.project_id,
-                environment_id = dep.environment_id,
-                is_current = dep.is_current,
-                retired = count,
-                remaining = dep
-                    .total_active_containers
-                    .saturating_sub(dep.containers_on_node),
-                "Drain: retired containers without starting another deployment"
+                %error,
+                "Drain: removed containers but could not record it; cleanup confirms them"
             );
-            count
-        }
-        Err(e) => {
-            error!(
-                node_id,
-                deployment_id = dep.deployment_id,
-                "Drain: failed to retire containers: {}",
-                e
-            );
-            0
         }
     }
+    outcome
 }
 
 /// 500 for a drain whose redeploys could not all be queued after the
@@ -354,6 +463,12 @@ async fn admin_drain_node(
     let mut redeployed_count = 0usize;
     let mut redeployed_environments = HashSet::new();
     let mut failed_redeploys = BoundedReport::default();
+    let mut to_retire = Vec::new();
+    let warnings: Vec<String> = affected
+        .iter()
+        .filter_map(|dep| dep.drain_warning())
+        .take(MAX_DESCRIBED_UNREMOVED)
+        .collect();
 
     for batch in affected.chunks(MAX_REDEPLOY_PLAN_BATCH) {
         // Planned again for this batch: the redeploys use these plans, and
@@ -447,16 +562,13 @@ async fn admin_drain_node(
                     }
                 }
             } else {
-                let retired = retire_on_drain(&app_state, &node, dep).await;
-                retired_count += retired;
-                if dep.retire_reason()
-                    == crate::services::node_service::RetireReason::DrainShortfall
-                {
-                    replica_shortfall += retired;
-                }
+                to_retire.push(dep);
             }
         }
     }
+    let retired = retire_on_drain(&app_state, &node, &to_retire).await;
+    retired_count += retired.retired;
+    replica_shortfall += retired.shortfall;
 
     let audit_drain = |outcome: &str| NodeDrainAudit {
         context: AuditContext {
@@ -517,6 +629,7 @@ async fn admin_drain_node(
         status: "draining".to_string(),
         affected_environments: affected_count,
         replica_shortfall,
+        warnings,
         message: format!(
             "Node drain initiated. {} deployment(s) affected: {} container(s) retired, {} environment(s) redeployed.",
             affected_count, retired_count, redeployed_count

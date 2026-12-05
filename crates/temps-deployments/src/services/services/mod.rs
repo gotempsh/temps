@@ -81,6 +81,7 @@ mod queries;
 mod redeploy;
 mod reuse;
 mod rollback;
+mod route_confirm;
 mod settings;
 mod trigger;
 
@@ -92,6 +93,7 @@ pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;
 
 /// Lock the environment row that orders deployment generations. All code paths
 /// that insert a deployment must take this lock before assigning `created_at`
