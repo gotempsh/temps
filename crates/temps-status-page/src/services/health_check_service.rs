@@ -309,20 +309,52 @@ fn should_route_probe_locally(is_managed: bool, uses_external_url: bool) -> bool
     is_managed && !uses_external_url
 }
 
+/// An HTTPS URL on a name that only means this machine, and the same URL over
+/// plain HTTP.
+#[derive(Debug, PartialEq, Eq)]
+struct LocalNameOverHttp {
+    host: String,
+    http_url: String,
+}
+
 /// `url` over plain HTTP when it is an HTTPS URL on a name that only means
 /// this machine (`https://api-production.localho.st:8443/healthz` becomes
 /// `http://api-production.localho.st:8443/healthz`; the local probe replaces
 /// the port with its listener's). `None` for any other URL.
-fn local_name_over_http(url: &str) -> Option<String> {
+fn local_name_over_http(url: &str) -> Option<LocalNameOverHttp> {
     let mut parsed = reqwest::Url::parse(url).ok()?;
     if parsed.scheme() != "https" {
         return None;
     }
-    if !temps_core::workload_api_address::names_this_machine(parsed.host_str()?) {
+    let host = parsed.host_str()?.to_string();
+    if !temps_core::workload_api_address::names_this_machine(&host) {
         return None;
     }
     parsed.set_scheme("http").ok()?;
-    Some(parsed.into())
+    Some(LocalNameOverHttp {
+        host,
+        http_url: parsed.into(),
+    })
+}
+
+/// Whether the proxy holds a certificate for `host`: a `domains` row with a
+/// certificate and key for the name itself or for its wildcard parent, the
+/// rows the proxy serves TLS from.
+async fn has_certificate_for_host(
+    db: &DatabaseConnection,
+    host: &str,
+) -> Result<bool, StatusPageError> {
+    let mut names = vec![host.to_string()];
+    if let Some((_, parent)) = host.split_once('.') {
+        names.push(format!("*.{parent}"));
+    }
+    let found = temps_entities::domains::Entity::find()
+        .filter(temps_entities::domains::Column::Domain.is_in(names))
+        .filter(temps_entities::domains::Column::Certificate.is_not_null())
+        .filter(temps_entities::domains::Column::PrivateKey.is_not_null())
+        .one(db)
+        .await?;
+    Ok(found.is_some())
 }
 
 fn local_listener_for_url<'a>(
@@ -1578,15 +1610,20 @@ impl HealthCheckService {
             }
         }
 
-        // A local probe of a name for "this machine" (`*.localho.st`) goes
-        // over plain HTTP: no public CA certifies such a name, and the proxy
-        // serves it over HTTP unless it holds a certificate for it, in which
-        // case it answers with its HTTPS redirect and the follow-up below
-        // takes the TLS listener as before.
-        let health_url = if pinned_public_client.is_none() {
-            local_name_over_http(&health_url).unwrap_or(health_url)
-        } else {
-            health_url
+        // A local probe of a name for "this machine" (`*.localho.st`) that
+        // has no certificate goes over plain HTTP: no public CA certifies such
+        // a name, and the proxy serves it over HTTP. A name an operator did
+        // install a certificate for keeps its HTTPS probe, so a broken TLS
+        // listener or certificate is still reported.
+        let health_url = match local_name_over_http(&health_url) {
+            Some(local) if pinned_public_client.is_none() => {
+                if has_certificate_for_host(db.as_ref(), &local.host).await? {
+                    health_url
+                } else {
+                    local.http_url
+                }
+            }
+            _ => health_url,
         };
 
         // `request_url` is what is sent: `health_url` itself, or for a probe
@@ -3939,6 +3976,36 @@ mod tests {
         runtime: Option<Option<&str>>,
         external_url: Option<&str>,
     ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
+        run_local_probe_with_certificates(
+            http_address,
+            tls_address,
+            tls_roots,
+            blocks,
+            accepted,
+            runtime,
+            external_url,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`run_local_probe_with_console`] where the proxy holds `certificates`.
+    /// The certificate lookup only happens for an HTTPS local name, so the
+    /// rows are only queued when the console URL is HTTPS.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test harness mirroring every knob of a managed local check"
+    )]
+    async fn run_local_probe_with_certificates(
+        http_address: SocketAddr,
+        tls_address: Option<SocketAddr>,
+        tls_roots: Vec<reqwest::Certificate>,
+        blocks: bool,
+        accepted: Option<&[&str]>,
+        runtime: Option<Option<&str>>,
+        external_url: Option<&str>,
+        certificates: Vec<temps_entities::domains::Model>,
+    ) -> (StatusCheckCompletedJob, Vec<std::net::IpAddr>) {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let mut monitor = make_monitor(1, Some(1));
         monitor.is_managed = true;
@@ -3953,6 +4020,11 @@ mod tests {
                 external_url: external_url.map(str::to_string),
                 ..temps_config::AppSettings::default()
             })]]);
+        let db = if external_url.is_some_and(|url| url.starts_with("https://")) {
+            db.append_query_results([certificates])
+        } else {
+            db
+        };
         let db = match runtime {
             Some(reason) => {
                 let rows: Vec<std::collections::BTreeMap<&str, sea_orm::Value>> = reason
@@ -4065,18 +4137,79 @@ mod tests {
         );
     }
 
+    /// An operator installed a certificate for the local name: the probe
+    /// keeps going to the TLS listener, so a TLS listener that is down is
+    /// reported even though the app would answer over HTTP.
+    #[tokio::test]
+    async fn a_local_name_with_a_certificate_keeps_its_https_probe() {
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the HTTP listener");
+        let http_address = http_listener
+            .local_addr()
+            .expect("read HTTP listener address");
+        let closed_tls = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve a port");
+        let tls_address = closed_tls.local_addr().expect("read reserved address");
+        drop(closed_tls);
+        let now = Utc::now();
+        let certificate = temps_entities::domains::Model {
+            id: 1,
+            domain: "*.localho.st".to_string(),
+            certificate: Some("CERT_PEM".to_string()),
+            private_key: Some("KEY_PEM".to_string()),
+            expiration_time: None,
+            last_renewed: None,
+            status: "active".to_string(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: None,
+            last_error_type: None,
+            is_wildcard: true,
+            verification_method: "manual".to_string(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let (check, _) = run_local_probe_with_certificates(
+            http_address,
+            Some(tls_address),
+            Vec::new(),
+            false,
+            None,
+            None,
+            Some("https://console.example.test:8443"),
+            vec![certificate],
+        )
+        .await;
+        drop(http_listener);
+
+        assert_ne!(check.status, "operational", "{check:?}");
+    }
+
     #[test]
     fn only_https_urls_on_local_names_are_probed_over_http() {
+        let http_url = |url: &str| local_name_over_http(url).map(|local| local.http_url);
         assert_eq!(
-            local_name_over_http("https://api-production.localho.st:8443/healthz").as_deref(),
-            Some("http://api-production.localho.st:8443/healthz")
+            local_name_over_http("https://api-production.localho.st:8443/healthz"),
+            Some(LocalNameOverHttp {
+                host: "api-production.localho.st".to_string(),
+                http_url: "http://api-production.localho.st:8443/healthz".to_string(),
+            })
         );
         assert_eq!(
-            local_name_over_http("https://api-production.localho.st/ready?x=1").as_deref(),
+            http_url("https://api-production.localho.st/ready?x=1").as_deref(),
             Some("http://api-production.localho.st/ready?x=1")
         );
         assert_eq!(
-            local_name_over_http("https://localhost:9443/").as_deref(),
+            http_url("https://localhost:9443/").as_deref(),
             Some("http://localhost:9443/")
         );
         // Already HTTP, or a name another machine can reach: unchanged.

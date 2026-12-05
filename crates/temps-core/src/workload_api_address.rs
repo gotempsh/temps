@@ -192,7 +192,15 @@ pub fn names_this_machine(host: &str) -> bool {
     if !ends_with_ignore_case(host, ".sslip.io") && !ends_with_ignore_case(host, ".nip.io") {
         return false;
     }
-    let written = addresses_in_name(&host.to_ascii_lowercase());
+    let host = host.to_ascii_lowercase();
+    // sslip.io also answers with an IPv6 address written in the name
+    // (`2001-db8--1`). A name that carries one besides a loopback IPv4 is
+    // answered by the provider's precedence, possibly with a public address,
+    // so it is not this machine.
+    if writes_an_ipv6_address(&host) {
+        return false;
+    }
+    let written = addresses_in_name(&host);
     !written.is_empty()
         && written
             .iter()
@@ -212,6 +220,27 @@ fn ends_with_ignore_case(host: &str, suffix: &str) -> bool {
         && host
             .get(host.len() - suffix.len()..)
             .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// Whether a wildcard DNS name writes an IPv6 address in one of its labels,
+/// with dashes for colons (`2001-db8--1.sslip.io`, `app-2001-db8--1.sslip.io`).
+fn writes_an_ipv6_address(host: &str) -> bool {
+    host.split('.').any(|label| {
+        // The address may follow a prefix: try the label from each dash on.
+        std::iter::once(label)
+            .chain(
+                label
+                    .match_indices('-')
+                    .filter_map(|(at, _)| label.get(at + 1..)),
+            )
+            .any(|candidate| {
+                candidate.contains('-')
+                    && candidate
+                        .replace('-', ":")
+                        .parse::<std::net::Ipv6Addr>()
+                        .is_ok()
+            })
+    })
 }
 
 /// The IPv4 addresses written in a wildcard DNS name, which answers with
@@ -274,6 +303,10 @@ mod tests {
             "temps.example.com",
             "192.168.1.20",
             "app-10-0-0-1.sslip.io",
+            // A loopback IPv4 next to a public IPv6: the provider may answer
+            // with either.
+            "app-127-0-0-1.2001-db8--8888.sslip.io",
+            "127-0-0-1.app-2001-db8--1.sslip.io",
             "sslip.io",
             "",
         ] {
