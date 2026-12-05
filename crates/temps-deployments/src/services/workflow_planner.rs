@@ -198,12 +198,14 @@ pub fn planned_deploy_caller(
     }
 }
 
-/// Swap every occurrence of a linked service's Docker container name for the
-/// address a container on another node must use, in place.
+/// Swap a linked service's Docker container name for the address a container
+/// on another node must use, in place, wherever it is a host.
 ///
 /// Only the host part changes: the port inside the connection string is the
 /// container port, which is identical on every node, so services exposing
-/// several ports (S3/RustFS) keep working without special-casing.
+/// several ports (S3/RustFS) keep working without special-casing. Credentials,
+/// database names, paths and longer hostnames that merely contain the
+/// container name are left alone (see [`replace_service_host`]).
 ///
 /// Returns the keys that changed, so callers can log *which* variables were
 /// touched without ever logging a value (they contain credentials).
@@ -214,13 +216,88 @@ fn rewrite_service_host(
 ) -> Vec<String> {
     let mut changed = Vec::new();
     for (key, value) in env_vars.iter_mut() {
-        if value.contains(container_name) {
-            *value = value.replace(container_name, replacement_host);
+        if let Some(rewritten) = replace_service_host(value, container_name, replacement_host) {
+            *value = rewritten;
             changed.push(key.clone());
         }
     }
     changed.sort();
     changed
+}
+
+/// Whether `value` names `container_name` as a host.
+fn names_service_host(value: &str, container_name: &str) -> bool {
+    replace_service_host(value, container_name, container_name).is_some()
+}
+
+/// `value` with every host equal to `container_name` replaced by
+/// `replacement_host`, or `None` when the container name is not a host in
+/// it.
+///
+/// Two shapes carry a linked service's address:
+/// - a URL (`scheme://[user[:password]@]host[:port][,host[:port]…][/path]`):
+///   only the host list after the authority's last `@` is examined, so a
+///   password, a database name or a query parameter that happens to equal
+///   the container name is never touched;
+/// - a bare host list (`host`, `host:port`, `host:port,host:port`).
+///
+/// A host matches only when it equals the container name exactly, so a
+/// longer name such as `<container>.example.net` is left alone.
+fn replace_service_host(
+    value: &str,
+    container_name: &str,
+    replacement_host: &str,
+) -> Option<String> {
+    if container_name.is_empty() {
+        return None;
+    }
+    let (hosts_start, hosts_end) = match value.find("://") {
+        Some(scheme_end) => {
+            let authority_start = scheme_end + 3;
+            let authority_end = value[authority_start..]
+                .find(['/', '?', '#'])
+                .map_or(value.len(), |offset| authority_start + offset);
+            let hosts_start = value[authority_start..authority_end]
+                .rfind('@')
+                .map_or(authority_start, |at| authority_start + at + 1);
+            (hosts_start, authority_end)
+        }
+        None => (0, value.len()),
+    };
+    let hosts = replace_in_host_list(
+        &value[hosts_start..hosts_end],
+        container_name,
+        replacement_host,
+    )?;
+    Some(format!(
+        "{}{}{}",
+        &value[..hosts_start],
+        hosts,
+        &value[hosts_end..]
+    ))
+}
+
+/// A comma-separated `host[:port]` list with every host equal to
+/// `container_name` replaced, or `None` when none is.
+fn replace_in_host_list(
+    hosts: &str,
+    container_name: &str,
+    replacement_host: &str,
+) -> Option<String> {
+    let mut replaced_any = false;
+    let entries: Vec<String> = hosts
+        .split(',')
+        .map(|entry| {
+            let host_len = entry.find(':').unwrap_or(entry.len());
+            if &entry[..host_len] == container_name {
+                replaced_any = true;
+                format!("{}{}", replacement_host, &entry[host_len..])
+            } else {
+                entry.to_string()
+            }
+        })
+        .collect();
+    replaced_any.then(|| entries.join(","))
 }
 
 /// Decide what a linked service's container name should be rewritten to for
@@ -280,13 +357,14 @@ fn plan_linked_service_addresses(
     };
 
     for link in links {
-        // Only services actually referenced by a variable matter. A
-        // linked-but-unused service can't break anything, so it must not
-        // be able to block a deployment either.
+        // Only services a variable names as a host matter. A linked-but-
+        // unused service can't break anything, so it must not be able to
+        // block a deployment either; nor can one whose container name only
+        // appears inside a password or a longer hostname.
         let referenced = plan
             .worker
             .values()
-            .any(|value| value.contains(&link.container_name));
+            .any(|value| names_service_host(value, &link.container_name));
         if !referenced {
             debug!(
                 service_id = link.service_id,
@@ -3410,6 +3488,95 @@ mod tests {
         assert_eq!(vars["POSTGRES_PORT"], "5432");
         assert_eq!(vars["LOG_LEVEL"], "debug");
         assert_eq!(changed, vec!["POSTGRES_HOST", "POSTGRES_URL"]);
+    }
+
+    /// The container name is replaced only where it is a host: a password,
+    /// a database name or a longer hostname that contains it is kept, so a
+    /// rewrite can never break authentication or point a value elsewhere.
+    #[test]
+    fn only_a_host_equal_to_the_container_name_is_rewritten() {
+        let cases = [
+            // URL host, with credentials, port, path and query kept.
+            (
+                "postgresql://app:pw@postgres-orders-db:5432/orders?sslmode=disable",
+                Some("postgresql://app:pw@orders-db.temps.local:5432/orders?sslmode=disable"),
+            ),
+            // URL without credentials or port.
+            (
+                "http://postgres-orders-db/health",
+                Some("http://orders-db.temps.local/health"),
+            ),
+            // Bare host and host:port values.
+            ("postgres-orders-db", Some("orders-db.temps.local")),
+            (
+                "postgres-orders-db:5432",
+                Some("orders-db.temps.local:5432"),
+            ),
+            // Multi-host list: only the matching entry changes.
+            (
+                "postgresql://app:pw@other-db:5432,postgres-orders-db:5432/orders",
+                Some("postgresql://app:pw@other-db:5432,orders-db.temps.local:5432/orders"),
+            ),
+            // The password equals the container name; the host does not.
+            (
+                "postgresql://app:postgres-orders-db@db.example.net:5432/orders",
+                None,
+            ),
+            // The password equals the container name and so does the host:
+            // only the host changes.
+            (
+                "postgresql://app:postgres-orders-db@postgres-orders-db:5432/orders",
+                Some("postgresql://app:postgres-orders-db@orders-db.temps.local:5432/orders"),
+            ),
+            // The database name equals the container name.
+            (
+                "postgresql://app:pw@db.example.net:5432/postgres-orders-db",
+                None,
+            ),
+            // A longer hostname that starts or ends with the container name.
+            ("postgres-orders-db.example.net", None),
+            (
+                "postgresql://app:pw@postgres-orders-db.example.net:5432/orders",
+                None,
+            ),
+            ("my-postgres-orders-db:5432", None),
+            ("debug", None),
+            ("", None),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                replace_service_host(value, "postgres-orders-db", "orders-db.temps.local")
+                    .as_deref(),
+                expected,
+                "{value}"
+            );
+            assert_eq!(
+                names_service_host(value, "postgres-orders-db"),
+                expected.is_some(),
+                "{value}"
+            );
+        }
+        assert_eq!(replace_service_host("anything", "", "x"), None);
+    }
+
+    /// A service whose container name only appears inside a password is not
+    /// referenced, so it neither rewrites nor blocks anything, even with
+    /// cluster DNS disabled.
+    #[test]
+    fn a_container_name_inside_a_password_is_not_a_reference() {
+        let local = std::collections::HashMap::from([(
+            "DATABASE_URL".to_string(),
+            "postgresql://app:postgres-orders-db@db.example.net:5432/orders".to_string(),
+        )]);
+        let plan = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true)],
+            false,
+        );
+
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        assert_eq!(plan.control_plane, local);
+        assert_eq!(plan.worker, local);
     }
 
     #[test]
