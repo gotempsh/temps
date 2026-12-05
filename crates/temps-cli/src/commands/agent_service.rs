@@ -289,7 +289,12 @@ fn remove_internal_proxy_redirect() -> RedirectRemoval {
     else {
         return RedirectRemoval::NoNft;
     };
-    apply_removal(nft, &temps_node_agent::internal_redirect::removal_ruleset())
+    apply_removal(
+        nft,
+        &temps_node_agent::internal_redirect::removal_ruleset(
+            temps_node_agent::internal_redirect::TABLE,
+        ),
+    )
 }
 
 /// Longest `nft` may take to delete the table before uninstall gives up on it.
@@ -1622,7 +1627,9 @@ mod tests {
             "nft-refused",
             "cat >/dev/null\necho 'Error: nope' >&2\nexit 1",
         );
-        let ruleset = temps_node_agent::internal_redirect::removal_ruleset();
+        let ruleset = temps_node_agent::internal_redirect::removal_ruleset(
+            temps_node_agent::internal_redirect::TABLE,
+        );
 
         assert_eq!(apply_removal(&ok, &ruleset), RedirectRemoval::Removed);
         assert_eq!(std::fs::read_to_string(&script).unwrap(), ruleset);

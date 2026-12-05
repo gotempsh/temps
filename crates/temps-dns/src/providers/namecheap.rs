@@ -50,7 +50,7 @@ impl NamecheapProvider {
 
     /// Create a new Namecheap provider with the given credentials
     pub fn new(credentials: NamecheapCredentials) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| {
@@ -990,7 +990,7 @@ mod integration_tests {
         };
 
         // Create provider with custom base URL
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap();
@@ -1006,7 +1006,7 @@ mod integration_tests {
     async fn test_list_zones_transport_failure_redacts_api_key() {
         const SECRET_API_KEY: &str = "namecheap-secret-api-key-sentinel";
         let provider = NamecheapProvider {
-            client: Client::builder()
+            client: temps_core::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(1))
                 .build()
                 .unwrap(),

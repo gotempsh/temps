@@ -1975,10 +1975,10 @@ fn dns_name_conflicts_result(conflicts: &[DnsNameConflict], shown: usize) -> Che
 }
 
 async fn check_url_reachable(label: &'static str, url: &str, report: &mut DiagnosticReport) {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(CHECK_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|_| temps_core::http_client::client());
 
     match client
         .get(url)

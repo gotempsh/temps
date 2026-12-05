@@ -210,6 +210,45 @@ class RuleTests(unittest.TestCase):
         self.assertNotIn("anyhow_in_library", got)
         self.assertEqual(got.get("ignore_with_reason"), 1)
 
+    def test_reqwest_clients_with_their_own_tls_are_counted(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "fn own() {\n    let _ = reqwest::Client::builder();\n    let _ = reqwest::Client::new();\n}\n"
+                    "fn shared() { let _ = temps_core::http_client::client_builder(); }\n"
+                    "#[cfg(test)]\nmod tests { fn t() { let _ = reqwest::Client::new(); } }\n"
+                )
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 2)
+
+    def test_reqwest_builder_and_imported_client_forms_are_counted(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "use reqwest::{Client, StatusCode};\n"
+                    "fn own() {\n    let _ = reqwest::ClientBuilder::new();\n"
+                    "    let _ = Client::builder();\n    let _ = Client::new();\n}\n"
+                ),
+                "src/aliased.rs": (
+                    "use reqwest::Client as Http;\nuse reqwest::ClientBuilder;\n"
+                    "fn own() {\n    let _ = Http::new();\n    let _ = ClientBuilder::new();\n}\n"
+                ),
+                # Another library's `Client` is not reqwest's, even next to
+                # a comment or string that mentions reqwest's.
+                "src/other.rs": (
+                    "use aws_sdk_s3::Client;\n// Not this: use reqwest::Client;\n"
+                    'const DOC: &str = "use reqwest::ClientBuilder;";\n'
+                    "fn other() {\n    let _ = Client::new();\n    let _ = ClientBuilder::new();\n}\n"
+                ),
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 5)
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))

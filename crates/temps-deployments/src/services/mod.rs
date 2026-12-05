@@ -23,11 +23,14 @@ pub use temps_nodes::services::wireguard_mesh;
 pub use temps_nodes::services::worker_metrics_collector;
 
 pub mod egress_recording;
+pub mod failover_recovery_alarms;
+pub use failover_recovery_alarms::{FailoverRecoveryAlarmError, FailoverRecoveryAlarms};
 pub mod identical_builds;
 
 pub mod job_processor;
 pub use job_processor::*;
 
+mod linked_service_addresses;
 pub mod workflow_planner;
 pub use workflow_planner::*;
 

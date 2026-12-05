@@ -445,7 +445,7 @@ fn outbound_enroll_client(enroll_url: &str) -> anyhow::Result<reqwest::Client> {
              private network."
         ),
     }
-    Ok(reqwest::Client::builder()
+    Ok(temps_core::http_client::client_builder()
         .https_only(!loopback)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(OUTBOUND_ENROLL_CONNECT_TIMEOUT)
@@ -474,7 +474,9 @@ fn direct_control_plane_client(control_plane_url: &str) -> anyhow::Result<Contro
         );
     }
     Ok(ControlPlaneClient {
-        client: reqwest::Client::builder().https_only(true).build()?,
+        client: temps_core::http_client::client_builder()
+            .https_only(true)
+            .build()?,
         trust: temps_node_agent::ControlPlaneTrust::PublicRoots,
     })
 }
@@ -493,7 +495,7 @@ fn cluster_ca_client(ca_der: &[u8]) -> anyhow::Result<reqwest::Client> {
     let trust = temps_node_agent::ControlPlaneCa::from_der(ca_der)
         .map_err(|error| anyhow::anyhow!("the pinned cluster CA is unusable: {error}"))?;
     Ok(temps_node_agent::with_control_plane_trust(
-        reqwest::Client::builder().https_only(true),
+        temps_core::http_client::client_builder().https_only(true),
         Some(trust),
     )
     .build()?)
@@ -1981,7 +1983,9 @@ impl JoinCommand {
 
         // Step 3: Contact relay to join cluster. HTTPS only, redirects
         // included: the request carries the join token.
-        let client = reqwest::Client::builder().https_only(true).build()?;
+        let client = temps_core::http_client::client_builder()
+            .https_only(true)
+            .build()?;
 
         let join_url = format!("{}/api/relay/clusters/{}/join", relay_url, self.target());
 
@@ -2056,9 +2060,9 @@ impl JoinCommand {
         // is on the relay's host (the one the operator typed), otherwise only
         // the cluster CA pinned with --ca-fingerprint.
         let register_client = match &trust {
-            RelayRegistrationTrust::RelayHost => {
-                reqwest::Client::builder().https_only(true).build()?
-            }
+            RelayRegistrationTrust::RelayHost => temps_core::http_client::client_builder()
+                .https_only(true)
+                .build()?,
             RelayRegistrationTrust::PinnedCa(fingerprint) => {
                 let url = url::Url::parse(&relay_response.control_plane_url)?;
                 let client = pinned_client_for(&url, fingerprint).await?;
@@ -2313,7 +2317,7 @@ fn generate_public_ingress_key() -> Result<(String, String), temps_core::ecies::
 /// Try to detect our public IP and WireGuard port for the endpoint.
 async fn detect_public_endpoint(wg_port: u16) -> Option<String> {
     // Try to get public IP via a simple HTTP service
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .ok()?;

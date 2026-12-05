@@ -720,7 +720,7 @@ impl TailscaleClient {
 
     /// Against another server, for tests.
     pub fn with_base(base: String) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .build()

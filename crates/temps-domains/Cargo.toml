@@ -43,7 +43,7 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-cloudflare = {  git="https://github.com/cloudflare/cloudflare-rs", rev = "85fc25c" }
+cloudflare = { git = "https://github.com/cloudflare/cloudflare-rs", rev = "85fc25c", default-features = false, features = ["rustls-tls"] }
 x509-parser = { workspace = true }
 rustls-pki-types = { workspace = true }
 time = { workspace = true }

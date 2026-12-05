@@ -39,7 +39,7 @@ pub(crate) async fn verify_scaleway_credentials(
     credentials: &ScalewayCredentials,
     region: &str,
 ) -> Result<(), EmailError> {
-    let client = Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|source| EmailError::ScalewayClientBuild { source })?;
@@ -141,7 +141,7 @@ impl ScalewayProvider {
 
     /// Create a new Scaleway provider with the given credentials
     pub fn new(credentials: &ScalewayCredentials, region: &str) -> Result<Self, EmailError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|source| EmailError::ScalewayClientBuild { source })?;

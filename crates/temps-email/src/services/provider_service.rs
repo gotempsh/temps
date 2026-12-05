@@ -2015,7 +2015,7 @@ mod tests {
             // exists for. 10s comfortably covers a genuine slow start while
             // failing fast on the always-broken case above.
             let health_url = format!("{}/_localstack/health", endpoint_url);
-            let client = reqwest::Client::new();
+            let client = temps_core::http_client::client();
             let ready_deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
             loop {
                 if let Ok(response) = client.get(&health_url).send().await {

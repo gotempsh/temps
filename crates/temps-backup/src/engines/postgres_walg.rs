@@ -256,12 +256,25 @@ async fn backup_on_this_host(
                 reason: format!("decrypt {field} of S3 source {}: {e}", s3_source.id),
             })
     };
+    // WAL-G runs in the database's container: a managed object store on a
+    // worker is reached by its overlay name, not the worker's address.
+    let endpoint = deps
+        .manager
+        .container_s3_endpoint(s3_source, None)
+        .await
+        .map_err(|error| BackupError::Failed {
+            reason: format!(
+                "could not work out how service {} ('{}') reaches S3 source {}: {error}",
+                service.id, service.name, s3_source.id
+            ),
+        })?
+        .endpoint(s3_source.endpoint.as_deref());
     let s3 = temps_providers::externalsvc::S3Credentials {
         access_key_id: decrypt("access key", &s3_source.access_key_id)?,
         secret_key: decrypt("secret key", &s3_source.secret_key)?,
         session_token: v2_common::decrypt_session_token(s3_source, &deps.encryption_service)?,
         region: s3_source.region.clone(),
-        endpoint: s3_source.endpoint.clone(),
+        endpoint,
         bucket_name: s3_source.bucket_name.clone(),
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
@@ -313,7 +326,8 @@ async fn backup_on_worker(
     // limited to the service's own WAL-G repository and refreshed by the
     // control plane (ADR-102).
     let mint = || {
-        super::worker_agent::scoped_destination(
+        super::worker_agent::scoped_container_destination(
+            deps.manager.as_ref(),
             &deps.worker_credentials,
             deps.db.as_ref(),
             s3_source_id,
