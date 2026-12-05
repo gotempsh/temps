@@ -1317,15 +1317,17 @@ pub trait SandboxProvider: Send + Sync {
     /// previous control-plane generation.
     ///
     /// Unlike [`SandboxProvider::kill_processes`], this operation is not
-    /// best-effort. It freezes matching roots and their descendants, sends
-    /// SIGTERM, freezes the survivors again with any children they started
-    /// during the grace, escalates them to SIGKILL, and only succeeds after
-    /// every recorded PID is gone. Provider exec failures, timeouts, and
-    /// surviving processes are errors so callers can fail closed instead of
-    /// running a second harness in the same workspace.
+    /// best-effort. It freezes matching roots, their descendants and the
+    /// members of process groups they lead, sends SIGTERM, records what the
+    /// trees start during the grace, freezes the survivors again, escalates
+    /// them to SIGKILL, and only succeeds after every recorded PID is gone.
+    /// Provider exec failures, timeouts, a process table that cannot be
+    /// read, and surviving processes are errors so callers can fail closed
+    /// instead of running a second harness in the same workspace.
     ///
-    /// Every pattern must be anchored (contain `^` or end with `$`): `pgrep
-    /// -f` matches anywhere in a command line, so an empty or unanchored
+    /// Every pattern must be anchored (contain `^` or end with `$`) and must
+    /// not match an empty or a generic command line: `pgrep -f` matches
+    /// anywhere in a command line, so an empty, unanchored or catch-all
     /// pattern would stop and kill unrelated processes. Such patterns, or no
     /// pattern at all, are refused with [`AgentError::Validation`] before
     /// anything runs.

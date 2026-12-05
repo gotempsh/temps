@@ -100,17 +100,32 @@ fn anchored_patterns_are_accepted() {
     .expect("the harness patterns are anchored");
 }
 
+/// Patterns that would match nearly every process: anchored, but they match
+/// an empty or a generic command line.
+const CATCH_ALL_PATTERNS: [&str; 6] = ["^", "$", "^$", "^.*$", "^.", r"(^|/)sh( |$)"];
+
 #[test]
-fn empty_unanchored_or_missing_patterns_are_refused() {
+fn empty_unanchored_catch_all_or_missing_patterns_are_refused() {
     let sandbox = handle("sbx-fence");
-    for patterns in [&[""][..], &["x"], &["claude --print"], &["^ok", ""]] {
+    let refusal = |patterns: &[&str]| {
         let error = validate_fence_patterns(&sandbox, patterns).expect_err("must be refused");
         let AgentError::Validation { message } = error else {
             panic!("expected a validation error for {patterns:?}, got {error:?}");
         };
         assert!(message.contains("sbx-fence"), "{message}");
+        message
+    };
+    for patterns in [&[""][..], &["x"], &["claude --print"], &["^ok", ""]] {
+        let message = refusal(patterns);
         assert!(message.contains("must be anchored"), "{message}");
     }
+    for pattern in CATCH_ALL_PATTERNS {
+        let message = refusal(&["^ok", pattern]);
+        assert!(message.contains("generic command line"), "{message}");
+        assert!(message.contains(&format!("{pattern:?}")), "{message}");
+    }
+    let message = refusal(&["^("]);
+    assert!(message.contains("not a valid pattern"), "{message}");
     let AgentError::Validation { message } =
         validate_fence_patterns(&sandbox, &[]).expect_err("no pattern must be refused")
     else {
@@ -214,7 +229,7 @@ async fn a_refused_pattern_runs_nothing_in_the_sandbox() {
         commands: commands.clone(),
     };
     let sandbox = handle("sbx-fence-refused");
-    for patterns in [&[""][..], &["x"], &[]] {
+    for patterns in [&[""][..], &["x"], &["^"], &["^.*$"], &[]] {
         let error = provider
             .fence_process_trees(&sandbox, patterns)
             .await
@@ -241,9 +256,9 @@ async fn a_refused_pattern_runs_nothing_in_the_sandbox() {
 
 /// The script refuses on its own too, before it lists a single process: a
 /// stray word in a pattern's place (the script run by hand with one argument
-/// too many) must not become "every process whose command line contains it".
+/// too many), or a catch-all such as `^`, must not become "every process".
 #[tokio::test]
-async fn the_script_refuses_an_unanchored_pattern_before_listing_processes() {
+async fn the_script_refuses_a_broad_pattern_before_listing_processes() {
     let tools = tempfile::tempdir().expect("stand-in directory");
     let log = tools.path().join("calls");
     for tool in ["pgrep", "ps"] {
@@ -253,10 +268,19 @@ async fn the_script_refuses_an_unanchored_pattern_before_listing_processes() {
             &format!("echo {tool} >> '{}'\nexit 1\n", log.display()),
         );
     }
-    let path = tools.path().to_string_lossy().into_owned();
+    // The stand-ins come first; grep, which checks catch-alls, is the real one.
+    let path = format!(
+        "{}:{}",
+        tools.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     for patterns in [&[""][..], &["x"], &["x", "^ok"], &[]] {
         let (code, _) = run_script(patterns, &path, &[]).await;
         assert_eq!(code, 72, "{patterns:?} must be refused");
+    }
+    for pattern in CATCH_ALL_PATTERNS {
+        let (code, _) = run_script(&["^ok", pattern], &path, &[]).await;
+        assert_eq!(code, 72, "{pattern:?} must be refused");
     }
     assert!(
         !log.exists(),
@@ -342,6 +366,7 @@ async fn the_fence_waits_for_a_killed_process_to_finish_exiting() {
     let lies = tools.path().join("lies");
     // ps, except that once the root has exited (or is a zombie) it is
     // reported running for FENCE_TEST_POLLS more calls that ask for states.
+    // The state is the last column; a faked row is `pid ppid pgid state`.
     stand_in(
         tools.path(),
         "ps",
@@ -356,7 +381,7 @@ case "$*" in
       *" $FENCE_TEST_PID "*) state=$(printf '%s' "$out" | tr -d ' ') ;;
       *) printf '%s\n' "$out"; exit $status ;;
     esac ;;
-  *) state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $2 }') ;;
+  *) state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }') ;;
 esac
 told=0
 [ -f "$FENCE_TEST_LIES" ] && told=$(( $(wc -l < "$FENCE_TEST_LIES") ))
@@ -367,7 +392,7 @@ case "$state" in
       case "$*" in
         *-p*) echo R ;;
         *) printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 != pid'
-           echo "$FENCE_TEST_PID R" ;;
+           echo "$FENCE_TEST_PID 1 $FENCE_TEST_PID R" ;;
       esac
       exit 0
     fi ;;
@@ -405,4 +430,108 @@ exit $status
         .count();
     assert_eq!(told, 5, "ps reported the killed root running {told} times");
     assert!(!root_running, "the root survived the fence");
+}
+
+/// A TERM handler that starts a child and exits leaves that child with no
+/// parent in the tree: it is re-parented, and a walk by parent no longer
+/// finds it. It keeps the root's process group, and dies with the fence.
+#[tokio::test]
+async fn a_child_left_behind_by_an_exiting_parent_is_killed() {
+    let root_marker = format!("temps-fence-orphan-{}-root", std::process::id());
+    let script = r#"trap 'sh -c "trap \"\" TERM; exec sleep 300" temps-fence-orphan-child & echo "$!"; exit 0' TERM
+echo ready
+while :; do sleep 0.1; done"#;
+    let mut root = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg(&root_marker)
+        // Its own process group, as a harness started from a shell or a
+        // supervisor is: the group this test runs in is never fenced.
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn root");
+    let root_pid = root.id().expect("root process id");
+    let mut lines = BufReader::new(root.stdout.take().expect("root stdout")).lines();
+    assert_eq!(
+        lines
+            .next_line()
+            .await
+            .expect("read root output")
+            .as_deref(),
+        Some("ready")
+    );
+
+    let provider = LocalSandboxProvider::new();
+    let fenced = provider
+        .fence_process_trees(&handle(&root_marker), &[&format!("{root_marker}$")])
+        .await;
+
+    let orphan_pid = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+        .await
+        .ok()
+        .and_then(|line| line.ok().flatten())
+        .and_then(|line| line.trim().parse::<u32>().ok());
+    let orphan_running = match orphan_pid {
+        Some(pid) => is_running(pid).await,
+        None => false,
+    };
+    kill_if_running(&[root_pid, orphan_pid.unwrap_or(0)]).await;
+    let _ = root.wait().await;
+
+    fenced.expect("the fence succeeds");
+    let orphan_pid = orphan_pid.expect("the root handled SIGTERM and started a child");
+    assert!(
+        !orphan_running,
+        "child {orphan_pid}, left behind by its exiting parent, survived the fence"
+    );
+}
+
+/// A `ps` that stops working part way through must fail the fence. Read as
+/// an empty process table it would mean "nothing runs", and the fence would
+/// report success with the tree still running.
+#[tokio::test]
+async fn a_process_table_that_cannot_be_read_fails_the_fence() {
+    let marker = format!("temps-fence-blind-{}-root", std::process::id());
+    let mut root = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' TERM; while :; do sleep 1; done")
+        .arg(&marker)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn TERM-resistant root");
+    let root_pid = root.id().expect("root process id");
+
+    let tools = tempfile::tempdir().expect("stand-in directory");
+    let calls = tools.path().join("calls");
+    // ps answers its first call and fails every later one.
+    stand_in(
+        tools.path(),
+        "ps",
+        r#"echo call >> "$FENCE_TEST_CALLS"
+[ "$(( $(wc -l < "$FENCE_TEST_CALLS") ))" -le 1 ] || exit 1
+PATH="$FENCE_TEST_PATH" exec ps "$@"
+"#,
+    );
+    let real_path = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{real_path}", tools.path().display());
+    let calls_text = calls.to_string_lossy().into_owned();
+    let (code, output) = run_script(
+        &[&format!("{marker}$")],
+        &path,
+        &[
+            ("FENCE_TEST_PATH", real_path.as_str()),
+            ("FENCE_TEST_CALLS", calls_text.as_str()),
+        ],
+    )
+    .await;
+    kill_if_running(&[root_pid]).await;
+    let _ = root.wait().await;
+
+    assert_eq!(
+        code, 71,
+        "a fence that could not read the process table must fail: {output}"
+    );
 }

@@ -10,6 +10,12 @@
 //! matches a pattern, freezes their whole tree, asks it to stop with SIGTERM,
 //! kills what is left with SIGKILL, and only succeeds once every process it
 //! recorded is gone.
+//!
+//! The tree is every descendant of a root, and every member of a process
+//! group one of them leads, so a child keeps being counted after its parent
+//! exits. A process that leaves its process group on purpose (`setsid`, a
+//! daemon) after its parent has exited cannot be told apart from unrelated
+//! processes by `ps`, and is not fenced.
 
 use std::time::Duration;
 
@@ -24,7 +30,7 @@ pub(crate) const PROCESS_FENCE_NAME: &str = "temps-process-fence";
 /// matched).
 const EXIT_SURVIVED_KILL: i32 = 70;
 const EXIT_DISCOVERY_FAILED: i32 = 71;
-const EXIT_UNANCHORED_PATTERN: i32 = 72;
+const EXIT_BROAD_PATTERN: i32 = 72;
 const EXIT_DID_NOT_STOP: i32 = 73;
 
 /// How long the script gives a process to stop after SIGSTOP, to handle
@@ -54,15 +60,19 @@ FREEZE_SECONDS=@FREEZE_SECONDS@
 GRACE_SECONDS=@GRACE_SECONDS@
 KILL_SECONDS=@KILL_SECONDS@
 
-# `pgrep -f` matches anywhere in a command line: an empty pattern, or a stray
-# word such as "x", matches nearly every process this user may signal, and
-# the fence would stop and kill all of them. Every pattern must be anchored.
+# `pgrep -f` matches anywhere in a command line: an empty pattern, a stray
+# word such as "x", or "^" match nearly every process this user may signal,
+# and the fence would stop and kill all of them. Every pattern must be
+# anchored, and must not match an empty or a generic command line.
 [ "$#" -gt 0 ] || exit 72
 for pattern in "$@"; do
   case "$pattern" in
     *'^'*|*'$') ;;
     *) exit 72 ;;
   esac
+  generic=0
+  printf '%s\n' @GENERIC_COMMAND_LINES@ | grep -Eq -- "$pattern" || generic=$?
+  [ "$generic" -eq 1 ] || exit 72
 done
 
 self_pid=$$
@@ -84,100 +94,152 @@ done
 
 [ -n "$roots" ] || exit 0
 
+# $targets are the processes still to be signalled; $recorded is every
+# process the fence has ever counted as part of the trees.
+targets=""
+recorded=""
+
 now() { date +%s; }
 
-# Each helper reads the process table once, however many processes it asks
-# about. A zombie has exited: only its parent's wait is missing.
+# Exit with $1, first killing what was recorded, so a fence that cannot
+# finish never leaves a frozen tree behind.
+fail() {
+  [ -z "$targets" ] || kill -KILL $targets 2>/dev/null || true
+  exit "$1"
+}
 
-# The processes in $1 that still run.
+# One snapshot of the process table in $table: pid, parent, process group,
+# state. A ps that fails, or lists nothing, would read as "nothing runs"
+# and let the fence succeed without stopping anything, so the fence fails
+# instead: this script must be in the table. The helpers below set $result
+# and run in this shell, never in a $(...) subshell, so fail can exit.
+snapshot() {
+  table=$(ps -eo pid=,ppid=,pgid=,stat=) || fail 71
+  printf '%s\n' "$table" | awk -v self="$self_pid" \
+    '$1 == self { found = 1 } END { exit !found }' || fail 71
+}
+
+# The processes in $1 that still run. A zombie has exited: only its parent's
+# wait is missing.
 running() {
-  ps -eo pid=,stat= | awk -v pids=" $1 " \
-    'index(pids, " " $1 " ") && $2 !~ /^Z/ { printf "%s ", $1 }'
+  snapshot
+  result=$(printf '%s\n' "$table" | awk -v pids=" $1 " \
+    'index(pids, " " $1 " ") && $4 !~ /^Z/ { printf "%s ", $1 }')
 }
 
 # The processes in $1 that run and have not stopped yet.
 unstopped() {
-  ps -eo pid=,stat= | awk -v pids=" $1 " \
-    'index(pids, " " $1 " ") && $2 !~ /^[ZTt]/ { printf "%s ", $1 }'
+  snapshot
+  result=$(printf '%s\n' "$table" | awk -v pids=" $1 " \
+    'index(pids, " " $1 " ") && $4 !~ /^[ZTt]/ { printf "%s ", $1 }')
 }
 
-# The children of the processes in $1 that are not in $2, nor this script.
-new_children() {
-  ps -eo pid=,ppid= | awk -v parents=" $1 " -v known=" $2 " -v self="$self_pid" \
-    'index(parents, " " $2 " ") && !index(known, " " $1 " ") && $1 != self { printf "%s ", $1 }'
+# The running processes not yet recorded that belong to the trees: children
+# of the processes in $1, and members of a process group a recorded process
+# leads. A child whose parent has exited is no one's child any more, but it
+# keeps its process group unless it leaves it on purpose. The group this
+# script runs in is never one of them.
+related() {
+  snapshot
+  result=$(printf '%s\n' "$table" | awk -v parents=" $1 " -v known=" $recorded " \
+    -v self="$self_pid" -v own_group="$self_group" \
+    '!index(known, " " $1 " ") && $1 != self && $4 !~ /^Z/ &&
+     (index(parents, " " $2 " ") || ($3 != own_group && index(known, " " $3 " "))) {
+       printf "%s ", $1 }')
 }
 
-# Every helper reads an empty table as "nothing runs": a ps that cannot list
-# processes would let the fence succeed without stopping anything.
-[ -n "$(running "$self_pid")" ] || exit 71
+snapshot
+self_group=$(printf '%s\n' "$table" | awk -v self="$self_pid" '$1 == self { print $3 }')
+targets="$roots"
+recorded="$roots"
 
-# Stop every process in $targets and every descendant of one, adding each to
-# $targets, until a pass finds none. A process is searched for children only
-# once ps shows it stopped: kill returns when the stop is queued, and a
-# process that has not stopped yet can still start a child after the search.
+# Stop every process in $targets and every process related to one, adding
+# each to $targets, until a pass finds none. A process is searched for
+# children only once ps shows it stopped: kill returns when the stop is
+# queued, and a process that has not stopped yet can still start a child
+# after the search.
 freeze() {
   kill -STOP $targets 2>/dev/null || true
   frontier="$targets"
   deadline=$(( $(now) + FREEZE_SECONDS + 1 ))
   while [ -n "$frontier" ]; do
-    while [ -n "$(unstopped "$frontier")" ]; do
+    unstopped "$frontier"
+    while [ -n "$result" ]; do
       if [ "$(now)" -ge "$deadline" ]; then
-        printf 'did not stop: %s\n' "$(unstopped "$frontier")"
-        return 1
+        printf 'did not stop: %s\n' "$result"
+        fail 73
       fi
       sleep 0.05
+      unstopped "$frontier"
     done
-    frontier=$(new_children "$frontier" "$targets")
+    related "$frontier"
+    frontier="$result"
     [ -n "$frontier" ] || break
     kill -STOP $frontier 2>/dev/null || true
     targets="$targets $frontier"
+    recorded="$recorded $frontier"
   done
 }
 
-targets="$roots"
-if ! freeze; then
-  kill -KILL $targets 2>/dev/null || true
-  exit 73
-fi
+freeze
 
 # SIGTERM is queued while the tree is stopped. SIGCONT lets graceful handlers
-# run; what still runs after the grace is killed.
+# run; what still runs after the grace is killed. A process the trees start
+# during the grace (a handler's cleanup child) is recorded as it appears and
+# may finish within the grace.
 kill -TERM $targets 2>/dev/null || true
 kill -CONT $targets 2>/dev/null || true
 grace_end=$(( $(now) + GRACE_SECONDS + 1 ))
-while [ -n "$(running "$targets")" ] && [ "$(now)" -lt "$grace_end" ]; do
+while :; do
+  related "$recorded"
+  if [ -n "$result" ]; then
+    targets="$targets $result"
+    recorded="$recorded $result"
+  fi
+  running "$targets"
+  [ -n "$result" ] || exit 0
+  [ "$(now)" -lt "$grace_end" ] || break
   sleep 0.1
 done
 
-# A survivor ran through the grace and may have started children no earlier
-# pass saw: freeze the survivors again and search their trees anew.
-targets=$(running "$targets")
-[ -n "$targets" ] || exit 0
-if ! freeze; then
-  kill -KILL $targets 2>/dev/null || true
-  exit 73
-fi
+# The survivors ran through the grace and may have started processes no
+# earlier pass saw: freeze them again and search their trees anew.
+targets="$result"
+freeze
 kill -KILL $targets 2>/dev/null || true
 
 # SIGKILL cannot be caught, but a process is not gone when kill returns: it
 # still has to run its exit, which for a large heap takes most of a second.
 kill_end=$(( $(now) + KILL_SECONDS + 1 ))
-while [ -n "$(running "$targets")" ]; do
+running "$targets"
+while [ -n "$result" ]; do
   if [ "$(now)" -ge "$kill_end" ]; then
-    printf 'still running after SIGKILL: %s\n' "$(running "$targets")"
+    printf 'still running after SIGKILL: %s\n' "$result"
     exit 70
   fi
   sleep 0.1
+  running "$targets"
 done
 exit 0
 "#;
 
-/// [`PROCESS_FENCE_SCRIPT`] with its waits filled in.
+/// Command lines no fence pattern may match: one that matches any of them
+/// would match nearly every process (`^`, `$`, `^.*$`, `(^|/)sh( |$)`).
+/// None contains a single quote, so each is a single-quoted shell word.
+const GENERIC_COMMAND_LINES: [&str; 3] = ["", "sh", "/bin/sh -c true"];
+
+/// [`PROCESS_FENCE_SCRIPT`] with its waits and generic command lines filled in.
 pub(crate) fn process_fence_script() -> String {
+    let generic = GENERIC_COMMAND_LINES
+        .iter()
+        .map(|line| format!("'{line}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
     PROCESS_FENCE_SCRIPT
         .replace("@FREEZE_SECONDS@", &FREEZE_SECONDS.to_string())
         .replace("@GRACE_SECONDS@", &GRACE_SECONDS.to_string())
         .replace("@KILL_SECONDS@", &KILL_SECONDS.to_string())
+        .replace("@GENERIC_COMMAND_LINES@", &generic)
 }
 
 /// The command that fences the trees matching `patterns`.
@@ -193,13 +255,20 @@ pub(crate) fn process_fence_command(patterns: &[&str]) -> Vec<String> {
 }
 
 /// Refuse what would make the fence match more than the caller meant: no
-/// pattern at all, or one that is not anchored with `^` or `$`, which
-/// `pgrep -f` would match anywhere in any command line. An empty pattern
-/// matches every process.
+/// pattern at all; one that is not anchored with `^` or `$`, which `pgrep -f`
+/// would match anywhere in any command line (an empty pattern matches every
+/// process); and one that matches an empty or a generic command line, such
+/// as `^` or `^.*$`. The script applies the same rules with `grep -E`.
 pub(crate) fn validate_fence_patterns(
     handle: &SandboxHandle,
     patterns: &[&str],
 ) -> Result<(), AgentError> {
+    let refuse = |pattern: &str, why: String| AgentError::Validation {
+        message: format!(
+            "process fence for sandbox {} refused pattern {:?}: {}",
+            handle.sandbox_id, pattern, why
+        ),
+    };
     if patterns.is_empty() {
         return Err(AgentError::Validation {
             message: format!(
@@ -209,17 +278,29 @@ pub(crate) fn validate_fence_patterns(
             ),
         });
     }
-    if let Some(pattern) = patterns
-        .iter()
-        .find(|pattern| !(pattern.contains('^') || pattern.ends_with('$')))
-    {
-        return Err(AgentError::Validation {
-            message: format!(
-                "process fence for sandbox {} refused pattern {:?}: it must be anchored with ^ \
-                 or end with $, or it matches every command line that contains it",
-                handle.sandbox_id, pattern
-            ),
-        });
+    for pattern in patterns {
+        if !(pattern.contains('^') || pattern.ends_with('$')) {
+            return Err(refuse(
+                pattern,
+                "it must be anchored with ^ or end with $, or it matches every command line \
+                 that contains it"
+                    .to_string(),
+            ));
+        }
+        let regex = regex::Regex::new(pattern)
+            .map_err(|error| refuse(pattern, format!("it is not a valid pattern: {error}")))?;
+        if let Some(line) = GENERIC_COMMAND_LINES
+            .iter()
+            .find(|line| regex.is_match(line))
+        {
+            return Err(refuse(
+                pattern,
+                format!(
+                    "it matches the generic command line {line:?}, so it would match nearly \
+                     every process"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -229,10 +310,10 @@ pub(crate) fn validate_fence_patterns(
 pub(crate) fn process_fence_failure(exit_code: i32, output: &str) -> String {
     let what = match exit_code {
         EXIT_SURVIVED_KILL => format!("processes were still running {KILL_SECONDS}s after SIGKILL"),
-        EXIT_DISCOVERY_FAILED => "pgrep could not list the sandbox's processes".to_string(),
-        EXIT_UNANCHORED_PATTERN => {
-            "the script refused a pattern that is not anchored with ^ or $".to_string()
-        }
+        EXIT_DISCOVERY_FAILED => "pgrep or ps could not list the sandbox's processes".to_string(),
+        EXIT_BROAD_PATTERN => "the script refused a pattern that is not anchored with ^ or $, \
+             or that matches a generic command line"
+            .to_string(),
         EXIT_DID_NOT_STOP => {
             format!("processes did not stop within {FREEZE_SECONDS}s of SIGSTOP")
         }
