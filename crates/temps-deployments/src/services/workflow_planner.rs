@@ -2116,12 +2116,13 @@ impl WorkflowPlanner {
                 remote
             });
 
-            let replicas = environment
-                .deployment_config
-                .as_ref()
-                .map(|c| c.replicas)
-                .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-                .unwrap_or(1);
+            // The same count the deploy job and a node drain resolve.
+            let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+                environment.deployment_config.as_ref(),
+                project.deployment_config.as_ref(),
+            )
+            .replicas
+            .unwrap_or(1);
 
             debug!("🔢 Planning deployment with {} replicas", replicas);
 
@@ -2796,12 +2797,13 @@ impl WorkflowPlanner {
             remote
         });
 
-        let replicas = environment
-            .deployment_config
-            .as_ref()
-            .map(|c| c.replicas)
-            .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-            .unwrap_or(1);
+        // The same count the deploy job and a node drain resolve.
+        let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+            environment.deployment_config.as_ref(),
+            project.deployment_config.as_ref(),
+        )
+        .replicas
+        .unwrap_or(1);
 
         // `use_external_image` only means "deploy this tag, there is no build
         // job". Whether a remote worker can pull it is a separate question: an
