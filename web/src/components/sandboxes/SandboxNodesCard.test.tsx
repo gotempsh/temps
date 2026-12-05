@@ -188,6 +188,33 @@ describe('SandboxNodesCard', () => {
     expect(html).not.toContain('15 sandboxes')
   })
 
+  test('puts a long count under the node name on narrow screens', () => {
+    const html = renderCard({
+      allowed_node_ids: null,
+      nodes: [
+        {
+          ...worker,
+          running_sandboxes: 2,
+          stopped_sandboxes: 13,
+          hosted_sandboxes: 16,
+          live_sandboxes: 16,
+        },
+      ],
+      automatic_placement: AVAILABLE,
+    })
+    expect(html).toContain('2 running · 13 stopped · 1 starting')
+    const row = html.match(/data-testid="sandbox-node-row" class="([^"]*)"/)
+    expect(row?.[1].split(' ')).toEqual(
+      expect.arrayContaining(['flex-col', 'sm:flex-row'])
+    )
+    const count = html.match(
+      /data-testid="sandbox-node-count" class="([^"]*)"/
+    )
+    // Never refuses to shrink at phone width.
+    expect(count?.[1].split(' ')).not.toContain('shrink-0')
+    expect(count?.[1].split(' ')).toContain('sm:shrink-0')
+  })
+
   test('warns that creates without a node fail when only a dedicated worker is allowed', () => {
     const dedicated = {
       ...worker,

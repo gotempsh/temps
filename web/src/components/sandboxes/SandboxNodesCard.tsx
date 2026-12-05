@@ -274,7 +274,12 @@ function SandboxNodeRow({
 }) {
   const label = node.is_control_plane ? 'Control plane' : node.name
   return (
-    <div className="flex items-center justify-between gap-3 px-3 py-2">
+    // Below `sm` the count goes under the name: with running, stopped and
+    // starting sandboxes it is too long to share a phone-width row.
+    <div
+      data-testid="sandbox-node-row"
+      className="flex flex-col gap-1 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+    >
       <div className="min-w-0 space-y-0.5">
         <div className="flex min-w-0 items-center gap-2">
           <Checkbox
@@ -328,7 +333,10 @@ function SandboxNodeRow({
           </p>
         )}
       </div>
-      <span className="shrink-0 text-xs text-muted-foreground">
+      <span
+        data-testid="sandbox-node-count"
+        className="pl-6 text-xs text-muted-foreground sm:shrink-0 sm:pl-0"
+      >
         {sandboxCountLabel(node)}
       </span>
     </div>
