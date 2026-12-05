@@ -2,18 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { RUNTIME_PRESETS } from './runtime-presets'
 
 // The generator the sandbox images are built from.
-const generator = readFileSync(
+const generator = await Bun.file(
   path.resolve(
     import.meta.dir,
     '../../../../crates/temps-sandbox-providers/src/docker/image.rs'
-  ),
-  'utf8'
-)
+  )
+).text()
 
 function constant(name: string): string {
   const match = generator.match(new RegExp(`const ${name}: &str = "([^"]+)";`))
