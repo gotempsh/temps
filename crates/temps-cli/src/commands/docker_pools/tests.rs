@@ -413,3 +413,73 @@ fn describing_a_pending_write_warns_about_the_restart() {
         "{text}"
     );
 }
+
+#[test]
+fn a_subnet_covering_the_whole_pool_leaves_no_room() {
+    let assessment = assess(&[TEMPS_POOL], &[net("10.204.0.0/14")]);
+    assert_eq!(assessment.used, 1024);
+    assert_eq!(assessment.free, 0);
+    assert!(!assessment.healthy());
+    // Wider still: a /8 that contains the pool.
+    assert_eq!(assess(&[TEMPS_POOL], &[net("10.0.0.0/8")]).free, 0);
+}
+
+#[test]
+fn a_larger_subnet_takes_every_block_it_covers_once() {
+    // A /16 inside the /14 covers 256 of its /24s; a /24 inside that /16 and
+    // a duplicate of it add nothing; one /24 elsewhere adds one.
+    let subnets = [
+        net("10.205.0.0/16"),
+        net("10.205.7.0/24"),
+        net("10.205.0.0/16"),
+        net("10.206.3.0/24"),
+    ];
+    let assessment = assess(&[TEMPS_POOL], &subnets);
+    assert_eq!(assessment.used, 257);
+    assert_eq!(assessment.free, 1024 - 257);
+    // A /26 still takes the whole /24 block it sits in.
+    assert_eq!(assess(&[TEMPS_POOL], &[net("10.204.9.64/26")]).used, 1);
+}
+
+#[test]
+fn the_restarted_daemon_must_serve_the_inspected_socket() {
+    let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // Packaged unit: socket activation of the default socket.
+    let packaged = args(&[
+        "/usr/bin/dockerd",
+        "-H",
+        "fd://",
+        "--containerd=/run/containerd/containerd.sock",
+    ]);
+    assert!(serves_socket(&packaged, "/var/run/docker.sock"));
+    assert!(serves_socket(&packaged, "/run/docker.sock"));
+    assert!(!serves_socket(&packaged, "/run/user/1000/docker.sock"));
+    // No -H: the default socket only.
+    assert!(serves_socket(&args(&["dockerd"]), "/var/run/docker.sock"));
+    assert!(!serves_socket(&args(&["dockerd"]), "/srv/other.sock"));
+    // Explicit sockets, in each spelling.
+    let explicit = args(&[
+        "dockerd",
+        "--host=unix:///srv/a.sock",
+        "-Hunix:///srv/b.sock",
+    ]);
+    assert!(serves_socket(&explicit, "/srv/a.sock"));
+    assert!(serves_socket(&explicit, "/srv/b.sock"));
+    assert!(!serves_socket(&explicit, "/var/run/docker.sock"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_symlink_is_never_written_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("precious");
+    std::fs::write(&target, "keep me").unwrap();
+    let planted = dir.path().join(".daemon.json.temps-tmp");
+    std::os::unix::fs::symlink(&target, &planted).unwrap();
+
+    let error = create_exclusive(&planted, b"{}", None).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+}

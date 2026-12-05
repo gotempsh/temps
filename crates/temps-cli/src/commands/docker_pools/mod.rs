@@ -317,10 +317,13 @@ pub fn write_pool(path: &Path) -> Result<WriteOutcome, DockerPoolsError> {
     };
     let backup = if existed {
         let backup = backup_path(path, chrono::Utc::now());
-        std::fs::copy(path, &backup).map_err(|source| DockerPoolsError::Backup {
-            path: path.to_path_buf(),
-            backup: backup.clone(),
-            source,
+        let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+        create_exclusive(&backup, contents.as_bytes(), permissions).map_err(|source| {
+            DockerPoolsError::Backup {
+                path: path.to_path_buf(),
+                backup: backup.clone(),
+                source,
+            }
         })?;
         Some(backup)
     } else {
@@ -348,26 +351,53 @@ pub fn backup_path(path: &Path, now: chrono::DateTime<chrono::Utc>) -> PathBuf {
 /// Write `bytes` to a temporary file beside `path`, flush it, and rename it
 /// over `path`, keeping `path`'s permissions (0644 for a new file).
 fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "daemon.json".to_string());
-    let temporary = path.with_file_name(format!(".{name}.temps-tmp"));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let temporary =
+        path.with_file_name(format!(".{name}.temps-tmp-{}-{nanos}", std::process::id()));
     let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    create_exclusive(&temporary, bytes, permissions)?;
+    let result = std::fs::rename(&temporary, path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Create `path` with `bytes`, flushed to disk, failing if anything already
+/// exists there. `create_new` is `O_CREAT | O_EXCL`, which also refuses a
+/// symlink (even a dangling one), so a link planted at the name can never
+/// redirect the write to another file.
+fn create_exclusive(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
+    use std::io::Write;
     let result = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         match permissions {
-            Some(permissions) => std::fs::set_permissions(&temporary, permissions)?,
-            None => set_world_readable(&temporary)?,
+            Some(permissions) => std::fs::set_permissions(path, permissions),
+            None => set_world_readable(path),
         }
-        std::fs::rename(&temporary, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    if let Err(error) = &result {
+        // Only remove what this call created.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(path);
+        }
     }
     result
 }
@@ -416,39 +446,113 @@ pub fn config_file_from_args(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-/// The `daemon.json` the running Docker reads: its `--config-file`, else
-/// [`DEFAULT_DAEMON_JSON`].
-pub fn daemon_json_path() -> PathBuf {
-    running_dockerd_args()
-        .and_then(|args| config_file_from_args(&args))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_JSON))
+/// Whether a `dockerd` started with `args` listens on the Unix socket
+/// `socket`. Without `-H`/`--host` it listens on the default socket;
+/// `fd://` is systemd's socket activation of the same default socket.
+pub fn serves_socket(args: &[String], socket: &str) -> bool {
+    fn normalize(path: &str) -> &str {
+        path.strip_prefix("/var").unwrap_or(path)
+    }
+    let mut hosts = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if let Some(value) = arg
+            .strip_prefix("--host=")
+            .or_else(|| arg.strip_prefix("-H="))
+        {
+            hosts.push(value.to_string());
+        } else if arg == "-H" || arg == "--host" {
+            if let Some(value) = rest.next() {
+                hosts.push(value.clone());
+            }
+        } else if let Some(value) = arg.strip_prefix("-H").filter(|value| !value.is_empty()) {
+            hosts.push(value.to_string());
+        }
+    }
+    let default = normalize(DEFAULT_SOCKET);
+    let wanted = normalize(socket);
+    if hosts.is_empty() {
+        return wanted == default;
+    }
+    hosts.iter().any(|host| {
+        host == "fd://" && wanted == default
+            || host
+                .strip_prefix("unix://")
+                .is_some_and(|path| normalize(path) == wanted)
+    })
 }
 
-/// The argument list of the first `dockerd` process found in `/proc`.
-fn running_dockerd_args() -> Option<Vec<String>> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    entries.flatten().find_map(|entry| {
-        let pid = entry.file_name();
-        if !pid
-            .to_string_lossy()
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-        {
-            return None;
-        }
-        let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-        if comm.trim() != "dockerd" {
-            return None;
-        }
-        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-        Some(
-            cmdline
-                .split(|byte| *byte == 0)
-                .filter(|arg| !arg.is_empty())
-                .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect(),
-        )
-    })
+/// Docker's default socket.
+const DEFAULT_SOCKET: &str = "/var/run/docker.sock";
+
+/// The Docker daemon systemd runs as `docker.service`: the one
+/// `systemctl restart docker` restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemDaemon {
+    pub pid: u32,
+    /// Its argument list, `argv[0]` first.
+    pub args: Vec<String>,
+}
+
+impl SystemDaemon {
+    /// The `daemon.json` it reads: its `--config-file`, else
+    /// [`DEFAULT_DAEMON_JSON`]. The arguments are root's (systemd's unit),
+    /// never another user's process.
+    pub fn config_path(&self) -> PathBuf {
+        config_file_from_args(&self.args).unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_JSON))
+    }
+}
+
+/// Find the `dockerd` that is systemd's `docker.service` main process,
+/// owned by root. Only that daemon is ever configured or restarted: a
+/// process another user named `dockerd` is never consulted.
+pub async fn system_daemon() -> Result<SystemDaemon, String> {
+    let run = tokio::process::Command::new("systemctl")
+        .args(["show", "docker.service", "--property=MainPID", "--value"])
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(API_TIMEOUT, run)
+        .await
+        .map_err(|_| "systemctl did not answer about docker.service".to_string())?
+        .map_err(|error| format!("could not ask systemd about docker.service: {error}"))?;
+    let pid: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if !output.status.success() || pid == 0 {
+        return Err("Docker is not running as systemd's docker.service".to_string());
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let comm = std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
+    if comm.trim() != "dockerd" {
+        return Err(format!(
+            "docker.service's main process ({pid}) is not dockerd"
+        ));
+    }
+    if !owned_by_root(&proc_dir) {
+        return Err(format!(
+            "docker.service's main process ({pid}) does not run as root"
+        ));
+    }
+    let cmdline = std::fs::read(proc_dir.join("cmdline"))
+        .map_err(|error| format!("cannot read the arguments of dockerd ({pid}): {error}"))?;
+    let args = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    Ok(SystemDaemon { pid, args })
+}
+
+#[cfg(unix)]
+fn owned_by_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.uid() == 0)
+}
+
+#[cfg(not(unix))]
+fn owned_by_root(_path: &Path) -> bool {
+    false
 }
 
 /// What `dockerd --validate` said about a configuration file.
@@ -659,7 +763,8 @@ fn plural(count: u64) -> &'static str {
     }
 }
 
-/// Count the networks in `subnets` that Docker's pools hold.
+/// Count the networks Docker's pools can still hand out, given the subnets
+/// of the networks that exist.
 pub fn assess(configured: &[AddressPool], subnets: &[Ipv4Net]) -> PoolAssessment {
     let built_in = configured.is_empty();
     let pools = if built_in {
@@ -668,20 +773,45 @@ pub fn assess(configured: &[AddressPool], subnets: &[Ipv4Net]) -> PoolAssessment
         configured.to_vec()
     };
     let capacity: u64 = pools.iter().map(AddressPool::capacity).sum();
-    let mut inside: Vec<Ipv4Net> = subnets
-        .iter()
-        .filter(|subnet| pools.iter().any(|pool| pool.base.contains(*subnet)))
-        .copied()
-        .collect();
-    inside.sort();
-    inside.dedup();
-    let used = inside.len() as u64;
+    let used: u64 = pools.iter().map(|pool| used_blocks(pool, subnets)).sum();
     PoolAssessment {
         built_in,
         capacity,
         used,
         free: capacity.saturating_sub(used),
     }
+}
+
+/// How many of `pool`'s networks the `subnets` take: every pool-sized block
+/// a subnet overlaps, each counted once. A subnet larger than the pool's
+/// network size takes every block it covers; one covering the whole pool
+/// takes all of them.
+fn used_blocks(pool: &AddressPool, subnets: &[Ipv4Net]) -> u64 {
+    if pool.capacity() == 0 {
+        return 0;
+    }
+    let base = u64::from(u32::from(pool.base.network()));
+    let end = u64::from(u32::from(pool.base.broadcast())) + 1;
+    let shift = 32 - u32::from(pool.size);
+    let mut spans: Vec<(u64, u64)> = subnets
+        .iter()
+        .filter_map(|subnet| {
+            let start = u64::from(u32::from(subnet.network())).max(base);
+            let stop = (u64::from(u32::from(subnet.broadcast())) + 1).min(end);
+            (start < stop).then(|| ((start - base) >> shift, ((stop - 1 - base) >> shift) + 1))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut used = 0;
+    let mut reached = 0;
+    for (first, past) in spans {
+        let first = first.max(reached);
+        if past > first {
+            used += past - first;
+            reached = past;
+        }
+    }
+    used
 }
 
 /// Whether `daemon.json` at `path` sets `default-address-pools` (readable,
@@ -825,7 +955,22 @@ pub async fn ensure(
                 .to_string(),
         ));
     }
-    let path = daemon_json_path();
+    // Only the daemon systemd runs as docker.service, and only when it is
+    // the one behind the socket just inspected: that is the daemon whose
+    // configuration is edited and the one `systemctl restart docker`
+    // restarts, so the container count above is the right one.
+    let daemon = match system_daemon().await {
+        Ok(daemon) => daemon,
+        Err(reason) => return Ok(Ensured::Skipped(reason)),
+    };
+    let socket = endpoint.host.trim_start_matches("unix://");
+    if !serves_socket(&daemon.args, socket) {
+        return Ok(Ensured::Skipped(format!(
+            "Docker at {} is not the daemon systemd runs as docker.service",
+            endpoint.host
+        )));
+    }
+    let path = daemon.config_path();
     let written = match write_pool(&path)? {
         WriteOutcome::AlreadySet => None,
         WriteOutcome::Written { backup } => Some(backup),
