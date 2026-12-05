@@ -118,7 +118,15 @@ press Ctrl-C to stop it.
 
 The installer discovers `/root/.temps/agent.json` by default. Use
 `--data-dir` when the node was joined elsewhere and `--binary` when the Temps
-binary is not in `PATH`. Preview the exact unit without changing the machine:
+binary is not in `PATH`. Without `--binary`, a `temps` found outside the
+system bin directories (such as `~/.temps/bin`) is copied to
+`/usr/local/bin/temps` and the old path becomes a link to it: systemd may not
+execute programs in a home directory (on SELinux hosts such as Rocky, Alma,
+RHEL and Fedora they are labelled `admin_home_t`, and the unit fails with
+`status=203/EXEC`), and the link keeps `temps upgrade` replacing the binary
+the service runs. After starting the unit the installer checks that it stays
+up, and exits non-zero with its last log lines if it does not. Preview the
+exact unit without changing the machine:
 
 ```bash
 ./scripts/install-agent-service.sh install --dry-run \

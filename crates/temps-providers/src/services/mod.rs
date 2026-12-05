@@ -43,10 +43,18 @@ pub use manager::link_env_aliases::{
 };
 pub(crate) use manager::record_wal_outcome;
 pub use manager::{
+    abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
+    ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
+    MemberRestartOutcome, MemberWatchDecision, RestartGate, MEMBER_EXITED_STATUS,
+    MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
+    MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
+};
+pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

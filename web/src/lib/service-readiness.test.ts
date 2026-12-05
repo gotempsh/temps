@@ -5,6 +5,7 @@ import { describe, expect, it } from 'bun:test'
 import type { ServiceReadiness } from '@/api/client/types.gen'
 import {
   isServiceSettling,
+  serviceRefetchInterval,
   readinessView,
   startingProgress,
 } from './service-readiness'
@@ -94,11 +95,28 @@ describe('readiness view', () => {
     expect(readinessView({ status: 'stopped' })).toEqual({ kind: 'none' })
   })
 
-  it('keeps polling only while a service is creating or starting', () => {
+  it('keeps polling only while a service is creating, starting or restarting', () => {
     expect(isServiceSettling('starting')).toBe(true)
     expect(isServiceSettling('creating')).toBe(true)
+    expect(isServiceSettling('restarting')).toBe(true)
     expect(isServiceSettling('running')).toBe(false)
     expect(isServiceSettling('failed')).toBe(false)
     expect(isServiceSettling(undefined)).toBe(false)
+  })
+
+  // A running cluster's member states come with the record: without
+  // polling, an exited member's recovery (or a new exit) never showed.
+  it('keeps reading a running cluster so its member states stay current', () => {
+    expect(serviceRefetchInterval({ status: 'starting' })).toBe(2000)
+    expect(
+      serviceRefetchInterval({ status: 'running', topology: 'cluster' })
+    ).toBe(5000)
+    expect(
+      serviceRefetchInterval({ status: 'running', topology: 'standalone' })
+    ).toBe(false)
+    expect(
+      serviceRefetchInterval({ status: 'stopped', topology: 'cluster' })
+    ).toBe(false)
+    expect(serviceRefetchInterval(undefined)).toBe(false)
   })
 })

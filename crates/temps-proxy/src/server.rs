@@ -1668,7 +1668,7 @@ mod preflight_bind_tests {
     /// TLS listener (or the console's) is configured on, wildcard included:
     /// they are bound after the choice, so the probe would find them free.
     #[test]
-    fn the_tunnel_origin_never_takes_the_proxys_own_listener_ports() {
+    fn the_tunnel_origin_never_takes_the_proxy_listener_ports() {
         let candidates: Vec<std::net::SocketAddr> = (7480..=7485)
             .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();

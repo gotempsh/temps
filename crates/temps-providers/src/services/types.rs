@@ -404,12 +404,12 @@ pub struct ClusterHealthReport {
     /// and the protection verdict says so. Only feeds [`Self::protection`]'s
     /// sentence; not part of the response.
     #[serde(skip)]
-    pub down_members: Vec<DownMember>,
+    pub down_members: Vec<DownDataMember>,
 }
 
 /// A data member of a cluster that is not running.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DownMember {
+pub struct DownDataMember {
     pub container_name: String,
     /// Its provisioning failed, so a Start cannot bring it back: it has to
     /// be removed and the replica added again. Otherwise it was stopped (or
@@ -1099,8 +1099,8 @@ mod tests {
         );
     }
 
-    fn stopped(name: &str) -> DownMember {
-        DownMember {
+    fn stopped(name: &str) -> DownDataMember {
+        DownDataMember {
             container_name: name.to_string(),
             provisioning_failed: false,
         }
@@ -1114,7 +1114,7 @@ mod tests {
         report.configured_standbys = 2;
         report.down_members = vec![
             stopped("app-ha-2"),
-            DownMember {
+            DownDataMember {
                 container_name: "app-ha-3".to_string(),
                 provisioning_failed: true,
             },

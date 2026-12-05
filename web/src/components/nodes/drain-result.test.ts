@@ -24,6 +24,19 @@ describe('drainResultToast', () => {
     expect(toast.description).toContain('shares a node')
   })
 
+  test('a redeploy whose image platforms are unknown is shown as a warning', () => {
+    const toast = drainResultToast({
+      warnings: [
+        'Could not verify image platforms for shop/production (deployment 3); the redeploy may be refused.',
+      ],
+      replica_shortfall: 0,
+    })
+    expect(toast.tone).toBe('warning')
+    expect(toast.description).toContain(
+      'Could not verify image platforms for shop/production'
+    )
+  })
+
   test('a shortfall is reported with its count', () => {
     const toast = drainResultToast({ warnings: [], replica_shortfall: 2 })
     expect(toast.tone).toBe('warning')

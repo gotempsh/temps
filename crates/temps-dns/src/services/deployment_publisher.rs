@@ -139,9 +139,11 @@ pub fn name_targets(
 /// Whose resolver a view of the zone is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolverScope {
-    /// The control plane's resolver, on its app-network gateway `gateway`.
-    /// Its records carry `node_id` `NULL`; a worker's record at the gateway's
-    /// own address is its too (see [`name_targets`]).
+    /// The control plane's resolver, on its app-network gateway `gateway`
+    /// while its internal proxy serves there. Its records carry `node_id`
+    /// `NULL`; a worker's record at the gateway's own address is its too
+    /// (see [`name_targets`]). With `gateway` `None` nothing serves those
+    /// records, so they are dropped and the workers' addresses answered.
     ControlPlane { gateway: Option<std::net::IpAddr> },
     /// A worker's resolver, on its overlay bridge (`nodes.id`).
     Worker(i32),
@@ -149,13 +151,13 @@ pub enum ResolverScope {
 
 impl ResolverScope {
     /// Whether `record` is this resolver's own proxy. `gateway` is the
-    /// control plane's gateway, formatted once per view.
+    /// control plane's serving gateway, formatted once per view: without
+    /// one, no record is the control plane's.
     fn owns(self, record: &service_endpoints::Model, gateway: Option<&str>) -> bool {
         match self {
-            ResolverScope::ControlPlane { .. } => {
-                record.node_id.is_none()
-                    || gateway.is_some_and(|gateway| record.target_ip.as_deref() == Some(gateway))
-            }
+            ResolverScope::ControlPlane { .. } => gateway.is_some_and(|gateway| {
+                record.node_id.is_none() || record.target_ip.as_deref() == Some(gateway)
+            }),
             ResolverScope::Worker(id) => record.node_id == Some(id),
         }
     }
@@ -186,8 +188,9 @@ fn is_internal_proxy_name(record: &service_endpoints::Model) -> bool {
 ///
 /// When the scope has no entry for a name (its proxy is not serving, or the
 /// node has no bridge yet), the other nodes' addresses are answered as
-/// before, so the name still resolves; a worker never gets the control
-/// plane's app-network gateway, which is not routable from it. Every other
+/// before, so the name still resolves; nobody gets the control plane's
+/// app-network gateway then (a worker cannot route to it, and on the control
+/// plane nothing serves it). Every other
 /// record is kept as it is: a service member or role legitimately lives on
 /// one node and is reached across the overlay.
 ///
@@ -216,10 +219,11 @@ pub fn scope_internal_names(
             if served_here.contains(&record.fqdn) {
                 return scope.owns(record, gateway);
             }
-            match scope {
-                ResolverScope::ControlPlane { .. } => true,
-                ResolverScope::Worker(_) => record.node_id.is_some(),
-            }
+            // Not served here: the workers' addresses. A control-plane
+            // record (`node_id` `NULL`) is left out too: with a serving
+            // gateway every one is served here, so this one points at a
+            // gateway whose proxy stopped, and a worker cannot route to it.
+            record.node_id.is_some()
         })
         .collect()
 }

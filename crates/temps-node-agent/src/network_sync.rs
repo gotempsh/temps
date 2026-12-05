@@ -821,6 +821,9 @@ async fn run(
                     .map(|alloc| alloc.compute_cidr.clone());
                 if !on_mesh {
                     publish_mesh_address(&mesh_address, None);
+                    // Take back what was opened for the mesh in the host
+                    // firewall; a no-op once done.
+                    temps_network::mesh_host_access::ensure(None).await;
                 }
                 if let Some(wire) = &payload.wireguard {
                     let compute_pool = payload
@@ -985,13 +988,14 @@ async fn run(
                     .map(|alloc| alloc.node_id.clone())
                     .unwrap_or_default();
                 if let Some((built, _)) = &manager {
-                    let built_names = built.config().overlay_names();
-                    if built_names != names {
-                        renamed_from = Some(PreviousOverlay {
-                            node_id: node_id.clone(),
-                            names: built_names,
-                            peer_subnets: applied_peer_subnets.clone(),
-                        });
+                    if let Some(previous) = retire_renamed_overlay(
+                        built.config().overlay_names(),
+                        &names,
+                        &node_id,
+                        &applied_peer_subnets,
+                        &route_sweep_tx,
+                    ) {
+                        renamed_from = Some(previous);
                         manager = None;
                         bootstrapped = None;
                     }
@@ -1196,6 +1200,34 @@ impl PreviousOverlay {
                 .collect(),
         })
     }
+}
+
+/// The overlay this node built runs under other names than the snapshot's
+/// (ADR 059): what the sync loop must release before building the renamed
+/// one, or `None` when the names match.
+///
+/// The published route target is withdrawn first. It installs routes
+/// through the overlay being retired, so the route reconciler drops any
+/// work it is doing with it, and a container that starts on the old network
+/// meanwhile gets no routes through it. `apply` publishes the replacement
+/// once the renamed overlay is up; until then, and if building it fails,
+/// there is none.
+fn retire_renamed_overlay(
+    built: OverlayNames,
+    names: &OverlayNames,
+    node_id: &str,
+    applied_peer_subnets: &[Ipv4Net],
+    route_sweep: &tokio::sync::watch::Sender<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<PreviousOverlay> {
+    if &built == names {
+        return None;
+    }
+    route_sweep.send_replace(None);
+    Some(PreviousOverlay {
+        node_id: node_id.to_string(),
+        names: built,
+        peer_subnets: applied_peer_subnets.to_vec(),
+    })
 }
 
 /// Make room for a renamed overlay (ADR 059): release the previous overlay's
@@ -1588,9 +1620,21 @@ async fn reconcile_mesh(
     // The lockdown comes before the interface: the tunnel must never exist
     // as an open way into this host. Checked every tick so a flushed
     // ruleset is repaired.
-    temps_network::mesh::ensure_lockdown(&mesh_lockdown(config, cidr, wire.hub, vxlan_port))
+    let lockdown = mesh_lockdown(config, cidr, wire.hub, vxlan_port);
+    temps_network::mesh::ensure_lockdown(&lockdown)
         .await
         .map_err(|e| SyncError::Mesh(format!("mesh firewall: {e}")))?;
+    // What the lockdown admits must get through the host firewall too (ufw,
+    // firewalld): VXLAN, and the agent API from the control plane. Best
+    // effort and throttled; a failure is logged with the rules to add.
+    match temps_network::mesh_host_access::MeshHostAccess::new(address, &lockdown) {
+        Ok(access) => temps_network::mesh_host_access::ensure(Some(&access)).await,
+        Err(error) => warn!(
+            error = %error,
+            %address,
+            "cannot describe the WireGuard mesh paths for the host firewall"
+        ),
+    }
 
     let mtu = match state.mtu {
         Some(mtu) => mtu,
@@ -2090,6 +2134,28 @@ pub enum MeshBootstrapError {
     Task(#[from] tokio::task::JoinError),
 }
 
+/// For `temps doctor mesh`'s VXLAN probe: per overlay peer's underlay (its
+/// mesh address, on the mesh), the first address of its overlay subnet,
+/// where its bridge sits. Empty unless this node runs a VXLAN overlay of its
+/// own to route the probe through.
+fn overlay_gateways(
+    snapshot: &WirePeerListResponse,
+    transport: &temps_network::Transport,
+) -> std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr> {
+    if !matches!(transport, temps_network::Transport::Vxlan { .. }) || snapshot.alloc.is_none() {
+        return std::collections::HashMap::new();
+    }
+    snapshot
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let underlay = std::net::Ipv4Addr::from_str(&peer.underlay_address).ok()?;
+            let gateway = Ipv4Net::from_str(&peer.compute_cidr).ok()?.hosts().next()?;
+            Some((underlay, gateway))
+        })
+        .collect()
+}
+
 /// This node's end of the mesh as its last network snapshot describes it,
 /// for `temps doctor mesh`. `Ok(None)` when the cluster's mesh is off.
 pub fn mesh_doctor_expectations(
@@ -2106,7 +2172,9 @@ pub fn mesh_doctor_expectations(
             path.display()
         )
     })?;
-    let vxlan_port = vxlan_port_of(&snapshot.transport().map_err(|e| e.to_string())?);
+    let transport = snapshot.transport().map_err(|e| e.to_string())?;
+    let vxlan_port = vxlan_port_of(&transport);
+    let gateways = overlay_gateways(&snapshot, &transport);
     let Some(wire) = snapshot.wireguard else {
         return Ok(None);
     };
@@ -2124,6 +2192,7 @@ pub fn mesh_doctor_expectations(
                     public_key: parsed.public_key,
                     endpoint: parsed.endpoint,
                     address: parsed.address,
+                    relayed: parsed.relayed,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -2139,9 +2208,35 @@ pub fn mesh_doctor_expectations(
             .endpoint
             .as_deref()
             .and_then(|endpoint| temps_network::mesh::parse_endpoint(endpoint).ok()),
+        probe_targets: worker_probe_targets(&gateways, &peers),
         peers,
         lockdown: mesh_lockdown(config, cidr, wire.hub, vxlan_port),
     }))
+}
+
+/// Each overlay peer's VXLAN path, named after its mesh peer (or by address
+/// when it is reached through the hub, whose entry carries no names). Only
+/// the control plane calls agent APIs, so a worker probes none.
+fn worker_probe_targets(
+    gateways: &std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr>,
+    peers: &[temps_network::mesh_doctor::ExpectedPeer],
+) -> Vec<temps_network::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = gateways
+        .iter()
+        .map(
+            |(address, gateway)| temps_network::mesh_doctor::ProbeTarget {
+                name: peers
+                    .iter()
+                    .find(|peer| peer.address == *address)
+                    .map_or_else(|| format!("node at {address}"), |peer| peer.name.clone()),
+                address: *address,
+                overlay_gateway: Some(*gateway),
+                agent_api: None,
+            },
+        )
+        .collect();
+    targets.sort_by_key(|target| target.address);
+    targets
 }
 
 /// Where containers on this node call `<environment>.<project>.temps.local`,
@@ -3499,6 +3594,46 @@ mod tests {
             ..snapshot
         };
         assert_eq!(PreviousOverlay::from_snapshot(&unallocated), None);
+    }
+
+    /// A renamed overlay withdraws the route target before the old one is
+    /// released, so no route work continues through it; an unchanged name
+    /// keeps the target (a poll failure that leaves the overlay intact
+    /// must not stop route repairs).
+    #[test]
+    fn retiring_a_renamed_overlay_withdraws_its_route_target() {
+        let old = OverlayNames::new("temps0").unwrap();
+        let renamed = OverlayNames::new("temps1").unwrap();
+        let subnets = vec![Ipv4Net::from_str("172.20.6.0/24").unwrap()];
+        let target = crate::stranded_start::RouteSweep {
+            overlay_network: old.docker_network.clone(),
+            bridge_gateway: "172.20.5.1".into(),
+            peers: Vec::new(),
+        };
+        let (route_sweep, routes) = tokio::sync::watch::channel(Some(target.clone()));
+
+        assert_eq!(
+            retire_renamed_overlay(old.clone(), &old, "node-42", &subnets, &route_sweep),
+            None
+        );
+        assert_eq!(*routes.borrow(), Some(target));
+
+        let previous =
+            retire_renamed_overlay(old.clone(), &renamed, "node-42", &subnets, &route_sweep)
+                .unwrap();
+        assert_eq!(
+            previous,
+            PreviousOverlay {
+                node_id: "node-42".into(),
+                names: old,
+                peer_subnets: subnets,
+            }
+        );
+        assert_eq!(
+            *routes.borrow(),
+            None,
+            "no route work through the old overlay"
+        );
     }
 
     // ADR-024: cluster_dns_enabled must default to false when the field is

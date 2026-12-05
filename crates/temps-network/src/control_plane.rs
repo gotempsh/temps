@@ -257,10 +257,8 @@ impl ControlPlaneOverlay {
                         } else {
                             reconcile_peer_snapshot(&manager, &docker, &config, &alloc, peers).await
                         };
-                        if tick == 1
-                            || matches!(result, Ok(true))
-                            || tick.is_multiple_of(ROUTE_SWEEP_EVERY_TICKS)
-                        {
+                        let published = route_targets.borrow().is_some();
+                        if publishes_route_target(published, matches!(result, Ok(true)), tick) {
                             route_targets.send_replace(Some(RouteSweep {
                                 overlay_network: config.docker_network_name.clone(),
                                 bridge_gateway: alloc.bridge_address.to_string(),
@@ -285,6 +283,15 @@ impl ControlPlaneOverlay {
     }
 }
 
+/// Whether a tick that loaded the peers publishes a route target, which
+/// also runs a full route pass. The first successful load always does,
+/// whichever tick it comes on: until a target exists the reconciler drops
+/// every started container's event. After that, a peer change and every
+/// [`ROUTE_SWEEP_EVERY_TICKS`]th tick do.
+fn publishes_route_target(published: bool, peers_changed: bool, tick: u32) -> bool {
+    !published || peers_changed || tick.is_multiple_of(ROUTE_SWEEP_EVERY_TICKS)
+}
+
 /// Whether the stored VXLAN network ID or port differ from the transport the
 /// overlay was built with. A native overlay has neither.
 fn transport_changed(built: &Transport, stored: &network_config::Model) -> bool {
@@ -306,7 +313,25 @@ async fn tend_mesh(end: &MeshEnd, db: &DatabaseConnection) -> bool {
     // `nft flush ruleset`) must not leave the mesh open for long. Checking
     // is one `nft list`.
     let lockdown = crate::mesh::ensure_lockdown(&end.lockdown(relay)).await;
+    if lockdown.is_ok() {
+        ensure_mesh_host_access(end, relay).await;
+    }
     tend_mesh_after_lockdown(end, db, relay, lockdown).await
+}
+
+/// Let what the lockdown admits through the host firewall too (ufw,
+/// firewalld): VXLAN and the node API from the mesh. Best effort and
+/// throttled; see [`crate::mesh_host_access::ensure`].
+async fn ensure_mesh_host_access(end: &MeshEnd, relay: bool) {
+    match crate::mesh_host_access::MeshHostAccess::new(end.interface.address, &end.lockdown(relay))
+    {
+        Ok(access) => crate::mesh_host_access::ensure(Some(&access)).await,
+        Err(error) => warn!(
+            error = %error,
+            address = %end.interface.address,
+            "cannot describe the WireGuard mesh paths for the host firewall"
+        ),
+    }
 }
 
 /// [`tend_mesh`] once the lockdown check has run.
@@ -425,6 +450,8 @@ pub async fn setup_mesh_only(
     mesh_key_dir: &Path,
 ) -> Result<Option<ControlPlaneMesh>, ControlPlaneSetupError> {
     let Some(settings) = crate::mesh::load_settings(db).await? else {
+        // Mesh off: take back what was opened for it in the host firewall.
+        crate::mesh_host_access::ensure(None).await;
         return Ok(None);
     };
     let end = setup_mesh(
@@ -474,6 +501,9 @@ pub async fn sweep_routes(
         &config.docker_network_name,
         &gateway,
         peers,
+        // The cheap pass only enters new containers; departed peers' routes
+        // are withdrawn by the route reconciler's full pass.
+        &[],
         routed,
     )
     .await
@@ -682,6 +712,8 @@ pub async fn setup(
             (address, Some(crate::mesh::MESH_INTERFACE))
         }
         None => {
+            // Mesh off: take back what was opened for it in the host firewall.
+            crate::mesh_host_access::ensure(None).await;
             let underlay_address = underlay_address.unwrap_or_default();
             let address: IpAddr =
                 underlay_address
@@ -892,6 +924,18 @@ pub async fn mesh_doctor_expectations(
             what: "vxlan_port".into(),
             reason: format!("{} is outside 0..=65535", cfg.vxlan_port),
         })?;
+    // What the doctor probes over the mesh, from one read of the nodes:
+    // each worker's agent API where the control plane calls it on the mesh,
+    // and its overlay bridge when both ends run a VXLAN overlay.
+    let overlay = cfg.control_plane_overlay_ready && cfg.transport == "vxlan";
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let nodes = temps_entities::nodes::Entity::find()
+        .filter(temps_entities::nodes::Column::MeshWgAddress.is_not_null())
+        .all(db)
+        .await?;
+    // Every member, including those reached through the hub, which are not
+    // direct WireGuard peers.
+    let probe_targets = mesh_probe_targets(&nodes, overlay);
     let peers = crate::mesh::peers(db, None)
         .await?
         .into_iter()
@@ -900,6 +944,7 @@ pub async fn mesh_doctor_expectations(
             public_key: named.peer.public_key,
             endpoint: named.peer.endpoint,
             address: named.peer.address,
+            relayed: named.peer.relayed,
         })
         .collect();
     Ok(Some(Expected {
@@ -920,13 +965,122 @@ pub async fn mesh_doctor_expectations(
             agent_api: None,
             relay: cfg.mesh_hub_control_plane,
         },
+        probe_targets,
     }))
+}
+
+/// Every node on the mesh, with where the control plane calls its agent API
+/// over the mesh and the first address of its overlay subnet (its bridge).
+fn mesh_probe_targets(
+    nodes: &[temps_entities::nodes::Model],
+    overlay: bool,
+) -> Vec<crate::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| {
+            let (address, (agent_api, overlay_gateway)) = mesh_probe_target(
+                node.mesh_wg_address.as_deref()?,
+                &node.agent_endpoint().dial_url,
+                node.compute_cidr.as_deref(),
+                overlay,
+            )?;
+            Some(crate::mesh_doctor::ProbeTarget {
+                name: node.name.clone(),
+                address,
+                overlay_gateway,
+                agent_api,
+            })
+        })
+        .collect();
+    targets.sort_by(|left, right| left.name.cmp(&right.name));
+    targets
+}
+
+/// `(agent API on the mesh, overlay bridge)` for one node.
+type MeshProbeTarget = (Option<SocketAddr>, Option<std::net::Ipv4Addr>);
+
+/// One node's probe targets: its agent API only when `dial_url` (where the
+/// control plane calls it) is on its mesh address, and its overlay bridge
+/// only when `overlay` (the control plane has a VXLAN overlay of its own to
+/// route through).
+fn mesh_probe_target(
+    mesh_address: &str,
+    dial_url: &str,
+    compute_cidr: Option<&str>,
+    overlay: bool,
+) -> Option<(std::net::Ipv4Addr, MeshProbeTarget)> {
+    let address: std::net::Ipv4Addr = mesh_address.trim().parse().ok()?;
+    let agent_api = dial_url
+        .split_once("://")
+        .map_or(dial_url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .and_then(|authority| authority.parse::<SocketAddr>().ok())
+        .filter(|dialed| dialed.ip() == IpAddr::V4(address));
+    let overlay_gateway = overlay
+        .then(|| compute_cidr?.parse::<Ipv4Net>().ok())
+        .flatten()
+        .and_then(|cidr| cidr.hosts().next());
+    Some((address, (agent_api, overlay_gateway)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    /// The doctor probes a worker's agent API over the mesh only where the
+    /// control plane really calls it there, and its overlay only when the
+    /// control plane has one to route through.
+    #[test]
+    fn mesh_probe_targets_follow_what_the_control_plane_dials() {
+        let mesh: std::net::Ipv4Addr = "10.201.0.2".parse().unwrap();
+        assert_eq!(
+            mesh_probe_target(
+                "10.201.0.2",
+                "https://10.201.0.2:3100",
+                Some("10.202.2.0/24"),
+                true
+            ),
+            Some((
+                mesh,
+                (
+                    Some("10.201.0.2:3100".parse().unwrap()),
+                    Some("10.202.2.1".parse().unwrap())
+                )
+            ))
+        );
+        // Called at its registered address: not a mesh path.
+        assert_eq!(
+            mesh_probe_target("10.201.0.2", "https://192.0.2.20:3100", None, true),
+            Some((mesh, (None, None)))
+        );
+        // No overlay on the control plane: nothing to route a probe through.
+        assert_eq!(
+            mesh_probe_target(
+                "10.201.0.2",
+                "https://10.201.0.2:3100",
+                Some("10.202.2.0/24"),
+                false
+            )
+            .map(|(_, (_, gateway))| gateway),
+            Some(None)
+        );
+        assert_eq!(mesh_probe_target("not-an-ip", "", None, true), None);
+    }
+
+    /// The peer list failed to load on tick one and loads unchanged on tick
+    /// two: that load still publishes the first target, so a container
+    /// started meanwhile is not left waiting for tick six.
+    #[test]
+    fn the_first_successful_peer_load_publishes_a_target_on_any_tick() {
+        assert!(publishes_route_target(false, false, 2));
+        assert!(publishes_route_target(false, false, 1));
+        // Once published, an unchanged tick waits for the periodic one.
+        assert!(!publishes_route_target(true, false, 2));
+        assert!(publishes_route_target(true, true, 2));
+        assert!(publishes_route_target(true, false, ROUTE_SWEEP_EVERY_TICKS));
+    }
 
     #[tokio::test]
     async fn the_control_plane_relays_only_on_a_positive_answer() {

@@ -22,13 +22,13 @@ const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
-fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownMember> {
+fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownDataMember> {
     members
         .iter()
         .filter(|m| {
             is_role_data_member(&m.role) && DOWN_MEMBER_STATUSES.contains(&m.status.as_str())
         })
-        .map(|m| DownMember {
+        .map(|m| DownDataMember {
             container_name: m.container_name.clone(),
             provisioning_failed: m.status == "failed",
         })
@@ -814,7 +814,7 @@ mod tests {
             service_member_info(5, "app-ha-4", "replica", "provisioning"),
             service_member_info(6, "app-ha-5", "replica", "failed"),
         ];
-        let down = |name: &str, provisioning_failed| crate::services::types::DownMember {
+        let down = |name: &str, provisioning_failed| crate::services::types::DownDataMember {
             container_name: name.to_string(),
             provisioning_failed,
         };

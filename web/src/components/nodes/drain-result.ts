@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // What to tell the operator after a drain started: the server's warnings
-// (a replacement sharing a node with another replica) and any shortfall.
+// (a replacement sharing a node with another replica, a redeploy whose image
+// platforms could not be verified) and any shortfall.
 
 export interface DrainResultToast {
   tone: 'success' | 'warning'
