@@ -86,9 +86,15 @@ pub struct DeploymentDnsPublisher {
     /// there (ADR-104 D3), shared with the deployer. `None` for a publisher
     /// that never points names at the control plane.
     control_plane_gateway: Option<temps_node_dns::OverlayDnsSlot>,
-    /// When this publisher started: a node's silence counts from here
-    /// ([`temps_core::node_liveness::heartbeat_is_stale`]).
+    /// When this process started watching heartbeats: a node's silence
+    /// counts from here ([`temps_core::node_liveness::heartbeat_is_stale`]),
+    /// the same moment the route table counts from.
     watching_since: chrono::DateTime<chrono::Utc>,
+    /// Held across each reconcile, from reading the nodes to the last
+    /// publish, and across a removal: every route reload starts one, and
+    /// without it a run that read a worker as silent could publish after a
+    /// later run that read it back, leaving it out of the names.
+    publish_lock: tokio::sync::Mutex<()>,
 }
 
 /// Where one environment's name points: a node's bridge gateway, or the
@@ -224,7 +230,8 @@ impl DeploymentDnsPublisher {
             db,
             registry,
             control_plane_gateway: None,
-            watching_since: chrono::Utc::now(),
+            watching_since: temps_core::node_liveness::process_watching_since(),
+            publish_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -301,6 +308,7 @@ impl DeploymentDnsPublisher {
     /// and skipped — one bad row (or a name another owner holds) doesn't
     /// poison the rest.
     pub async fn reconcile_all(&self) -> Result<usize, DnsRegistryError> {
+        let _publishing = self.publish_lock.lock().await;
         let bridge_ips = name_targets(
             self.collect_bridge_gateway_ips().await?,
             self.current_control_plane_gateway(),
@@ -493,6 +501,7 @@ impl DeploymentDnsPublisher {
         &self,
         environment_id: i32,
     ) -> Result<(), DnsRegistryError> {
+        let _publishing = self.publish_lock.lock().await;
         for kind in [OwnerKind::Environment, OwnerKind::EnvironmentSubdomain] {
             self.registry
                 .delete_by_owner(kind, environment_id as i64)
@@ -1226,6 +1235,21 @@ mod tests {
             .exec(db.as_ref())
             .await
             .unwrap();
+        // A reconcile waits for the one in flight, so the one that read the
+        // worker back always publishes last.
+        {
+            let _in_flight = publisher.publish_lock.lock().await;
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    publisher.reconcile_all()
+                )
+                .await
+                .is_err(),
+                "a reconcile ran beside another"
+            );
+            assert_eq!(name_targets().await, ["172.20.0.1"]);
+        }
         publisher.reconcile_all().await.unwrap();
         assert_eq!(name_targets().await, ["10.206.0.1", "172.20.0.1"]);
     }

@@ -1655,11 +1655,18 @@ fn entry_from_route(host: String, info: &RouteInfo) -> Option<RouteEntryDto> {
             // replica can serve, and sent again once the node is back (the
             // reload that notices either bumps the generation). A route whose
             // every replica is on a silent node keeps them all.
-            let any_reachable = backends.iter().any(|b| !b.state.node_unreachable());
+            // The flags are read once: the liveness watch can change them
+            // between two reads.
+            let reachable: Vec<bool> = backends
+                .iter()
+                .map(|b| !b.state.node_unreachable())
+                .collect();
+            let any_reachable = reachable.contains(&true);
             backends
                 .iter()
-                .filter(|b| !any_reachable || !b.state.node_unreachable())
-                .map(|b| RouteBackendDto {
+                .zip(reachable)
+                .filter(|(_, reachable)| !any_reachable || *reachable)
+                .map(|(b, _)| RouteBackendDto {
                     address: b.address.clone(),
                     container_id: b.container_id.clone(),
                     container_name: b.container_name.clone(),

@@ -1737,7 +1737,7 @@ impl CachedPeerTable {
             route_snapshot: ArcSwap::from_pointee(RouteTableSnapshot::default()),
             probe_started: std::sync::atomic::AtomicBool::new(false),
             silent_nodes: parking_lot::Mutex::new(Vec::new()),
-            watching_since: chrono::Utc::now(),
+            watching_since: temps_core::node_liveness::process_watching_since(),
             liveness_watch_started: std::sync::atomic::AtomicBool::new(false),
             route_reload_lock: tokio::sync::Mutex::new(()),
             custom_route_pins: parking_lot::Mutex::new(HashMap::new()),

@@ -90,6 +90,10 @@ impl CachedPeerTable {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let read = FailureLatch::default();
         let reload = FailureLatch::default();
+        // The silent set last logged, apart from the one the last successful
+        // reload recorded, so a reload that keeps failing does not repeat
+        // the transition every poll.
+        let mut announced: Vec<i32> = Vec::new();
         loop {
             interval.tick().await;
             let silent = match self.silent_node_ids().await {
@@ -122,10 +126,10 @@ impl CachedPeerTable {
             }
             let gone: Vec<i32> = silent
                 .iter()
-                .filter(|id| previous.binary_search(id).is_err())
+                .filter(|id| announced.binary_search(id).is_err())
                 .copied()
                 .collect();
-            let back: Vec<i32> = previous
+            let back: Vec<i32> = announced
                 .iter()
                 .filter(|id| silent.binary_search(id).is_err())
                 .copied()
@@ -143,6 +147,7 @@ impl CachedPeerTable {
                     "Worker node(s) are sending heartbeats again; their replicas serve again"
                 );
             }
+            announced.clone_from(&silent);
             match self.load_routes().await {
                 Ok(_) => {
                     reload.record_success();

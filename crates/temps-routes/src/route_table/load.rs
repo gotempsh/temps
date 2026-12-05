@@ -2526,16 +2526,6 @@ impl CachedPeerTable {
         let active_probes = self
             .prepare_replica_policies(&mut routes, &mut http_routes_map, &mut tls_routes_map)
             .await;
-        // After the replica state was carried over, so the flag lands on the
-        // state requests share.
-        super::node_liveness::mark_silent_nodes(
-            routes
-                .values()
-                .chain(http_routes_map.values())
-                .chain(tls_routes_map.values()),
-            &silent_nodes,
-        );
-
         // ADR 064 D5: a private address is served only by the private
         // listener of the worker recorded for it. Take it out of every map
         // this proxy serves from, and out of the wake path, so neither this
@@ -2680,6 +2670,19 @@ impl CachedPeerTable {
                 .iter()
                 .filter(|entry| !entry.domain.starts_with("*."))
                 .map(|entry| entry.domain.trim_end_matches('.').to_ascii_lowercase()),
+        );
+
+        // Every fallible read is done: flag the replicas on silent nodes.
+        // Their state was carried over from the snapshot being served, and
+        // requests read the flag from it, so a reload that fails must not
+        // have changed it: the watch would then see nothing to reload for.
+        super::node_liveness::mark_silent_nodes(
+            routes
+                .values()
+                .chain(http_routes_map.values())
+                .chain(tls_routes_map.values())
+                .chain(private_routes.values().map(|private| &private.route)),
+            &silent_nodes,
         );
 
         let sleeping_public_hosts = sleeping_public_hosts(&sleeping_environments, &private_hosts);
@@ -2892,6 +2895,68 @@ mod tests {
             &retained.active_probes
         ));
         assert_eq!(retained.active_probes.len(), 1);
+    }
+
+    /// A reload that fails after the replica state was carried over leaves
+    /// the silent-node flags as the served snapshot has them: the watch
+    /// compares against the last reload that succeeded, so a flag set by a
+    /// failed one would never be cleared by it.
+    #[tokio::test]
+    async fn a_failed_reload_leaves_the_silent_node_flags_alone() {
+        use super::{BackendEntry, BackendType, RouteInfo};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("gate read failed".into())])
+            .into_connection();
+        let table = CachedPeerTable::new(Arc::new(db));
+        let route = RouteInfo {
+            backend: BackendType::Upstream {
+                backends: vec![BackendEntry {
+                    address: "192.0.2.8:32000".into(),
+                    container_id: Some("replica-8".into()),
+                    container_name: Some("replica-8".into()),
+                    pinned: None,
+                    compose_service: None,
+                    node_id: Some(8),
+                    state: Default::default(),
+                    tier: 0,
+                    capacity: None,
+                    check_health: false,
+                }],
+                round_robin_counter: Arc::new(AtomicUsize::new(0)),
+            },
+            redirect_to: None,
+            status_code: None,
+            project: None,
+            environment: None,
+            deployment: None,
+            cert_eligible: false,
+        };
+        let BackendType::Upstream { backends, .. } = &route.backend else {
+            unreachable!("built as an upstream");
+        };
+        let served = backends[0].state.clone();
+        let mut original = super::RouteTableSnapshot::default();
+        original
+            .legacy
+            .exact
+            .insert("shop.example.com".into(), route.clone());
+        table.route_snapshot.store(Arc::new(original));
+        let state = super::RouteLoadState {
+            routes: std::collections::HashMap::from([("shop.example.com".into(), route)]),
+            gated_meta: std::collections::HashMap::from([(
+                "signed.example.com".into(),
+                super::GatedMeta::from_row("custom:7".into(), None, None, None, None),
+            )]),
+            silent_nodes: vec![8],
+            ..Default::default()
+        };
+        assert!(table.assemble_snapshot(state).await.is_err());
+        assert!(
+            !served.node_unreachable(),
+            "the served replica is not flagged by a reload that was not published"
+        );
     }
 
     const PREVIEW_DOMAIN: &str = "preview.example.com";

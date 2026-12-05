@@ -1225,6 +1225,11 @@ impl ServeCommand {
         });
         // start() calls tokio::spawn, so it must run inside the runtime context.
         rt.block_on(async { route_reload_subscriber.start() });
+        // Pass over replicas on worker nodes that stopped sending heartbeats,
+        // in every role: workers' proxies take their routes from this table
+        // even when the console runs alone. The proxy starts the same watch
+        // for its table; a table runs one, so in `all` mode that is a no-op.
+        rt.spawn(route_table.clone().run_node_liveness_watch());
 
         // Kick off preview gateway reconciliation in the background. This pulls
         // the image (if needed), creates the shared sandbox network, and starts

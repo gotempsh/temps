@@ -13,6 +13,16 @@ use chrono::{DateTime, Duration, Utc};
 /// other replica can take them, and its internal DNS names are withdrawn.
 pub const NODE_HEARTBEAT_STALE_SECS: i64 = 90;
 
+/// When this process started watching heartbeats: the first call's time,
+/// the same for every observer in the process. The route table and the
+/// internal DNS publisher count silence from it, so a worker goes silent for
+/// both at once, and the reload the route table runs then withdraws its
+/// internal names too.
+pub fn process_watching_since() -> DateTime<Utc> {
+    static WATCHING_SINCE: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
+    *WATCHING_SINCE.get_or_init(Utc::now)
+}
+
 /// Whether a node whose last heartbeat the control plane received at
 /// `last_heartbeat` (`None`: never) has gone silent at `now`.
 ///
@@ -47,6 +57,13 @@ mod tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + secs, 0).expect("valid timestamp")
+    }
+
+    #[test]
+    fn every_observer_counts_silence_from_the_same_moment() {
+        let first = process_watching_since();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(process_watching_since(), first);
     }
 
     #[test]
