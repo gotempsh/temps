@@ -10,6 +10,10 @@ use super::*;
 use crate::externalsvc::{ExternalService, ServiceConfig, ServiceResourceLimits};
 use std::collections::HashMap;
 use std::time::Duration;
+use temps_providers_core::externalsvc::tcp_probe::{
+    connect_probe_fragment, endpoint_host_port, probe_env, ConnectProbe,
+    CONNECT_PROBE_TIMEOUT_SECS, PROBE_HOST_VAR, PROBE_UNAVAILABLE_EXIT,
+};
 use tracing::{debug, info, warn};
 use urlencoding;
 
@@ -206,13 +210,30 @@ pub struct ArchiveTargetCheckError {
     pub path_style_reason: String,
     /// WAL-G's own error, credentials redacted.
     pub message: String,
+    /// The container could not connect to the endpoint at all (no TCP
+    /// connection, or no answer within the check's bound), as opposed to a
+    /// target that answered and refused. A retry would only wait again.
+    pub unreachable: bool,
 }
 
 /// Boxed where it is returned: it carries six strings, too large to pass
-/// by value through every `Result`.
+/// by value through every `Result`. An unreachable target is final
+/// ([`EngineError::TargetUnreachable`]), so a backup fails in seconds instead
+/// of retrying the same wait for minutes.
 impl From<Box<ArchiveTargetCheckError>> for EngineError {
     fn from(error: Box<ArchiveTargetCheckError>) -> Self {
-        EngineError::failed(error.service_name.clone(), error.to_string())
+        if error.unreachable {
+            EngineError::TargetUnreachable {
+                service: error.service_name.clone(),
+                reason: format!(
+                    "{error}. Not retried: the service's container cannot connect to this \
+                     endpoint, so fix the S3 source's endpoint (or the network between the \
+                     service's node and the object store) and run the backup again"
+                ),
+            }
+        } else {
+            EngineError::failed(error.service_name.clone(), error.to_string())
+        }
     }
 }
 
@@ -240,7 +261,12 @@ const ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS: u64 = 30;
 /// a stalled removal must still reach the line that reports the upload's
 /// exit code, or a writable target would read as a failed check.
 fn archive_target_check_exec_deadline() -> Duration {
-    Duration::from_secs(ARCHIVE_TARGET_CHECK_TIMEOUT_SECS + ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS + 15)
+    Duration::from_secs(
+        CONNECT_PROBE_TIMEOUT_SECS
+            + ARCHIVE_TARGET_CHECK_TIMEOUT_SECS
+            + ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS
+            + 15,
+    )
 }
 
 /// The settings a check reports: what `walg_env` hands WAL-G.
@@ -300,11 +326,21 @@ pub(crate) const ARCHIVE_CHECK_PROBE_KEY: &str = "temps-archive-check";
 /// randomly named object and only warns when it cannot delete it, which
 /// left one object per scoped backup.)
 ///
+/// Before WAL-G runs, one TCP connection to the endpoint is tried from the
+/// container (bounded by [`CONNECT_PROBE_TIMEOUT_SECS`]), when the
+/// environment names one: a target the container cannot connect to is
+/// reported in seconds, with what the connection attempt saw, instead of
+/// after WAL-G's own bound with no output.
+///
 /// The script always exits 0 and prints the upload's exit code on its last
 /// line, so a refusal is read as WAL-G's answer rather than a failed exec.
 pub(crate) fn archive_target_check_script() -> String {
     format!(
-        "if command -v wal-g >/dev/null 2>&1; then \
+        "if [ -n \"${PROBE_HOST_VAR}\" ]; then {probe} else reach=0; fi; \
+         if [ \"$reach\" -ne 0 ] && [ \"$reach\" -ne {PROBE_UNAVAILABLE_EXIT} ]; then \
+           echo \"{CONNECT_EXIT_MARKER}$reach\"; echo \"{CHECK_EXIT_MARKER}{UNREACHABLE_EXIT}\"; exit 0; \
+         fi; \
+         if command -v wal-g >/dev/null 2>&1; then \
          probe=$(mktemp) && printf temps > \"$probe\" && \
          timeout {ARCHIVE_TARGET_CHECK_TIMEOUT_SECS} wal-g st put -f --no-compress --no-encrypt \
            \"$probe\" {ARCHIVE_CHECK_PROBE_KEY} 2>&1; code=$?; \
@@ -313,12 +349,41 @@ pub(crate) fn archive_target_check_script() -> String {
            timeout {ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS} wal-g st rm {ARCHIVE_CHECK_PROBE_KEY} >/dev/null 2>&1 || true; \
          fi; \
          else echo 'wal-g is not installed in this image'; code=127; fi; \
-         echo \"{CHECK_EXIT_MARKER}$code\"; exit 0"
+         echo \"{CHECK_EXIT_MARKER}$code\"; exit 0",
+        probe = connect_probe_fragment(CONNECT_PROBE_TIMEOUT_SECS),
     )
 }
 
 /// Prefix of the last line the check script prints: WAL-G's exit code.
 const CHECK_EXIT_MARKER: &str = "__TEMPS_WALG_CHECK_EXIT__=";
+
+/// Prefix of the line holding the connection probe's exit status, printed
+/// only when the probe failed.
+const CONNECT_EXIT_MARKER: &str = "__TEMPS_CONNECT_EXIT__=";
+
+/// What the check reports in place of WAL-G's exit code when the container
+/// could not connect to the endpoint, so WAL-G never ran. Outside the range
+/// of statuses `sh` itself reports for a command.
+const UNREACHABLE_EXIT: i64 = 210;
+
+/// The connection probe's result in the output of a check that reported
+/// [`UNREACHABLE_EXIT`]: the shell's error lines before the marker, and the
+/// probe's status after it.
+fn unreachable_probe(output: &str) -> ConnectProbe {
+    match output.rfind(CONNECT_EXIT_MARKER) {
+        Some(at) => {
+            let code = output[at + CONNECT_EXIT_MARKER.len()..]
+                .lines()
+                .next()
+                .and_then(|line| line.trim().parse::<i64>().ok())
+                .unwrap_or(-1);
+            ConnectProbe::from_exit(code, &output[..at], CONNECT_PROBE_TIMEOUT_SECS)
+        }
+        None => ConnectProbe::Failed {
+            detail: "the connection attempt reported no status".to_string(),
+        },
+    }
+}
 
 /// Split the check script's output into WAL-G's own output and its exit
 /// code.
@@ -1373,7 +1438,7 @@ impl PostgresService {
         s3_credentials: &crate::externalsvc::S3Credentials,
     ) -> std::result::Result<ArchiveTargetCheck, Box<ArchiveTargetCheckError>> {
         let settings = archive_target_settings(walg_env, s3_credentials);
-        let failure = |message: String| {
+        let error = |message: String, unreachable: bool| {
             Box::new(ArchiveTargetCheckError {
                 service_name: self.name.clone(),
                 endpoint: settings.endpoint.clone(),
@@ -1381,14 +1446,26 @@ impl PostgresService {
                 force_path_style: settings.force_path_style,
                 path_style_reason: settings.path_style_reason.clone(),
                 message,
+                unreachable,
             })
         };
+        let failure = |message: String| error(message, false);
+        let unreachable = |message: String| error(message, true);
         let mut env: Vec<String> = walg_env
             .iter()
             .filter(|line| line.starts_with("WALG_") || line.starts_with("AWS_"))
             .cloned()
             .collect();
         env.push("S3_MAX_RETRIES=1".to_string());
+        // The endpoint WAL-G dials, for the connection probe. AWS S3 itself
+        // (no endpoint) is not probed.
+        let target = walg_env
+            .iter()
+            .find_map(|line| line.strip_prefix("AWS_ENDPOINT="))
+            .and_then(endpoint_host_port);
+        if let Some((host, port)) = &target {
+            env.extend(probe_env(host, *port));
+        }
         let script = archive_target_check_script();
         let redact = crate::externalsvc::SensitiveValues::new().s3_credentials(s3_credentials);
         let result = crate::externalsvc::exec_util::run_exec(
@@ -1419,7 +1496,21 @@ impl PostgresService {
                 );
                 Ok(settings)
             }
-            124 => Err(failure(format!(
+            UNREACHABLE_EXIT => {
+                let probe = unreachable_probe(&redact.redact(&result.output));
+                let message = match &target {
+                    Some((host, port)) => probe.describe(host, *port),
+                    None => "the endpoint could not be connected to".to_string(),
+                };
+                warn!(
+                    service = %self.name,
+                    endpoint = %settings.endpoint,
+                    error = %message,
+                    "WAL archive target is unreachable from the service's container"
+                );
+                Err(unreachable(message))
+            }
+            124 => Err(unreachable(format!(
                 "no answer within {ARCHIVE_TARGET_CHECK_TIMEOUT_SECS} seconds ({})",
                 summarize_walg_output(&redact.redact(&result.output))
             ))),

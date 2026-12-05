@@ -365,12 +365,18 @@ impl ExternalServiceManager {
                     reason: e.to_string(),
                 })?;
 
+            // Archiving runs in the database's container, which reaches a
+            // managed object store on another host by its overlay name.
+            let container_reach = self
+                .container_s3_endpoint(&s3_source, service.node_id)
+                .await?;
+            let container_endpoint = container_reach.endpoint(s3_source.endpoint.as_deref());
             let s3_credentials = crate::S3Credentials {
                 access_key_id: access_key,
                 secret_key,
                 session_token,
                 region: s3_source.region.clone(),
-                endpoint: s3_source.endpoint.clone(),
+                endpoint: container_endpoint.clone(),
                 bucket_name: s3_source.bucket_name.clone(),
                 bucket_path: s3_source.bucket_path.clone(),
                 force_path_style: s3_source.effective_path_style(true).force_path_style,
@@ -433,9 +439,13 @@ impl ExternalServiceManager {
                 if let Some(warning) = scoped.warning(&s3_source.name, node_id) {
                     tracing::warn!(service_id, node_id, "{warning}");
                 }
+                let mut destination = scoped.destination;
+                if container_reach.is_overlay() {
+                    destination.endpoint = container_endpoint.clone();
+                }
                 self.walg_archive_worker_postgres(
                     service_id,
-                    scoped.destination,
+                    destination,
                     s3_credentials.bucket_path.clone(),
                 )
                 .await?;

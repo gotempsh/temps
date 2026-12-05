@@ -164,6 +164,20 @@ temps backups sources list
 
 Passing secrets as flags stores them in your shell history. Omit `--access-key`, `--secret-key` and `--yes` to be prompted for them instead.
 
+A bucket on an object store Temps runs for you (a RustFS or S3 managed service) needs neither endpoint nor keys: name the service and Temps fills in its address, keys and region (`us-east-1`).
+
+```bash
+temps backups sources create --name local-store --bucket backups --backing-service-id 7 --yes
+```
+
+On a cluster, a database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. A database's backups run inside its container, so a store the control plane reaches can still be out of the database's reach. Check from where the backup runs:
+
+```bash
+temps backups test-s3-source-connection 1 --service-id 12
+```
+
+The check opens a TCP connection to the endpoint from inside service 12's container and reports `checked_from: service_container`. Without `--service-id` it only shows that the control plane reaches the bucket. A backup whose container cannot connect fails within about 10 seconds, naming the endpoint and the node, and is not retried.
+
 ## Restore from Backup
 
 ### Restore from the console

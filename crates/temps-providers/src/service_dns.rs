@@ -109,6 +109,9 @@ pub struct ServiceCrossNodeLink {
     /// values the same-node path injects (`postgres://…@<container>:5432/…`).
     /// This is the needle the cross-node rewrite replaces.
     pub container_name: String,
+    /// Port the service listens on inside its container: the port its
+    /// overlay name answers on (a published host port is not).
+    pub internal_port: String,
     /// Node the service container runs on. `None` = control plane.
     pub node_id: Option<i32>,
     /// `<service>.temps.local`, or `None` when the service name yields no
@@ -119,6 +122,27 @@ pub struct ServiceCrossNodeLink {
     /// overlay isn't bootstrapped, or the container predates this code), so
     /// the name would resolve to NXDOMAIN.
     pub dns_record_published: bool,
+}
+
+impl ServiceCrossNodeLink {
+    /// The name a container on another node uses for this service, or why
+    /// none works. `cluster_dns_enabled` is `AppSettings.cluster_dns.enabled`:
+    /// without it containers never get the `*.temps.local` resolver. There is
+    /// no host-address fallback: a container's new connection to another
+    /// node's address is dropped by the mesh lockdown, and a managed
+    /// service's port is published on its own host only.
+    pub fn rewrite_target(&self, cluster_dns_enabled: bool) -> Result<&str, CrossNodeBlockReason> {
+        let Some(fqdn) = self.fqdn.as_deref() else {
+            return Err(CrossNodeBlockReason::NoDnsName);
+        };
+        if !cluster_dns_enabled {
+            return Err(CrossNodeBlockReason::ClusterDnsDisabled);
+        }
+        if !self.dns_record_published {
+            return Err(CrossNodeBlockReason::DnsRecordMissing);
+        }
+        Ok(fqdn)
+    }
 }
 
 /// Why a linked service cannot be reached from another node.
@@ -243,6 +267,36 @@ mod tests {
     #[test]
     fn standalone_fqdn_is_none_when_nothing_can_be_labelled() {
         assert_eq!(standalone_service_fqdn("!!!", None), None);
+    }
+
+    fn link(fqdn: Option<&str>, published: bool) -> ServiceCrossNodeLink {
+        ServiceCrossNodeLink {
+            service_id: 7,
+            service_name: "orders-db".to_string(),
+            container_name: "postgres-orders-db".to_string(),
+            internal_port: "5432".to_string(),
+            node_id: Some(2),
+            fqdn: fqdn.map(str::to_string),
+            dns_record_published: published,
+        }
+    }
+
+    #[test]
+    fn rewrite_target_needs_a_name_cluster_dns_and_a_published_record() {
+        let named = link(Some("orders-db.temps.local"), true);
+        assert_eq!(named.rewrite_target(true), Ok("orders-db.temps.local"));
+        assert_eq!(
+            named.rewrite_target(false),
+            Err(CrossNodeBlockReason::ClusterDnsDisabled)
+        );
+        assert_eq!(
+            link(Some("orders-db.temps.local"), false).rewrite_target(true),
+            Err(CrossNodeBlockReason::DnsRecordMissing)
+        );
+        assert_eq!(
+            link(None, true).rewrite_target(true),
+            Err(CrossNodeBlockReason::NoDnsName)
+        );
     }
 
     #[test]

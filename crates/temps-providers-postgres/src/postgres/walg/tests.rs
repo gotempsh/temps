@@ -534,8 +534,10 @@ mod target_check_tests {
         archive_target_check_exec_deadline, archive_target_check_script, archive_target_settings,
         summarize_walg_output, ArchiveTargetCheckError, ARCHIVE_CHECK_PROBE_KEY,
         ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS, ARCHIVE_TARGET_CHECK_TIMEOUT_SECS, CHECK_EXIT_MARKER,
+        CONNECT_EXIT_MARKER, UNREACHABLE_EXIT,
     };
     use crate::externalsvc::S3Credentials;
+    use temps_providers_core::externalsvc::tcp_probe::{ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS};
 
     fn source(endpoint: Option<&str>, force_path_style: bool) -> S3Credentials {
         S3Credentials {
@@ -594,10 +596,13 @@ mod target_check_tests {
             )),
             "{script}"
         );
-        // The only two commands that talk to the target are bounded.
+        // Every command that talks to the target is bounded: the two WAL-G
+        // commands and the connection probe (bash, or nc without bash).
         assert_eq!(script.matches("wal-g st ").count(), 2, "{script}");
-        assert_eq!(script.matches("timeout ").count(), 2, "{script}");
-        let worst_case = ARCHIVE_TARGET_CHECK_TIMEOUT_SECS + ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS;
+        assert_eq!(script.matches("timeout ").count(), 4, "{script}");
+        let worst_case = CONNECT_PROBE_TIMEOUT_SECS
+            + ARCHIVE_TARGET_CHECK_TIMEOUT_SECS
+            + ARCHIVE_PROBE_CLEANUP_TIMEOUT_SECS;
         assert!(
             archive_target_check_exec_deadline().as_secs() >= worst_case + 10,
             "deadline {:?} vs {worst_case}s of sequential bounds",
@@ -692,6 +697,7 @@ mod target_check_tests {
             force_path_style: false,
             path_style_reason: "as configured on the S3 source".to_string(),
             message: "dial tcp: lookup archive.10.0.0.5: no such host".to_string(),
+            unreachable: false,
         };
         let text = error.to_string();
         assert!(text.contains("'orders'"));
@@ -700,6 +706,84 @@ mod target_check_tests {
         assert!(text.contains("path-style addressing off"));
         assert!(text.contains("no such host"));
         assert!(text.contains("Archiving settings were not changed"));
+    }
+
+    /// The connection probe runs before WAL-G, and a failed one ends the
+    /// check with its own status, so WAL-G's 60-second bound is never what
+    /// reports an unreachable target.
+    #[test]
+    fn the_connection_probe_runs_first_and_short_circuits() {
+        let script = archive_target_check_script();
+        let probe = script.find("/dev/tcp/").expect("probe present");
+        let walg = script.find("command -v wal-g").expect("wal-g present");
+        assert!(probe < walg, "{script}");
+        assert!(
+            script.contains(&format!("timeout {CONNECT_PROBE_TIMEOUT_SECS} bash")),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "echo \"{CONNECT_EXIT_MARKER}$reach\"; echo \"{CHECK_EXIT_MARKER}{UNREACHABLE_EXIT}\"; exit 0"
+            )),
+            "{script}"
+        );
+        // Without an endpoint (AWS S3) nothing is probed.
+        assert!(script.contains("else reach=0; fi"), "{script}");
+    }
+
+    #[test]
+    fn an_unreachable_report_carries_what_the_probe_saw() {
+        let output = format!("bash: connect: Connection timed out\n{CONNECT_EXIT_MARKER}124\n");
+        assert_eq!(
+            super::super::unreachable_probe(&output),
+            ConnectProbe::TimedOut {
+                timeout_secs: CONNECT_PROBE_TIMEOUT_SECS
+            }
+        );
+        let refused = format!(
+            "bash: storage.temps.local: Name or service not known\n{CONNECT_EXIT_MARKER}1\n"
+        );
+        assert_eq!(
+            super::super::unreachable_probe(&refused),
+            ConnectProbe::Failed {
+                detail: "bash: storage.temps.local: Name or service not known".to_string()
+            }
+        );
+    }
+
+    /// An unreachable target is final: the backup fails once, naming the
+    /// endpoint, instead of four attempts and three backoffs (about eight
+    /// minutes for a 60-second bound).
+    #[test]
+    fn an_unreachable_target_is_final_and_a_refusal_is_not() {
+        let error = |unreachable: bool| {
+            Box::new(ArchiveTargetCheckError {
+                service_name: "orders".to_string(),
+                endpoint: "http://10.0.0.5:9000".to_string(),
+                scheme: "http".to_string(),
+                force_path_style: true,
+                path_style_reason: "forced: the endpoint is an IP address".to_string(),
+                message: "no TCP connection to 10.0.0.5:9000 within 10 seconds".to_string(),
+                unreachable,
+            })
+        };
+        let engine: crate::externalsvc::EngineError = error(true).into();
+        match &engine {
+            crate::externalsvc::EngineError::TargetUnreachable { service, reason } => {
+                assert_eq!(service, "orders");
+                assert!(reason.contains("http://10.0.0.5:9000"), "{reason}");
+                assert!(reason.contains("Not retried"), "{reason}");
+            }
+            other => panic!("expected TargetUnreachable, got {other:?}"),
+        }
+        let engine: crate::externalsvc::EngineError = error(false).into();
+        assert!(
+            !matches!(
+                engine,
+                crate::externalsvc::EngineError::TargetUnreachable { .. }
+            ),
+            "{engine}"
+        );
     }
 }
 

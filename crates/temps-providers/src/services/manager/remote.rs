@@ -883,6 +883,16 @@ impl ExternalServiceManager {
         if let Some(warning) = scoped.warning(&s3_source.name, node_id) {
             warn!(service_id, node_id, "{warning}");
         }
+        // Rewrites `walg.env`, which `archive_command` reads in the
+        // database's container: keep the endpoint that container reaches,
+        // or a refresh would point archiving back at an address it cannot.
+        let mut destination = scoped.destination;
+        let reach = self
+            .container_s3_endpoint(&s3_source, Some(node_id))
+            .await?;
+        if reach.is_overlay() {
+            destination.endpoint = reach.endpoint(s3_source.endpoint.as_deref());
+        }
         let service_config = self.get_service_config(service_id).await?;
         let result = self
             .get_remote_client(node_id)
@@ -891,7 +901,7 @@ impl ExternalServiceManager {
                 &crate::remote_service_client::PostgresWalgCredentialsRequest {
                     service_id,
                     service_config,
-                    destination: scoped.destination,
+                    destination,
                     bucket_path: s3_source.bucket_path.clone(),
                 },
             )

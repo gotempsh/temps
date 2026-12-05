@@ -1551,3 +1551,173 @@ async fn a_schedule_on_a_default_source_deleted_meanwhile_is_a_validation_error(
         0
     );
 }
+
+fn keyless_request(backing_service_id: Option<i32>) -> CreateS3SourceRequest {
+    CreateS3SourceRequest {
+        name: "archive".to_string(),
+        bucket_name: "archive".to_string(),
+        bucket_path: String::new(),
+        access_key_id: SecretString::default(),
+        secret_key: SecretString::default(),
+        region: String::new(),
+        endpoint: None,
+        force_path_style: None,
+        is_default: None,
+        backing_service_id,
+        worker_credentials: None,
+        use_tls: None,
+    }
+}
+
+fn service_without_database() -> BackupService {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    BackupService::new(
+        db.clone(),
+        create_mock_external_service_manager(db),
+        create_mock_alarm_service(),
+        create_mock_config_service(),
+        Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+        Arc::new(NoopJobQueue),
+    )
+}
+
+/// Keys and a region may be left out only when a managed store supplies
+/// them; otherwise the request is refused before anything is contacted.
+#[tokio::test]
+async fn a_source_without_keys_needs_a_backing_service() {
+    let service = service_without_database();
+    let mut request = keyless_request(None);
+    let error = service
+        .fill_from_backing_service(&mut request)
+        .await
+        .expect_err("keys are required without a backing service");
+    assert!(
+        matches!(&error, BackupError::Validation(message)
+            if message.contains("'archive'") && message.contains("backing_service_id")),
+        "{error}"
+    );
+
+    let mut half = keyless_request(Some(4));
+    half.access_key_id = SecretString::new("only-the-access-key");
+    let error = service
+        .fill_from_backing_service(&mut half)
+        .await
+        .expect_err("half a key pair is refused");
+    assert!(
+        matches!(&error, BackupError::Validation(message) if message.contains("both")),
+        "{error}"
+    );
+
+    let mut no_region = keyless_request(None);
+    no_region.access_key_id = SecretString::new("key");
+    no_region.secret_key = SecretString::new("secret");
+    let error = service
+        .fill_from_backing_service(&mut no_region)
+        .await
+        .expect_err("a region is required without a backing service");
+    assert!(
+        matches!(&error, BackupError::Validation(message) if message.contains("region")),
+        "{error}"
+    );
+}
+
+/// With a backing service and everything else given, nothing is looked up:
+/// the region defaults and the request is otherwise unchanged.
+#[tokio::test]
+async fn a_complete_backed_source_only_gets_a_default_region() {
+    let service = service_without_database();
+    let mut request = keyless_request(Some(4));
+    request.access_key_id = SecretString::new("key");
+    request.secret_key = SecretString::new("secret");
+    request.endpoint = Some("http://10.0.0.5:9000".to_string());
+    service
+        .fill_from_backing_service(&mut request)
+        .await
+        .expect("nothing to fill but the region");
+    assert_eq!(request.region, "us-east-1");
+    assert_eq!(request.access_key_id.expose(), "key");
+    assert_eq!(request.endpoint.as_deref(), Some("http://10.0.0.5:9000"));
+}
+
+fn container_probe(
+    probe: temps_providers::externalsvc::tcp_probe::ConnectProbe,
+) -> temps_providers::ServiceContainerProbe {
+    let summary = format!(
+        "From container 'postgres-orders' of service 'orders' on node 1: {}",
+        probe.describe("archive.temps.local", 9000)
+    );
+    temps_providers::ServiceContainerProbe {
+        service_id: 2,
+        node_id: Some(1),
+        container: "postgres-orders".to_string(),
+        endpoint: "http://archive.temps.local:9000".to_string(),
+        probe,
+        summary,
+    }
+}
+
+/// The reported failure: the control plane reached the store and the test
+/// said "Connection successful" while the database's container could not.
+/// The test from the service now fails and says where it ran.
+#[test]
+fn a_store_out_of_the_containers_reach_fails_the_test_from_the_service() {
+    use temps_providers::externalsvc::tcp_probe::ConnectProbe;
+    let report = service_reach_report(
+        Ok(()),
+        &temps_providers::ContainerS3Endpoint::Configured,
+        &container_probe(ConnectProbe::TimedOut { timeout_secs: 10 }),
+        "http://10.0.0.5:9000",
+    );
+    assert!(!report.ok);
+    assert!(
+        report.message.contains("verified from the control plane"),
+        "{}",
+        report.message
+    );
+    assert!(report.message.contains("node 1"), "{}", report.message);
+    assert!(
+        report.message.contains("within 10 seconds"),
+        "{}",
+        report.message
+    );
+
+    let overlay = service_reach_report(
+        Ok(()),
+        &temps_providers::ContainerS3Endpoint::Overlay {
+            endpoint: "http://archive.temps.local:9000".to_string(),
+        },
+        &container_probe(ConnectProbe::Connected),
+        "http://archive.temps.local:9000",
+    );
+    assert!(overlay.ok);
+    assert_eq!(
+        overlay.service_endpoint.as_deref(),
+        Some("http://archive.temps.local:9000")
+    );
+    assert!(
+        overlay.message.contains("internal name"),
+        "{}",
+        overlay.message
+    );
+
+    let unchecked = service_reach_report(
+        Ok(()),
+        &temps_providers::ContainerS3Endpoint::Configured,
+        &container_probe(ConnectProbe::Unavailable),
+        "http://10.0.0.5:9000",
+    );
+    assert!(!unchecked.ok, "an unchecked connection is not a pass");
+
+    let refused_by_store = service_reach_report(
+        Err(BackupError::Validation("bad keys".to_string())),
+        &temps_providers::ContainerS3Endpoint::Configured,
+        &container_probe(ConnectProbe::Connected),
+        "http://10.0.0.5:9000",
+    );
+    assert!(!refused_by_store.ok);
+    assert!(
+        refused_by_store.message.contains("bad keys"),
+        "{}",
+        refused_by_store.message
+    );
+}
