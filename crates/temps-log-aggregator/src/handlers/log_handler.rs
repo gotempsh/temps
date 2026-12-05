@@ -1168,7 +1168,7 @@ mod tests {
     struct TestContext {
         app_state: Arc<LogAggregatorAppState>,
         chunk_writer: Arc<ChunkWriterService>,
-        tail_tx: tokio::sync::broadcast::Sender<LogLine>,
+        tail_tx: crate::services::tail::TailSender,
         _db: TestDatabase,
         _tmp_dir: tempfile::TempDir,
     }
@@ -1207,7 +1207,7 @@ mod tests {
             store.clone(),
             metadata_service.clone(),
         ));
-        let (tail_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1024);
+        let tail_tx = crate::services::tail::TailSender::new(1024);
         let tail_service = Arc::new(TailService::new(tail_tx.clone()));
         let retention_service = Arc::new(
             RetentionService::new(
@@ -2291,11 +2291,8 @@ mod tests {
             Utc::now(),
             "container-tail",
         );
-        let send_result = tail_tx.send(log_line);
-        assert!(
-            send_result.is_ok(),
-            "Failed to send log line to broadcast channel"
-        );
+        assert!(tail_tx.has_subscribers(), "the tail is not subscribed");
+        tail_tx.publish(&log_line);
 
         // Read the first chunk of the SSE response body with a timeout
         let body = tokio::time::timeout(std::time::Duration::from_secs(3), response.text()).await;
