@@ -32,8 +32,14 @@ use futures::future::BoxFuture;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
-/// The table holding the redirect. Nothing else lives in it.
+/// The table holding a worker agent's redirect. Nothing else lives in it.
 pub const TABLE: &str = "temps_internal_proxy";
+
+/// The table holding the control plane's redirect (ADR-104 D6). Its own, so
+/// a control plane and a `temps agent` on one host, each redirecting its own
+/// bridge address, never replace each other's rule: each replaces the whole
+/// table on every pass.
+pub const CONTROL_PLANE_TABLE: &str = "temps_internal_proxy_cp";
 
 /// nat `prerouting` priority: before Docker's `dstnat` chains (-100).
 pub const PRIORITY: i32 = -110;
@@ -101,6 +107,7 @@ pub struct Redirect {
     address: Ipv4Addr,
     proxy_port: u16,
     liveness: Duration,
+    table: &'static str,
 }
 
 impl Redirect {
@@ -113,7 +120,18 @@ impl Redirect {
             address,
             proxy_port,
             liveness: LIVENESS_TIMEOUT,
+            table: TABLE,
         })
+    }
+
+    /// Keep the rule in `table` instead of [`TABLE`].
+    pub fn in_table(mut self, table: &'static str) -> Self {
+        self.table = table;
+        self
+    }
+
+    pub fn table(&self) -> &'static str {
+        self.table
     }
 
     /// Replace the liveness timeout (tests: watch the rule expire).
@@ -137,24 +155,45 @@ impl Redirect {
             address,
             proxy_port,
             liveness,
+            table,
         } = self;
         let liveness = liveness.as_secs().max(1);
         format!(
-            "add table ip {TABLE}\n\
-             delete table ip {TABLE}\n\
-             add table ip {TABLE}\n\
-             add set ip {TABLE} {LIVENESS_SET} {{ type ipv4_addr; flags timeout; }}\n\
-             add element ip {TABLE} {LIVENESS_SET} {{ {address} timeout {liveness}s }}\n\
-             add chain ip {TABLE} prerouting {{ type nat hook prerouting priority {PRIORITY}; policy accept; }}\n\
-             add rule ip {TABLE} prerouting ip daddr {address} tcp dport {CONTAINER_HTTP_PORT} ip daddr @{LIVENESS_SET} counter dnat to {address}:{proxy_port} comment \"{RULE_COMMENT}\"\n"
+            "add table ip {table}\n\
+             delete table ip {table}\n\
+             add table ip {table}\n\
+             add set ip {table} {LIVENESS_SET} {{ type ipv4_addr; flags timeout; }}\n\
+             add element ip {table} {LIVENESS_SET} {{ {address} timeout {liveness}s }}\n\
+             add chain ip {table} prerouting {{ type nat hook prerouting priority {PRIORITY}; policy accept; }}\n\
+             add rule ip {table} prerouting ip daddr {address} tcp dport {CONTAINER_HTTP_PORT} ip daddr @{LIVENESS_SET} counter dnat to {address}:{proxy_port} comment \"{RULE_COMMENT}\"\n"
         )
     }
 }
 
-/// Removes the table. Idempotent: declaring it first makes the delete
-/// succeed when it is absent.
-pub fn removal_ruleset() -> String {
-    format!("add table ip {TABLE}\ndelete table ip {TABLE}\n")
+/// Removes `table`. Idempotent: declaring it first makes the delete succeed
+/// when it is absent.
+pub fn removal_ruleset(table: &str) -> String {
+    format!("add table ip {table}\ndelete table ip {table}\n")
+}
+
+/// Stops `table`'s rule from matching `address`, without touching anything
+/// else in it: removes `address` from the liveness set, which the rule
+/// requires (`ip daddr @agent_alive`). For the control plane's handoff from
+/// [`TABLE`], which it used before it had a table of its own (ADR-104 D10):
+/// an agent on the same host may own that table now, and its element (its
+/// own bridge address) and rule stay as they are.
+///
+/// Idempotent: the table, set and element are declared before the element is
+/// deleted, so it succeeds whether or not they exist. Where none existed it
+/// leaves an empty table and set behind, which redirect nothing; an agent
+/// that starts later replaces them.
+pub fn liveness_removal_ruleset(table: &str, address: Ipv4Addr) -> String {
+    format!(
+        "add table ip {table}\n\
+         add set ip {table} {LIVENESS_SET} {{ type ipv4_addr; flags timeout; }}\n\
+         add element ip {table} {LIVENESS_SET} {{ {address} }}\n\
+         delete element ip {table} {LIVENESS_SET} {{ {address} }}\n"
+    )
 }
 
 /// Applies an nft script. A trait so the supervisor can be tested without
@@ -357,9 +396,59 @@ mod tests {
     #[test]
     fn removal_only_touches_its_own_table() {
         assert_eq!(
-            removal_ruleset(),
+            removal_ruleset(TABLE),
             "add table ip temps_internal_proxy\ndelete table ip temps_internal_proxy\n"
         );
+        assert_eq!(
+            removal_ruleset(CONTROL_PLANE_TABLE),
+            "add table ip temps_internal_proxy_cp\ndelete table ip temps_internal_proxy_cp\n"
+        );
+    }
+
+    /// The handoff removes one address from the old table's liveness set and
+    /// nothing else: no table, chain or rule is deleted, and the set is
+    /// declared exactly as [`Redirect::ruleset`] declares it, so an agent's
+    /// table is accepted unchanged.
+    #[test]
+    fn the_liveness_removal_only_takes_out_its_own_address() {
+        let ruleset = liveness_removal_ruleset(TABLE, "172.18.0.1".parse().unwrap());
+        assert_eq!(
+            ruleset,
+            "add table ip temps_internal_proxy\n\
+             add set ip temps_internal_proxy agent_alive { type ipv4_addr; flags timeout; }\n\
+             add element ip temps_internal_proxy agent_alive { 172.18.0.1 }\n\
+             delete element ip temps_internal_proxy agent_alive { 172.18.0.1 }\n"
+        );
+        assert!(!ruleset.contains("delete table"));
+        assert!(!ruleset.contains("delete chain"));
+        assert!(!ruleset.contains("delete rule"));
+        assert!(!ruleset.contains("flush"));
+        let set_line = |text: &str| {
+            text.lines()
+                .find(|line| line.starts_with("add set "))
+                .map(str::to_string)
+        };
+        assert_eq!(set_line(&ruleset), set_line(&redirect().ruleset()));
+    }
+
+    /// A control plane and an agent on one host each replace their whole
+    /// table every pass: in one table they would delete each other's rule.
+    #[test]
+    fn the_control_plane_redirects_in_a_table_of_its_own() {
+        assert_ne!(TABLE, CONTROL_PLANE_TABLE);
+        let control_plane = Redirect::new("172.18.0.1".parse().unwrap(), 591)
+            .unwrap()
+            .in_table(CONTROL_PLANE_TABLE);
+        assert_eq!(control_plane.table(), CONTROL_PLANE_TABLE);
+        let ruleset = control_plane.ruleset();
+        for line in ruleset.lines() {
+            assert!(
+                line.contains(" ip temps_internal_proxy_cp"),
+                "a line outside the control plane's table: {line}"
+            );
+        }
+        assert!(ruleset.contains("dnat to 172.18.0.1:591"), "{ruleset}");
+        assert_eq!(redirect().table(), TABLE);
     }
 
     #[test]
@@ -664,8 +753,8 @@ mod tests {
             assert_eq!(app.call(port80), "temps 10.205.0.2", "renewed");
 
             // Removal deletes only this table, and is idempotent.
-            apply(&removal_ruleset()).expect("remove");
-            apply(&removal_ruleset()).expect("remove again");
+            apply(&removal_ruleset(TABLE)).expect("remove");
+            apply(&removal_ruleset(TABLE)).expect("remove again");
             assert_eq!(app.call(port80), "docker 10.205.0.2", "removed");
             let listed = Command::new("nft")
                 .args(["list", "tables"])

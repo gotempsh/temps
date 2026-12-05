@@ -337,6 +337,62 @@ pub struct ZoneSnapshot {
 /// returning a full snapshot instead. Picked to keep a single response
 /// well under typical body limits while still letting agents catch up
 /// from short outages without re-snapshotting.
+/// TTL of a cluster member's own record (`<cluster>-<ordinal>.<cluster>`).
+pub const CLUSTER_MEMBER_RECORD_TTL: i32 = 30;
+
+/// The name a cluster member is published under: the monitor at ordinal 0.
+pub fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
+    format!("{service_name}-{ordinal}.{service_name}.temps.local")
+}
+
+/// What one [`DnsRegistry::follow_member_addresses`] call changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemberFollow {
+    /// Members moved to the address their container holds now.
+    pub moved: i64,
+    /// Records moved with them.
+    pub records_moved: i64,
+    /// Records removed because their member's container is not running.
+    pub withdrawn: u64,
+    /// Records published again on the address their member holds.
+    pub republished: i64,
+}
+
+/// The `(name, ip)` pairs a follow call observed, from `$2` and `$3`.
+const OBSERVED: &str = "SELECT name, ip FROM jsonb_array_elements_text($2::jsonb) \
+                        WITH ORDINALITY AS n(name, i) \
+                        JOIN jsonb_array_elements_text($3::jsonb) \
+                        WITH ORDINALITY AS a(ip, j) ON i = j";
+
+/// Member statuses whose records the provisioning path still owns.
+const PROVISIONING: &str = "('pending', 'creating')";
+
+/// `members_seen`: every overlay member of host `$1` with the address its
+/// container holds (`seen_ip`, NULL when it is not running), whether it has
+/// a record, and whether every record of its matches `seen_ip`.
+fn members_seen() -> String {
+    format!(
+        "members_seen AS ( \
+         SELECT sm.id, sm.compute_ip, sm.status, sm.port, sm.ordinal, \
+                es.name AS service_name, es.topology, o.ip AS seen_ip, \
+                EXISTS (SELECT 1 FROM service_endpoints se \
+                        WHERE se.owner_kind = 'service_member' AND se.owner_id = sm.id) \
+                  AS has_record, \
+                EXISTS (SELECT 1 FROM service_endpoints se \
+                        WHERE se.owner_kind = 'service_member' AND se.owner_id = sm.id \
+                          AND se.target_ip IS DISTINCT FROM o.ip) AS stale_record \
+         FROM service_members sm \
+         LEFT JOIN external_services es ON es.id = sm.service_id \
+         LEFT JOIN ({OBSERVED}) o ON o.name = sm.container_name \
+         WHERE sm.node_id IS NOT DISTINCT FROM $1::int AND sm.compute_ip IS NOT NULL)"
+    )
+}
+
+/// A running member of `members_seen` whose record should be published:
+/// a settled cluster member with a port, and no record or a stale one.
+const REPUBLISH: &str = "status = 'running' AND topology = 'cluster' AND port IS NOT NULL \
+                         AND service_name IS NOT NULL AND (NOT has_record OR stale_record)";
+
 #[derive(Clone)]
 pub struct DnsRegistry {
     db: Arc<DatabaseConnection>,
@@ -815,102 +871,244 @@ impl DnsRegistry {
         Ok(out)
     }
 
-    /// Follow service containers whose overlay address changed under them.
+    /// Keep the per-member records of one host's cluster members true to
+    /// what its containers hold now.
     ///
-    /// `observed` is what node `node_id` reports its running containers hold
-    /// now (container name → address). A member of a service on that node
-    /// whose recorded `compute_ip` differs is moved to the observed address,
-    /// and so are the node's A/AAAA records that pointed at the old one, in
-    /// one transaction and one generation bump. Docker reassigns dynamic
-    /// addresses when its daemon restarts, so without this the records keep
-    /// naming an address that now belongs to a neighbour, or to nobody.
+    /// `node_id` is the host: a worker, or `None` for the control plane
+    /// (whose members have no node and which sends no heartbeat). `observed`
+    /// is every running container on that host's overlay with the address it
+    /// holds (container name → address). Members that never had an overlay
+    /// address are left alone: their records were never built from one.
     ///
-    /// Members that never had an overlay address are left alone: their
-    /// records were never built from one. Returns how many members moved.
+    /// 1. **Move**: a member whose container now holds another address than
+    ///    its recorded `compute_ip` is moved to it, together with its own
+    ///    record and its cluster's role records that named the old address.
+    ///    Only records owned by the member or its cluster move: an address
+    ///    Docker handed to another workload stays that workload's.
+    /// 2. **Withdraw**: a member whose container is not running on the
+    ///    overlay has its record removed. Docker hands a stopped container's
+    ///    address to whichever container starts next, so the record could
+    ///    otherwise send the member's traffic to another workload, possibly
+    ///    another project's. The member keeps its name claim, so nobody else
+    ///    can take the name meanwhile.
+    /// 3. **Republish**: a running member whose record is missing or names
+    ///    another address than the one its container holds gets its record
+    ///    back on that address.
+    ///
+    /// Moves and withdrawals commit together in one generation bump;
+    /// republishing goes through [`Self::replace_endpoints_for_owner`]. Most
+    /// calls change nothing and cost one read. An empty `observed` changes
+    /// nothing: it is what an agent that could not list its containers
+    /// would send.
     pub async fn follow_member_addresses(
         &self,
-        node_id: i32,
+        node_id: Option<i32>,
         observed: &[(String, IpAddr)],
-    ) -> Result<u64, DnsRegistryError> {
+    ) -> Result<MemberFollow, DnsRegistryError> {
         if observed.is_empty() {
-            return Ok(0);
+            return Ok(MemberFollow::default());
         }
         let names: Vec<String> = observed.iter().map(|(name, _)| name.clone()).collect();
         let ips: Vec<String> = observed.iter().map(|(_, ip)| ip.to_string()).collect();
         let names = serde_json::Value::from(names);
         let ips = serde_json::Value::from(ips);
-        const OBSERVED: &str = "SELECT name, ip FROM jsonb_array_elements_text($2::jsonb) \
-                                WITH ORDINALITY AS n(name, i) \
-                                JOIN jsonb_array_elements_text($3::jsonb) \
-                                WITH ORDINALITY AS a(ip, j) ON i = j";
+        let observed_params = || -> Vec<sea_orm::Value> {
+            vec![node_id.into(), names.clone().into(), ips.clone().into()]
+        };
 
-        // Most heartbeats change nothing: find out before taking the lock.
-        let drifted = self
+        // Most calls change nothing: find out before taking the lock.
+        let pending = self
             .db
             .query_one(Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
                 format!(
-                    "SELECT count(*) AS moved FROM service_members sm \
-                     JOIN ({OBSERVED}) o ON o.name = sm.container_name \
-                     WHERE sm.node_id = $1 AND sm.compute_ip IS NOT NULL \
-                       AND sm.compute_ip <> o.ip"
+                    "WITH {} \
+                     SELECT count(*) FILTER (WHERE seen_ip IS NOT NULL \
+                                               AND seen_ip <> compute_ip) AS drifted, \
+                            count(*) FILTER (WHERE seen_ip IS NULL AND has_record \
+                                               AND status NOT IN {PROVISIONING}) AS absent, \
+                            count(*) FILTER (WHERE seen_ip IS NOT NULL AND {REPUBLISH}) \
+                              AS unpublished \
+                     FROM members_seen",
+                    members_seen()
                 ),
-                [node_id.into(), names.clone().into(), ips.clone().into()],
-            ))
-            .await?
-            .map(|row| row.try_get::<i64>("", "moved"))
-            .transpose()?
-            .unwrap_or(0);
-        if drifted == 0 {
-            return Ok(0);
-        }
-
-        let txn = self.db.begin().await?;
-        // Lock order: the generation row before any endpoint row.
-        let generation = next_generation(&txn).await?;
-        let moved = txn
-            .query_one(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Postgres,
-                format!(
-                    "WITH moved AS ( \
-                         SELECT sm.id, sm.compute_ip AS old_ip, o.ip AS new_ip \
-                         FROM service_members sm \
-                         JOIN ({OBSERVED}) o ON o.name = sm.container_name \
-                         WHERE sm.node_id = $1 AND sm.compute_ip IS NOT NULL \
-                           AND sm.compute_ip <> o.ip \
-                         FOR UPDATE OF sm), \
-                     members AS ( \
-                         UPDATE service_members s SET compute_ip = m.new_ip, updated_at = now() \
-                         FROM moved m WHERE s.id = m.id RETURNING s.id), \
-                     records AS ( \
-                         UPDATE service_endpoints se \
-                         SET target_ip = m.new_ip, generation = $4, updated_at = now() \
-                         FROM moved m \
-                         WHERE se.node_id = $1 AND se.record_type IN ('A', 'AAAA') \
-                           AND se.target_ip = m.old_ip \
-                         RETURNING se.id) \
-                     SELECT (SELECT count(*) FROM members) AS members, \
-                            (SELECT count(*) FROM records) AS records"
-                ),
-                [node_id.into(), names.into(), ips.into(), generation.into()],
+                observed_params(),
             ))
             .await?;
-        let (members, records) = match moved {
-            Some(row) => (
-                row.try_get::<i64>("", "members")?,
-                row.try_get::<i64>("", "records")?,
-            ),
-            None => (0, 0),
+        let count = |column: &str| -> Result<i64, DnsRegistryError> {
+            Ok(match &pending {
+                Some(row) => row.try_get::<i64>("", column)?,
+                None => 0,
+            })
         };
-        txn.commit().await?;
-        info!(
-            node_id,
-            members,
-            records,
-            generation,
-            "service containers changed overlay address; moved their records"
-        );
-        Ok(u64::try_from(members).unwrap_or(0))
+        let (drifted, absent, unpublished) =
+            (count("drifted")?, count("absent")?, count("unpublished")?);
+        if drifted == 0 && absent == 0 && unpublished == 0 {
+            return Ok(MemberFollow::default());
+        }
+
+        let mut outcome = MemberFollow::default();
+        if drifted > 0 || absent > 0 {
+            let txn = self.db.begin().await?;
+            // Lock order: the generation row before any endpoint row.
+            let generation = next_generation(&txn).await?;
+            let mut params = observed_params();
+            params.push(generation.into());
+            let moved = txn
+                .query_one(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "WITH moved AS ( \
+                             SELECT sm.id, sm.service_id, sm.compute_ip AS old_ip, \
+                                    o.ip AS new_ip \
+                             FROM service_members sm \
+                             JOIN ({OBSERVED}) o ON o.name = sm.container_name \
+                             WHERE sm.node_id IS NOT DISTINCT FROM $1::int \
+                               AND sm.compute_ip IS NOT NULL AND sm.compute_ip <> o.ip \
+                             FOR UPDATE OF sm), \
+                         members AS ( \
+                             UPDATE service_members s \
+                             SET compute_ip = m.new_ip, updated_at = now() \
+                             FROM moved m WHERE s.id = m.id RETURNING s.id), \
+                         records AS ( \
+                             UPDATE service_endpoints se \
+                             SET target_ip = m.new_ip, generation = $4, updated_at = now() \
+                             FROM moved m \
+                             WHERE se.record_type IN ('A', 'AAAA') \
+                               AND se.target_ip = m.old_ip \
+                               AND ((se.owner_kind = 'service_member' AND se.owner_id = m.id) \
+                                 OR (se.owner_kind = 'service_role' \
+                                     AND se.owner_id = m.service_id)) \
+                             RETURNING se.id) \
+                         SELECT (SELECT count(*) FROM members) AS members, \
+                                (SELECT count(*) FROM records) AS records"
+                    ),
+                    params,
+                ))
+                .await?;
+            if let Some(row) = moved {
+                outcome.moved = row.try_get::<i64>("", "members")?;
+                outcome.records_moved = row.try_get::<i64>("", "records")?;
+            }
+            outcome.withdrawn = txn
+                .execute(Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "DELETE FROM service_endpoints se \
+                         USING service_members sm \
+                         LEFT JOIN ({OBSERVED}) o ON o.name = sm.container_name \
+                         WHERE se.owner_kind = 'service_member' AND se.owner_id = sm.id \
+                           AND sm.node_id IS NOT DISTINCT FROM $1::int \
+                           AND sm.compute_ip IS NOT NULL AND o.name IS NULL \
+                           AND sm.status NOT IN {PROVISIONING}"
+                    ),
+                    observed_params(),
+                ))
+                .await?
+                .rows_affected();
+            txn.commit().await?;
+            if outcome.withdrawn > 0 {
+                warn!(
+                    node_id,
+                    withdrawn = outcome.withdrawn,
+                    generation,
+                    "cluster members are not running on the overlay; withdrew their DNS \
+                     records so their addresses cannot send traffic to another container"
+                );
+            }
+            if outcome.moved > 0 {
+                info!(
+                    node_id,
+                    members = outcome.moved,
+                    records = outcome.records_moved,
+                    generation,
+                    "service containers changed overlay address; moved their records"
+                );
+            }
+        }
+
+        if unpublished > 0 {
+            outcome.republished = self
+                .republish_member_records(node_id, observed_params())
+                .await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Step 3 of [`Self::follow_member_addresses`]: publish the record of
+    /// every running member of `node_id` whose record is missing or names
+    /// another address than its container holds. One publish per member;
+    /// a refused name is logged and the others still go ahead.
+    async fn republish_member_records(
+        &self,
+        node_id: Option<i32>,
+        params: Vec<sea_orm::Value>,
+    ) -> Result<i64, DnsRegistryError> {
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                format!(
+                    "WITH {} \
+                     SELECT id, service_name, ordinal, port, seen_ip FROM members_seen \
+                     WHERE seen_ip IS NOT NULL AND {REPUBLISH} ORDER BY id",
+                    members_seen()
+                ),
+                params,
+            ))
+            .await?;
+        let mut republished = 0;
+        for row in rows {
+            let member_id: i32 = row.try_get("", "id")?;
+            let service_name: String = row.try_get("", "service_name")?;
+            let ordinal: i32 = row.try_get("", "ordinal")?;
+            let port: i32 = row.try_get("", "port")?;
+            let ip: String = row.try_get("", "seen_ip")?;
+            let fqdn = cluster_member_fqdn(&service_name, ordinal);
+            let record_type = match IpAddr::from_str(&ip) {
+                Ok(IpAddr::V6(_)) => RecordType::Aaaa,
+                _ => RecordType::A,
+            };
+            let draft = EndpointDraft {
+                fqdn: fqdn.clone(),
+                record_type,
+                target_ip: Some(ip.clone()),
+                target_port: Some(port),
+                ttl: CLUSTER_MEMBER_RECORD_TTL,
+                owner_kind: OwnerKind::ServiceMember,
+                owner_id: i64::from(member_id),
+                node_id,
+            };
+            match self
+                .replace_endpoints_for_owner(
+                    OwnerKind::ServiceMember,
+                    i64::from(member_id),
+                    &[draft],
+                )
+                .await
+            {
+                Ok(_) => {
+                    republished += 1;
+                    info!(
+                        node_id,
+                        member_id,
+                        fqdn = %fqdn,
+                        ip = %ip,
+                        "republished a cluster member's DNS record on the address its \
+                         container holds"
+                    );
+                }
+                Err(error) => warn!(
+                    node_id,
+                    member_id,
+                    fqdn = %fqdn,
+                    ip = %ip,
+                    %error,
+                    "could not republish a cluster member's DNS record"
+                ),
+            }
+        }
+        Ok(republished)
     }
 
     /// Return DNS changes since `since`.

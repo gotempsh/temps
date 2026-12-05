@@ -83,7 +83,7 @@ pub struct ProcessDriver {
 impl ProcessDriver {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: temps_core::http_client::client_builder()
                 .timeout(Duration::from_secs(300))
                 .build()
                 .unwrap_or_default(),
@@ -510,7 +510,7 @@ impl ConnectorDriver for ProcessDriver {
             readiness,
             started: Instant::now(),
             log_tail,
-            http: reqwest::Client::builder()
+            http: temps_core::http_client::client_builder()
                 .timeout(Duration::from_secs(2))
                 .no_proxy()
                 .build()

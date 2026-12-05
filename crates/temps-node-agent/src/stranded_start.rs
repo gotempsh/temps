@@ -66,7 +66,6 @@ use async_trait::async_trait;
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, RestartPolicyNameEnum};
 use bollard::Docker;
 use temps_core::retry::RetryConfig;
-use temps_network::Peer;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -241,15 +240,7 @@ pub(crate) trait ContainerEngine: Send + Sync {
 
 /// The inputs of the sync loop's container route sweep, published by every
 /// sweep so a scan can repeat it for the containers it started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RouteSweep {
-    /// The overlay's Docker network.
-    pub overlay_network: String,
-    /// This node's overlay bridge address, the containers' gateway.
-    pub bridge_gateway: String,
-    /// The peers whose subnets are routed through the gateway.
-    pub peers: Vec<Peer>,
-}
+pub(crate) use temps_network::overlay_routes::RouteSweep;
 
 #[async_trait]
 impl ContainerEngine for Docker {
@@ -320,10 +311,15 @@ impl ContainerEngine for Docker {
             &routes.overlay_network,
             &routes.bridge_gateway,
             &routes.peers,
+            // Departed peers' routes are the reconciler's to withdraw; the
+            // containers started here have a new netns without them.
+            &[],
             // A full pass, like the sync loop's.
             &mut HashSet::new(),
         )
         .await
+        // Containers it could not finish are retried by the next network sync.
+        .map(|_| ())
         .map_err(|e| {
             format!(
                 "sweeping container routes on {}: {e}",

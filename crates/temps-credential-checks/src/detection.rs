@@ -3,6 +3,7 @@
 
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use utoipa::ToSchema;
 
 /// Detection output deliberately contains neither the secret nor matching substrings.
@@ -53,16 +54,47 @@ struct Rule {
     #[serde(default)]
     keywords: Vec<String>,
 }
-struct CompiledRule {
+/// A rule whose expression is compiled the first time a value reaches it.
+///
+/// The catalog has over 200 expressions, which take about 8 MB compiled. Nearly
+/// all of them are behind a keyword, so a server compiles the few its variables
+/// mention and an idle one compiles none.
+struct LazyRule {
     rule: Rule,
-    pattern: Regex,
+    expression: String,
+    pattern: OnceLock<Option<Regex>>,
+}
+impl LazyRule {
+    fn compile(&self) -> Result<Regex, DetectionError> {
+        RegexBuilder::new(&self.expression)
+            .unicode(false)
+            .build()
+            .map_err(|source| DetectionError::Pattern {
+                id: self.rule.id.clone(),
+                source,
+            })
+    }
+
+    /// `None` when the expression is not supported; reported once, and the other
+    /// rules keep working.
+    fn pattern(&self) -> Option<&Regex> {
+        self.pattern
+            .get_or_init(|| match self.compile() {
+                Ok(pattern) => Some(pattern),
+                Err(error) => {
+                    tracing::error!(rule = %self.rule.id, %error, "Skipping a credential detection rule");
+                    None
+                }
+            })
+            .as_ref()
+    }
 }
 
 /// Adapts the pinned MIT-licensed Gitleaks expressions as *candidate hints*.
 /// Repository-specific allowlists/path rules are not a claim of full Gitleaks parity.
 /// The host separately selects a reviewed automatic policy or an explicit verifier.
 pub struct CatalogDetector {
-    rules: Vec<CompiledRule>,
+    rules: Vec<LazyRule>,
 }
 impl CatalogDetector {
     pub fn bundled() -> Result<Self, DetectionError> {
@@ -88,18 +120,15 @@ impl CatalogDetector {
                 keywords: vec![],
             });
         }
-        for rule in catalog_rules {
-            let Some(expression) = &rule.regex else {
+        for mut rule in catalog_rules {
+            let Some(expression) = rule.regex.take() else {
                 continue;
             };
-            let pattern = RegexBuilder::new(expression)
-                .unicode(false)
-                .build()
-                .map_err(|source| DetectionError::Pattern {
-                    id: rule.id.clone(),
-                    source,
-                })?;
-            rules.push(CompiledRule { rule, pattern });
+            rules.push(LazyRule {
+                rule,
+                expression,
+                pattern: OnceLock::new(),
+            });
         }
         Ok(Self { rules })
     }
@@ -126,7 +155,10 @@ impl CredentialDetector for CatalogDetector {
             {
                 continue;
             }
-            let Some(captures) = entry.pattern.captures(input.as_bytes()) else {
+            let Some(captures) = entry
+                .pattern()
+                .and_then(|pattern| pattern.captures(input.as_bytes()))
+            else {
                 continue;
             };
             let group = entry
@@ -202,6 +234,58 @@ fn entropy(input: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_bundled_expression_compiles() {
+        let detector = CatalogDetector::bundled().unwrap();
+        assert!(detector.rule_count() > 100);
+        for rule in &detector.rules {
+            rule.compile().unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+
+    #[test]
+    fn only_the_rules_a_value_reaches_are_compiled() {
+        let compiled = |detector: &CatalogDetector| {
+            detector
+                .rules
+                .iter()
+                .filter(|rule| rule.pattern.get().is_some())
+                .count()
+        };
+        let detector = CatalogDetector::bundled().unwrap();
+        assert_eq!(compiled(&detector), 0);
+
+        detector.detect("LOG_LEVEL", "debug");
+        assert!(
+            compiled(&detector) < 20,
+            "{} of {} rules compiled for a plain value",
+            compiled(&detector),
+            detector.rule_count()
+        );
+    }
+
+    #[test]
+    fn an_unsupported_expression_skips_only_its_own_rule() {
+        let mut detector = CatalogDetector::bundled().unwrap();
+        let broken = detector
+            .rules
+            .iter_mut()
+            .find(|rule| rule.rule.id == "replicate-api-token")
+            .unwrap();
+        broken.expression = "(".into();
+
+        let groq = format!(
+            "gsk_{}",
+            "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xYzA1bC3dE5fG7hJ9kL1mN"
+        );
+        assert_eq!(groq.len(), 56);
+        assert!(detector
+            .detect("SOME_VALUE", &groq)
+            .iter()
+            .any(|candidate| candidate.id == "groq-api-key"));
+    }
+
     #[test]
     fn automatic_candidates_must_match_the_entire_value_not_the_name() {
         let detector = CatalogDetector::bundled().unwrap();

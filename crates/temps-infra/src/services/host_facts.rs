@@ -216,7 +216,7 @@ pub struct TempsProxy {
 async fn proxy_identifies(http: SocketAddr, key: &str) -> bool {
     use temps_core::probe_auth;
     let nonce = probe_auth::identity_nonce();
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = temps_core::http_client::client_builder()
         .timeout(PORT_PROBE_TIMEOUT * 2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -898,7 +898,7 @@ mod tests {
     /// connection, and even a made-up identity header, but cannot answer the
     /// challenge: its port is someone else's.
     #[tokio::test]
-    async fn a_server_on_the_proxys_address_is_not_taken_for_temps() {
+    async fn a_server_on_the_proxy_address_is_not_taken_for_temps() {
         for answer in [
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 204 No Content\r\nx-temps-proxy-identity: 00ff\r\n\r\n",

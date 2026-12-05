@@ -175,6 +175,58 @@ pub async fn remove_owned_container(
     container_id: &str,
     project_id: i32,
 ) -> Result<(), ContainerRemovalError> {
+    if !owned_container_exists(deployer, container_id, project_id).await? {
+        return Ok(());
+    }
+    remove_checked_container(deployer, container_id).await
+}
+
+/// [`remove_owned_container`], stopping the container first with `grace`
+/// between SIGTERM and SIGKILL so the requests it is serving can finish. Call
+/// it once the container is out of routing. A stop that fails or overruns is
+/// logged and the removal still runs: removing kills what is left.
+pub async fn stop_and_remove_owned_container(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+    project_id: i32,
+    grace: std::time::Duration,
+) -> Result<(), ContainerRemovalError> {
+    if !owned_container_exists(deployer, container_id, project_id).await? {
+        return Ok(());
+    }
+    let stop_budget = grace.saturating_add(std::time::Duration::from_secs(
+        CONTAINER_REMOVAL_TIMEOUT_SECS,
+    ));
+    match tokio::time::timeout(
+        stop_budget,
+        deployer.stop_container_with_grace(container_id, grace),
+    )
+    .await
+    {
+        Ok(Ok(())) | Ok(Err(temps_deployer::DeployerError::ContainerNotFound(_))) => {}
+        Ok(Err(error)) => tracing::warn!(
+            container_id,
+            project_id,
+            %error,
+            "Could not stop the container gracefully; removing it anyway"
+        ),
+        Err(_) => tracing::warn!(
+            container_id,
+            project_id,
+            stop_budget_secs = stop_budget.as_secs(),
+            "Stopping the container gracefully overran its budget; removing it anyway"
+        ),
+    }
+    remove_checked_container(deployer, container_id).await
+}
+
+/// Whether `container_id` still exists on the node, refusing one whose labels
+/// do not show it belongs to `project_id`.
+async fn owned_container_exists(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+    project_id: i32,
+) -> Result<bool, ContainerRemovalError> {
     match deployer.get_container_info(container_id).await {
         Ok(info) => {
             let expected_project = project_id.to_string();
@@ -186,15 +238,21 @@ pub async fn remove_owned_container(
                     project_id,
                 });
             }
+            Ok(true)
         }
-        Err(temps_deployer::DeployerError::ContainerNotFound(_)) => return Ok(()),
-        Err(source) => {
-            return Err(ContainerRemovalError::Inspect {
-                container_id: container_id.to_string(),
-                source,
-            })
-        }
+        Err(temps_deployer::DeployerError::ContainerNotFound(_)) => Ok(false),
+        Err(source) => Err(ContainerRemovalError::Inspect {
+            container_id: container_id.to_string(),
+            source,
+        }),
     }
+}
+
+/// Remove a container whose ownership was just checked.
+async fn remove_checked_container(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+) -> Result<(), ContainerRemovalError> {
     match tokio::time::timeout(
         std::time::Duration::from_secs(CONTAINER_REMOVAL_TIMEOUT_SECS),
         deployer.remove_container(container_id),
@@ -2496,15 +2554,17 @@ impl NodeService {
         Ok(count)
     }
 
-    /// Move service members on `node_id` whose container now holds a
-    /// different overlay address than the one recorded, together with their
-    /// DNS records. `observed` comes from the node's heartbeat; entries that
-    /// are not addresses are dropped. Returns how many members moved.
+    /// Keep the DNS records of the cluster members on `node_id` true to the
+    /// overlay addresses its containers hold now: move the members whose
+    /// address changed, withdraw the records of members not running, and
+    /// republish them once they run again (see
+    /// `temps_dns::DnsRegistry::follow_member_addresses`). `observed` comes
+    /// from the node's heartbeat; entries that are not addresses are dropped.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
         observed: Vec<(String, String)>,
-    ) -> Result<u64, NodeError> {
+    ) -> Result<temps_dns::MemberFollow, NodeError> {
         let observed: Vec<(String, std::net::IpAddr)> = observed
             .into_iter()
             .take(MAX_REPORTED_OVERLAY_ADDRESSES)
@@ -2515,7 +2575,7 @@ impl NodeService {
             .collect();
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
-            .follow_member_addresses(node_id, &observed)
+            .follow_member_addresses(Some(node_id), &observed)
             .await?)
     }
 
@@ -3801,6 +3861,7 @@ impl NodeService {
                 containers_on_node: on_node,
                 total_active_containers: total,
                 drain_decision: None,
+                image_platforms_unknown: None,
             });
         }
 
@@ -3921,6 +3982,36 @@ impl NodeService {
         }
 
         Ok(count)
+    }
+
+    /// Record as `removed` the containers of `deployment_id` on `node_id` that
+    /// [`Self::retire_containers_on_node`] retired and whose removal was then
+    /// confirmed. Only `retired` rows change: a drain-shortfall replica stays
+    /// `failed_over` so it is restored on undrain, and a row a concurrent
+    /// cleanup already settled keeps its outcome. Returns the rows updated.
+    pub async fn record_retired_containers_removed(
+        &self,
+        node_id: i32,
+        deployment_id: i32,
+        confirmed_removed: &HashSet<String>,
+    ) -> Result<u64, NodeError> {
+        if confirmed_removed.is_empty() {
+            return Ok(0);
+        }
+        let result = deployment_containers::Entity::update_many()
+            .col_expr(
+                deployment_containers::Column::Status,
+                Expr::value(CONTAINER_STATUS_REMOVED),
+            )
+            .filter(deployment_containers::Column::NodeId.eq(node_id))
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+            .filter(
+                deployment_containers::Column::ContainerId.is_in(confirmed_removed.iter().cloned()),
+            )
+            .filter(deployment_containers::Column::Status.eq(CONTAINER_STATUS_RETIRED))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(result.rows_affected)
     }
 
     /// Replicas a failover took out of routing whose node is active again,
@@ -4158,6 +4249,11 @@ pub struct AffectedDeployment {
     pub total_active_containers: usize,
     /// Set by `DeploymentService::plan_node_drain` for a current deployment.
     pub drain_decision: Option<DrainDecision>,
+    /// Set by `DeploymentService::plan_node_drain` when it decided to redeploy
+    /// this deployment without knowing the platforms (os/arch) of its image,
+    /// so it could not check that another node runs them: the
+    /// `<project>/<environment>` the warning names.
+    pub image_platforms_unknown: Option<String>,
 }
 
 /// What draining a node does with a deployment the environment still serves.
@@ -4165,7 +4261,13 @@ pub struct AffectedDeployment {
 pub enum DrainDecision {
     /// Start a replacement on another node. This node's containers go when it's
     /// live, so nothing is retired on the hope something else is serving.
-    Redeploy,
+    Redeploy {
+        /// The configured replicas cannot all run on separate eligible nodes,
+        /// so the replacement shares a node with another replica (two moving
+        /// replicas onto one empty node count too). Anti-affinity is a preference:
+        /// the deployment keeps its replica count, and the drain says so.
+        shares_node: bool,
+    },
     /// Another replica was confirmed running: retire this one.
     Retire {
         /// No other node can take it, so the deployment runs short until undrain.
@@ -4180,10 +4282,42 @@ impl AffectedDeployment {
     /// made, replaces the row count `needs_redeploy` goes by.
     pub fn moves_on_drain(&self) -> bool {
         match &self.drain_decision {
-            Some(DrainDecision::Redeploy) => true,
+            Some(DrainDecision::Redeploy { .. }) => true,
             Some(DrainDecision::Retire { .. } | DrainDecision::Refuse { .. }) => false,
             None => self.needs_redeploy(),
         }
+    }
+
+    /// What the operator should know about how this deployment moves: the
+    /// drain cannot keep its replicas on separate nodes, or could not check
+    /// that the redeploy has a node of its image's platform.
+    pub fn drain_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if matches!(
+            self.drain_decision,
+            Some(DrainDecision::Redeploy { shares_node: true })
+        ) {
+            warnings.push(format!(
+                "deployment {} of project {} (environment {}): its configured replicas cannot \
+                 all run on separate eligible nodes, so the replacement shares a node with \
+                 another replica (anti-affinity is a preference). Add an eligible node, or \
+                 undrain this one, and redeploy to spread them again",
+                self.deployment_id, self.project_id, self.environment_id
+            ));
+        }
+        if let (Some(DrainDecision::Redeploy { .. }), Some(name)) =
+            (&self.drain_decision, &self.image_platforms_unknown)
+        {
+            warnings.push(format!(
+                "Could not verify image platforms for {name} (deployment {}); the redeploy may \
+                 be refused. The drain checked placement without the image's os/arch, which no \
+                 build recorded and the control plane could not inspect. If no other node runs \
+                 its platform, the redeploy fails before anything moves: its replica on this \
+                 node keeps serving and the node stays draining",
+                self.deployment_id
+            ));
+        }
+        warnings
     }
 
     pub fn retire_reason(&self) -> RetireReason {
@@ -4232,18 +4366,72 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::Drain);
 
-        dep.drain_decision = Some(DrainDecision::Redeploy);
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: false });
         assert!(dep.moves_on_drain());
+        assert!(dep.drain_warnings().is_empty());
+
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
+        assert!(dep.moves_on_drain());
+        let [warning] = dep
+            .drain_warnings()
+            .try_into()
+            .expect("a shared node is reported");
+        assert!(warning.contains("deployment 3 of project 1"), "{warning}");
+        assert!(
+            warning.contains("anti-affinity is a preference"),
+            "{warning}"
+        );
+        // Sharing can come from the whole placement (two replicas onto one
+        // empty node), so the warning must not claim every node runs one.
+        assert!(
+            warning.contains("cannot all run on separate eligible nodes"),
+            "{warning}"
+        );
+        assert!(!warning.contains("already runs"), "{warning}");
 
         dep.drain_decision = Some(DrainDecision::Retire {
             restore_after_undrain: true,
         });
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::DrainShortfall);
+    }
+
+    /// A redeploy planned without the image's platforms says so, naming the
+    /// project and environment; a retire doesn't, since no redeploy runs.
+    #[test]
+    fn a_redeploy_with_unknown_image_platforms_is_reported() {
+        use super::{AffectedDeployment, DrainDecision};
+        let mut dep = AffectedDeployment {
+            project_id: 1,
+            environment_id: 2,
+            deployment_id: 3,
+            is_current: true,
+            containers_on_node: 1,
+            total_active_containers: 1,
+            drain_decision: Some(DrainDecision::Redeploy { shares_node: false }),
+            image_platforms_unknown: Some("shop/production".to_string()),
+        };
+        let [warning] = dep.drain_warnings().try_into().expect("one warning");
+        assert!(
+            warning.starts_with(
+                "Could not verify image platforms for shop/production (deployment 3); the \
+                 redeploy may be refused"
+            ),
+            "{warning}"
+        );
+
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
+        assert_eq!(dep.drain_warnings().len(), 2);
+
+        dep.drain_decision = Some(DrainDecision::Retire {
+            restore_after_undrain: true,
+        });
+        assert!(dep.drain_warnings().is_empty());
     }
 
     #[test]
@@ -7125,6 +7313,7 @@ mod tests {
             containers_on_node: 3,
             total_active_containers: 3,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7139,6 +7328,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 4,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.needs_redeploy());
     }
@@ -7153,6 +7343,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 1,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7169,6 +7360,7 @@ mod tests {
             containers_on_node: 2,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
 
         // Act + Assert

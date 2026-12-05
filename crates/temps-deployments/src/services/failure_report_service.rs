@@ -213,7 +213,7 @@ impl FailureReportService {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_FAILURE_REPORT_ENDPOINT.to_string());
 
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(SEND_TIMEOUT)
             .user_agent(format!(
                 "temps-failure-report/{}",
@@ -1058,9 +1058,14 @@ mod tests {
         )
         .await;
 
-        let err = post_report(&reqwest::Client::new(), &endpoint, 22, &sample_payload())
-            .await
-            .unwrap_err();
+        let err = post_report(
+            &temps_core::http_client::client(),
+            &endpoint,
+            22,
+            &sample_payload(),
+        )
+        .await
+        .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("422"), "{message}");
         assert!(
@@ -1073,9 +1078,14 @@ mod tests {
     async fn post_report_without_a_json_reason_still_reports_the_status() {
         let endpoint = serve_once(axum::http::StatusCode::BAD_GATEWAY, "<html>oops</html>").await;
 
-        let err = post_report(&reqwest::Client::new(), &endpoint, 22, &sample_payload())
-            .await
-            .unwrap_err();
+        let err = post_report(
+            &temps_core::http_client::client(),
+            &endpoint,
+            22,
+            &sample_payload(),
+        )
+        .await
+        .unwrap_err();
         assert!(err
             .to_string()
             .ends_with("central endpoint returned 502 Bad Gateway"));
@@ -1084,8 +1094,13 @@ mod tests {
     #[tokio::test]
     async fn post_report_succeeds_on_2xx() {
         let endpoint = serve_once(axum::http::StatusCode::CREATED, r#"{"ok":true}"#).await;
-        post_report(&reqwest::Client::new(), &endpoint, 22, &sample_payload())
-            .await
-            .unwrap();
+        post_report(
+            &temps_core::http_client::client(),
+            &endpoint,
+            22,
+            &sample_payload(),
+        )
+        .await
+        .unwrap();
     }
 }

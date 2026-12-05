@@ -23,14 +23,17 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::allocator::{AllocatorError, PostgresAllocator};
+use crate::overlay_routes::RouteSweep;
 use crate::{NetworkConfig, NetworkError, NetworkManager, NodeAlloc, Peer, Transport};
 
 const PEER_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 /// Every reconcile tick gives containers newly attached to the overlay their
-/// routes (one container listing, nothing spawned when there are none).
-/// Every container is refreshed when the peers change and otherwise every
-/// this many ticks (30 s), which repairs restarted containers: each refresh
-/// spawns a process per overlay-attached container.
+/// routes (one container listing, nothing spawned when there are none). A
+/// container that starts gets them at once from
+/// [`crate::overlay_route_events`], which also refreshes every container
+/// when the peers change and otherwise every this many ticks (30 s), the
+/// fallback for a missed start: each refresh spawns a process per
+/// overlay-attached container.
 const ROUTE_SWEEP_EVERY_TICKS: u32 = 6;
 
 /// Why the last attempt to bring up this process's control-plane overlay
@@ -173,8 +176,16 @@ impl ControlPlaneOverlay {
         tokio::spawn(async move {
             let allocator = PostgresAllocator::new(db.clone());
             let mut tick: u32 = 0;
-            // Containers already given their overlay routes.
+            // Containers already given their overlay routes by the cheap
+            // pass below.
             let mut routed = std::collections::HashSet::new();
+            // A container gets its routes when it starts; each target
+            // published here also runs a full pass (a restarted container
+            // keeps its id, so the cheap pass skips it). Stopped with this
+            // task.
+            let (route_targets, route_targets_rx) = tokio::sync::watch::channel(None);
+            let _route_events =
+                crate::overlay_route_events::spawn(docker.clone(), route_targets_rx);
             // Set when the mesh interface was recreated or reconfigured: the
             // overlay must be bootstrapped again, not just reconciled.
             let mut rebootstrap = false;
@@ -246,10 +257,13 @@ impl ControlPlaneOverlay {
                         } else {
                             reconcile_peer_snapshot(&manager, &docker, &config, &alloc, peers).await
                         };
-                        if matches!(result, Ok(true))
-                            || tick.is_multiple_of(ROUTE_SWEEP_EVERY_TICKS)
-                        {
-                            routed.clear();
+                        let published = route_targets.borrow().is_some();
+                        if publishes_route_target(published, matches!(result, Ok(true)), tick) {
+                            route_targets.send_replace(Some(RouteSweep {
+                                overlay_network: config.docker_network_name.clone(),
+                                bridge_gateway: alloc.bridge_address.to_string(),
+                                peers: sweep_peers.clone(),
+                            }));
                         }
                         sweep_routes(&docker, &config, &alloc, &sweep_peers, &mut routed).await;
                         match result {
@@ -267,6 +281,15 @@ impl ControlPlaneOverlay {
             }
         })
     }
+}
+
+/// Whether a tick that loaded the peers publishes a route target, which
+/// also runs a full route pass. The first successful load always does,
+/// whichever tick it comes on: until a target exists the reconciler drops
+/// every started container's event. After that, a peer change and every
+/// [`ROUTE_SWEEP_EVERY_TICKS`]th tick do.
+fn publishes_route_target(published: bool, peers_changed: bool, tick: u32) -> bool {
+    !published || peers_changed || tick.is_multiple_of(ROUTE_SWEEP_EVERY_TICKS)
 }
 
 /// Whether the stored VXLAN network ID or port differ from the transport the
@@ -458,6 +481,9 @@ pub async fn sweep_routes(
         &config.docker_network_name,
         &gateway,
         peers,
+        // The cheap pass only enters new containers; departed peers' routes
+        // are withdrawn by the route reconciler's full pass.
+        &[],
         routed,
     )
     .await
@@ -911,6 +937,19 @@ pub async fn mesh_doctor_expectations(
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    /// The peer list failed to load on tick one and loads unchanged on tick
+    /// two: that load still publishes the first target, so a container
+    /// started meanwhile is not left waiting for tick six.
+    #[test]
+    fn the_first_successful_peer_load_publishes_a_target_on_any_tick() {
+        assert!(publishes_route_target(false, false, 2));
+        assert!(publishes_route_target(false, false, 1));
+        // Once published, an unchanged tick waits for the periodic one.
+        assert!(!publishes_route_target(true, false, 2));
+        assert!(publishes_route_target(true, true, 2));
+        assert!(publishes_route_target(true, false, ROUTE_SWEEP_EVERY_TICKS));
+    }
 
     #[tokio::test]
     async fn the_control_plane_relays_only_on_a_positive_answer() {

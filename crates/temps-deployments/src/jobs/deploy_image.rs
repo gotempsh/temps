@@ -419,23 +419,26 @@ pub(crate) fn parse_memory_mb(s: &str) -> Option<u64> {
     }
 }
 
-/// Turn the planner's cross-node blockers into the failure a remotely
-/// scheduled replica must report, or `None` when there is nothing blocking.
+/// Turn the planner's cross-node blockers into the failure a replica must
+/// report, or `None` when there is nothing blocking.
 ///
 /// Pure so the exact operator-facing message — which is the entire point of
-/// this code path — can be asserted in tests. Only ever called for a
-/// non-local assignment: a replica staying on the control plane reaches its
-/// linked services by container name and is unaffected. Likewise a replica
-/// on worker `node_id` is unaffected by a blocked service that runs on that
-/// same worker.
+/// this code path — can be asserted in tests. `replica_node_id` is the
+/// worker the replica lands on, `None` for the control plane. A replica is
+/// only cut off from a blocked service on another node: a worker replica is
+/// unaffected by a blocked service on that same worker, and a control-plane
+/// replica by a blocked service on the control plane.
 fn cross_node_unreachable_error(
     node_name: &str,
-    node_id: i32,
+    replica_node_id: Option<i32>,
     blockers: &[crate::services::CrossNodeServiceBlocker],
 ) -> Option<WorkflowError> {
     let blocking: Vec<_> = blockers
         .iter()
-        .filter(|blocker| blocker.blocks_replica_on(node_id))
+        .filter(|blocker| match replica_node_id {
+            Some(node_id) => blocker.blocks_replica_on(node_id),
+            None => blocker.blocks_control_plane_replica(),
+        })
         .collect();
     if blocking.is_empty() {
         return None;
@@ -600,11 +603,13 @@ pub struct DeploymentJobConfig {
     /// Linked external services that have no working address from any node
     /// other than their own. Empty in the normal case.
     ///
-    /// A replica scheduled remotely with a non-empty list is failed instead
-    /// of being handed a connection string that can never connect — see
-    /// [`crate::workflow::WorkflowError::CrossNodeServiceUnreachable`]. Local
-    /// replicas ignore it entirely: they reach the service by container name
-    /// over the shared bridge network exactly as before.
+    /// A replica scheduled on a node other than a blocked service's own is
+    /// failed instead of being handed a connection string that can never
+    /// connect — see
+    /// [`crate::workflow::WorkflowError::CrossNodeServiceUnreachable`]. That
+    /// includes a replica on the control plane when the service runs on a
+    /// worker; one on the control plane still reaches a service there by
+    /// container name over the shared bridge network.
     pub cross_node_service_blockers: Vec<crate::services::CrossNodeServiceBlocker>,
     /// How this deployment's replicas on this host are sent through the
     /// egress recorder, from the environment's `egress_recording`. Replicas
@@ -2024,12 +2029,11 @@ impl DeployImageJob {
     async fn available_image_platforms(&self, image_output: &BuildImageOutput) -> Vec<String> {
         // A multi-arch build records one tag per platform; those keys are the
         // authoritative answer and need no Docker round-trip.
-        if !image_output.image_tags_by_platform.is_empty() {
-            return image_output
-                .image_tags_by_platform
-                .keys()
-                .cloned()
-                .collect();
+        let recorded = crate::services::placement_settings::recorded_image_platforms(
+            &image_output.image_tags_by_platform,
+        );
+        if !recorded.is_empty() {
+            return recorded;
         }
 
         let Some(image_builder) = self.image_builder.as_ref() else {

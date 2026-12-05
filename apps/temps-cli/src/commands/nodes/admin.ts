@@ -34,6 +34,7 @@ import type {
   UpdatePublicIngressSettingsRequest,
 } from '../../api/types.gen.js'
 import { call, confirmRisk, connect, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
+import { warning } from '../../ui/output.js'
 import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { ValidationError } from '../../utils/errors.js'
 
@@ -206,6 +207,7 @@ export function registerNodesAdminCommands(nodes: Command): void {
     if (!(await confirmRisk([`Draining node ${node} redeploys every environment with replicas on it.`], `Drain node ${node}?`, options.yes))) return
     const result = await call(`Could not drain node ${node}`, () => adminDrainNode({ client, path: { node_id: node } }))
     output(result, options, undefined, `Node ${node} is draining. Follow it with: temps nodes drain ${node} --status`)
+    if (!options.json) for (const line of result.warnings ?? []) warning(sanitizeTerminalText(line))
   })
 
   nodes

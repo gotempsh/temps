@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 
-const SERVICE_NAME: &str = "temps-agent.service";
-const UNIT_PATH: &str = "/etc/systemd/system/temps-agent.service";
-const MANAGED_MARKER: &str = "# Managed by Temps. Do not edit by hand.";
+use super::agent_service_binary::{self as service_binary, BinaryPlan};
+use super::agent_service_start::{self as service_start, StartError, SystemHost};
+
+pub(super) const SERVICE_NAME: &str = "temps-agent.service";
+pub(super) const UNIT_PATH: &str = "/etc/systemd/system/temps-agent.service";
+pub(super) const MANAGED_MARKER: &str = "# Managed by Temps. Do not edit by hand.";
 /// Loads the network policy boot guard before Docker restarts workloads.
 const GUARD_SERVICE_NAME: &str = "temps-netpol-guard.service";
 const GUARD_UNIT_PATH: &str = "/etc/systemd/system/temps-netpol-guard.service";
@@ -34,7 +37,9 @@ pub enum AgentServiceCommand {
 
 #[derive(Args, Debug, Clone)]
 pub struct InstallArgs {
-    /// Temps binary the service runs (default: this binary)
+    /// Temps binary the service runs (default: this binary, copied to
+    /// /usr/local/bin/temps when it lives elsewhere, e.g. in ~/.temps/bin,
+    /// where systemd may not execute it)
     #[arg(long)]
     pub binary: Option<PathBuf>,
     /// Directory holding agent.json (default: TEMPS_DATA_DIR or ~/.temps)
@@ -112,7 +117,16 @@ fn install(args: &InstallArgs) -> anyhow::Result<()> {
             binary.display()
         )
     })?;
-    let unit = render_unit(&binary, &data_dir)?;
+    // systemd may not execute a binary in a home directory (SELinux labels
+    // /root admin_home_t): run a copy in /usr/local/bin instead.
+    let plan = service_binary::plan_service_binary(&binary, args.binary.is_some());
+    // A dry run on a host without the target directory still shows the unit.
+    let plan = match service_binary::resolve_target(plan.clone()) {
+        Ok(resolved) => resolved,
+        Err(_) if args.dry_run => plan,
+        Err(error) => return Err(error.into()),
+    };
+    let unit = render_unit(plan.service_binary(), &data_dir)?;
     let nft = NFT_CANDIDATES
         .iter()
         .map(Path::new)
@@ -136,6 +150,15 @@ fn install(args: &InstallArgs) -> anyhow::Result<()> {
         }
     };
     if args.dry_run {
+        if let BinaryPlan::Relocate { from, to } = &plan {
+            eprintln!(
+                "Would copy {} to {} (systemd may not execute programs in a home directory) and \
+                 replace {} with a link to it.",
+                from.display(),
+                to.display(),
+                from.display()
+            );
+        }
         print!("{unit}");
         if let Some(guard_unit) = &guard_unit {
             print!("\n{guard_unit}");
@@ -146,9 +169,54 @@ fn install(args: &InstallArgs) -> anyhow::Result<()> {
     require_root()?;
     require_systemd()?;
     warn_about_host(&config);
-    refuse_unsafe_paths(ServiceAction::Install, &binary, &data_dir, &config)
-        .map_err(|(_, error)| error)?;
+    // A relocation copies the binary as root: it must be root's, like any
+    // binary the service runs, and so must the directory it goes into.
+    refuse_unsafe_paths(
+        ServiceAction::Install,
+        &plan.paths_to_trust(),
+        &data_dir,
+        &config,
+    )
+    .map_err(|(_, error)| error)?;
     refuse_foreign_unit(Path::new(UNIT_PATH))?;
+    let installed_binary = std::fs::read_to_string(UNIT_PATH)
+        .ok()
+        .filter(|unit| unit.lines().any(|line| line == MANAGED_MARKER))
+        .and_then(|unit| unit_binary(&unit));
+    let relocated = service_binary::apply(&plan, installed_binary.as_deref(), |path| {
+        trust_binary(ServiceAction::Install, path)
+    })?;
+    if let BinaryPlan::Relocate { from, to } = &plan {
+        if relocated.copied {
+            println!(
+                "Copied {} to {}: systemd may not execute programs in a home directory (on \
+                 SELinux hosts they are labelled admin_home_t or user_home_t).",
+                from.display(),
+                to.display()
+            );
+        }
+        if relocated.linked {
+            println!(
+                "{} now links to {}, so `temps upgrade` replaces the binary the service runs.",
+                from.display(),
+                to.display()
+            );
+        }
+        for warning in &relocated.warnings {
+            eprintln!("Warning: {warning}");
+        }
+    }
+    let service_binary = plan.service_binary();
+    let label = service_binary::probe_label(service_binary);
+    if label.blocks_systemd() {
+        eprintln!(
+            "Warning: SELinux is enforcing and {} is labelled {}, which systemd may not \
+             execute; the service will likely fail with status=203/EXEC. Fix: {}",
+            service_binary.display(),
+            label.context.as_deref().unwrap_or_default(),
+            service_binary::relocation_fix(service_binary, Some(&data_dir))
+        );
+    }
     let temporary = Path::new(UNIT_PATH).with_extension("service.tmp");
     std::fs::write(&temporary, unit)?;
     set_mode(&temporary, 0o644)?;
@@ -167,7 +235,24 @@ fn install(args: &InstallArgs) -> anyhow::Result<()> {
     }
     systemctl(&["enable", SERVICE_NAME])?;
     systemctl(&["restart", SERVICE_NAME])?;
-    println!("Installed and started {SERVICE_NAME}.");
+    // `restart` returns once systemd has forked, before the binary runs:
+    // only a unit seen running for a few seconds counts as started.
+    println!(
+        "Started {SERVICE_NAME}; checking that it stays up for {}s...",
+        STAY_UP_WINDOW.as_secs()
+    );
+    service_start::verify_started(
+        &SystemHost,
+        SERVICE_NAME,
+        service_binary,
+        Some(&data_dir),
+        STAY_UP_WINDOW,
+        STAY_UP_INTERVAL,
+    )?;
+    println!(
+        "Installed and started {SERVICE_NAME} (running {}).",
+        service_binary.display()
+    );
     println!("  Status: temps agent service status");
     println!("  Logs:   journalctl -u {SERVICE_NAME} -f");
     Ok(())
@@ -265,7 +350,12 @@ fn remove_internal_proxy_redirect() -> RedirectRemoval {
     else {
         return RedirectRemoval::NoNft;
     };
-    apply_removal(nft, &temps_node_agent::internal_redirect::removal_ruleset())
+    apply_removal(
+        nft,
+        &temps_node_agent::internal_redirect::removal_ruleset(
+            temps_node_agent::internal_redirect::TABLE,
+        ),
+    )
 }
 
 /// Longest `nft` may take to delete the table before uninstall gives up on it.
@@ -486,8 +576,10 @@ enum ServiceAction {
 
 /// What a trusted path is, for the error and its fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrustedPath {
+pub(super) enum TrustedPath {
     Binary,
+    /// The directory a relocated binary is copied into.
+    BinaryDir,
     DataDir,
     AgentConfig,
 }
@@ -594,6 +686,18 @@ fn unsafe_path_error(
                     format!("reinstall the service with `--binary {SAFE_BINARY}`"),
             }
         ),
+        TrustedPath::BinaryDir => format!(
+            "The service runs as root the binary copied into it, so whoever can change it can \
+             run code as root. Make it root's (`sudo chown root:root {dir} && sudo chmod go-w \
+             {dir}`, and no directory above it writable by others), or {}.",
+            match action {
+                ServiceAction::Install => "rerun with `--binary` naming a root-owned binary",
+                ServiceAction::Restart =>
+                    "reinstall the service with `--binary` naming a \
+                                           root-owned binary",
+            },
+            dir = checked.display()
+        ),
         TrustedPath::DataDir => format!(
             "The service runs as root and trusts the agent's configuration, so whoever can change \
              it controls a root process. Join this machine as root (`sudo temps join ...` keeps \
@@ -638,28 +742,44 @@ fn require_root_owned(
     }
 }
 
-/// Refuse to point a root service at a binary, data directory or agent
-/// config that anyone but root could change (or swap through a writable
-/// directory above it). All three paths are canonical.
-/// Where the ownership error suggests installing the binary.
-const SAFE_BINARY: &str = "/opt/temps/bin/temps";
+/// Where the ownership error suggests installing the binary: a system path
+/// systemd may execute, SELinux enforcing included.
+const SAFE_BINARY: &str = service_binary::SYSTEM_BINARY;
 
-/// Refuse to point a root service at a binary, data directory or agent
-/// config that anyone but root could change (or swap through a writable
-/// directory above it). All three paths are canonical. The error comes
-/// with the path that failed, so a caller can tailor its fix.
+#[cfg(unix)]
+fn owner_and_mode(path: &Path) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|meta| (meta.uid(), meta.gid(), meta.mode()))
+}
+
+/// The ownership check for one more binary the root service may run (a
+/// relocated copy, a guest agent beside it), as the reason it fails.
+#[cfg(unix)]
+fn trust_binary(action: ServiceAction, binary: &Path) -> Result<(), String> {
+    require_root_owned(action, TrustedPath::Binary, binary, owner_and_mode)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn trust_binary(_action: ServiceAction, _binary: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Refuse to point a root service at binaries (with what each is), a data
+/// directory or an agent config that anyone but root could change (or swap
+/// through a writable directory above it). All paths are canonical. The
+/// error comes with the path that failed, so a caller can tailor its fix.
 #[cfg(unix)]
 fn refuse_unsafe_paths(
     action: ServiceAction,
-    binary: &Path,
+    binaries: &[(TrustedPath, &Path)],
     data_dir: &Path,
     config: &Path,
 ) -> Result<(), (TrustedPath, anyhow::Error)> {
-    use std::os::unix::fs::MetadataExt;
-    let lookup =
-        |path: &Path| std::fs::metadata(path).map(|meta| (meta.uid(), meta.gid(), meta.mode()));
-    require_root_owned(action, TrustedPath::Binary, binary, lookup)
-        .map_err(|error| (TrustedPath::Binary, error))?;
+    let lookup = owner_and_mode;
+    for &(role, binary) in binaries {
+        require_root_owned(action, role, binary, lookup).map_err(|error| (role, error))?;
+    }
     require_root_owned(action, TrustedPath::DataDir, data_dir, lookup)
         .map_err(|error| (TrustedPath::DataDir, error))?;
     // agent.json may itself be a symlink out of the data directory.
@@ -679,7 +799,7 @@ fn refuse_unsafe_paths(
 #[cfg(not(unix))]
 fn refuse_unsafe_paths(
     _action: ServiceAction,
-    _binary: &Path,
+    _binaries: &[(TrustedPath, &Path)],
     _data_dir: &Path,
     _config: &Path,
 ) -> Result<(), (TrustedPath, anyhow::Error)> {
@@ -888,7 +1008,7 @@ fn restart_unit_after_join(data_dir: &Path) -> ServiceAfterJoin {
     // root, so a binary or config another user could swap must not start.
     if let Err((role, error)) = refuse_unsafe_paths(
         ServiceAction::Restart,
-        &binary,
+        &[(TrustedPath::Binary, &binary)],
         data_dir,
         &data_dir.join("agent.json"),
     ) {
@@ -896,7 +1016,9 @@ fn restart_unit_after_join(data_dir: &Path) -> ServiceAfterJoin {
         // a unit pointing at it; the other paths need only their ownership
         // fixed before install rewrites the unit.
         let fix = match role {
-            TrustedPath::Binary => format!("{reinstall} --binary {SAFE_BINARY}"),
+            TrustedPath::Binary | TrustedPath::BinaryDir => {
+                format!("{reinstall} --binary {SAFE_BINARY}")
+            }
             TrustedPath::DataDir | TrustedPath::AgentConfig => reinstall,
         };
         return refuse(error.to_string(), Some(fix));
@@ -910,22 +1032,27 @@ fn restart_unit_after_join(data_dir: &Path) -> ServiceAfterJoin {
             Some(service.restart.clone()),
         );
     }
-    let active = || {
-        systemctl_output(
-            &["show", SERVICE_NAME, "-p", "ActiveState", "--value"],
-            SAMPLE_TIMEOUT,
-        )
-        .is_ok_and(|state| state.trim() == "active")
-    };
-    if !stays_up(active, STAY_UP_WINDOW, STAY_UP_INTERVAL) {
+    if let Err(error) = service_start::verify_started(
+        &SystemHost,
+        SERVICE_NAME,
+        &binary,
+        Some(data_dir),
+        STAY_UP_WINDOW,
+        STAY_UP_INTERVAL,
+    ) {
+        // A binary systemd cannot execute needs moving, not a restart.
+        let fix = match &error {
+            StartError::NotRunning(failure) if failure.status.exec_failed() => {
+                service_binary::relocation_fix(&binary, Some(data_dir))
+            }
+            StartError::NotRunning(_) | StartError::Unreadable { .. } => service.restart.clone(),
+        };
         return refuse(
             format!(
-                "it restarted but did not stay up for {}s, so the agent likely rejects this \
-                 config; see its logs: {}",
-                STAY_UP_WINDOW.as_secs(),
-                service.logs
+                "it restarted but did not stay up for {}s: {error}",
+                STAY_UP_WINDOW.as_secs()
             ),
-            Some(service.restart.clone()),
+            Some(fix),
         );
     }
     ServiceAfterJoin::Restarted(service)
@@ -981,7 +1108,7 @@ fn classify_unit(unit: &str, data_dir: &Path) -> UnitFile {
 
 /// The data directory a unit written by [`render_unit`] runs the agent
 /// with, unescaped.
-fn unit_data_dir(unit: &str) -> Option<PathBuf> {
+pub(super) fn unit_data_dir(unit: &str) -> Option<PathBuf> {
     let quoted = unit
         .lines()
         .find_map(|line| line.strip_prefix("Environment=\"TEMPS_DATA_DIR="))?;
@@ -1003,7 +1130,7 @@ pub(super) fn shell_quoted(value: &Path) -> String {
 }
 
 /// The binary a unit written by [`render_unit`] runs, unescaped.
-fn unit_binary(unit: &str) -> Option<PathBuf> {
+pub(super) fn unit_binary(unit: &str) -> Option<PathBuf> {
     let quoted = unit
         .lines()
         .find_map(|line| line.strip_prefix("ExecStart=\""))?;
@@ -1224,6 +1351,12 @@ pub(super) fn stays_up(mut up: impl FnMut() -> bool, window: Duration, interval:
         }
         std::thread::sleep(interval);
     }
+}
+
+/// A `systemctl` query sampled while watching a start, bounded by
+/// [`SAMPLE_TIMEOUT`] so the watch ends near its window.
+pub(super) fn systemctl_sample(args: &[&str]) -> Result<String, String> {
+    systemctl_output(args, SAMPLE_TIMEOUT)
 }
 
 /// A read-only `systemctl` query, bounded by [`QUERY_TIMEOUT`].
@@ -1598,7 +1731,9 @@ mod tests {
             "nft-refused",
             "cat >/dev/null\necho 'Error: nope' >&2\nexit 1",
         );
-        let ruleset = temps_node_agent::internal_redirect::removal_ruleset();
+        let ruleset = temps_node_agent::internal_redirect::removal_ruleset(
+            temps_node_agent::internal_redirect::TABLE,
+        );
 
         assert_eq!(apply_removal(&ok, &ruleset), RedirectRemoval::Removed);
         assert_eq!(std::fs::read_to_string(&script).unwrap(), ruleset);
@@ -1791,7 +1926,7 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("uid 1000"), "{error}");
-        assert!(error.contains("/opt/temps/bin/temps"), "{error}");
+        assert!(error.contains("/usr/local/bin/temps"), "{error}");
 
         let group_writable = [
             ("/", 0, 0o40755),
@@ -1839,6 +1974,64 @@ mod tests {
     }
 
     #[test]
+    fn a_target_directory_others_can_write_is_refused_with_its_fix() {
+        let entries = [
+            ("/", 0, 0o40755),
+            ("/usr", 0, 0o40755),
+            ("/usr/local", 0, 0o40755),
+            ("/usr/local/bin", 0, 0o40777),
+        ];
+        let error = require_root_owned(
+            ServiceAction::Install,
+            TrustedPath::BinaryDir,
+            Path::new("/usr/local/bin"),
+            table(&entries),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error
+                .starts_with("refusing to install temps-agent.service: /usr/local/bin is writable"),
+            "{error}"
+        );
+        assert!(error.contains("sudo chmod go-w /usr/local/bin"), "{error}");
+        assert!(!error.contains("sudo install -D"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relocation_is_refused_when_the_binary_it_copies_is_not_roots() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            println!("running as root: the test binary may be trusted, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let config = data_dir.join("agent.json");
+        std::fs::write(&config, "{}").unwrap();
+        // The test binary is the running user's: as root, the copy would run
+        // whatever that user put there.
+        let from = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let plan = BinaryPlan::Relocate {
+            from: from.clone(),
+            to: PathBuf::from("/usr/local/bin/temps"),
+        };
+
+        let (role, error) = refuse_unsafe_paths(
+            ServiceAction::Install,
+            &plan.paths_to_trust(),
+            &data_dir,
+            &config,
+        )
+        .unwrap_err();
+
+        let error = error.to_string();
+        assert_eq!(role, TrustedPath::Binary, "{error}");
+        assert!(error.contains(&from.display().to_string()), "{error}");
+    }
+
+    #[test]
     fn a_path_that_cannot_be_checked_is_refused() {
         let error = require_root_owned(
             ServiceAction::Install,
@@ -1869,8 +2062,9 @@ mod tests {
         let config = data_dir.join("agent.json");
         std::fs::write(&config, "{}").unwrap();
         let binary = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let binaries = [(TrustedPath::Binary, binary.as_path())];
         let (role, error) =
-            refuse_unsafe_paths(ServiceAction::Install, &binary, &data_dir, &config).unwrap_err();
+            refuse_unsafe_paths(ServiceAction::Install, &binaries, &data_dir, &config).unwrap_err();
         let error = error.to_string();
         assert_eq!(role, TrustedPath::Binary, "{error}");
         assert!(
@@ -1882,7 +2076,7 @@ mod tests {
         // The same refusal when join would restart the service, worded for
         // join: there is no install to rerun.
         let (role, error) =
-            refuse_unsafe_paths(ServiceAction::Restart, &binary, &data_dir, &config).unwrap_err();
+            refuse_unsafe_paths(ServiceAction::Restart, &binaries, &data_dir, &config).unwrap_err();
         let error = error.to_string();
         assert_eq!(role, TrustedPath::Binary, "{error}");
         assert!(
@@ -1890,7 +2084,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.contains("reinstall the service with `--binary /opt/temps/bin/temps`"),
+            error.contains("reinstall the service with `--binary /usr/local/bin/temps`"),
             "{error}"
         );
     }

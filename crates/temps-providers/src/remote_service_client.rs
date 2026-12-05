@@ -17,21 +17,21 @@ pub use temps_providers_core::remote_params::{RemotePortMapping, RemoteServiceCr
 use crate::services::ExternalServiceError;
 use crate::workload::ServiceWorkloadError;
 pub use temps_service_protocol::{
-    MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult, MariadbBinlogCoordinate,
-    MariadbDumpBackupRequest, MariadbDumpBackupResult, MariadbPhysicalBackupRequest,
-    MariadbPhysicalBackupResult, MariadbRestoreRequest, MariadbRestoreResult, MongodbBackupMode,
-    MongodbBackupRequest, MongodbBackupResult, MongodbRestoreRequest, MongodbRestoreResult,
-    PostgresClusterWalgBackupRequest, PostgresWalgArchiveRequest, PostgresWalgArchiveResult,
-    PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress, PostgresWalgBackupRequest,
-    PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
-    PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest,
-    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
-    RedisWalgBackupResult, RemoteHealthProbeRequest, RemoteHealthProbeResponse,
-    RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse, RemoteServiceBackupRequest,
-    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
-    RemoteWalHealthRequest, RemoteWalHealthResponse, ServiceContainerRuntime,
-    ServiceContainerStats, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
-    WorkerRestoreResult, WorkerS3Destination,
+    ContainerDnsConfig, ContainerResolver, MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult,
+    MariadbBinlogCoordinate, MariadbDumpBackupRequest, MariadbDumpBackupResult,
+    MariadbPhysicalBackupRequest, MariadbPhysicalBackupResult, MariadbRestoreRequest,
+    MariadbRestoreResult, MongodbBackupMode, MongodbBackupRequest, MongodbBackupResult,
+    MongodbRestoreRequest, MongodbRestoreResult, PostgresClusterWalgBackupRequest,
+    PostgresWalgArchiveRequest, PostgresWalgArchiveResult, PostgresWalgBackupOutcomeRequest,
+    PostgresWalgBackupProgress, PostgresWalgBackupRequest, PostgresWalgBackupResult,
+    PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult, PostgresWalgRestoreRequest,
+    PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest, RedisRdbBackupResult,
+    RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
+    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
+    RemoteRuntimeEnvResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
+    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthRequest,
+    RemoteWalHealthResponse, ServiceContainerRuntime, ServiceContainerStats, WorkerRestoreEngine,
+    WorkerRestoreOutcomeRequest, WorkerRestoreProgress, WorkerRestoreResult, WorkerS3Destination,
 };
 
 /// Whether a node's agent has a route this release added. An agent that
@@ -217,14 +217,16 @@ impl RemoteServiceClient {
                 ),
             }
         })?;
-        let cluster_ca =
-            reqwest::Certificate::from_pem(cluster_ca_pem.as_bytes()).map_err(|e| {
-                ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Failed to parse cluster CA certificate for node {}: {}",
-                        node_name, e
-                    ),
-                }
+        let cluster_ca = temps_core::tls::check_root_certificates_pem(cluster_ca_pem.as_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                reqwest::Certificate::from_pem(cluster_ca_pem.as_bytes()).map_err(|e| e.to_string())
+            })
+            .map_err(|e| ExternalServiceError::InternalError {
+                reason: format!(
+                    "Failed to parse cluster CA certificate for node {}: {}",
+                    node_name, e
+                ),
             })?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))

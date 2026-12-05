@@ -284,7 +284,7 @@ mod tests {
     fn uploader(url: &str, settings: UploaderSettings) -> (Arc<EventUploader>, Arc<Notify>) {
         let shutdown = Arc::new(Notify::new());
         let uploader = EventUploader::spawn(
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
             format!("{url}/api/internal/nodes/7/shield/events"),
             "node-token".to_string(),
             settings,

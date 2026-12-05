@@ -371,7 +371,7 @@ impl TelegramProvider {
     }
 
     fn http_client(&self) -> std::result::Result<reqwest::Client, TelegramError> {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(TELEGRAM_TIMEOUT_SECS))
             .redirect(reqwest::redirect::Policy::none())
             .build()

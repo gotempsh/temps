@@ -6,6 +6,7 @@ mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
 mod internal_routing;
+mod listener_probe;
 mod node_api;
 pub(crate) mod on_demand_cert;
 mod private_ingress;
@@ -1044,6 +1045,9 @@ impl ServeCommand {
              restart it too once the console is back to finish the upgrade."
                 .to_string()
         });
+        // Turns true once this process's proxy holds its public listeners;
+        // the self-updater waits for it (issue #2251).
+        let listeners_bound = temps_proxy::fatal_service::ListenersBound::new();
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
@@ -1051,7 +1055,25 @@ impl ServeCommand {
             update_status.clone(),
             database_url.clone(),
             self.pre_migration_backup,
+            // Only a process that serves the public ports can say whether the
+            // update left them serving (issue #2251).
+            self_update::PublicListeners {
+                addresses: match self.role {
+                    ServeRole::All => std::iter::once(self.address.clone())
+                        .chain(self.tls_address.clone())
+                        .collect(),
+                    ServeRole::Console => Vec::new(),
+                },
+                bound: listeners_bound.clone(),
+            },
         ));
+        // An update this boot finishes is decided once the public ports
+        // answer. On this process's runtime rather than in console startup,
+        // which can fail while the proxy keeps serving.
+        {
+            let self_updater = self_updater.clone();
+            rt.spawn(async move { self_updater.confirm_public_listeners().await });
+        }
 
         // Connect to Docker once and share the handle between:
         //   1. OnDemandManager (wake-on-request scale-to-zero)
@@ -1646,6 +1668,7 @@ impl ServeCommand {
             console_startup_state,
             tunnel_origin,
             private_ingress,
+            listeners_bound,
         )
     }
 }

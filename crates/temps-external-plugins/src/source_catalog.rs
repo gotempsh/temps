@@ -145,7 +145,7 @@ impl SourceCatalog {
     }
 
     async fn fetch(source: &str) -> Result<Vec<RepositoryCatalogPlugin>, SourceCatalogError> {
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
             .build()

@@ -164,6 +164,30 @@ temps backups sources list
 
 Passing secrets as flags stores them in your shell history. Omit `--access-key`, `--secret-key` and `--yes` to be prompted for them instead.
 
+A bucket on an object store Temps runs for you (a RustFS or S3 managed service) needs neither endpoint nor keys: name the service and Temps fills in its address, keys and region (`us-east-1`).
+
+```bash
+temps backups sources create --name local-store --bucket backups --backing-service-id 7 --yes
+```
+
+On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. A PostgreSQL container on the control plane is given the cluster resolver as well; one created before that gets it the next time the service is stopped and started, which recreates the container with its data kept. Check from where the backup runs:
+
+```bash
+temps backups test-s3-source-connection 1 --service-id 12
+```
+
+The check opens a TCP connection to the endpoint from inside service 12's container and reports `checked_from: service_container`. Without `--service-id` it only shows that the control plane reaches the bucket. Other engines (MongoDB, Redis, MariaDB) upload from the control plane, so only the check without `--service-id` applies to them. When the source has an endpoint, a PostgreSQL backup whose container cannot connect to it fails within about 10 seconds, naming the endpoint and the node, and is not retried.
+
+A container gets the cluster resolver only when it is created, and a restart keeps the resolver it was created with. A PostgreSQL container created before it was given the resolver (on a worker, before cluster DNS was enabled on that node; on the control plane, before cluster DNS was enabled or before Temps gave control-plane PostgreSQL containers the resolver) cannot resolve the store's overlay name, so its backup fails at once, without retries, with an error naming the service and the node and saying what to do; `test-s3-source-connection --service-id` answers `409` with the same message. The service page, the backup dialog and `temps services show --id 12` show the same warning and the fix:
+
+- **On the control plane**, stop and start the service (`temps services stop --id 12`, then `temps services start --id 12`). Start recreates a container that lacks the resolver, with the same data volume, so the data is kept.
+- **An imported service** runs in your own container, which Temps never recreates, so stopping and starting it only restarts it. Recreate the container yourself with the control plane's cluster resolver as its DNS server and `temps.local` as its search domain, mounting its existing data volume.
+- **On a worker**, recreate the container; restarting it does not help. Temps cannot recreate it for you there yet: a new container that mounts the service's existing data volume keeps its data, while deleting the service deletes it.
+
+A container whose DNS servers Temps did not set (no `temps.local` search domain, as in a container you created yourself) is reported as unknown rather than stale: Temps cannot tell from its settings whether those servers resolve overlay names, so its backups are not refused for it, and the connection check shows whether the store is reachable.
+
+`GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`: `stop_and_start_service` or `recreate_container`).
+
 ## Restore from Backup
 
 ### Restore from the console

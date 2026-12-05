@@ -398,7 +398,8 @@ impl AgentCommand {
             // answers restricted workloads from it.
             let dns_policy = temps_dns::open_dns_policy_slot();
             match temps_node_agent::with_control_plane_trust(
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)),
+                temps_core::http_client::client_builder()
+                    .timeout(std::time::Duration::from_secs(30)),
                 temps_node_agent::control_plane_ca(&config),
             )
             .build()
@@ -521,6 +522,7 @@ impl AgentCommand {
                         proxy_docker,
                         proxy_shutdown,
                         temps_node_agent::internal_routing::DirectFallback::Allowed,
+                        temps_node_agent::internal_redirect::TABLE,
                     )
                     .await;
                 });

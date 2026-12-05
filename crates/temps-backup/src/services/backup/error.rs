@@ -127,6 +127,19 @@ pub enum BackupError {
         retry_after_secs: u64,
     },
 
+    /// A check from a service's container was refused: the container has no
+    /// cluster resolver, so it cannot resolve the overlay address its
+    /// backups use for an object store on another node. `reason` names the
+    /// service and the node, and says whether recreating the container fixes
+    /// it. Nothing was run.
+    #[error("Service {service_id} ('{service_name}') cannot reach {endpoint}: {reason}")]
+    ServiceClusterDnsUnavailable {
+        service_id: i32,
+        service_name: String,
+        endpoint: String,
+        reason: String,
+    },
+
     /// A command could not be started in a managed service's container: the
     /// container is missing, stopped or restarting, usually because the
     /// service is being stopped or deleted at the same time. `reason` is the

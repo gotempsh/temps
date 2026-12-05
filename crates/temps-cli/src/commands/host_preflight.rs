@@ -760,7 +760,7 @@ fn control_plane_key_in_snapshot(snapshot: &serde_json::Value) -> Option<String>
 pub async fn fetch_plane_identity(target: &str) -> Result<PlaneIdentity, String> {
     let url =
         crate::commands::api_url::management_api_url(target, "/internal/nodes/plane-identity");
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(15))

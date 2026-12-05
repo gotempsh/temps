@@ -296,7 +296,7 @@ impl RouteSyncClient {
         control_plane_ca: Option<crate::ControlPlaneCa>,
     ) -> Result<Self, reqwest::Error> {
         let http = crate::with_control_plane_trust(
-            reqwest::Client::builder().timeout(Duration::from_secs(
+            temps_core::http_client::client_builder().timeout(Duration::from_secs(
                 temps_core::worker_sync::ROUTE_SNAPSHOT_TIMEOUT_SECS,
             )),
             control_plane_ca,

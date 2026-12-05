@@ -320,7 +320,7 @@ async fn request_ancestry(
         .push(&format!("{}...{}", current.trim(), latest.trim()));
     url.set_query(Some(COMPARE_EMPTY_PAGE));
 
-    let mut response = reqwest::Client::new()
+    let mut response = temps_core::http_client::client()
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
         .header("Accept", "application/vnd.github.v3+json")

@@ -8,6 +8,7 @@ mod archive_target;
 mod backup_support;
 mod cluster_auth;
 mod cluster_backup;
+mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
@@ -23,6 +24,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
+mod member_addresses;
 mod networking;
 mod persistence;
 mod project_links;
@@ -30,19 +32,23 @@ mod readiness;
 mod remote;
 mod restored_databases;
 mod runtime_limits;
+mod s3_reach;
 mod server_tls;
 mod stats_poll;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use s3_reach::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
