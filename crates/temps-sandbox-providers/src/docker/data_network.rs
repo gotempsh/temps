@@ -144,6 +144,16 @@ const DELETE_CLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// How often a claim is tried again while something else holds it.
 const CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Whether releasing the leftovers of a sandbox whose container is gone also
+/// removes its data network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseDataNetwork {
+    /// The sandbox is deleted.
+    Remove,
+    /// The sandbox comes back under the same name (a rebuild or restore).
+    Keep,
+}
+
 /// What [`DockerSandboxProvider::remove_data_network_if_unused`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DataNetworkRemoval {

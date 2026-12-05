@@ -395,6 +395,22 @@ impl SandboxProvider for RoutingSandboxProvider {
         first_error.map_or(Ok(()), Err)
     }
 
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        let mut first_error = None;
+        for provider in self.scan_order() {
+            if let Err(error) = provider
+                .release_orphaned_resources_keeping_data(container_name)
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Answers for exactly the backends registered on this host, so a
     /// request for an unprovisioned one is rejected before any work starts
     /// (the trait default is permissive).

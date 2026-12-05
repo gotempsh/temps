@@ -1582,6 +1582,20 @@ done
         Ok(())
     }
 
+    /// Like [`release_orphaned_resources`](Self::release_orphaned_resources),
+    /// for a destroy that keeps the sandbox (`purge_volumes == false`: a
+    /// rebuild, restore or runtime replacement) and finds its container
+    /// already gone. What the sandbox comes back to is kept (for Docker: its
+    /// data network and the services on it). Default: the same as
+    /// `release_orphaned_resources`, for providers that keep nothing across
+    /// one; a provider wrapping others forwards it.
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        self.release_orphaned_resources(container_name).await
+    }
+
     /// [`release_orphaned_resources`](Self::release_orphaned_resources) on a
     /// specific node (ADR-048). `None` = the local host.
     async fn release_orphaned_resources_on(

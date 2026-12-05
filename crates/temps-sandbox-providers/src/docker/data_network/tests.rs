@@ -411,12 +411,33 @@ async fn a_failed_create_releases_its_data_network() {
     );
 }
 
-/// A worker's destroy without purge (a rebuild or restore) that finds the
-/// container already gone also releases the sandbox's leftovers. The home
-/// volume it keeps says the sandbox is coming back, so its data network and
-/// the services on it stay.
+/// A destroy without purge (a rebuild or restore) that finds the container
+/// already gone releases the sandbox's leftovers but keeps its data network
+/// and the services on it: the sandbox comes back to them.
 #[tokio::test]
 async fn releasing_a_sandbox_kept_for_a_rebuild_keeps_its_data_network() {
+    let (provider, requests) = provider_for(Daemon {
+        sandbox: None,
+        networks: HashMap::from([(NETWORK.to_string(), ours())]),
+        members: vec![service("postgres-id")],
+        ..Default::default()
+    })
+    .await;
+
+    provider
+        .release_orphaned_resources_keeping_data("abc123")
+        .await
+        .expect("release the leftovers of the replaced container");
+
+    let requests = sent(&requests);
+    assert!(!touched(&requests, NETWORK), "{requests:?}");
+}
+
+/// Deleting a sandbox whose container was removed outside Temps removes its
+/// data network even though its home volume survived (this release does not
+/// remove it): the delete says the sandbox is gone, not the volume.
+#[tokio::test]
+async fn deleting_a_sandbox_without_a_container_removes_its_data_network() {
     let (provider, requests) = provider_for(Daemon {
         sandbox: None,
         networks: HashMap::from([(NETWORK.to_string(), ours())]),
@@ -428,10 +449,13 @@ async fn releasing_a_sandbox_kept_for_a_rebuild_keeps_its_data_network() {
     provider
         .release_orphaned_resources("abc123")
         .await
-        .expect("release the leftovers of the replaced container");
+        .expect("release the deleted sandbox's leftovers");
 
     let requests = sent(&requests);
-    assert!(!touched(&requests, NETWORK), "{requests:?}");
+    assert!(
+        requests.contains(&format!("DELETE /networks/{NETWORK}")),
+        "{requests:?}"
+    );
 }
 
 /// A data network that is already gone does not fail any removal path.

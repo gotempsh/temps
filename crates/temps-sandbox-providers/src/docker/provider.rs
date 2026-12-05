@@ -1249,92 +1249,16 @@ impl SandboxProvider for DockerSandboxProvider {
     }
 
     async fn release_orphaned_resources(&self, container_name: &str) -> Result<(), AgentError> {
-        let full_name = format!("{}{}", SANDBOX_NAME_PREFIX, container_name);
-        // Same exclusion the automatic reaper uses: refuse while a create of
-        // this name is running (it may already have reused the network), and
-        // keep creates of this name waiting until the release is done.
-        let Some(_claim) = ReapClaim::try_new(&self.creates_in_flight, &full_name) else {
-            return Err(AgentError::SandboxConflictOnNode {
-                sandbox: full_name,
-                node_name: "this node".to_string(),
-                reason: "the sandbox is being created or released right now; its network and egress proxy are in use".to_string(),
-            });
-        };
-        // The container may have been created since the caller looked.
-        match self
-            .docker
-            .inspect_container(
-                &full_name,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
+        self.release_orphaned_resources_of(container_name, ReleaseDataNetwork::Remove)
             .await
-        {
-            Ok(_) => {
-                return Err(AgentError::SandboxConflictOnNode {
-                    sandbox: full_name,
-                    node_name: "this node".to_string(),
-                    reason: "the sandbox's container exists, so its network is in use; destroy the sandbox instead".to_string(),
-                });
-            }
-            Err(error) if docker_error_is_not_found(&error) => {}
-            Err(source) => {
-                return Err(AgentError::SandboxProviderUnavailable {
-                    provider: "docker".to_string(),
-                    reason: format!(
-                        "inspect sandbox '{full_name}' before releasing its leftover resources: {source}"
-                    ),
-                });
-            }
-        }
-        // A network labelled for another Temps instance's gateway is not
-        // ours to remove even when it carries this sandbox's name.
-        let gateway = self
-            .config
-            .preview_gateway_container_name
-            .read()
+    }
+
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        self.release_orphaned_resources_of(container_name, ReleaseDataNetwork::Keep)
             .await
-            .clone();
-        if let Ok(network) = self
-            .docker
-            .inspect_network(
-                &sandbox_network_name(&full_name),
-                None::<bollard::query_parameters::InspectNetworkOptions>,
-            )
-            .await
-        {
-            if let Some(labelled) = network_labelled_for_another_gateway(&network, &gateway) {
-                tracing::warn!(
-                    sandbox = %full_name,
-                    network_gateway = %labelled,
-                    "Leaving the network of a sandbox that belongs to another Temps instance's preview gateway"
-                );
-                return Ok(());
-            }
-        }
-        let errors = self.remove_isolated_sandbox_network(&full_name).await;
-        // A container removed behind Temps' back leaves the data network.
-        // This release also runs when a rebuild or restore finds the
-        // container already gone (a worker's destroy without purge), which
-        // keeps the sandbox's home volume and must keep its data network too:
-        // it is only removed once the home volume is gone. A network Docker
-        // will not remove is logged (by the removal) and does not stop the
-        // rest of the delete. The claim held above already keeps changes of
-        // who is on the network out.
-        if let Some(network) = data_network::data_network_for_container(&full_name) {
-            if !self.sandbox_may_be_kept(&full_name).await {
-                self.remove_data_network_if_unused(&network).await;
-            }
-        }
-        if errors.is_empty() {
-            return Ok(());
-        }
-        Err(AgentError::SandboxProviderUnavailable {
-            provider: "docker".to_string(),
-            reason: format!(
-                "release leftover resources of removed sandbox '{full_name}': {}",
-                errors.join("; ")
-            ),
-        })
     }
 
     fn supports_backend(&self, backend: super::SandboxBackend) -> bool {
@@ -1612,5 +1536,102 @@ fn docker_backend_only(
                 "the '{other}' backend does not run Docker images, so there is nothing to pull"
             ),
         )),
+    }
+}
+
+impl DockerSandboxProvider {
+    /// Release what the sandbox `container_name` (its label), whose container
+    /// is already gone, left behind: its egress proxy and isolated network,
+    /// and its data network unless `data_network` keeps it.
+    async fn release_orphaned_resources_of(
+        &self,
+        container_name: &str,
+        data_network: ReleaseDataNetwork,
+    ) -> Result<(), AgentError> {
+        let full_name = format!("{}{}", SANDBOX_NAME_PREFIX, container_name);
+        // Same exclusion the automatic reaper uses: refuse while a create of
+        // this name is running (it may already have reused the network), and
+        // keep creates of this name waiting until the release is done.
+        let Some(_claim) = ReapClaim::try_new(&self.creates_in_flight, &full_name) else {
+            return Err(AgentError::SandboxConflictOnNode {
+                sandbox: full_name,
+                node_name: "this node".to_string(),
+                reason: "the sandbox is being created or released right now; its network and egress proxy are in use".to_string(),
+            });
+        };
+        // The container may have been created since the caller looked.
+        match self
+            .docker
+            .inspect_container(
+                &full_name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(_) => {
+                return Err(AgentError::SandboxConflictOnNode {
+                    sandbox: full_name,
+                    node_name: "this node".to_string(),
+                    reason: "the sandbox's container exists, so its network is in use; destroy the sandbox instead".to_string(),
+                });
+            }
+            Err(error) if docker_error_is_not_found(&error) => {}
+            Err(source) => {
+                return Err(AgentError::SandboxProviderUnavailable {
+                    provider: "docker".to_string(),
+                    reason: format!(
+                        "inspect sandbox '{full_name}' before releasing its leftover resources: {source}"
+                    ),
+                });
+            }
+        }
+        // A network labelled for another Temps instance's gateway is not
+        // ours to remove even when it carries this sandbox's name.
+        let gateway = self
+            .config
+            .preview_gateway_container_name
+            .read()
+            .await
+            .clone();
+        if let Ok(network) = self
+            .docker
+            .inspect_network(
+                &sandbox_network_name(&full_name),
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+        {
+            if let Some(labelled) = network_labelled_for_another_gateway(&network, &gateway) {
+                tracing::warn!(
+                    sandbox = %full_name,
+                    network_gateway = %labelled,
+                    "Leaving the network of a sandbox that belongs to another Temps instance's preview gateway"
+                );
+                return Ok(());
+            }
+        }
+        let errors = self.remove_isolated_sandbox_network(&full_name).await;
+        // A container removed behind Temps' back (or a create that failed
+        // after its sandbox joined its services) leaves the data network.
+        // Deleting the sandbox removes it; a rebuild or restore that found the
+        // container gone keeps it, since the sandbox comes back to it. A
+        // network Docker will not remove is logged (by the removal) and does
+        // not stop the rest of the delete. The claim held above already keeps
+        // changes of who is on the network out.
+        if data_network == ReleaseDataNetwork::Remove {
+            if let Some(network) = data_network::data_network_for_container(&full_name) {
+                self.remove_data_network_if_unused(&network).await;
+            }
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(AgentError::SandboxProviderUnavailable {
+            provider: "docker".to_string(),
+            reason: format!(
+                "release leftover resources of removed sandbox '{full_name}': {}",
+                errors.join("; ")
+            ),
+        })
     }
 }
