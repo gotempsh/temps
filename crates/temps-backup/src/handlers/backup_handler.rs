@@ -2159,9 +2159,10 @@ async fn test_s3_source_connection(
 
 /// What a passed test without `service_id` proves, and what it does not.
 const CONTROL_PLANE_ONLY_SUCCESS: &str =
-    "Connection successful from the control plane. A backup of a service on a worker node \
-     connects from that node's containers, which this does not check: test again with that \
-     service's ID to check from where its backups run";
+    "Connection successful from the control plane, where MongoDB, Redis and MariaDB backups \
+     upload from. PostgreSQL backups upload from inside the database's container, on its \
+     node, which this does not check: test again with that PostgreSQL service's ID to check \
+     from there";
 
 /// Test S3 connectivity against a prospective source configuration (before creating it).
 /// The credentials are NOT persisted. Useful for validating the form in the UI.
@@ -3802,6 +3803,17 @@ async fn list_backup_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass without a service tells MongoDB, Redis and MariaDB users it
+    /// covers their backups, and sends only PostgreSQL users to the check
+    /// from a service, which refuses the other engines.
+    #[test]
+    fn the_control_plane_pass_sends_only_postgres_to_the_service_check() {
+        let message = CONTROL_PLANE_ONLY_SUCCESS;
+        assert!(message.contains("MongoDB, Redis and MariaDB"), "{message}");
+        assert!(message.contains("PostgreSQL service's ID"), "{message}");
+        assert!(!message.contains("worker node"), "{message}");
+    }
 
     /// ADR-102: the worker credentials policy is a snake_case enum on the
     /// wire, absent means unchanged, the stored column reads back safely, and
