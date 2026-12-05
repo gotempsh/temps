@@ -13647,6 +13647,25 @@
         ],
         "type": "object"
       },
+      "ClusterDnsAction": {
+        "description": "What the operator can do about a container that cannot resolve overlay\nnames. Nothing is done on their behalf.",
+        "enum": [
+          "recreate_container"
+        ],
+        "type": "string"
+      },
+      "ClusterDnsReadiness": {
+        "description": "Whether a service's container resolves overlay names.",
+        "enum": [
+          "disabled",
+          "not_needed",
+          "ready",
+          "created_before_cluster_dns",
+          "not_provided_on_control_plane",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ClusterDnsResolversResponse": {
         "description": "`GET /cluster/dns/resolvers`.",
         "properties": {
@@ -76379,6 +76398,80 @@
         ],
         "type": "object"
       },
+      "ServiceClusterDnsStatus": {
+        "description": "Whether service `service_id`'s container can use cluster DNS, and if not,\nwhy and what to do.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClusterDnsAction",
+                "description": "What fixes it, when something the operator can do does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cluster_dns_enabled": {
+            "description": "`AppSettings.cluster_dns.enabled`.",
+            "type": "boolean"
+          },
+          "cluster_dns_ready": {
+            "description": "Whether the container resolves `*.temps.local`.",
+            "type": "boolean"
+          },
+          "container_name": {
+            "description": "The container that was inspected; `None` when none was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "The worker the service runs on; `None` for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "node_name": {
+            "description": "The node's name, or \"the control plane\".",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the container cannot use cluster DNS, naming the service and the\nnode. `None` when it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ClusterDnsReadiness"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "node_name",
+          "cluster_dns_enabled",
+          "cluster_dns_ready",
+          "state",
+          "checked_at"
+        ],
+        "type": "object"
+      },
       "ServiceCreateAlertRuleRequest": {
         "description": "Request body for creating an alert rule on an external service.\n\nDomain-prefixed schema name — see [`AlertRuleResponse`] for why.",
         "properties": {
@@ -126585,6 +126678,85 @@
           }
         },
         "summary": "Update external service",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/external-services/{id}/cluster-dns": {
+      "get": {
+        "description": "Reports whether the service's container resolves overlay addresses\n(`*.temps.local`), which its backups use to reach an object store on\nanother node. A container created before cluster DNS was enabled on its\nnode keeps Docker's embedded DNS until it is recreated; a restart does\nnot change it. Read from `docker inspect`; nothing is changed.",
+        "operationId": "get_service_cluster_dns",
+        "parameters": [
+          {
+            "description": "External service ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceClusterDnsStatus"
+                }
+              }
+            },
+            "description": "Whether the container resolves overlay addresses, and if not why and what to do"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service or the settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether a service's container can use cluster DNS",
         "tags": [
           "External Services"
         ]

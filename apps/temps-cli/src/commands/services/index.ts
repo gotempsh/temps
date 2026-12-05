@@ -1005,10 +1005,10 @@ async function showService(options: ShowOptions): Promise<void> {
   if (service.connection_info) {
     keyValue('Connection', colors.muted(service.connection_info))
   }
-  const dnsWarning = clusterDnsHint(await readClusterDns(id))
-  if (dnsWarning.length > 0) {
-    warning(dnsWarning[0])
-    for (const line of dnsWarning.slice(1)) info(line)
+  const [dnsHeadline, ...dnsDetails] = clusterDnsHint(await readClusterDns(id))
+  if (dnsHeadline !== undefined) {
+    warning(dnsHeadline)
+    for (const line of dnsDetails) info(line)
   }
   keyValue('Created', new Date(service.created_at).toLocaleString())
   keyValue('Updated', new Date(service.updated_at).toLocaleString())
