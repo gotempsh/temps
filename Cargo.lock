@@ -13764,6 +13764,7 @@ dependencies = [
  "hickory-resolver",
  "hmac 0.13.0",
  "quick-xml",
+ "rand 0.10.4",
  "reqwest 0.12.28",
  "rsa 0.10.0",
  "sea-orm 1.1.20",
