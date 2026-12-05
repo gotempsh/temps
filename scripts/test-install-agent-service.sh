@@ -101,25 +101,110 @@ grep -Fq "Would copy $(readlink -f "${home_bin}/temps") to /usr/local/bin/temps"
 [[ -f "${home_bin}/temps" && ! -L "${home_bin}/temps" ]] ||
   fail_assertion "dry run changed ${home_bin}/temps"
 
+# The relocation, run on its own against a fixture tree standing in for
+# /usr/local/bin and a home directory (`mv -T` needs GNU coreutils, which the
+# Linux hosts this installer supports have).
+relocation="$(sed -n -e '/^executable_file() {/,/^}/p' -e '/^publish_executable() {/,/^}/p' \
+  -e '/^relocate_guest_agents() {/,/^}/p' -e '/^in_system_bin_dir() {/,/^}/p' \
+  -e '/^unit_runs_system_binary() {/,/^}/p' -e '/^relocate_binary() {/,/^}/p' "${installer}")"
+[[ -n "${relocation}" ]] || fail_assertion "could not load the relocation functions"
+
+# Relocate SOURCE to SYSTEM; prints its output, returns its status.
+run_relocation() {
+  (
+    set +e
+    TEMPS_BINARY="$1" SYSTEM_BINARY="$2"
+    UNIT_PATH="${fixture_root}/no-unit.service"
+    MANAGED_MARKER="# Managed by Temps. Do not edit by hand."
+    BINARY_EXPLICIT=false DRY_RUN=false
+    GUEST_AGENTS=(temps-vm-agent temps-pty-agent)
+    fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+    restorecon() { :; }
+    eval "${relocation}"
+    relocate_binary
+  ) 2>&1
+}
+
+if [[ "$(uname -s)" == Linux ]]; then
+  relocation_root="${fixture_root}/relocation"
+  source_dir="${relocation_root}/home/.temps/bin"
+  system_dir="${relocation_root}/usr/local/bin"
+  mkdir -p "${source_dir}" "${system_dir}"
+  source_binary="${source_dir}/temps"
+  system_binary="${system_dir}/temps"
+  printf '#!/bin/sh\necho relocated temps\n' >"${source_binary}"
+  chmod 0755 "${source_binary}"
+  printf 'guest agent\n' >"${source_dir}/temps-vm-agent"
+  printf 'older guest agent\n' >"${system_dir}/temps-vm-agent"
+  # Left by an earlier install that linked the other way round.
+  ln -s "${source_binary}" "${system_binary}"
+
+  output="$(run_relocation "${source_binary}" "${system_binary}")" ||
+    fail_assertion "relocation over a link to the source failed: ${output}"
+  [[ -f "${system_binary}" && ! -L "${system_binary}" ]] ||
+    fail_assertion "a link to the source was kept instead of a real copy: ${output}"
+  [[ "$(readlink "${source_binary}")" == "${system_binary}" ]] ||
+    fail_assertion "the source does not link to the copy: ${output}"
+  [[ "$("${source_binary}")" == "relocated temps" ]] ||
+    fail_assertion "the old path no longer runs Temps: ${output}"
+  cmp -s "${source_dir}/temps-vm-agent" "${system_dir}/temps-vm-agent" ||
+    fail_assertion "the guest agent was not brought along: ${output}"
+
+  # An identical copy that is not executable is replaced, not kept.
+  rm -f "${source_binary}"
+  printf '#!/bin/sh\necho relocated temps\n' >"${source_binary}"
+  chmod 0755 "${source_binary}"
+  cp "${source_binary}" "${system_binary}"
+  chmod 0644 "${system_binary}"
+  output="$(run_relocation "${source_binary}" "${system_binary}")" ||
+    fail_assertion "relocation over a non-executable copy failed: ${output}"
+  [[ -n "$(find "${system_binary}" -maxdepth 0 -perm -0111)" ]] ||
+    fail_assertion "a non-executable copy was kept: ${output}"
+
+  # A directory where the binary goes is refused, not filled.
+  rm -f "${source_binary}"
+  printf '#!/bin/sh\necho relocated temps\n' >"${source_binary}"
+  chmod 0755 "${source_binary}"
+  rm -f "${system_binary}"
+  mkdir "${system_binary}"
+  # Even where the installed unit runs that path.
+  printf '%s\nExecStart="%s" agent\n' "# Managed by Temps. Do not edit by hand." \
+    "${system_binary}" >"${fixture_root}/no-unit.service"
+  if output="$(run_relocation "${source_binary}" "${system_binary}")"; then
+    fail_assertion "relocation into a directory succeeded: ${output}"
+  fi
+  grep -Fq "it is a directory" <<<"${output}" ||
+    fail_assertion "relocation into a directory does not say why: ${output}"
+  [[ -f "${source_binary}" && ! -L "${source_binary}" ]] ||
+    fail_assertion "a refused relocation changed the source: ${output}"
+else
+  echo "relocation tests need GNU coreutils (Linux); skipped on $(uname -s)"
+fi
+
 # The start check, run against canned `systemctl show` output: its functions
-# are loaded on their own, with systemctl, journalctl, sleep and the SELinux
-# probes replaced.
+# are loaded on their own, with systemctl, journalctl, timeout, sleep and the
+# SELinux probes replaced.
 unit=""
 start_check="$(sed -n -e '/^show_property() {/,/^}/p' -e '/^report_not_running() {/,/^}/p' \
   -e '/^verify_started() {/,/^}/p' "${installer}")"
 [[ -n "${start_check}" ]] || fail_assertion "could not load the start check functions"
 
 # Run verify_started against SHOW (a `systemctl show` reply) with SELinux
-# ENFORCE ("1", or "" for none); prints its stderr, returns its status.
+# ENFORCE ("1", or "" for none) for the unit running BINARY (default: one in
+# /root); prints its stderr, returns its status.
 run_start_check() {
   (
     set +e
     SHOW="$1" ENFORCE="$2"
     SERVICE_NAME="temps-agent.service"
     SYSTEM_BINARY="/usr/local/bin/temps"
-    TEMPS_BINARY="/root/.temps/bin/temps"
-    STAY_UP_SECONDS=2
+    TEMPS_BINARY="${3:-/root/.temps/bin/temps}"
+    DATA_DIR="/srv/worker data"
+    STAY_UP_SECONDS=2 SAMPLE_TIMEOUT=3 JOURNAL_TIMEOUT=10
     fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+    # Run the bounded command itself; the bound is what is under test in
+    # the installer, not here.
+    timeout() { shift; "$@"; }
     systemctl() { printf '%s\n' "${SHOW}"; }
     journalctl() { printf 'systemd[1]: temps-agent.service: Main process exited, code=exited, status=203/EXEC\n'; }
     stat() { printf 'unconfined_u:object_r:admin_home_t:s0\n'; }
@@ -132,14 +217,14 @@ run_start_check() {
         command cat "$@"
       fi
     }
-    # Advance bash's clock instead of waiting.
-    sleep() { SECONDS=$((SECONDS + 1)); }
+    sleep() { :; }
     eval "${start_check}"
     verify_started
   ) 2>&1
 }
 
 running=$'ActiveState=active\nSubState=running\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0'
+active_exited=$'ActiveState=active\nSubState=exited\nNRestarts=0\nExecMainCode=1\nExecMainStatus=0'
 exec_loop=$'ActiveState=activating\nSubState=auto-restart\nNRestarts=2\nExecMainCode=1\nExecMainStatus=203'
 exited=$'ActiveState=failed\nSubState=failed\nNRestarts=0\nExecMainCode=1\nExecMainStatus=1'
 
@@ -151,22 +236,51 @@ fi
 for expected in "is not running: activating (auto-restart), restarted 2 time(s)" \
   "status=203/EXEC): SELinux is enforcing" "admin_home_t" \
   "sudo install -m 0755 /root/.temps/bin/temps /usr/local/bin/temps" \
+  "--data-dir /srv/worker\ data" \
   "Last log lines (journalctl -u temps-agent.service -n 20):" \
   "  systemd[1]: temps-agent.service: Main process exited"; do
   grep -Fq -- "${expected}" <<<"${output}" ||
     fail_assertion "203/EXEC report lacks '${expected}': ${output}"
 done
 
-output="$(run_start_check "${exec_loop}" "")" || true
+# The binary already at the system path: only its label can be wrong, and
+# copying it onto itself would fail.
+if output="$(run_start_check "${exec_loop}" 1 /usr/local/bin/temps)"; then
+  fail_assertion "a system binary looping on 203/EXEC passed the start check"
+fi
+grep -Fq "sudo restorecon -v /usr/local/bin/temps && sudo systemctl restart temps-agent.service" \
+  <<<"${output}" || fail_assertion "203/EXEC of the system binary does not relabel it: ${output}"
+if grep -Fq "sudo install -m 0755" <<<"${output}"; then
+  fail_assertion "203/EXEC of the system binary copies it onto itself: ${output}"
+fi
+
+if output="$(run_start_check "${exec_loop}" "")"; then
+  fail_assertion "a unit looping on 203/EXEC without SELinux passed the start check"
+fi
 grep -Fq "mounted noexec" <<<"${output}" ||
   fail_assertion "203/EXEC without SELinux does not name the other causes: ${output}"
 if grep -Fq "SELinux" <<<"${output}"; then
   fail_assertion "203/EXEC without SELinux blames SELinux: ${output}"
 fi
 
-output="$(run_start_check "${exited}" "")" || true
+if output="$(run_start_check "${exited}" "")"; then
+  fail_assertion "an agent that exited passed the start check"
+fi
 grep -Fq "log lines below say why" <<<"${output}" ||
   fail_assertion "an agent that exited is not reported with its logs: ${output}"
+
+# RemainAfterExit=yes keeps a unit whose process ended active: not running.
+if output="$(run_start_check "${active_exited}" "")"; then
+  fail_assertion "an active (exited) unit passed the start check"
+fi
+grep -Fq "is not running: active (exited)" <<<"${output}" ||
+  fail_assertion "an active (exited) unit is not reported as down: ${output}"
+
+if output="$(run_start_check "" "")"; then
+  fail_assertion "a reply without the unit state passed the start check"
+fi
+grep -Fq "returned no state" <<<"${output}" ||
+  fail_assertion "a reply without the unit state is not called unreadable: ${output}"
 
 "${installer}" --help >/dev/null || fail_assertion "installer --help exited non-zero"
 echo "agent service installer tests passed"

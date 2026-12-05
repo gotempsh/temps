@@ -440,13 +440,14 @@ exec "$REAL_TAR" "$@"
 
 def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=None,
                 temps_already_on_path=False, fake_timeout=False, fake_tar=False,
-                as_root=False):
+                as_root=False, system_bin_dir=None):
     """Run the installer to the end against a local archive.
 
     `tools` names fake verifiers to put on PATH (`cosign`, `gh`); `bundle` is
     the body served for `<tarball>.sigstore.json`, or None for a 404.
     `as_root` fakes `id -u` as 0 with no TEMPS_INSTALL, and points the system
-    install at a temporary directory instead of /usr/local/bin.
+    install at a temporary directory instead of /usr/local/bin, or at
+    `system_bin_dir` (relative to the fixture root, where the installer runs).
     """
     with tempfile.TemporaryDirectory(prefix="temps-install-complete-") as temporary:
         root = Path(temporary)
@@ -504,10 +505,11 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
         if fake_tar:
             environment["REAL_TAR"] = shutil.which("tar")
             environment["FAKE_TAR_CALLS"] = str(root / "tar-calls")
-        system_bin = root / "usr-local-bin"
+        system_bin_setting = system_bin_dir or str(root / "usr-local-bin")
+        system_bin = root / system_bin_setting
         if as_root:
             del environment["TEMPS_INSTALL"]
-            environment["TEMPS_SYSTEM_BIN_DIR"] = str(system_bin)
+            environment["TEMPS_SYSTEM_BIN_DIR"] = system_bin_setting
         environment.update(environment_extra or {})
         result = subprocess.run(
             ["bash", str(INSTALLER), *arguments],
@@ -515,6 +517,7 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
             capture_output=True,
             text=True,
             timeout=30,
+            cwd=root,
         )
         installed_at = system_bin if as_root else root / "install" / "bin"
         installed = (installed_at / "temps").is_file()
@@ -522,8 +525,13 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
             # The home path is only a link to the system binary, and no
             # tarball is left in the system directory.
             home_exe = home / ".temps" / "bin" / "temps"
-            installed = installed and home_exe.is_symlink() and \
-                home_exe.resolve() == (system_bin / "temps").resolve() and \
+            if system_bin.resolve() == home_exe.parent.resolve():
+                # The system directory is the home one: the binary itself.
+                linked = not home_exe.is_symlink()
+            else:
+                linked = home_exe.is_symlink() and \
+                    home_exe.resolve() == (system_bin / "temps").resolve()
+            installed = installed and linked and \
                 [entry.name for entry in system_bin.iterdir()] == ["temps"]
         return InstallResult(
             result.returncode,
@@ -575,6 +583,18 @@ class CompletedInstallTests(unittest.TestCase):
         self.assertIn(".temps/bin/temps to ", result.output)
         self.assertIn("is not on PATH", result.output)
         self.assertNotIn("TEMPS_INSTALL", result.output)
+
+    def test_root_with_a_relative_system_directory_links_to_an_absolute_path(self):
+        # A relative link in ~/.temps/bin would resolve from there and break.
+        result = run_install(as_root=True, system_bin_dir="stage/usr/local/bin")
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertTrue(result.installed, result.output)
+
+    def test_root_with_the_home_directory_as_system_directory_keeps_the_binary(self):
+        # Linking the binary to itself would destroy it.
+        result = run_install(as_root=True, system_bin_dir="home/.temps/bin")
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertTrue(result.installed, result.output)
 
     def test_reinstall_with_temps_on_path_links_to_capabilities_page(self):
         output = self.install(temps_already_on_path=True)

@@ -17,8 +17,14 @@ DRY_RUN=false
 # so the unit fails with status=203/EXEC), while files created in
 # /usr/local/bin are bin_t.
 SYSTEM_BINARY="/usr/local/bin/temps"
-# How long the started unit must stay up, and how often it is sampled.
+# How long the started unit must stay up; it is sampled every half second.
 STAY_UP_SECONDS=4
+# How long one `systemctl show` sample may take, and the journal read.
+SAMPLE_TIMEOUT=3
+JOURNAL_TIMEOUT=10
+# Guest agents sandbox setup looks for beside the Temps binary; a relocation
+# brings them along.
+GUEST_AGENTS=(temps-vm-agent temps-pty-agent)
 
 usage() {
   cat <<'EOF'
@@ -159,6 +165,40 @@ unit_runs_system_binary() {
     && grep -Fqx "ExecStart=\"${SYSTEM_BINARY}\" agent" "${UNIT_PATH}"
 }
 
+# Whether $1 is a regular file (not a symlink) everyone may execute.
+executable_file() {
+  [[ -f "$1" && ! -L "$1" && -n "$(find "$1" -maxdepth 0 -perm -0111 2>/dev/null)" ]]
+}
+
+# Copy $1 over $2 atomically, mode 0755, replacing exactly that path.
+publish_executable() {
+  local staged="$2.install.$$"
+  install -m 0755 "$1" "${staged}" || { rm -f "${staged}"; return 1; }
+  mv -fT "${staged}" "$2" || { rm -f "${staged}"; return 1; }
+}
+
+# Bring the guest agents beside the source (in directory $1) along to
+# SYSTEM_BINARY's directory. Sandbox setup uses one it finds there instead of
+# the release's, so a copy that fails must not leave an older one behind.
+relocate_guest_agents() {
+  local source_dir="$1" target_dir name sibling target
+  target_dir="$(dirname "${SYSTEM_BINARY}")"
+  for name in "${GUEST_AGENTS[@]}"; do
+    sibling="${source_dir}/${name}"
+    target="${target_dir}/${name}"
+    [[ -f "${sibling}" ]] || continue
+    sibling="$(readlink -f "${sibling}")"
+    if executable_file "${target}" && cmp -s "${sibling}" "${target}"; then
+      continue
+    fi
+    if ! publish_executable "${sibling}" "${target}"; then
+      rm -f "${target}"
+      printf 'Warning: could not copy %s to %s; sandbox setup fetches it from the release instead.\n' \
+        "${sibling}" "${target}" >&2
+    fi
+  done
+}
+
 # Run a binary from a home directory as a copy in SYSTEM_BINARY, and leave a
 # symlink behind so `temps upgrade` through the old path replaces the binary
 # the service runs. An explicit --binary is the operator's choice.
@@ -174,6 +214,10 @@ relocate_binary() {
     return
   fi
 
+  if [[ -d "${SYSTEM_BINARY}" && ! -L "${SYSTEM_BINARY}" ]]; then
+    fail "refusing to install ${SYSTEM_BINARY}: it is a directory"
+  fi
+
   if [[ -e "${SYSTEM_BINARY}" || -L "${SYSTEM_BINARY}" ]] \
     && ! cmp -s "${source}" "${SYSTEM_BINARY}" \
     && [[ "$(readlink -f "${SYSTEM_BINARY}")" != "${source}" ]] \
@@ -181,16 +225,19 @@ relocate_binary() {
     fail "refusing to replace ${SYSTEM_BINARY}: it is a different program from ${source} and the agent service does not run it. Install this build there yourself (sudo install -m 0755 ${source} ${SYSTEM_BINARY}) and rerun, or pass --binary with a path systemd can execute"
   fi
 
-  if ! cmp -s "${source}" "${SYSTEM_BINARY}" 2>/dev/null; then
-    local staged="${SYSTEM_BINARY}.install.$$"
-    install -m 0755 "${source}" "${staged}" || fail "could not copy ${source} to ${SYSTEM_BINARY}"
-    mv -f "${staged}" "${SYSTEM_BINARY}" || { rm -f "${staged}"; fail "could not install ${SYSTEM_BINARY}"; }
+  # Keep only a real, executable file with the same bytes. A symlink (say
+  # to the source, left by an earlier install) is replaced with a copy:
+  # linking the source back to it would make a loop.
+  if ! executable_file "${SYSTEM_BINARY}" || ! cmp -s "${source}" "${SYSTEM_BINARY}"; then
+    publish_executable "${source}" "${SYSTEM_BINARY}" \
+      || fail "could not copy ${source} to ${SYSTEM_BINARY}"
     printf 'Copied %s to %s: systemd may not execute programs in a home directory.\n' \
       "${source}" "${SYSTEM_BINARY}"
   fi
   if [[ -r /sys/fs/selinux/enforce ]] && command -v restorecon >/dev/null 2>&1; then
     restorecon "${SYSTEM_BINARY}" || printf 'Warning: restorecon %s failed\n' "${SYSTEM_BINARY}" >&2
   fi
+  relocate_guest_agents "$(dirname "${source}")"
 
   local link="${source}.link.$$"
   if ln -s "${SYSTEM_BINARY}" "${link}" && mv -fT "${link}" "${source}"; then
@@ -215,9 +262,16 @@ report_not_running() {
     "${SERVICE_NAME}" "${state:-unknown}" "${sub:-unknown}" "${restarts:-0}" >&2
   if [[ "${status}" == 203 && "${code}" == 1 ]]; then
     if [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" == 1 ]]; then
-      printf 'systemd could not execute %s (status=203/EXEC): SELinux is enforcing and the binary is labelled %s. systemd may not execute files under /root or /home. Fix:\n  sudo install -m 0755 %s %s && sudo %s install --binary %s\n' \
-        "${TEMPS_BINARY}" "$(stat -c %C "${TEMPS_BINARY}" 2>/dev/null || echo unknown)" \
-        "${TEMPS_BINARY}" "${SYSTEM_BINARY}" "$0" "${SYSTEM_BINARY}" >&2
+      printf 'systemd could not execute %s (status=203/EXEC): SELinux is enforcing and the binary is labelled %s. systemd may not execute files under /root or /home. Fix:\n' \
+        "${TEMPS_BINARY}" "$(stat -c %C "${TEMPS_BINARY}" 2>/dev/null || echo unknown)" >&2
+      if [[ "${TEMPS_BINARY}" == "${SYSTEM_BINARY}" ]]; then
+        # Already at the system path: only its label is wrong.
+        printf '  sudo restorecon -v %q && sudo systemctl restart %q\n' \
+          "${SYSTEM_BINARY}" "${SERVICE_NAME}" >&2
+      else
+        printf '  sudo install -m 0755 %q %q && sudo %q install --binary %q --data-dir %q\n' \
+          "${TEMPS_BINARY}" "${SYSTEM_BINARY}" "$0" "${SYSTEM_BINARY}" "${DATA_DIR}" >&2
+      fi
     else
       printf 'systemd could not execute %s (status=203/EXEC): check that it exists, is executable, is built for this CPU, and is not on a filesystem mounted noexec.\n' \
         "${TEMPS_BINARY}" >&2
@@ -226,21 +280,28 @@ report_not_running() {
     printf 'The agent exits on its own; its log lines below say why.\n' >&2
   fi
   printf 'Last log lines (journalctl -u %s -n 20):\n' "${SERVICE_NAME}" >&2
-  journalctl -u "${SERVICE_NAME}" -n 20 --no-pager 2>&1 | sed 's/^/  /' >&2 || true
+  timeout "${JOURNAL_TIMEOUT}" journalctl -u "${SERVICE_NAME}" -n 20 --no-pager 2>&1 \
+    | sed 's/^/  /' >&2 || true
   exit 1
 }
 
 # `systemctl restart` returns once systemd has forked, before the binary
-# runs: only a unit seen running for STAY_UP_SECONDS counts as started.
+# runs: only a unit seen running for STAY_UP_SECONDS counts as started. The
+# window is counted in half-second samples rather than by SECONDS, whose
+# one-second resolution could end it a second early; each sample is bounded
+# by SAMPLE_TIMEOUT, and one that times out or lacks the state is a failure.
 verify_started() {
-  local deadline=$((SECONDS + STAY_UP_SECONDS)) baseline="" show
+  local samples=$((STAY_UP_SECONDS * 2)) sample baseline="" show
   local state sub restarts code status
-  while :; do
-    show="$(systemctl show "${SERVICE_NAME}" -p ActiveState -p SubState -p NRestarts \
-      -p ExecMainCode -p ExecMainStatus)" \
+  for ((sample = 0; sample <= samples; sample++)); do
+    ((sample == 0)) || sleep 0.5
+    show="$(timeout "${SAMPLE_TIMEOUT}" systemctl show "${SERVICE_NAME}" -p ActiveState \
+      -p SubState -p NRestarts -p ExecMainCode -p ExecMainStatus)" \
       || fail "${SERVICE_NAME} was started, but its state could not be read; check systemctl status ${SERVICE_NAME}"
     state="$(show_property ActiveState "${show}")"
     sub="$(show_property SubState "${show}")"
+    [[ -n "${state}" && -n "${sub}" ]] \
+      || fail "${SERVICE_NAME} was started, but systemctl show returned no state; check systemctl status ${SERVICE_NAME}"
     restarts="$(show_property NRestarts "${show}")"
     [[ "${restarts}" =~ ^[0-9]+$ ]] || restarts=0
     code="$(show_property ExecMainCode "${show}")"
@@ -250,10 +311,11 @@ verify_started() {
       || ((restarts > baseline)); then
       report_not_running "${state}" "${sub}" "${restarts}" "${code}" "${status}"
     fi
-    ((SECONDS < deadline)) || break
-    sleep 0.5
   done
-  [[ "${state}" == active ]] || report_not_running "${state}" "${sub}" "${restarts}" "${code}" "${status}"
+  # `active (exited)` is not running: with RemainAfterExit=yes a unit whose
+  # process ended stays active.
+  [[ "${state}" == active && "${sub}" == running ]] \
+    || report_not_running "${state}" "${sub}" "${restarts}" "${code}" "${status}"
 }
 
 escape_systemd_value() {

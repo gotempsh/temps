@@ -660,6 +660,14 @@ if [[ ! -d $bin_dir ]]; then
         error "Failed to create install directory \"$bin_dir\""
 fi
 
+if [[ $system_install = true ]]; then
+    # Absolute and resolved: the link left in ~/.temps/bin must name a path
+    # that works from there, and must not be the binary itself.
+    bin_dir=$(cd "$bin_dir" && pwd -P) ||
+        error "Failed to resolve install directory \"$bin_dir\""
+    exe=$bin_dir/temps
+fi
+
 info "Downloading temps from $temps_uri..."
 
 if [[ $system_install = true ]]; then
@@ -734,7 +742,10 @@ fi
 # can neither break nor shadow it on PATH with a stale copy.
 if [[ $system_install = true ]]; then
     home_exe=$install_dir/bin/temps
-    if mkdir -p "$install_dir/bin" &&
+    home_bin=$(mkdir -p "$install_dir/bin" && cd "$install_dir/bin" && pwd -P) || home_bin=
+    if [[ $home_bin = "$bin_dir" ]]; then
+        : # The system directory is the home one: the binary is already there.
+    elif [[ -n $home_bin ]] &&
         ln -s "$exe" "$home_exe.link.$$" &&
         mv -f "$home_exe.link.$$" "$home_exe"; then
         info "Linked $home_exe to $exe"
