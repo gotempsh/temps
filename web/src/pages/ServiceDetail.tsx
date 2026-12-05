@@ -6,7 +6,10 @@ import {
   type MemberProgressInput,
 } from '@/lib/cluster-member-progress'
 import { linkedResourceCopy } from '@/lib/service-link-copy'
-import { describeClusterMember } from '@/lib/cluster-member-status'
+import {
+  clusterDownMembers,
+  describeClusterMember,
+} from '@/lib/cluster-member-status'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
   deleteServiceMutation,
@@ -105,7 +108,7 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
 import { clusterDnsNeedsRecheck } from '@/components/storage/cluster-dns-warning'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
-import { isServiceSettling } from '@/lib/service-readiness'
+import { serviceRefetchInterval } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -271,7 +274,7 @@ export function ServiceDetail() {
     }),
     enabled: !!id,
     refetchInterval: (query) =>
-      isServiceSettling(query.state.data?.service?.status) ? 2000 : false,
+      serviceRefetchInterval(query.state.data?.service),
   })
   const parameterRevealScope = `${id}:${location.key}:${service?.service.updated_at ?? 'loading'}`
 
@@ -746,12 +749,24 @@ export function ServiceDetail() {
     pending: { tone: 'running', label: 'Pending' },
     creating: { tone: 'running', label: 'Creating' },
     starting: { tone: 'running', label: 'Starting' },
+    restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
   }
-  const verdict = SERVICE_STATUS_VERDICT[service.service.status] ?? {
-    tone: 'idle' as StatusTone,
-    label: service.service.status,
-  }
+  // A running cluster with a member whose container is not running is not
+  // "Running": that is how a cluster without its monitor looked healthy.
+  const downMembers =
+    service.service.topology === 'cluster'
+      ? clusterDownMembers(
+          service.service.status,
+          service.service.members ?? []
+        )
+      : undefined
+  const verdict = downMembers
+    ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+    : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+        tone: 'idle' as StatusTone,
+        label: service.service.status,
+      })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -1156,6 +1171,15 @@ export function ServiceDetail() {
                 onMonitoringChange={() => refetch()}
                 cluster={service.service.topology === 'cluster'}
               />
+            )}
+
+            {downMembers && (
+              <Callout tone="warning" title="Cluster member not running">
+                {downMembers.join(', ')}{' '}
+                {downMembers.length === 1 ? 'is' : 'are'} down. Temps is
+                starting {downMembers.length === 1 ? 'it' : 'them'} again; the
+                health history shows each attempt.
+              </Callout>
             )}
 
             {/* Cluster Creation Progress */}
