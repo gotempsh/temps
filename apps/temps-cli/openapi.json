@@ -21394,10 +21394,10 @@
         "properties": {
           "access_key_id": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS."
+            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS.\nRequired, except with `backing_service_id`: left out together with\n`secret_key`, the managed service's own keys are used."
           },
           "backing_service_id": {
-            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself.",
+            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself,\nand a missing endpoint, region and key pair are taken from it.",
             "format": "int32",
             "type": [
               "integer",
@@ -21411,7 +21411,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer on another host reach it by its internal name instead.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -21438,11 +21438,12 @@
             "type": "string"
           },
           "region": {
+            "description": "Region of the bucket. Required, except with `backing_service_id`,\nwhere it defaults to `us-east-1` (what Temps-managed stores answer to).",
             "type": "string"
           },
           "secret_key": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned."
+            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned. Left out with\n`access_key_id` when `backing_service_id` supplies them."
           },
           "use_tls": {
             "description": "Whether the endpoint is reached over TLS. Only needed for an endpoint\nentered without a scheme; one that conflicts with the endpoint's\nscheme is rejected.",
@@ -21467,10 +21468,7 @@
         "required": [
           "name",
           "bucket_name",
-          "bucket_path",
-          "access_key_id",
-          "secret_key",
-          "region"
+          "bucket_path"
         ],
         "type": "object"
       },
@@ -29671,6 +29669,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "warnings": {
+            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because every other eligible\nnode already runs one (anti-affinity is a preference).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -72581,21 +72586,41 @@
         ],
         "type": "object"
       },
+      "S3ConnectionCheckOrigin": {
+        "description": "Where an S3 connection test ran.",
+        "enum": [
+          "control_plane",
+          "service_container"
+        ],
+        "type": "string"
+      },
       "S3ConnectionTestResponse": {
         "description": "Response body for an S3 connection test.",
         "properties": {
+          "checked_from": {
+            "$ref": "#/components/schemas/S3ConnectionCheckOrigin",
+            "description": "Where the connection was checked from."
+          },
           "message": {
-            "description": "Human-readable message (success confirmation or error detail).",
+            "description": "Human-readable message (success confirmation or error detail),\nsaying where the connection was checked from.",
             "type": "string"
           },
           "ok": {
-            "description": "Whether the connection and credentials worked.",
+            "description": "Whether the connection and credentials worked, from everywhere that\nwas checked.",
             "type": "boolean"
+          },
+          "service_endpoint": {
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name when it runs on another host.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "ok",
-          "message"
+          "message",
+          "checked_from"
         ],
         "type": "object"
       },
@@ -117408,12 +117433,26 @@
         "operationId": "test_s3_source_connection",
         "parameters": [
           {
+            "description": "S3 source ID",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
               "format": "int32",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Also check the connection from inside this service's container, on\nits node: where the service's backups connect from.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           }
         ],
@@ -117427,6 +117466,16 @@
               }
             },
             "description": "Connection test result"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service cannot be checked from (a cluster, or local workloads are disabled)"
           },
           "401": {
             "content": {
@@ -117456,7 +117505,7 @@
                 }
               }
             },
-            "description": "S3 source not found"
+            "description": "S3 source or service not found"
           },
           "500": {
             "content": {

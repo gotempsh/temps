@@ -10588,11 +10588,14 @@ export type CreateRouteRequest = {
 export type CreateS3SourceRequest = {
     /**
      * Access key ID of the bucket's credentials, for example `AKIA...` on AWS.
+     * Required, except with `backing_service_id`: left out together with
+     * `secret_key`, the managed service's own keys are used.
      */
-    access_key_id: SecretString;
+    access_key_id?: SecretString;
     /**
      * Managed RustFS/S3 service that supplies this destination. When set,
-     * schedules using this source can never target that service itself.
+     * schedules using this source can never target that service itself,
+     * and a missing endpoint, region and key pair are taken from it.
      */
     backing_service_id?: number | null;
     bucket_name: string;
@@ -10601,6 +10604,9 @@ export type CreateS3SourceRequest = {
      * Optional endpoint for S3-compatible services like MinIO or RustFS,
      * with or without a scheme. Stored with an explicit scheme: without
      * one, `use_tls` decides it (plain `http://` when that is unset too).
+     * With `backing_service_id` and no endpoint, the address the control
+     * plane reaches the managed service at is used; backups that run in a
+     * container on another host reach it by its internal name instead.
      */
     endpoint?: string | null;
     /**
@@ -10614,12 +10620,17 @@ export type CreateS3SourceRequest = {
      */
     is_default?: boolean | null;
     name: string;
-    region: string;
+    /**
+     * Region of the bucket. Required, except with `backing_service_id`,
+     * where it defaults to `us-east-1` (what Temps-managed stores answer to).
+     */
+    region?: string;
     /**
      * Secret access key that goes with the access key ID. Shown once by the
-     * provider; stored encrypted and never returned.
+     * provider; stored encrypted and never returned. Left out with
+     * `access_key_id` when `backing_service_id` supplies them.
      */
-    secret_key: SecretString;
+    secret_key?: SecretString;
     /**
      * Whether the endpoint is reached over TLS. Only needed for an endpoint
      * entered without a scheme; one that conflicts with the endpoint's
@@ -14391,6 +14402,12 @@ export type DrainNodeResponse = {
      */
     replica_shortfall?: number;
     status: string;
+    /**
+     * What the operator should know about how workloads moved: a replacement
+     * that shares a node with another replica because every other eligible
+     * node already runs one (anti-affinity is a preference).
+     */
+    warnings?: Array<string>;
 };
 
 /**
@@ -34784,17 +34801,33 @@ export type RuntimeWorkloadMetadata = {
 };
 
 /**
+ * Where an S3 connection test ran.
+ */
+export type S3ConnectionCheckOrigin = 'control_plane' | 'service_container';
+
+/**
  * Response body for an S3 connection test.
  */
 export type S3ConnectionTestResponse = {
     /**
-     * Human-readable message (success confirmation or error detail).
+     * Where the connection was checked from.
+     */
+    checked_from: S3ConnectionCheckOrigin;
+    /**
+     * Human-readable message (success confirmation or error detail),
+     * saying where the connection was checked from.
      */
     message: string;
     /**
-     * Whether the connection and credentials worked.
+     * Whether the connection and credentials worked, from everywhere that
+     * was checked.
      */
     ok: boolean;
+    /**
+     * With `service_id`: the endpoint that service's backups use, which is
+     * the managed store's internal name when it runs on another host.
+     */
+    service_endpoint?: string | null;
 };
 
 /**
@@ -57758,13 +57791,26 @@ export type SetDefaultS3SourceResponse = SetDefaultS3SourceResponses[keyof SetDe
 export type TestS3SourceConnectionData = {
     body?: never;
     path: {
+        /**
+         * S3 source ID
+         */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also check the connection from inside this service's container, on
+         * its node: where the service's backups connect from.
+         */
+        service_id?: number | null;
+    };
     url: '/backups/s3-sources/{id}/test';
 };
 
 export type TestS3SourceConnectionErrors = {
+    /**
+     * The service cannot be checked from (a cluster, or local workloads are disabled)
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */
@@ -57774,7 +57820,7 @@ export type TestS3SourceConnectionErrors = {
      */
     403: ProblemDetails;
     /**
-     * S3 source not found
+     * S3 source or service not found
      */
     404: ProblemDetails;
     /**

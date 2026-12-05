@@ -62,7 +62,7 @@ export function registerBackupsEndpoints(program: Command): void {
     name: "test-s3-connection-preview",
     description: "Test S3 connectivity against a prospective source configuration (before creating it)",
     body: {
-      access_key_id: { kind: 'string!', help: "Access key ID of the bucket's credentials, for example 'AKIA...' on AWS" },
+      access_key_id: { kind: 'string', help: "Access key ID of the bucket's credentials, for example 'AKIA...' on AWS; filled from --backing-service-id when omitted" },
       backing_service_id: { kind: 'int', help: "Managed RustFS/S3 service that supplies this destination" },
       bucket_name: 'string!',
       bucket_path: 'string!',
@@ -70,8 +70,8 @@ export function registerBackupsEndpoints(program: Command): void {
       force_path_style: { kind: 'bool', help: "Whether to use path-style addressing (default: true)" },
       is_default: { kind: 'bool', help: "When true, make this the default source (will swap out any existing default)" },
       name: 'string!',
-      region: 'string!',
-      secret_key: { kind: 'secret!', help: "Secret access key that goes with the access key ID" },
+      region: { kind: 'string', help: "Bucket region; defaults to us-east-1 for a managed store" },
+      secret_key: { kind: 'secret', help: "Secret access key that goes with the access key ID; filled from --backing-service-id when omitted" },
       use_tls: { kind: 'bool', help: "Whether the endpoint is reached over TLS" },
       worker_credentials: { kind: 'string', help: "What a worker node may receive from an S3 source (ADR-102)", values: ["scoped","allow_full"] },
     },
@@ -87,6 +87,9 @@ export function registerBackupsEndpoints(program: Command): void {
     name: "test-s3-source-connection",
     description: "Test connectivity to an existing S3 source using its stored credentials",
     path: { id: 'int' },
+    query: {
+      service_id: { kind: 'int', help: "Also check from this database service's container, where its backups run" },
+    },
   })
 
   endpoint(group, cancelScheduleRun, {

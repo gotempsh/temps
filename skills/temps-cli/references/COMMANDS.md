@@ -4273,7 +4273,7 @@ Test S3 connectivity against a prospective source configuration (before creating
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--access-key-id <value>` | Access key ID of the bucket's credentials, for example 'AKIA...' on AWS [required] | - | No |
+| `--access-key-id <value>` | Access key ID of the bucket's credentials, for example 'AKIA...' on AWS; filled from --backing-service-id when omitted | - | No |
 | `--backing-service-id <n>` | Managed RustFS/S3 service that supplies this destination | - | No |
 | `--bucket-name <value>` | Body field bucket_name [required] | - | No |
 | `--bucket-path <value>` | Body field bucket_path [required] | - | No |
@@ -4283,9 +4283,9 @@ Test S3 connectivity against a prospective source configuration (before creating
 | `--is-default` | When true, make this the default source (will swap out any existing default) | - | No |
 | `--no-is-default` | Set is_default to false | - | No |
 | `--name <value>` | Body field name [required] | - | No |
-| `--region <value>` | Body field region [required] | - | No |
-| `--secret-key-stdin` | Secret access key that goes with the access key ID [required] (read from stdin) | - | No |
-| `--secret-key-file <path>` | Secret access key that goes with the access key ID [required] (read from a file) | - | No |
+| `--region <value>` | Bucket region; defaults to us-east-1 for a managed store | - | No |
+| `--secret-key-stdin` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from stdin) | - | No |
+| `--secret-key-file <path>` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from a file) | - | No |
 | `--use-tls` | Whether the endpoint is reached over TLS | - | No |
 | `--no-use-tls` | Set use_tls to false | - | No |
 | `--worker-credentials <value>` | What a worker node may receive from an S3 source (ADR-102) (one of: scoped, allow_full) | - | No |
@@ -4315,6 +4315,7 @@ Test connectivity to an existing S3 source using its stored credentials
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--service-id <n>` | Also check from this database service's container, where its backups run | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `backups cancel-schedule-run`
