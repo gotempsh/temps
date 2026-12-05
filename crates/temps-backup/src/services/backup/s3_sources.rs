@@ -962,6 +962,12 @@ impl BackupService {
         let service_endpoint = reach
             .endpoint(source.endpoint.as_deref())
             .unwrap_or_else(|| aws_endpoint(&source.region));
+        // The probe would fail to resolve the overlay address; say why
+        // instead, and what to do.
+        self.external_service_manager
+            .require_cluster_dns_for_backup(&source, &service)
+            .await
+            .map_err(|error| cluster_dns_check_error(service_id, error))?;
         let probe = self
             .external_service_manager
             .probe_from_service_container(service_id, &service_endpoint)
@@ -994,6 +1000,29 @@ fn require_container_upload(
          the connection they use",
         service.id, service.name, service.service_type
     )))
+}
+
+/// The pre-check of a service's resolver, as the caller's error: a container
+/// without the cluster resolver is a typed refusal; anything else is what
+/// [`service_lookup_error`] makes of it.
+fn cluster_dns_check_error(
+    service_id: i32,
+    error: temps_providers::ExternalServiceError,
+) -> BackupError {
+    match error {
+        temps_providers::ExternalServiceError::ClusterDnsUnavailable {
+            service_id,
+            name,
+            endpoint,
+            reason,
+        } => BackupError::ServiceClusterDnsUnavailable {
+            service_id,
+            service_name: name,
+            endpoint,
+            reason,
+        },
+        other => service_lookup_error(service_id, other),
+    }
 }
 
 /// A service lookup or probe that failed, as the caller's error: a missing

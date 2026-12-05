@@ -15,6 +15,7 @@ import {
   getProjectsOptions,
   getRestoredDatabasesQueryKey,
   getServiceOptions,
+  getServiceClusterDnsQueryKey,
   getServiceQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
@@ -101,6 +102,8 @@ import { ServiceLogo } from '@/components/ui/service-logo'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
+import { clusterDnsNeedsRecheck } from '@/components/storage/cluster-dns-warning'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
 import { isServiceSettling } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
@@ -488,8 +491,17 @@ export function ServiceDetail() {
     } else if (prevStatus === 'starting' && currentStatus === 'failed') {
       toast.error(`${name} failed to initialize`)
     }
+    // Running again may mean a new container (Stop then Start recreates one
+    // without the cluster resolver), so its DNS warning is read again.
+    if (clusterDnsNeedsRecheck(prevStatus, currentStatus) && id) {
+      void queryClient.invalidateQueries({
+        queryKey: getServiceClusterDnsQueryKey({
+          path: { id: parseInt(id) },
+        }),
+      })
+    }
     prevStatusRef.current = currentStatus
-  }, [service?.service?.status, service?.service?.name])
+  }, [service?.service?.status, service?.service?.name, id, queryClient])
 
   const startService = useMutation({
     ...startServiceMutation(),
@@ -1095,6 +1107,13 @@ export function ServiceDetail() {
               onTryAnotherImage={() => setIsUpgradeDialogOpen(true)}
               onRecreate={() => setIsDeleteDialogOpen(true)}
             />
+
+            {/*
+              A container that cannot resolve overlay addresses, so its
+              backups cannot reach an object store on another node.
+              Renders nothing otherwise.
+            */}
+            <ServiceClusterDnsWarning serviceId={service.service.id} />
 
             {/*
               Health is the highest-signal block on this page, so it sits

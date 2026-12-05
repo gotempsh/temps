@@ -47,6 +47,7 @@ pub use manager::{
     ServiceHealthcheckUpdate,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

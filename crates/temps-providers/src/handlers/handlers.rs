@@ -186,6 +186,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::DatabaseError { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
@@ -253,6 +254,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
@@ -308,6 +310,9 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterBusy { .. } => "Cluster Busy",
         E::LockTimeout { .. } => "Service Busy",
         E::HealthcheckSettingsBusy { .. } => "Healthcheck Settings Busy",
+        // The service's container cannot resolve the overlay address its
+        // backup would use: the operator recreates it, nothing failed.
+        E::ClusterDnsUnavailable { .. } => "Service Container Lacks Cluster DNS",
         // A worker node at its limit of backups and restores: retry once
         // one finishes.
         E::NodeBusy { .. } => "Node Busy",
