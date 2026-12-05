@@ -179,7 +179,8 @@ async fn find_iface_for_gateway(container_pid: i32, gateway: &str) -> Option<Str
     let gw_v4: std::net::Ipv4Addr = gateway.parse().ok()?;
     let gw_octets = gw_v4.octets();
 
-    let output = tokio::process::Command::new("nsenter")
+    let mut output = tokio::process::Command::new("nsenter");
+    output
         .arg("-t")
         .arg(container_pid.to_string())
         .arg("-n")
@@ -189,10 +190,14 @@ async fn find_iface_for_gateway(container_pid: i32, gateway: &str) -> Option<Str
         .arg("addr")
         .arg("show")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+        .stderr(Stdio::null());
+    let output = run_bounded(
+        output,
+        "nsenter ip addr show",
+        format!("pid={container_pid}"),
+    )
+    .await
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -228,6 +233,47 @@ async fn find_iface_for_gateway(container_pid: i32, gateway: &str) -> Option<Str
     None
 }
 
+/// The longest a command in a container's netns may take. `ip` answers in
+/// milliseconds; a stuck one must not hold up every later route pass.
+const NETNS_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `command` to completion within [`NETNS_COMMAND_TIMEOUT`]. The child
+/// is killed when the wait ends early, on the timeout or because the route
+/// work that ran it was dropped (a new peer set, a retired overlay), so an
+/// abandoned `ip route` cannot land after the work that replaced it.
+async fn run_bounded(
+    command: tokio::process::Command,
+    op: &'static str,
+    path: String,
+) -> Result<std::process::Output, NetworkError> {
+    run_bounded_for(command, op, path, NETNS_COMMAND_TIMEOUT).await
+}
+
+async fn run_bounded_for(
+    mut command: tokio::process::Command,
+    op: &'static str,
+    path: String,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, NetworkError> {
+    command.kill_on_drop(true);
+    match tokio::time::timeout(limit, command.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(NetworkError::Io {
+            op,
+            path,
+            reason: e.to_string(),
+        }),
+        Err(_) => Err(NetworkError::Io {
+            op,
+            path,
+            reason: format!(
+                "timed out after {} s; the command was killed",
+                limit.as_secs_f32()
+            ),
+        }),
+    }
+}
+
 /// Add `<cidr> via <gateway> dev <iface>` if not already present.
 /// Idempotent: an existing route returns successfully (we treat
 /// "RTNETLINK answers: File exists" as a no-op).
@@ -237,7 +283,8 @@ async fn add_route(
     gateway: &str,
     iface: &str,
 ) -> Result<(), NetworkError> {
-    let output = tokio::process::Command::new("nsenter")
+    let mut command = tokio::process::Command::new("nsenter");
+    command
         .arg("-t")
         .arg(container_pid.to_string())
         .arg("-n")
@@ -248,14 +295,13 @@ async fn add_route(
         .arg("via")
         .arg(gateway)
         .arg("dev")
-        .arg(iface)
-        .output()
-        .await
-        .map_err(|e| NetworkError::Io {
-            op: "nsenter ip route replace",
-            path: format!("pid={} cidr={}", container_pid, cidr),
-            reason: e.to_string(),
-        })?;
+        .arg(iface);
+    let output = run_bounded(
+        command,
+        "nsenter ip route replace",
+        format!("pid={} cidr={}", container_pid, cidr),
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -275,7 +321,8 @@ async fn delete_route(
     cidr: &Ipv4Net,
     gateway: &str,
 ) -> Result<(), NetworkError> {
-    let output = tokio::process::Command::new("nsenter")
+    let mut command = tokio::process::Command::new("nsenter");
+    command
         .arg("-t")
         .arg(container_pid.to_string())
         .arg("-n")
@@ -284,14 +331,13 @@ async fn delete_route(
         .arg("del")
         .arg(cidr.to_string())
         .arg("via")
-        .arg(gateway)
-        .output()
-        .await
-        .map_err(|e| NetworkError::Io {
-            op: "nsenter ip route del",
-            path: format!("pid={} cidr={}", container_pid, cidr),
-            reason: e.to_string(),
-        })?;
+        .arg(gateway);
+    let output = run_bounded(
+        command,
+        "nsenter ip route del",
+        format!("pid={} cidr={}", container_pid, cidr),
+    )
+    .await?;
     if output.status.success() {
         return Ok(());
     }
@@ -348,6 +394,17 @@ pub enum OverlayRouteError {
         gateway: String,
         #[source]
         source: Box<NetworkError>,
+    },
+    /// A full pass could not reach every container on the overlay to
+    /// remove departed peers' routes; it is retried.
+    #[error(
+        "removing the routes of departed peers {subnets} failed in {failed} container(s) on \
+         overlay network {network}"
+    )]
+    Withdrawal {
+        network: String,
+        failed: usize,
+        subnets: String,
     },
     /// Routes for prefixes that are no longer peers could not be removed
     /// from the container's netns.
@@ -453,6 +510,14 @@ pub async fn install_container_routes(
     Ok(ContainerRoutes::Installed)
 }
 
+/// What a sweep could not finish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Containers on the overlay whose routes could not be installed or
+    /// withdrawn; the next pass retries them.
+    pub failed: usize,
+}
+
 /// Walk every container currently attached to `overlay_network` and
 /// re-install the per-peer routes inside their netns. Run on every overlay
 /// reconcile tick, by worker agents and by the control plane alike, to
@@ -478,9 +543,10 @@ pub async fn install_container_routes(
 /// removed from every container the pass enters (a full pass, so pass an
 /// empty `routed` with them).
 ///
-/// Best-effort: any container that fails individually is logged and
-/// skipped, and retried on the next pass. The sweep itself only errors
-/// when we can't even talk to the local Docker daemon.
+/// Best-effort: any container that fails individually is logged, skipped
+/// and counted in the [`SweepReport`], and retried on the next pass. The
+/// sweep itself only errors when we can't even talk to the local Docker
+/// daemon.
 pub async fn sweep_container_routes(
     docker: &bollard::Docker,
     overlay_network: &str,
@@ -488,11 +554,11 @@ pub async fn sweep_container_routes(
     peers: &[Peer],
     withdrawn: &[Ipv4Net],
     routed: &mut std::collections::HashSet<String>,
-) -> Result<(), OverlayRouteError> {
+) -> Result<SweepReport, OverlayRouteError> {
     use bollard::query_parameters::ListContainersOptions;
 
     if peers.is_empty() && withdrawn.is_empty() {
-        return Ok(());
+        return Ok(SweepReport::default());
     }
 
     // network=temps0 filter narrows the list to running containers that
@@ -522,6 +588,7 @@ pub async fn sweep_container_routes(
         bridge_gateway: bridge_gateway.to_string(),
         peers: peers.to_vec(),
     };
+    let mut report = SweepReport::default();
     for c in containers {
         let Some(id) = c.id.as_deref() else {
             continue;
@@ -534,14 +601,17 @@ pub async fn sweep_container_routes(
                 routed.insert(id.to_string());
             }
             Ok(_) => {}
-            Err(e) => debug!(
-                container = %id,
-                error = %e,
-                "Failed to (re)install overlay peer routes; will retry next tick"
-            ),
+            Err(e) => {
+                report.failed += 1;
+                debug!(
+                    container = %id,
+                    error = %e,
+                    "Failed to (re)install overlay peer routes; will retry next tick"
+                );
+            }
         }
     }
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -616,6 +686,31 @@ mod tests {
                 assert_eq!((pid, gateway.as_str()), (i32::MAX, "10.0.1.1"));
             }
             other => panic!("expected a missing interface, got {other:?}"),
+        }
+    }
+
+    /// A command that hangs is killed at the limit and reported with what
+    /// it was doing, instead of holding up every later route pass.
+    #[tokio::test]
+    async fn a_stuck_netns_command_times_out() {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("30");
+        let started = std::time::Instant::now();
+        let result = run_bounded_for(
+            command,
+            "ip route del",
+            "pid=4242 cidr=10.0.3.0/24".into(),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        match result {
+            Err(NetworkError::Io { op, path, reason }) => {
+                assert_eq!(op, "ip route del");
+                assert!(path.contains("10.0.3.0/24"), "{path}");
+                assert!(reason.contains("timed out"), "{reason}");
+            }
+            other => panic!("expected a timeout, got {other:?}"),
         }
     }
 

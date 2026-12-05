@@ -318,6 +318,8 @@ impl ContainerEngine for Docker {
             &mut HashSet::new(),
         )
         .await
+        // Containers it could not finish are retried by the next network sync.
+        .map(|_| ())
         .map_err(|e| {
             format!(
                 "sweeping container routes on {}: {e}",

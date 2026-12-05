@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::overlay_routes::{ContainerRoutes, OverlayRouteError, RouteSweep};
+use crate::overlay_routes::{ContainerRoutes, OverlayRouteError, RouteSweep, SweepReport};
 use ipnet::Ipv4Net;
 
 /// Events waiting for the reconciler. A boot that starts every container at
@@ -99,7 +99,7 @@ pub trait RouteInstaller: Send + Sync {
         &self,
         target: &RouteSweep,
         withdrawn: &[Ipv4Net],
-    ) -> Result<(), OverlayRouteError>;
+    ) -> Result<SweepReport, OverlayRouteError>;
 }
 
 #[async_trait]
@@ -118,7 +118,7 @@ impl RouteInstaller for bollard::Docker {
         &self,
         target: &RouteSweep,
         withdrawn: &[Ipv4Net],
-    ) -> Result<(), OverlayRouteError> {
+    ) -> Result<SweepReport, OverlayRouteError> {
         crate::overlay_routes::sweep_container_routes(
             self,
             &target.overlay_network,
@@ -518,7 +518,25 @@ impl Reconciler {
         }
         self.stats.full_passes.fetch_add(1, Ordering::Relaxed);
         let withdrawn: Vec<Ipv4Net> = self.withdrawn.iter().copied().collect();
-        match installer.install_all(target, &withdrawn).await {
+        // A container left out keeps a departed peer's route until a pass
+        // reaches it, and no later target names that peer again: the
+        // withdrawals stay owed, and the pass is retried, until every
+        // container on the overlay was done.
+        let outcome = match installer.install_all(target, &withdrawn).await {
+            Ok(report) if report.failed > 0 && !withdrawn.is_empty() => {
+                Err(OverlayRouteError::Withdrawal {
+                    network: target.overlay_network.clone(),
+                    failed: report.failed,
+                    subnets: withdrawn
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                })
+            }
+            other => other.map(|_| ()),
+        };
+        match outcome {
             Ok(()) => {
                 for cidr in &withdrawn {
                     self.withdrawn.remove(cidr);
@@ -670,6 +688,8 @@ mod tests {
         install_takes: Duration,
         /// How many full passes fail (listing fails) before they work.
         failing_passes: AtomicU64,
+        /// How many full passes leave one container undone.
+        incomplete_passes: AtomicU64,
     }
 
     impl Recorder {
@@ -701,7 +721,7 @@ mod tests {
             &self,
             target: &RouteSweep,
             withdrawn: &[Ipv4Net],
-        ) -> Result<(), OverlayRouteError> {
+        ) -> Result<SweepReport, OverlayRouteError> {
             self.calls.lock().expect("recorder lock").push(Call::All);
             self.passes.lock().expect("recorder lock").push((
                 target.peers.iter().map(|peer| peer.compute_cidr).collect(),
@@ -717,7 +737,13 @@ mod tests {
                     reason: "the Docker daemon is restarting".into(),
                 });
             }
-            Ok(())
+            let incomplete = self.incomplete_passes.load(Ordering::Relaxed);
+            if incomplete > 0 {
+                self.incomplete_passes
+                    .store(incomplete - 1, Ordering::Relaxed);
+                return Ok(SweepReport { failed: 1 });
+            }
+            Ok(SweepReport::default())
         }
     }
 
@@ -1061,6 +1087,50 @@ mod tests {
             withdrawn,
             vec![
                 vec![cidr("10.0.3.0/24"), cidr("10.0.4.0/24")],
+                vec![cidr("10.0.3.0/24")],
+                vec![],
+            ]
+        );
+        h.task.abort();
+    }
+
+    /// A pass that lists the containers but cannot finish one keeps the
+    /// departed peer's withdrawal owed and is retried; without withdrawals
+    /// such a container is left to the next periodic pass, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawal_stays_owed_until_every_container_was_reached() {
+        let recorder = Arc::new(Recorder {
+            incomplete_passes: AtomicU64::new(2),
+            ..Default::default()
+        });
+        let h = spawn_on(
+            recorder.clone(),
+            Some(target_with(&["10.0.2.0/24", "10.0.3.0/24"])),
+        );
+        settle().await;
+        // No withdrawal owed: an incomplete pass schedules no retry.
+        h.missed.notify_one();
+        settle().await;
+        tokio::time::sleep(RETRY_MAX).await;
+        settle().await;
+        assert_eq!(recorder.calls().len(), 1);
+        // A peer leaves; the pass misses one container, then a retry works.
+        h.targets.send_replace(Some(target_with(&["10.0.2.0/24"])));
+        settle().await;
+        tokio::time::sleep(RETRY_MIN + Duration::from_millis(10)).await;
+        settle().await;
+        h.targets.send_replace(Some(target_with(&["10.0.2.0/24"])));
+        settle().await;
+        let withdrawn: Vec<Vec<Ipv4Net>> = recorder
+            .passes()
+            .into_iter()
+            .map(|(_, withdrawn)| withdrawn)
+            .collect();
+        assert_eq!(
+            withdrawn,
+            vec![
+                vec![],
+                vec![cidr("10.0.3.0/24")],
                 vec![cidr("10.0.3.0/24")],
                 vec![],
             ]
