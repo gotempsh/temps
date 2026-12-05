@@ -1167,9 +1167,11 @@ impl ExternalService for PostgresClusterService {
             RuntimeEnvVar {
                 name: crate::app_connection::PRIMARY_URL_ENV.to_string(),
                 description: "Single-host connection string for drivers that cannot parse a \
-                              multi-host URL (node-postgres). Points at the member that was \
-                              primary when the deployment started; it does not follow a \
-                              failover, so redeploy after one"
+                              multi-host URL (node-postgres). Best effort: points at the \
+                              member the monitor reported as primary when the deployment \
+                              started, or at the first member, possibly a read-only standby, \
+                              when the monitor could not tell. It does not follow a failover, \
+                              so redeploy after one"
                     .to_string(),
                 example: crate::app_connection::single_host_app_url(
                     "user", "pass", "host1", 5432, "db",

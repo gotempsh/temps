@@ -1403,6 +1403,54 @@ mod tests {
         assert_eq!(env["POSTGRES_PORT"], "5432");
     }
 
+    /// How many database queries building a cluster's variables runs for
+    /// `purpose`. The cluster has no monitor, so the health probe stops
+    /// right after loading the members: a second query means the monitor
+    /// lookup ran, with no network involved.
+    async fn cluster_env_queries(purpose: ClusterEnvPurpose) -> Option<usize> {
+        let members = vec![
+            cluster_member(1, "replica", "running"),
+            cluster_member(2, "replica", "running"),
+        ];
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![members.clone(), members])
+                .into_connection(),
+        );
+        let manager = mock_manager(db.clone())?;
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+
+        let vars = manager
+            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), None, purpose)
+            .await
+            .unwrap()
+            .expect("a cluster yields variables");
+        assert_eq!(
+            vars["POSTGRES_PRIMARY_URL"],
+            "postgresql://postgres:@postgres-ha-1:5432/postgres"
+        );
+
+        drop(manager);
+        let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
+        Some(db.into_transaction_log().len())
+    }
+
+    /// Previews and listings must not wait on the monitor; only a
+    /// deployment asks it which member is primary.
+    #[tokio::test]
+    async fn only_a_deployment_asks_the_monitor_for_the_primary() {
+        let Some(preview) = cluster_env_queries(ClusterEnvPurpose::Preview).await else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        let deployment = cluster_env_queries(ClusterEnvPurpose::Deployment)
+            .await
+            .expect("Docker client was available a moment ago");
+        assert_eq!(preview, 1, "a preview only loads the members");
+        assert_eq!(deployment, 2, "a deployment also probes the cluster health");
+    }
+
     /// A generated or operator-set password can hold any character; both
     /// URLs percent-encode it while the plain variable keeps it verbatim.
     #[test]

@@ -37,8 +37,11 @@
 //!   other driver ignores.
 //!
 //! Drivers that cannot parse a multi-host URL get [`PRIMARY_URL_ENV`]: a
-//! plain single-host URL any WHATWG parser accepts, pointing at the member
-//! that was the writable primary when the variables were built.
+//! plain single-host URL any WHATWG parser accepts. It is best effort: it
+//! names the member the monitor reported as the writable primary when a
+//! deployment's variables were built, or the first member (which can be a
+//! read-only standby) when the monitor could not tell, and it does not
+//! follow a later failover.
 
 use crate::postgres_cluster::uri_host;
 
