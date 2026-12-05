@@ -43,18 +43,34 @@ describe('clusterDnsWarning', () => {
     expect(warning?.remedy).toContain('deleting the service deletes it')
   })
 
-  test('a control-plane service is warned about without a fix that would not work', () => {
+  test('a control-plane container is fixed by stopping and starting the service', () => {
     const warning = clusterDnsWarning(
       status({
         node_id: null,
         node_name: 'the control plane',
         cluster_dns_ready: false,
-        state: 'not_provided_on_control_plane',
+        state: 'created_before_cluster_dns',
         reason:
-          'Service orders-db on the control plane cannot resolve overlay addresses',
+          'Service orders-db on the control plane was created before it was given the cluster resolver',
+        action: 'stop_and_start_service',
       })
     )
     expect(warning?.detail).toContain('on the control plane')
+    expect(warning?.remedy).toBe(
+      'Stop and Start the service to recreate the container (data is kept).'
+    )
+  })
+
+  test('a stale container with no action still warns, without a fix', () => {
+    const warning = clusterDnsWarning(
+      status({
+        cluster_dns_ready: false,
+        state: 'created_before_cluster_dns',
+        reason: 'why',
+        action: null,
+      })
+    )
+    expect(warning?.detail).toBe('why')
     expect(warning?.remedy).toBeNull()
   })
 

@@ -401,10 +401,23 @@ describe('services show: cluster DNS', () => {
     expect(lines[1]).toContain('deleting the service deletes it')
   })
 
-  test('a control-plane service prints only the reason', () => {
-    expect(
-      clusterDnsHint({ ...base, node_id: null, state: 'not_provided_on_control_plane', reason: 'on the control plane' }),
-    ).toEqual(['on the control plane'])
+  test('a control-plane container prints the reason and the stop and start that fixes it', () => {
+    const lines = clusterDnsHint({
+      ...base,
+      node_id: null,
+      node_name: 'the control plane',
+      state: 'created_before_cluster_dns',
+      reason: 'on the control plane',
+      action: 'stop_and_start_service',
+    })
+    expect(lines[0]).toBe('on the control plane')
+    expect(lines[1]).toContain('stop and start the service to recreate the container (data is kept)')
+    expect(lines[1]).toContain('temps services stop --id 12, then temps services start --id 12')
+    expect(lines).toHaveLength(2)
+  })
+
+  test('a stale container with no action prints only the reason', () => {
+    expect(clusterDnsHint({ ...base, state: 'created_before_cluster_dns', reason: 'why' })).toEqual(['why'])
   })
 
   test('nothing is printed when there is nothing to fix', () => {

@@ -13650,7 +13650,8 @@
       "ClusterDnsAction": {
         "description": "What the operator can do about a container that cannot resolve overlay\nnames. Nothing is done on their behalf.",
         "enum": [
-          "recreate_container"
+          "recreate_container",
+          "stop_and_start_service"
         ],
         "type": "string"
       },
@@ -13661,7 +13662,6 @@
           "not_needed",
           "ready",
           "created_before_cluster_dns",
-          "not_provided_on_control_plane",
           "unknown"
         ],
         "type": "string"

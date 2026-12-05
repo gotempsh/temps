@@ -1128,16 +1128,28 @@ export function clusterDnsHint(status: ServiceClusterDnsStatus | undefined): str
   const reason = sanitizeTerminalText(status.reason ?? '')
   switch (status.state) {
     case 'created_before_cluster_dns':
-      return [
-        reason,
-        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data; deleting the service deletes it.',
-      ]
-    case 'not_provided_on_control_plane':
-      return [reason]
+      return [reason, ...clusterDnsFix(status)]
     case 'ready':
     case 'disabled':
     case 'not_needed':
     case 'unknown':
+      return []
+  }
+}
+
+/** The fix line for a container without the cluster resolver, per server `action`. */
+function clusterDnsFix(status: ServiceClusterDnsStatus): string[] {
+  switch (status.action) {
+    case 'stop_and_start_service':
+      return [
+        `Fix: stop and start the service to recreate the container (data is kept): temps services stop --id ${status.service_id}, then temps services start --id ${status.service_id}.`,
+      ]
+    case 'recreate_container':
+      return [
+        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data; deleting the service deletes it.',
+      ]
+    case null:
+    case undefined:
       return []
   }
 }

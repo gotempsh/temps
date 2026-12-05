@@ -10,6 +10,11 @@
 //! Docker's embedded DNS and cannot resolve the overlay name its backups use
 //! for an object store on another node ([`super::s3_reach`]).
 //!
+//! On the control plane, Starting a PostgreSQL service recreates a container
+//! that lacks the resolver, keeping its data volume (the config-drift check
+//! in `temps_providers_postgres`), so the fix there is Stop then Start. A
+//! worker's agent does not, so a worker's container needs recreating by hand.
+//!
 //! This is read from `docker inspect`, never by running anything in the
 //! container, and it changes nothing: the operator decides when to recreate
 //! the container.
@@ -43,13 +48,12 @@ pub enum ClusterDnsReadiness {
     NotNeeded,
     /// The container has the cluster resolver.
     Ready,
-    /// The container was created before cluster DNS was enabled on its node
-    /// (or while that node's resolver was not running), so it has no
-    /// cluster resolver. Recreating the container gives it one.
+    /// The container was created without the cluster resolver: before
+    /// cluster DNS was enabled on its node (or while that node's resolver was
+    /// not running), or, on the control plane, before Temps gave its
+    /// PostgreSQL containers the resolver. Recreating the container gives it
+    /// one; `action` says how.
     CreatedBeforeClusterDns,
-    /// A standalone service on the control plane: Temps does not give these
-    /// the cluster resolver, so recreating the container does not help.
-    NotProvidedOnControlPlane,
     /// The container's resolver could not be read; `reason` says why.
     Unknown,
 }
@@ -59,11 +63,15 @@ pub enum ClusterDnsReadiness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterDnsAction {
-    /// Recreate the service's container. A restart is not enough: Docker
-    /// keeps a container's resolver settings across restarts. Temps has no
-    /// operation for this yet; a container that mounts the service's
-    /// existing data volume keeps its data.
+    /// Recreate the service's container on its worker. A restart is not
+    /// enough: Docker keeps a container's resolver settings across restarts.
+    /// Temps has no operation for this on a worker yet; a container that
+    /// mounts the service's existing data volume keeps its data.
     RecreateContainer,
+    /// Stop the service, then Start it: on the control plane, Start
+    /// recreates a container that lacks the cluster resolver, with the same
+    /// data volume, so the data is kept.
+    StopAndStartService,
 }
 
 /// Whether service `service_id`'s container can use cluster DNS, and if not,
@@ -160,14 +168,17 @@ pub(crate) fn created_before_reason(service_name: &str, host: &ServiceHost) -> S
     )
 }
 
-/// The reason given for a standalone service on the control plane.
+/// The reason given for a control-plane container without the resolver.
 pub(crate) fn control_plane_reason(service_name: &str) -> String {
     format!(
-        "Service {service_name} on the control plane cannot resolve overlay addresses \
-         (*.temps.local): Temps gives the cluster resolver to services on worker nodes and to \
-         cluster members, not to standalone services on the control plane, so recreating it does \
-         not help; back it up to an S3 source it reaches without an overlay address (an object \
-         store on the control plane, or an external one)"
+        "Service {service_name} on the control plane was created before it was given the \
+         cluster resolver (before cluster DNS was enabled, or before Temps gave PostgreSQL \
+         containers on the control plane the resolver), so its container cannot resolve overlay \
+         addresses (*.temps.local) and its backups cannot reach an object store on another node. \
+         Stop and Start the service to recreate the container (data is kept): Start recreates a \
+         container that lacks the resolver, with the same data volume. Restarting the container \
+         alone does not, because Docker keeps a container's resolver until the container is \
+         replaced"
     )
 }
 
@@ -213,9 +224,9 @@ pub(crate) fn assess_cluster_dns(
             }
             ContainerDnsReading::Reported(_) => match facts.host {
                 ServiceHost::ControlPlane => (
-                    ClusterDnsReadiness::NotProvidedOnControlPlane,
+                    ClusterDnsReadiness::CreatedBeforeClusterDns,
                     Some(control_plane_reason(&facts.service_name)),
-                    None,
+                    Some(ClusterDnsAction::StopAndStartService),
                 ),
                 ServiceHost::Worker { .. } => (
                     ClusterDnsReadiness::CreatedBeforeClusterDns,
@@ -269,8 +280,7 @@ pub(crate) fn overlay_blocker(
     endpoint: &str,
 ) -> Option<ExternalServiceError> {
     match status.state {
-        ClusterDnsReadiness::CreatedBeforeClusterDns
-        | ClusterDnsReadiness::NotProvidedOnControlPlane => {
+        ClusterDnsReadiness::CreatedBeforeClusterDns => {
             Some(ExternalServiceError::ClusterDnsUnavailable {
                 service_id: status.service_id,
                 name: status.service_name.clone(),
@@ -550,8 +560,11 @@ mod tests {
         );
     }
 
+    /// The control plane gives its PostgreSQL containers the resolver, and
+    /// Start recreates one created without it: an old container is stale like
+    /// a worker's, and Stop then Start is what fixes it.
     #[test]
-    fn a_control_plane_standalone_service_is_not_given_the_resolver() {
+    fn a_control_plane_container_without_the_resolver_is_fixed_by_stop_and_start() {
         let status = assess_cluster_dns(
             facts(
                 ServiceHost::ControlPlane,
@@ -559,18 +572,30 @@ mod tests {
             ),
             at(),
         );
-        assert_eq!(status.state, ClusterDnsReadiness::NotProvidedOnControlPlane);
-        assert_eq!(
-            status.action, None,
-            "recreating does not help on the control plane"
-        );
+        assert!(!status.cluster_dns_ready);
+        assert_eq!(status.state, ClusterDnsReadiness::CreatedBeforeClusterDns);
+        assert_eq!(status.action, Some(ClusterDnsAction::StopAndStartService));
         assert_eq!(status.node_id, None);
         assert_eq!(status.node_name, "the control plane");
-        let reason = status.reason.expect("a reason is given");
+        let reason = status.reason.clone().expect("a reason is given");
         assert!(
-            reason.contains("Service orders-db on the control plane"),
+            reason.starts_with("Service orders-db on the control plane was created before"),
             "{reason}"
         );
+        assert!(
+            reason.contains("Stop and Start the service to recreate the container (data is kept)"),
+            "{reason}"
+        );
+        assert!(!reason.contains("cannot recreate"), "{reason}");
+
+        let error = overlay_blocker(&status, "http://archive.temps.local:9000")
+            .expect("a stale control-plane container is refused too");
+        let message = error.to_string();
+        assert!(message.contains("Service 12 ('orders-db')"), "{message}");
+        assert!(message.contains("Stop and Start the service"), "{message}");
+        let json = serde_json::to_value(&status).expect("serializes");
+        assert_eq!(json["state"], "created_before_cluster_dns");
+        assert_eq!(json["action"], "stop_and_start_service");
     }
 
     #[test]

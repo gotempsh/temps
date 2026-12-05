@@ -8,8 +8,21 @@ export interface ClusterDnsWarning {
   title: string
   /** The server's reason: names the service and the node. */
   detail: string
-  /** The one thing that fixes it, or `null` when nothing in Temps does. */
+  /** The one thing that fixes it, or `null` when the server named none. */
   remedy: string | null
+}
+
+/** What fixes a container without the cluster resolver, per server `action`. */
+function remedyFor(action: ServiceClusterDnsStatus['action']): string | null {
+  switch (action) {
+    case 'stop_and_start_service':
+      return 'Stop and Start the service to recreate the container (data is kept).'
+    case 'recreate_container':
+      return 'Recreate the container to fix it; restarting keeps the old resolver. Mount the existing data volume in the new container to keep the data: deleting the service deletes it.'
+    case null:
+    case undefined:
+      return null
+  }
 }
 
 /**
@@ -29,14 +42,7 @@ export function clusterDnsWarning(
       return {
         title: 'Backups cannot reach overlay addresses',
         detail,
-        remedy:
-          'Recreate the container to fix it; restarting keeps the old resolver. Mount the existing data volume in the new container to keep the data: deleting the service deletes it.',
-      }
-    case 'not_provided_on_control_plane':
-      return {
-        title: 'Backups cannot reach overlay addresses',
-        detail,
-        remedy: null,
+        remedy: remedyFor(status.action),
       }
     case 'ready':
     case 'disabled':

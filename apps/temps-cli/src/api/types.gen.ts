@@ -6471,12 +6471,12 @@ export type ClusterCapacity = {
  * What the operator can do about a container that cannot resolve overlay
  * names. Nothing is done on their behalf.
  */
-export type ClusterDnsAction = 'recreate_container';
+export type ClusterDnsAction = 'recreate_container' | 'stop_and_start_service';
 
 /**
  * Whether a service's container resolves overlay names.
  */
-export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'not_provided_on_control_plane' | 'unknown';
+export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'unknown';
 
 /**
  * `GET /cluster/dns/resolvers`.
