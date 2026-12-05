@@ -479,7 +479,7 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
             "POSTGRES_HOST_AUTH_METHOD=md5".to_string(),
         ];
 
-        let host_config = bollard::models::HostConfig {
+        let mut host_config = bollard::models::HostConfig {
             port_bindings: Some(crate::utils::local_port_binding("5432/tcp", &cfg.port)),
             mounts: Some(vec![bollard::models::Mount {
                 target: Some("/var/lib/postgresql".to_string()),
@@ -497,6 +497,11 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
             }),
             ..Default::default()
         };
+        // The same cluster resolver as the provider's own create path.
+        temps_providers_core::cluster_dns::apply_to_host_config(
+            &mut host_config,
+            temps_providers_core::cluster_dns::local_container_dns(),
+        );
 
         let networking_config = Some(bollard::models::NetworkingConfig {
             endpoints_config: Some(HashMap::from([(

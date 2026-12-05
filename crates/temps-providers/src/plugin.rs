@@ -78,6 +78,9 @@ impl TempsPlugin for ProvidersPlugin {
             // leaves local cluster members on Docker's embedded DNS.
             if let Some(slot) = context.get_service::<std::sync::RwLock<Option<std::net::IpAddr>>>()
             {
+                // Standalone PostgreSQL containers on this host get the same
+                // resolver, on every path that creates one.
+                temps_providers_core::cluster_dns::register(slot.clone());
                 external_service_manager = external_service_manager.with_cluster_dns_slot(slot);
             }
             // ADR-102: the one place a worker's S3 credential is derived,
@@ -227,6 +230,58 @@ impl TempsPlugin for ProvidersPlugin {
                 manager_for_startup
                     .spawn_reconcilers_for_existing_clusters()
                     .await;
+            });
+
+            // Cluster members on this host (the control plane) have no node
+            // and send no heartbeat, so nothing else keeps their DNS records
+            // on the address their containers hold: after a reboot a
+            // member's name could name another project's container.
+            let manager_for_members = external_service_manager.clone();
+            tokio::spawn(async move {
+                let mut tick =
+                    tokio::time::interval(crate::services::CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // A persistent failure is reported once, not every tick.
+                let mut last_failure: Option<String> = None;
+                loop {
+                    tick.tick().await;
+                    match manager_for_members
+                        .follow_control_plane_member_addresses()
+                        .await
+                    {
+                        Ok(followed) => {
+                            if last_failure.take().is_some() {
+                                tracing::info!(
+                                    "following the control plane's cluster member addresses \
+                                     works again"
+                                );
+                            }
+                            if let Some(change) =
+                                followed.filter(|f| *f != temps_dns::MemberFollow::default())
+                            {
+                                tracing::info!(
+                                    moved = change.moved,
+                                    withdrawn = change.withdrawn,
+                                    republished = change.republished,
+                                    "control-plane cluster member records follow their containers"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            if last_failure.as_deref() != Some(message.as_str()) {
+                                tracing::warn!(
+                                    error = %message,
+                                    "could not follow or repair the control plane's cluster \
+                                     member addresses; retrying every interval"
+                                );
+                            } else {
+                                tracing::debug!(error = %message, "member address follow still failing");
+                            }
+                            last_failure = Some(message);
+                        }
+                    }
+                }
             });
 
             // Multi-node networking can be enabled or repaired while the
@@ -381,6 +436,8 @@ impl TempsPlugin for ProvidersPlugin {
             crate::handlers::workload_handlers::configure_routes().with_state(app_state.clone());
         let server_tls_routes =
             crate::handlers::server_tls_handlers::configure_routes().with_state(app_state.clone());
+        let cluster_dns_routes =
+            crate::handlers::cluster_dns_handlers::configure_routes().with_state(app_state.clone());
         let archive_target_routes = crate::handlers::archive_target_handlers::configure_routes()
             .with_state(app_state.clone());
         let link_database_routes = crate::handlers::link_database_handlers::configure_routes()
@@ -400,6 +457,7 @@ impl TempsPlugin for ProvidersPlugin {
             .merge(data_import_routes)
             .merge(workload_routes)
             .merge(server_tls_routes)
+            .merge(cluster_dns_routes)
             .merge(archive_target_routes)
             .merge(link_database_routes)
             .merge(healthcheck_routes);
@@ -417,6 +475,8 @@ impl TempsPlugin for ProvidersPlugin {
         let workload = <WorkloadModeApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::server_tls_handlers::ServerTlsApiDoc;
         let server_tls = <ServerTlsApiDoc as OpenApiTrait>::openapi();
+        use crate::handlers::cluster_dns_handlers::ClusterDnsApiDoc;
+        let cluster_dns = <ClusterDnsApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::archive_target_handlers::ArchiveTargetApiDoc;
         let archive_target = <ArchiveTargetApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::healthcheck_handlers::HealthcheckApiDoc;
@@ -430,6 +490,7 @@ impl TempsPlugin for ProvidersPlugin {
                 data_import,
                 workload,
                 server_tls,
+                cluster_dns,
                 archive_target,
                 healthcheck,
                 link_database,

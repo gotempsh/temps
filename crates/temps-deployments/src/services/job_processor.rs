@@ -1421,11 +1421,10 @@ WHERE d.id = a.deployment_id
                         "Failed to plan jobs for image deployment {}: {}",
                         deployment.id, e
                     );
-                    if let Err(e2) = JobProcessorService::update_deployment_status_with_message(
-                        &db,
+                    if let Err(e2) = Self::mark_failed(
+                        &workflow_executor,
                         deployment.id,
-                        PipelineStatus::Failed,
-                        Some(format!("Failed to plan image deployment: {}", e)),
+                        format!("Failed to plan image deployment: {}", e),
                     )
                     .await
                     {
@@ -1674,14 +1673,13 @@ WHERE d.id = a.deployment_id
                     "Failed to plan uploaded-source redeploy {} of deployment {}: {}",
                     deployment.id, job.source_deployment_id, error
                 );
-                Self::update_deployment_status_with_message(
-                    &db,
+                Self::mark_failed(
+                    &workflow_executor,
                     deployment.id,
-                    PipelineStatus::Failed,
-                    Some(format!(
+                    format!(
                         "Failed to plan the redeploy of uploaded-source deployment {}: {error}",
                         job.source_deployment_id
-                    )),
+                    ),
                 )
                 .await?;
             }
@@ -1724,6 +1722,24 @@ WHERE d.id = a.deployment_id
             author: commit.author,
             commit_json,
         })
+    }
+
+    /// Record a deployment that failed before its workflow ran as failed,
+    /// publishing `DeploymentFailed` like every other failure (see
+    /// [`WorkflowExecutionService::mark_deployment_failed`]).
+    async fn mark_failed(
+        workflow_executor: &WorkflowExecutionService,
+        deployment_id: i32,
+        reason: String,
+    ) -> Result<(), JobProcessorError> {
+        workflow_executor
+            .mark_deployment_failed(deployment_id, reason)
+            .await
+            .map_err(|e| {
+                JobProcessorError::DatabaseError(format!(
+                    "Failed to record deployment {deployment_id} as failed: {e}"
+                ))
+            })
     }
 
     pub async fn update_deployment_status(
@@ -1909,13 +1925,7 @@ WHERE d.id = a.deployment_id
                     "Deployment already reached a terminal state; not overwriting it with failed"
                 );
             } else if let Err(update_err) =
-                JobProcessorService::update_deployment_status_with_message(
-                    db,
-                    deployment_id,
-                    PipelineStatus::Failed,
-                    Some(error_message),
-                )
-                .await
+                Self::mark_failed(workflow_executor, deployment_id, error_message).await
             {
                 error!("Failed to update deployment status: {}", update_err);
                 return Err(update_err);
@@ -2820,11 +2830,10 @@ async fn process_git_push_event(
                     "Failed to create jobs for deployment {}: {}",
                     deployment_id, error_message
                 );
-                if let Err(update_err) = JobProcessorService::update_deployment_status_with_message(
-                    &db,
+                if let Err(update_err) = JobProcessorService::mark_failed(
+                    &workflow_executor,
                     deployment_id,
-                    PipelineStatus::Failed,
-                    Some(error_message),
+                    error_message,
                 )
                 .await
                 {

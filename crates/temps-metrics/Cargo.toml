@@ -52,7 +52,6 @@ aws-credential-types = { workspace = true }
 aws-smithy-http-client = { workspace = true }
 webpki-root-certs = { workspace = true }
 pem = { workspace = true }
-reqwest = { workspace = true }
 
 # Node collector (Linux /proc + statvfs)
 libc = { workspace = true }

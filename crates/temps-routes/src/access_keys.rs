@@ -187,11 +187,11 @@ pub async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<
 
 impl AccessKeyService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| temps_core::http_client::client());
         Self {
             db,
             http,
@@ -426,7 +426,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_over_the_cap_is_refused_before_it_is_all_read() {
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         // Announced too large: refused on the header alone.
         let url = serve_once(
             "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n".into(),

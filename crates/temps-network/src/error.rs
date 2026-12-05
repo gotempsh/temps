@@ -68,6 +68,29 @@ pub enum NetworkError {
         reason: String,
     },
 
+    /// No interface in a container's network namespace has an address in
+    /// the overlay gateway's /24, so its peer routes cannot be installed.
+    #[error(
+        "no interface in the network namespace of container pid {pid} has an address beside \
+         overlay gateway {gateway}; its overlay peer routes were not installed"
+    )]
+    ContainerOverlayInterfaceMissing { pid: i32, gateway: String },
+
+    /// Some of a container's overlay peer routes could not be written or
+    /// removed; every prefix was still attempted.
+    #[error(
+        "{op} failed for {failed} of {total} overlay peer routes via {gateway} in the network \
+         namespace of container pid {pid}: {reasons}"
+    )]
+    ContainerRoutesIncomplete {
+        op: &'static str,
+        pid: i32,
+        gateway: String,
+        failed: usize,
+        total: usize,
+        reasons: String,
+    },
+
     /// Auto-detecting the underlay device (the interface carrying the
     /// default route) failed. Callers fall back to an operator-supplied
     /// override or a hardcoded default and log this reason.
@@ -108,6 +131,18 @@ pub enum NetworkError {
     Docker {
         op: &'static str,
         network: String,
+        reason: String,
+    },
+
+    /// No address on the network's subnet is free to pin a container to.
+    #[error(
+        "no free fixed address on Docker network '{network}' ({subnet}) for container \
+         '{container}': {reason}"
+    )]
+    NoFreeAddress {
+        network: String,
+        subnet: Ipv4Net,
+        container: String,
         reason: String,
     },
 

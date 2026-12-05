@@ -76,12 +76,13 @@ impl KubeClient {
         }
 
         if let Some(ca_pem) = &config.ca_pem {
-            let cert = reqwest::Certificate::from_pem(ca_pem).map_err(|e| {
-                KubernetesImportError::ClientBuild {
+            let cert = temps_core::tls::check_root_certificates_pem(ca_pem)
+                .map_err(|e| e.to_string())
+                .and_then(|_| reqwest::Certificate::from_pem(ca_pem).map_err(|e| e.to_string()))
+                .map_err(|e| KubernetesImportError::ClientBuild {
                     server: config.server.clone(),
                     reason: format!("invalid certificate-authority-data: {}", e),
-                }
-            })?;
+                })?;
             builder = builder.add_root_certificate(cert);
         }
 
@@ -251,5 +252,36 @@ fn truncate(s: &str, max: usize) -> String {
             end -= 1;
         }
         format!("{}…", &s[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `certificate-authority-data` that holds no certificate is reported
+    /// when the client is built, not left to fail every request later.
+    #[tokio::test]
+    async fn a_malformed_certificate_authority_is_refused() {
+        let config = ResolvedKubeconfig {
+            server: "https://1.1.1.1:6443".to_string(),
+            ca_pem: Some(b"not-a-pem-certificate".to_vec()),
+            skip_tls_verify: false,
+            auth: KubeAuth::Token("token".to_string()),
+            namespace: None,
+            context_name: "test".to_string(),
+            cluster_name: "test".to_string(),
+        };
+        match KubeClient::new(&config).await {
+            Err(KubernetesImportError::ClientBuild { server, reason }) => {
+                assert_eq!(server, "https://1.1.1.1:6443");
+                assert!(
+                    reason.contains("invalid certificate-authority-data: no PEM certificate"),
+                    "{reason}"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("a malformed CA built a client"),
+        }
     }
 }

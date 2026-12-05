@@ -56,6 +56,10 @@ pub struct ProxyConfig {
     /// single-process `temps serve` sets it; the proxy records what its
     /// listeners bound here.
     pub private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    /// Turns true once the proxy service holds every listener it was given,
+    /// bound by this process. `temps serve` shares it with its self-updater,
+    /// which reports an update as succeeded only after that (issue #2251).
+    pub listeners_bound: Option<crate::fatal_service::ListenersBound>,
 }
 
 impl Default for ProxyConfig {
@@ -73,6 +77,7 @@ impl Default for ProxyConfig {
             host_metrics: false,
             tunnel_origin: None,
             private_ingress: None,
+            listeners_bound: None,
         }
     }
 }

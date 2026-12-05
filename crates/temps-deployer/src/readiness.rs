@@ -293,7 +293,7 @@ pub async fn wait_until_accepting_requests(
 /// Build the readiness HTTP client. Redirects are NOT followed — a 3xx already
 /// proves the server is up, and following it could hit an unrelated host.
 fn build_client(request_timeout: Duration) -> Result<reqwest::Client, ReadinessError> {
-    reqwest::Client::builder()
+    temps_core::http_client::client_builder()
         .timeout(request_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()

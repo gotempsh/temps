@@ -6606,6 +6606,17 @@ export type ClusterCapacity = {
 };
 
 /**
+ * What the operator can do about a container that cannot resolve overlay
+ * names. Nothing is done on their behalf.
+ */
+export type ClusterDnsAction = 'recreate_container' | 'stop_and_start_service';
+
+/**
+ * Whether a service's container resolves overlay names.
+ */
+export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'unknown';
+
+/**
  * `GET /cluster/dns/resolvers`.
  */
 export type ClusterDnsResolversResponse = {
@@ -10606,11 +10617,14 @@ export type CreateRouteRequest = {
 export type CreateS3SourceRequest = {
     /**
      * Access key ID of the bucket's credentials, for example `AKIA...` on AWS.
+     * Required, except with `backing_service_id`: left out together with
+     * `secret_key`, the managed service's own keys are used.
      */
-    access_key_id: SecretString;
+    access_key_id?: SecretString;
     /**
      * Managed RustFS/S3 service that supplies this destination. When set,
-     * schedules using this source can never target that service itself.
+     * schedules using this source can never target that service itself,
+     * and a missing endpoint, region and key pair are taken from it.
      */
     backing_service_id?: number | null;
     bucket_name: string;
@@ -10619,6 +10633,9 @@ export type CreateS3SourceRequest = {
      * Optional endpoint for S3-compatible services like MinIO or RustFS,
      * with or without a scheme. Stored with an explicit scheme: without
      * one, `use_tls` decides it (plain `http://` when that is unset too).
+     * With `backing_service_id` and no endpoint, the address the control
+     * plane reaches the managed service at is used; backups that run in a
+     * container on another host reach it by its internal name instead.
      */
     endpoint?: string | null;
     /**
@@ -10632,12 +10649,17 @@ export type CreateS3SourceRequest = {
      */
     is_default?: boolean | null;
     name: string;
-    region: string;
+    /**
+     * Region of the bucket. Required, except with `backing_service_id`,
+     * where it defaults to `us-east-1` (what Temps-managed stores answer to).
+     */
+    region?: string;
     /**
      * Secret access key that goes with the access key ID. Shown once by the
-     * provider; stored encrypted and never returned.
+     * provider; stored encrypted and never returned. Left out with
+     * `access_key_id` when `backing_service_id` supplies them.
      */
-    secret_key: SecretString;
+    secret_key?: SecretString;
     /**
      * Whether the endpoint is reached over TLS. Only needed for an endpoint
      * entered without a scheme; one that conflicts with the endpoint's
@@ -14409,6 +14431,13 @@ export type DrainNodeResponse = {
      */
     replica_shortfall?: number;
     status: string;
+    /**
+     * What the operator should know about how workloads moved: a replacement
+     * that shares a node with another replica because the configured
+     * replicas cannot all run on separate eligible nodes (anti-affinity is a
+     * preference), or a redeploy whose image platforms could not be verified.
+     */
+    warnings?: Array<string>;
 };
 
 /**
@@ -28663,7 +28692,7 @@ export type PlacementNode = {
     eligible: boolean;
     /**
      * Every sandbox the node holds that is not destroyed: running, stopped
-     * and still being created.
+     * and starting.
      */
     hosted_sandboxes: number;
     /**
@@ -28688,6 +28717,12 @@ export type PlacementNode = {
      * Sandboxes on the node whose compute is running.
      */
     running_sandboxes: number;
+    /**
+     * Sandboxes on the node still being created: the image is being pulled
+     * or the container started. Their rows already say `running`, so they
+     * are counted here instead of in `running_sandboxes`.
+     */
+    starting_sandboxes?: number;
     /**
      * Node status (`active`, `offline`, `draining`, …). Always `active`
      * for the control plane.
@@ -34828,17 +34863,33 @@ export type RuntimeWorkloadMetadata = {
 };
 
 /**
+ * Where an S3 connection test ran.
+ */
+export type S3ConnectionCheckOrigin = 'control_plane' | 'service_container';
+
+/**
  * Response body for an S3 connection test.
  */
 export type S3ConnectionTestResponse = {
     /**
-     * Human-readable message (success confirmation or error detail).
+     * Where the connection was checked from.
+     */
+    checked_from: S3ConnectionCheckOrigin;
+    /**
+     * Human-readable message (success confirmation or error detail),
+     * saying where the connection was checked from.
      */
     message: string;
     /**
-     * Whether the connection and credentials worked.
+     * Whether the connection and credentials worked, from everywhere that
+     * was checked.
      */
     ok: boolean;
+    /**
+     * With `service_id`: the endpoint that service's backups use, which is
+     * the managed store's internal name when it runs on another host.
+     */
+    service_endpoint?: string | null;
 };
 
 /**
@@ -36703,6 +36754,43 @@ export type ServiceCatalogEntry = {
     provider?: AccessServiceProvider | null;
     reason?: string | null;
     supported: boolean;
+};
+
+/**
+ * Whether service `service_id`'s container can use cluster DNS, and if not,
+ * why and what to do.
+ */
+export type ServiceClusterDnsStatus = {
+    action?: ClusterDnsAction | null;
+    checked_at: string;
+    /**
+     * `AppSettings.cluster_dns.enabled`.
+     */
+    cluster_dns_enabled: boolean;
+    /**
+     * Whether the container resolves `*.temps.local`.
+     */
+    cluster_dns_ready: boolean;
+    /**
+     * The container that was inspected; `None` when none was.
+     */
+    container_name?: string | null;
+    /**
+     * The worker the service runs on; `None` for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * The node's name, or "the control plane".
+     */
+    node_name: string;
+    /**
+     * Why the container cannot use cluster DNS, naming the service and the
+     * node. `None` when it can.
+     */
+    reason?: string | null;
+    service_id: number;
+    service_name: string;
+    state: ClusterDnsReadiness;
 };
 
 /**
@@ -57810,13 +57898,27 @@ export type SetDefaultS3SourceResponse = SetDefaultS3SourceResponses[keyof SetDe
 export type TestS3SourceConnectionData = {
     body?: never;
     path: {
+        /**
+         * S3 source ID
+         */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also check the connection from inside this PostgreSQL service's
+         * container, on its node: where its WAL-G backups connect from. Other
+         * engines upload from the control plane and are refused with 400.
+         */
+        service_id?: number | null;
+    };
     url: '/backups/s3-sources/{id}/test';
 };
 
 export type TestS3SourceConnectionErrors = {
+    /**
+     * The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */
@@ -57826,7 +57928,7 @@ export type TestS3SourceConnectionErrors = {
      */
     403: ProblemDetails;
     /**
-     * S3 source not found
+     * S3 source or service not found
      */
     404: ProblemDetails;
     /**
@@ -63665,6 +63767,48 @@ export type UpdateServiceResponses = {
 };
 
 export type UpdateServiceResponse = UpdateServiceResponses[keyof UpdateServiceResponses];
+
+export type GetServiceClusterDnsData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/cluster-dns';
+};
+
+export type GetServiceClusterDnsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * The service or the settings could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetServiceClusterDnsError = GetServiceClusterDnsErrors[keyof GetServiceClusterDnsErrors];
+
+export type GetServiceClusterDnsResponses = {
+    /**
+     * Whether the container resolves overlay addresses, and if not why and what to do
+     */
+    200: ServiceClusterDnsStatus;
+};
+
+export type GetServiceClusterDnsResponse = GetServiceClusterDnsResponses[keyof GetServiceClusterDnsResponses];
 
 export type GetClusterHealthData = {
     body?: never;

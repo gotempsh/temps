@@ -46,7 +46,7 @@ impl ConnectorSync {
         shutdown: Arc<Notify>,
     ) -> Result<Self, String> {
         let http = crate::with_control_plane_trust(
-            reqwest::Client::builder().timeout(Duration::from_secs(20)),
+            temps_core::http_client::client_builder().timeout(Duration::from_secs(20)),
             control_plane_ca,
         )
         .build()

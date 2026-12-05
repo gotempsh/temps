@@ -60,6 +60,7 @@ import {
   selectionStatus,
   shouldRetryDestinationRead,
 } from './trigger-backup-state'
+import { ServiceClusterDnsWarning } from './ServiceClusterDnsWarning'
 
 type FormValues = {
   s3_source_id?: number
@@ -409,6 +410,7 @@ export function TriggerBackupDialog({
                 )}
               />
 
+              <ServiceClusterDnsWarning serviceId={serviceId} enabled={open} />
               <RestartNotice gate={restartGate} />
               {restartGate.kind === 'needs-confirmation' ? (
                 <FormField

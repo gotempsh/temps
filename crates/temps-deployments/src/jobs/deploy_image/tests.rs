@@ -516,7 +516,7 @@ fn blocker(
 /// so a remote deployment proceeds exactly as before.
 #[test]
 fn no_blockers_never_fails_a_remote_replica() {
-    assert!(cross_node_unreachable_error("worker-1", 1, &[]).is_none());
+    assert!(cross_node_unreachable_error("worker-1", Some(1), &[]).is_none());
     assert!(DeploymentJobConfig::default()
         .cross_node_service_blockers
         .is_empty());
@@ -529,7 +529,7 @@ fn no_blockers_never_fails_a_remote_replica() {
 fn blocked_remote_replica_fails_with_an_actionable_message() {
     let error = cross_node_unreachable_error(
         "worker-1",
-        1,
+        Some(1),
         &[blocker(
             temps_providers::CrossNodeBlockReason::ClusterDnsDisabled,
         )],
@@ -555,7 +555,7 @@ fn blocked_remote_replica_fails_with_an_actionable_message() {
 fn every_blocked_service_is_named_in_the_failure() {
     let error = cross_node_unreachable_error(
         "worker-2",
-        2,
+        Some(2),
         &[
             blocker(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled),
             crate::services::CrossNodeServiceBlocker {
@@ -579,10 +579,11 @@ fn every_blocked_service_is_named_in_the_failure() {
 fn blockers_only_apply_to_replicas_on_other_nodes() {
     let on_node_4 = blocker(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
     assert!(
-        cross_node_unreachable_error("worker-4", 4, std::slice::from_ref(&on_node_4)).is_none()
+        cross_node_unreachable_error("worker-4", Some(4), std::slice::from_ref(&on_node_4))
+            .is_none()
     );
 
-    let error = cross_node_unreachable_error("worker-5", 5, std::slice::from_ref(&on_node_4))
+    let error = cross_node_unreachable_error("worker-5", Some(5), std::slice::from_ref(&on_node_4))
         .expect("a replica on another node is still cut off");
     assert!(error.to_string().contains("worker-5"), "{error}");
 
@@ -592,7 +593,7 @@ fn blockers_only_apply_to_replicas_on_other_nodes() {
         node_id: None,
         ..on_node_4.clone()
     };
-    assert!(cross_node_unreachable_error("worker-4", 4, &[on_control_plane]).is_some());
+    assert!(cross_node_unreachable_error("worker-4", Some(4), &[on_control_plane]).is_some());
 
     // Only the services that are actually remote are reported.
     let cache_on_node_5 = crate::services::CrossNodeServiceBlocker {
@@ -603,12 +604,35 @@ fn blockers_only_apply_to_replicas_on_other_nodes() {
         setup_path: temps_providers::CrossNodeBlockReason::DnsRecordMissing.setup_path(9),
         ..on_node_4.clone()
     };
-    let error = cross_node_unreachable_error("worker-4", 4, &[on_node_4, cache_on_node_5])
+    let error = cross_node_unreachable_error("worker-4", Some(4), &[on_node_4, cache_on_node_5])
         .expect("the cache on node 5 is remote");
     let message = error.to_string();
     assert!(message.contains("1 linked service(s)"), "{message}");
     assert!(message.contains("'cache' (id 9)"), "{message}");
     assert!(!message.contains("(id 7)"), "{message}");
+}
+
+/// A replica on the control plane is cut off from a blocked service that
+/// runs on a worker (its container name resolves only on that worker), but
+/// still reaches one on the control plane by container name.
+#[test]
+fn a_control_plane_replica_is_blocked_only_by_services_on_workers() {
+    let on_worker = blocker(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
+    let error =
+        cross_node_unreachable_error("control-plane", None, std::slice::from_ref(&on_worker))
+            .expect("a service on a worker is out of the control plane's reach");
+    let message = error.to_string();
+    assert!(message.contains("control-plane"), "{message}");
+    assert!(message.contains("'orders-db' (id 7)"), "{message}");
+
+    // A service on the control plane, or a blocker from a job config
+    // written before `node_id`, never blocks a control-plane replica.
+    let on_control_plane = crate::services::CrossNodeServiceBlocker {
+        node_id: None,
+        ..on_worker
+    };
+    assert!(cross_node_unreachable_error("control-plane", None, &[on_control_plane]).is_none());
+    assert!(cross_node_unreachable_error("control-plane", None, &[]).is_none());
 }
 
 #[test]

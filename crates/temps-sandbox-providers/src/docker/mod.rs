@@ -63,7 +63,7 @@ pub use files::{
 };
 pub use image::{
     dockerfile_for_runtime, image_name_for_runtime, published_dockerfile_for_runtime,
-    SANDBOX_IMAGE_VERSION,
+    SANDBOX_IMAGE_VERSION, SANDBOX_TOOLCHAIN_PATH,
 };
 
 pub(crate) use create::{HOME_VOLUME_PREFIX, HOME_VOLUME_SCHEME};

@@ -13667,6 +13667,25 @@
         ],
         "type": "object"
       },
+      "ClusterDnsAction": {
+        "description": "What the operator can do about a container that cannot resolve overlay\nnames. Nothing is done on their behalf.",
+        "enum": [
+          "recreate_container",
+          "stop_and_start_service"
+        ],
+        "type": "string"
+      },
+      "ClusterDnsReadiness": {
+        "description": "Whether a service's container resolves overlay names.",
+        "enum": [
+          "disabled",
+          "not_needed",
+          "ready",
+          "created_before_cluster_dns",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ClusterDnsResolversResponse": {
         "description": "`GET /cluster/dns/resolvers`.",
         "properties": {
@@ -21414,10 +21433,10 @@
         "properties": {
           "access_key_id": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS."
+            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS.\nRequired, except with `backing_service_id`: left out together with\n`secret_key`, the managed service's own keys are used."
           },
           "backing_service_id": {
-            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself.",
+            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself,\nand a missing endpoint, region and key pair are taken from it.",
             "format": "int32",
             "type": [
               "integer",
@@ -21431,7 +21450,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer on another host reach it by its internal name instead.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -21458,11 +21477,12 @@
             "type": "string"
           },
           "region": {
+            "description": "Region of the bucket. Required, except with `backing_service_id`,\nwhere it defaults to `us-east-1` (what Temps-managed stores answer to).",
             "type": "string"
           },
           "secret_key": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned."
+            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned. Left out with\n`access_key_id` when `backing_service_id` supplies them."
           },
           "use_tls": {
             "description": "Whether the endpoint is reached over TLS. Only needed for an endpoint\nentered without a scheme; one that conflicts with the endpoint's\nscheme is rejected.",
@@ -21487,10 +21507,7 @@
         "required": [
           "name",
           "bucket_name",
-          "bucket_path",
-          "access_key_id",
-          "secret_key",
-          "region"
+          "bucket_path"
         ],
         "type": "object"
       },
@@ -29691,6 +29708,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "warnings": {
+            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because the configured\nreplicas cannot all run on separate eligible nodes (anti-affinity is a\npreference), or a redeploy whose image platforms could not be verified.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -60704,7 +60728,7 @@
             "type": "boolean"
           },
           "hosted_sandboxes": {
-            "description": "Every sandbox the node holds that is not destroyed: running, stopped\nand still being created.",
+            "description": "Every sandbox the node holds that is not destroyed: running, stopped\nand starting.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -60736,6 +60760,12 @@
           },
           "running_sandboxes": {
             "description": "Sandboxes on the node whose compute is running.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "starting_sandboxes": {
+            "description": "Sandboxes on the node still being created: the image is being pulled\nor the container started. Their rows already say `running`, so they\nare counted here instead of in `running_sandboxes`.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -72627,21 +72657,41 @@
         ],
         "type": "object"
       },
+      "S3ConnectionCheckOrigin": {
+        "description": "Where an S3 connection test ran.",
+        "enum": [
+          "control_plane",
+          "service_container"
+        ],
+        "type": "string"
+      },
       "S3ConnectionTestResponse": {
         "description": "Response body for an S3 connection test.",
         "properties": {
+          "checked_from": {
+            "$ref": "#/components/schemas/S3ConnectionCheckOrigin",
+            "description": "Where the connection was checked from."
+          },
           "message": {
-            "description": "Human-readable message (success confirmation or error detail).",
+            "description": "Human-readable message (success confirmation or error detail),\nsaying where the connection was checked from.",
             "type": "string"
           },
           "ok": {
-            "description": "Whether the connection and credentials worked.",
+            "description": "Whether the connection and credentials worked, from everywhere that\nwas checked.",
             "type": "boolean"
+          },
+          "service_endpoint": {
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name when it runs on another host.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "ok",
-          "message"
+          "message",
+          "checked_from"
         ],
         "type": "object"
       },
@@ -76402,6 +76452,80 @@
           "supported",
           "credential_labels",
           "credential_help"
+        ],
+        "type": "object"
+      },
+      "ServiceClusterDnsStatus": {
+        "description": "Whether service `service_id`'s container can use cluster DNS, and if not,\nwhy and what to do.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClusterDnsAction",
+                "description": "What fixes it, when something the operator can do does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cluster_dns_enabled": {
+            "description": "`AppSettings.cluster_dns.enabled`.",
+            "type": "boolean"
+          },
+          "cluster_dns_ready": {
+            "description": "Whether the container resolves `*.temps.local`.",
+            "type": "boolean"
+          },
+          "container_name": {
+            "description": "The container that was inspected; `None` when none was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "The worker the service runs on; `None` for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "node_name": {
+            "description": "The node's name, or \"the control plane\".",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the container cannot use cluster DNS, naming the service and the\nnode. `None` when it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ClusterDnsReadiness"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "node_name",
+          "cluster_dns_enabled",
+          "cluster_dns_ready",
+          "state",
+          "checked_at"
         ],
         "type": "object"
       },
@@ -117459,12 +117583,26 @@
         "operationId": "test_s3_source_connection",
         "parameters": [
           {
+            "description": "S3 source ID",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
               "format": "int32",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Also check the connection from inside this PostgreSQL service's\ncontainer, on its node: where its WAL-G backups connect from. Other\nengines upload from the control plane and are refused with 400.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           }
         ],
@@ -117478,6 +117616,16 @@
               }
             },
             "description": "Connection test result"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)"
           },
           "401": {
             "content": {
@@ -117507,7 +117655,7 @@
                 }
               }
             },
-            "description": "S3 source not found"
+            "description": "S3 source or service not found"
           },
           "500": {
             "content": {
@@ -126587,6 +126735,85 @@
           }
         },
         "summary": "Update external service",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/external-services/{id}/cluster-dns": {
+      "get": {
+        "description": "Reports whether the service's container resolves overlay addresses\n(`*.temps.local`), which its backups use to reach an object store on\nanother node. A container created before cluster DNS was enabled on its\nnode keeps Docker's embedded DNS until it is recreated; a restart does\nnot change it. Read from `docker inspect`; nothing is changed.",
+        "operationId": "get_service_cluster_dns",
+        "parameters": [
+          {
+            "description": "External service ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceClusterDnsStatus"
+                }
+              }
+            },
+            "description": "Whether the container resolves overlay addresses, and if not why and what to do"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service or the settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether a service's container can use cluster DNS",
         "tags": [
           "External Services"
         ]

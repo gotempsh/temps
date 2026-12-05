@@ -4405,7 +4405,7 @@ async fn proxy_edge_query(
         return Ok(serde_json::json!([]));
     }
 
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| {

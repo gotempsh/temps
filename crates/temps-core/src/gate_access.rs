@@ -300,13 +300,12 @@ mod tests {
     fn test_key() -> &'static TestKey {
         static KEY: OnceLock<TestKey> = OnceLock::new();
         KEY.get_or_init(|| {
-            let mut rng = rsa::rand_core::OsRng;
-            let private = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("rsa key");
+            let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
             TestKey {
                 der: private.to_pkcs1_der().expect("der").as_bytes().to_vec(),
-                n: b64.encode(private.n().to_bytes_be()),
-                e: b64.encode(private.e().to_bytes_be()),
+                n: b64.encode(private.n_bytes()),
+                e: b64.encode(private.e_bytes()),
             }
         })
     }

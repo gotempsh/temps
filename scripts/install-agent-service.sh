@@ -10,7 +10,21 @@ MANAGED_MARKER="# Managed by Temps. Do not edit by hand."
 ACTION="install"
 DATA_DIR="${TEMPS_DATA_DIR:-}"
 TEMPS_BINARY=""
+BINARY_EXPLICIT=false
 DRY_RUN=false
+# Where the unit runs Temps from when the binary lives elsewhere: systemd may
+# not execute programs in a home directory (SELinux labels /root admin_home_t,
+# so the unit fails with status=203/EXEC), while files created in
+# /usr/local/bin are bin_t.
+SYSTEM_BINARY="/usr/local/bin/temps"
+# How long the started unit must stay up; it is sampled every half second.
+STAY_UP_SECONDS=4
+# How long one `systemctl show` sample may take, and the journal read.
+SAMPLE_TIMEOUT=3
+JOURNAL_TIMEOUT=10
+# Guest agents sandbox setup looks for beside the Temps binary; a relocation
+# brings them along.
+GUEST_AGENTS=(temps-vm-agent temps-pty-agent)
 
 usage() {
   cat <<'EOF'
@@ -24,7 +38,9 @@ Usage:
   ./scripts/install-agent-service.sh logs
 
 Options:
-  --binary PATH    Temps binary to execute (default: command -v temps)
+  --binary PATH    Temps binary to execute (default: command -v temps, copied
+                   to /usr/local/bin/temps when it lives outside the system
+                   bin directories, where systemd may not execute it)
   --data-dir PATH  Directory containing agent.json and node certificates
   --dry-run        Print the generated unit without changing the machine
   -h, --help       Show this help
@@ -49,6 +65,7 @@ while (($# > 0)); do
     --binary)
       (($# >= 2)) || fail "--binary requires a path"
       TEMPS_BINARY="$2"
+      BINARY_EXPLICIT=true
       shift 2
       ;;
     --data-dir)
@@ -133,6 +150,204 @@ resolve_binary() {
   [[ "${TEMPS_BINARY}" == /* ]] || fail "could not resolve an absolute Temps binary path"
 }
 
+in_system_bin_dir() {
+  case "$(dirname "$1")" in
+    /usr/bin|/usr/sbin|/usr/local/bin|/usr/local/sbin|/bin|/sbin) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Whether the Temps-managed unit already runs SYSTEM_BINARY (an earlier
+# relocation), so replacing it updates our own copy.
+unit_runs_system_binary() {
+  [[ -f "${UNIT_PATH}" ]] \
+    && grep -Fqx "${MANAGED_MARKER}" "${UNIT_PATH}" \
+    && grep -Fqx "ExecStart=\"${SYSTEM_BINARY}\" agent" "${UNIT_PATH}"
+}
+
+# Whether $1 is a regular file (not a symlink) everyone may execute.
+executable_file() {
+  [[ -f "$1" && ! -L "$1" && -n "$(find "$1" -maxdepth 0 -perm -0111 2>/dev/null)" ]]
+}
+
+# Whether only root can change $1 (a resolved path): it and every directory
+# above it are owned by root and writable by no one else (a group-writable
+# entry is fine when the group is root's), as `temps agent service install`
+# requires of what a root service runs.
+root_only() {
+  local path="$1" owner group mode
+  while :; do
+    read -r owner group mode < <(stat -L -c '%u %g %a' "${path}" 2>/dev/null) || return 1
+    [[ "${owner}" == 0 ]] || return 1
+    (((8#${mode} & 8#002) == 0)) || return 1
+    (((8#${mode} & 8#020) == 0 || group == 0)) || return 1
+    [[ "${path}" != / ]] || return 0
+    path="$(dirname "${path}")"
+  done
+}
+
+# Copy $1 over $2 atomically, mode 0755, replacing exactly that path.
+publish_executable() {
+  local staged="$2.install.$$"
+  install -m 0755 "$1" "${staged}" || { rm -f "${staged}"; return 1; }
+  mv -fT "${staged}" "$2" || { rm -f "${staged}"; return 1; }
+}
+
+# Bring the guest agents beside the source (in directory $1) along to
+# SYSTEM_BINARY's directory. Sandbox setup uses one it finds there instead of
+# the release's and runs it as root in a guest, so only one only root can
+# change is copied (or kept), and one that is not copied must not leave an
+# older one behind.
+relocate_guest_agents() {
+  local source_dir="$1" target_dir name sibling target
+  target_dir="$(dirname "${SYSTEM_BINARY}")"
+  for name in "${GUEST_AGENTS[@]}"; do
+    sibling="${source_dir}/${name}"
+    target="${target_dir}/${name}"
+    [[ -f "${sibling}" ]] || continue
+    # What is copied is what a symlink points at, so that is what is checked.
+    sibling="$(readlink -f "${sibling}")"
+    if executable_file "${target}" && root_only "${target}" && cmp -s "${sibling}" "${target}"; then
+      continue
+    fi
+    if ! root_only "${sibling}"; then
+      rm -f "${target}"
+      printf 'Warning: did not copy %s: someone other than root can change it or a directory above it; sandbox setup fetches it from the release instead.\n' \
+        "${sibling}" >&2
+    elif ! publish_executable "${sibling}" "${target}"; then
+      rm -f "${target}"
+      printf 'Warning: could not copy %s to %s; sandbox setup fetches it from the release instead.\n' \
+        "${sibling}" "${target}" >&2
+    fi
+  done
+}
+
+# Run a binary from a home directory as a copy in SYSTEM_BINARY, and leave a
+# symlink behind so `temps upgrade` through the old path replaces the binary
+# the service runs. An explicit --binary is the operator's choice.
+relocate_binary() {
+  [[ "${BINARY_EXPLICIT}" == false ]] || return 0
+  in_system_bin_dir "${TEMPS_BINARY}" && return 0
+  local source="${TEMPS_BINARY}" target_dir
+  # Through a linked directory (/usr/local/bin -> the source's), the target
+  # is the source itself: run it in place rather than link it to itself.
+  target_dir="$(readlink -f "$(dirname "${SYSTEM_BINARY}")" 2>/dev/null || true)"
+  if [[ -n "${target_dir}" && "${target_dir}/$(basename "${SYSTEM_BINARY}")" == "${source}" ]]; then
+    return 0
+  fi
+
+  if [[ "${DRY_RUN}" == true ]]; then
+    printf 'Would copy %s to %s and replace %s with a link to it.\n' \
+      "${source}" "${SYSTEM_BINARY}" "${source}" >&2
+    TEMPS_BINARY="${SYSTEM_BINARY}"
+    return
+  fi
+
+  if [[ -d "${SYSTEM_BINARY}" && ! -L "${SYSTEM_BINARY}" ]]; then
+    fail "refusing to install ${SYSTEM_BINARY}: it is a directory"
+  fi
+
+  if [[ -e "${SYSTEM_BINARY}" || -L "${SYSTEM_BINARY}" ]] \
+    && ! cmp -s "${source}" "${SYSTEM_BINARY}" \
+    && [[ "$(readlink -f "${SYSTEM_BINARY}")" != "${source}" ]] \
+    && ! unit_runs_system_binary; then
+    fail "refusing to replace ${SYSTEM_BINARY}: it is a different program from ${source} and the agent service does not run it. Install this build there yourself (sudo install -m 0755 ${source} ${SYSTEM_BINARY}) and rerun, or pass --binary with a path systemd can execute"
+  fi
+
+  # Keep only a real, executable file only root can change, with the same
+  # bytes. A symlink (say to the source, left by an earlier install) is
+  # replaced with a copy: linking the source back to it would make a loop.
+  if ! executable_file "${SYSTEM_BINARY}" || ! root_only "${SYSTEM_BINARY}" \
+    || ! cmp -s "${source}" "${SYSTEM_BINARY}"; then
+    publish_executable "${source}" "${SYSTEM_BINARY}" \
+      || fail "could not copy ${source} to ${SYSTEM_BINARY}"
+    printf 'Copied %s to %s: systemd may not execute programs in a home directory.\n' \
+      "${source}" "${SYSTEM_BINARY}"
+  fi
+  if [[ -r /sys/fs/selinux/enforce ]] && command -v restorecon >/dev/null 2>&1; then
+    restorecon "${SYSTEM_BINARY}" || printf 'Warning: restorecon %s failed\n' "${SYSTEM_BINARY}" >&2
+  fi
+  relocate_guest_agents "$(dirname "${source}")"
+
+  local link="${source}.link.$$"
+  if ln -s "${SYSTEM_BINARY}" "${link}" && mv -fT "${link}" "${source}"; then
+    printf '%s now links to %s, so `temps upgrade` replaces the binary the service runs.\n' \
+      "${source}" "${SYSTEM_BINARY}"
+  else
+    rm -f "${link}"
+    printf 'Warning: could not link %s to %s; upgrade the service binary with `sudo %s upgrade`.\n' \
+      "${source}" "${SYSTEM_BINARY}" "${SYSTEM_BINARY}" >&2
+  fi
+  TEMPS_BINARY="${SYSTEM_BINARY}"
+}
+
+show_property() {
+  sed -n "s/^$1=//p" <<<"$2"
+}
+
+# The unit is not running: say why, with its last log lines, and exit 1.
+report_not_running() {
+  local state="$1" sub="$2" restarts="$3" code="$4" status="$5"
+  printf 'Error: %s is not running: %s (%s), restarted %s time(s).\n' \
+    "${SERVICE_NAME}" "${state:-unknown}" "${sub:-unknown}" "${restarts:-0}" >&2
+  if [[ "${status}" == 203 && "${code}" == 1 ]]; then
+    if [[ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" == 1 ]]; then
+      printf 'systemd could not execute %s (status=203/EXEC): SELinux is enforcing and the binary is labelled %s. systemd may not execute files under /root or /home. Fix:\n' \
+        "${TEMPS_BINARY}" "$(stat -c %C "${TEMPS_BINARY}" 2>/dev/null || echo unknown)" >&2
+      if [[ "${TEMPS_BINARY}" == "${SYSTEM_BINARY}" ]]; then
+        # Already at the system path: only its label is wrong.
+        printf '  sudo restorecon -v %q && sudo systemctl restart %q\n' \
+          "${SYSTEM_BINARY}" "${SERVICE_NAME}" >&2
+      else
+        printf '  sudo install -m 0755 %q %q && sudo %q install --binary %q --data-dir %q\n' \
+          "${TEMPS_BINARY}" "${SYSTEM_BINARY}" "$0" "${SYSTEM_BINARY}" "${DATA_DIR}" >&2
+      fi
+    else
+      printf 'systemd could not execute %s (status=203/EXEC): check that it exists, is executable, is built for this CPU, and is not on a filesystem mounted noexec.\n' \
+        "${TEMPS_BINARY}" >&2
+    fi
+  else
+    printf 'The agent exits on its own; its log lines below say why.\n' >&2
+  fi
+  printf 'Last log lines (journalctl -u %s -n 20):\n' "${SERVICE_NAME}" >&2
+  timeout "${JOURNAL_TIMEOUT}" journalctl -u "${SERVICE_NAME}" -n 20 --no-pager 2>&1 \
+    | sed 's/^/  /' >&2 || true
+  exit 1
+}
+
+# `systemctl restart` returns once systemd has forked, before the binary
+# runs: only a unit seen running for STAY_UP_SECONDS counts as started. The
+# window is counted in half-second samples rather than by SECONDS, whose
+# one-second resolution could end it a second early; each sample is bounded
+# by SAMPLE_TIMEOUT, and one that times out or lacks the state is a failure.
+verify_started() {
+  local samples=$((STAY_UP_SECONDS * 2)) sample baseline="" show
+  local state sub restarts code status
+  for ((sample = 0; sample <= samples; sample++)); do
+    ((sample == 0)) || sleep 0.5
+    show="$(timeout "${SAMPLE_TIMEOUT}" systemctl show "${SERVICE_NAME}" -p ActiveState \
+      -p SubState -p NRestarts -p ExecMainCode -p ExecMainStatus)" \
+      || fail "${SERVICE_NAME} was started, but its state could not be read; check systemctl status ${SERVICE_NAME}"
+    state="$(show_property ActiveState "${show}")"
+    sub="$(show_property SubState "${show}")"
+    [[ -n "${state}" && -n "${sub}" ]] \
+      || fail "${SERVICE_NAME} was started, but systemctl show returned no state; check systemctl status ${SERVICE_NAME}"
+    restarts="$(show_property NRestarts "${show}")"
+    [[ "${restarts}" =~ ^[0-9]+$ ]] || restarts=0
+    code="$(show_property ExecMainCode "${show}")"
+    status="$(show_property ExecMainStatus "${show}")"
+    [[ -n "${baseline}" ]] || baseline="${restarts}"
+    if [[ "${state}" =~ ^(failed|inactive|deactivating)$ || "${sub}" == auto-restart ]] \
+      || ((restarts > baseline)); then
+      report_not_running "${state}" "${sub}" "${restarts}" "${code}" "${status}"
+    fi
+  done
+  # `active (exited)` is not running: with RemainAfterExit=yes a unit whose
+  # process ended stays active.
+  [[ "${state}" == active && "${sub}" == running ]] \
+    || report_not_running "${state}" "${sub}" "${restarts}" "${code}" "${status}"
+}
+
 escape_systemd_value() {
   local value="$1"
   [[ "${value}" != *$'\n'* && "${value}" != *$'\r'* ]] || fail "paths cannot contain newlines"
@@ -184,6 +399,7 @@ install_service() {
   resolve_binary
 
   if [[ "${DRY_RUN}" == true ]]; then
+    relocate_binary
     render_unit
     return
   fi
@@ -191,6 +407,7 @@ install_service() {
   require_root
   require_systemd
   refuse_foreign_unit
+  relocate_binary
 
   local temporary
   temporary="$(mktemp /etc/systemd/system/.temps-agent.service.XXXXXX)"
@@ -203,8 +420,10 @@ install_service() {
   systemctl daemon-reload
   systemctl enable "${SERVICE_NAME}"
   systemctl restart "${SERVICE_NAME}"
+  printf 'Started %s; checking that it stays up for %ss...\n' "${SERVICE_NAME}" "${STAY_UP_SECONDS}"
+  verify_started
 
-  printf 'Installed and started %s.\n' "${SERVICE_NAME}"
+  printf 'Installed and started %s (running %s).\n' "${SERVICE_NAME}" "${TEMPS_BINARY}"
   printf '  Status: %s status\n' "$0"
   printf '  Logs:  %s logs\n' "$0"
 }

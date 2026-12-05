@@ -139,6 +139,18 @@ describe('temps nodes (admin)', () => {
     expect(run.requests).toEqual(requests)
   })
 
+  test('drain shows why a replacement shares a node or may be refused, and keeps JSON clean', async () => {
+    const note = 'deployment 3 of project 1 (environment 2): the replacement shares a node with one'
+    const platforms = 'Could not verify image platforms for shop/production (deployment 4); the redeploy may be refused.'
+    const draining = { ...routes, 'POST /internal/nodes/3/drain': { status: 'draining', warnings: [note, platforms] } }
+    const human = await runWithApi(registerNodesCommands, ['nodes', 'drain', '3', '--yes'], draining)
+    expect(human.error).toBeUndefined()
+    expect(`${human.stdout}\n${human.stderr}`).toContain(note)
+    expect(`${human.stdout}\n${human.stderr}`).toContain(platforms)
+    const json = await runWithApi(registerNodesCommands, ['nodes', 'drain', '3', '--yes', '--json'], draining)
+    expect(JSON.parse(json.stdout).warnings).toEqual([note, platforms])
+  })
+
   test('drain and remove refuse without a terminal', async () => {
     for (const argv of [['drain', '3'], ['remove', '3']]) {
       const run = await runWithApi(registerNodesCommands, ['nodes', ...argv], routes, { stdin: '' })

@@ -277,6 +277,63 @@ pub struct ServiceContainerRuntime {
     /// (the kernel's 100 ms default applies).
     #[serde(default)]
     pub cpu_period_us: Option<i64>,
+    /// The resolver settings Docker fixed when it created the container
+    /// (`HostConfig.Dns` and `HostConfig.DnsSearch`). A restart keeps them;
+    /// only a new container gets new ones. Absent from an agent from before
+    /// this field, which is not the same as a container with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<ContainerDnsConfig>,
+}
+
+/// A container's resolver settings, as `docker inspect` reports them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ContainerDnsConfig {
+    /// `HostConfig.Dns`: empty when the container uses Docker's embedded
+    /// DNS with the host's servers.
+    #[serde(default)]
+    pub servers: Vec<String>,
+    /// `HostConfig.DnsSearch`.
+    #[serde(default)]
+    pub search: Vec<String>,
+}
+
+/// What a container's resolver settings say about whether it resolves
+/// `*.temps.local`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerResolver {
+    /// The settings Temps gives a container with the cluster resolver: a
+    /// nameserver, with the `temps.local` search domain that Temps sets only
+    /// beside that resolver.
+    Cluster,
+    /// No nameserver: Docker's embedded DNS with the host's servers, which
+    /// does not answer `*.temps.local`. Only a new container changes this.
+    DockerEmbedded,
+    /// Nameservers without the `temps.local` search domain, so not set by
+    /// Temps. Whether they answer `*.temps.local` cannot be told from the
+    /// settings: an operator's container may name the cluster resolver
+    /// without the search domain and still resolve a full overlay name.
+    Custom,
+}
+
+impl ContainerDnsConfig {
+    /// The search domain Temps sets beside its cluster resolver on every
+    /// container it gives that resolver.
+    pub const CLUSTER_SEARCH_DOMAIN: &'static str = "temps.local";
+
+    /// Which kind of resolver these settings give the container.
+    pub fn resolver(&self) -> ContainerResolver {
+        if self.servers.is_empty() {
+            ContainerResolver::DockerEmbedded
+        } else if self
+            .search
+            .iter()
+            .any(|domain| domain == Self::CLUSTER_SEARCH_DOMAIN)
+        {
+            ContainerResolver::Cluster
+        } else {
+            ContainerResolver::Custom
+        }
+    }
 }
 
 impl ServiceContainerRuntime {
@@ -305,6 +362,14 @@ impl ServiceContainerRuntime {
             shm_size_bytes: positive(host_config.and_then(|config| config.shm_size)),
             cpu_quota_us: positive(host_config.and_then(|config| config.cpu_quota)),
             cpu_period_us: positive(host_config.and_then(|config| config.cpu_period)),
+            dns: Some(ContainerDnsConfig {
+                servers: host_config
+                    .and_then(|config| config.dns.clone())
+                    .unwrap_or_default(),
+                search: host_config
+                    .and_then(|config| config.dns_search.clone())
+                    .unwrap_or_default(),
+            }),
         }
     }
 }
@@ -1595,6 +1660,71 @@ mod tests {
     }
 
     use super::*;
+
+    fn inspect_with_dns(
+        dns: Option<Vec<&str>>,
+        search: Option<Vec<&str>>,
+    ) -> ContainerInspectResponse {
+        let owned = |values: Option<Vec<&str>>| {
+            values.map(|values| values.into_iter().map(str::to_string).collect())
+        };
+        ContainerInspectResponse {
+            host_config: Some(bollard::models::HostConfig {
+                dns: owned(dns),
+                dns_search: owned(search),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runtime_reports_the_resolver_docker_fixed_at_creation() {
+        let wired = ServiceContainerRuntime::from_inspect(&inspect_with_dns(
+            Some(vec!["10.237.4.1"]),
+            Some(vec!["temps.local"]),
+        ));
+        let dns = wired.dns.expect("a container's DNS settings are reported");
+        assert_eq!(dns.servers, vec!["10.237.4.1".to_string()]);
+        assert_eq!(dns.resolver(), ContainerResolver::Cluster);
+
+        let embedded = ServiceContainerRuntime::from_inspect(&inspect_with_dns(None, None));
+        let dns = embedded
+            .dns
+            .expect("no DNS settings is still a reported answer");
+        assert_eq!(dns, ContainerDnsConfig::default());
+        assert_eq!(dns.resolver(), ContainerResolver::DockerEmbedded);
+    }
+
+    #[test]
+    fn only_a_container_without_nameservers_is_known_to_lack_the_resolver() {
+        let nameserver_only = ContainerDnsConfig {
+            servers: vec!["10.237.4.1".to_string()],
+            search: Vec::new(),
+        };
+        assert_eq!(
+            nameserver_only.resolver(),
+            ContainerResolver::Custom,
+            "a nameserver without temps.local may still be the cluster resolver"
+        );
+        let search_only = ContainerDnsConfig {
+            servers: Vec::new(),
+            search: vec!["temps.local".to_string()],
+        };
+        assert_eq!(
+            search_only.resolver(),
+            ContainerResolver::DockerEmbedded,
+            "a search domain without a nameserver still uses Docker's embedded DNS"
+        );
+    }
+
+    #[test]
+    fn a_runtime_from_an_older_agent_has_no_dns_answer() {
+        let runtime: ServiceContainerRuntime =
+            serde_json::from_str(r#"{"found":true,"status":"running"}"#)
+                .expect("an older agent's runtime parses");
+        assert_eq!(runtime.dns, None);
+    }
 
     /// A MongoDB restore request printed for a log or an error shows which
     /// service and backup, never a password or the S3 secret.

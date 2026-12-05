@@ -477,7 +477,7 @@ struct GarageAdmin {
 impl GarageAdmin {
     fn new(service: &str, config: &GarageConfig) -> Result<Self, ManagedS3Error> {
         let port = config.admin_port(service)?;
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(GARAGE_ADMIN_TIMEOUT)
             .build()
             .map_err(|e| ManagedS3Error::Admin {
@@ -2614,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_client_rejects_an_unparseable_admin_port() {
+    fn admin_client_rejects_an_unparsable_admin_port() {
         let mut cfg = config();
         cfg.admin_port = "nope".to_string();
         let error = GarageAdmin::new("media", &cfg)

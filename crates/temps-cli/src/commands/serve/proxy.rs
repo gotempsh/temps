@@ -179,9 +179,6 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
         // The gateway the names were last published for, so they are
         // republished only when it changes.
         let mut published: Option<std::net::IpAddr> = None;
-        // Whether no worker has a bridge; kept as it was when the nodes
-        // cannot be read.
-        let mut single_server = false;
         let docker_runtime = temps_deployer::docker::DockerRuntime::new(
             docker,
             true,
@@ -337,6 +334,10 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                             Ok(()) => match temps_dns::start_control_plane_resolver(
                                 db.clone(), gateway, snapshot_dir.clone(), dns_policy.clone(),
                                 Some(reporter.observer()),
+                                // Names point here only while the internal
+                                // proxy serves (ADR-104 D3); the feeder
+                                // follows that slot on every pass.
+                                local_routing.as_ref().map(|local| local.names_slot.clone()),
                             ).await {
                                 Some(resolver) => {
                                     active = Some(resolver);
@@ -353,21 +354,12 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
             attempted = true;
             let now_served = attempt.as_ref().ok().and(served);
             // The proxy follows the resolver: same gateway, and only while it
-            // answers there and no worker has a bridge, which is when the
-            // names point here (ADR-104 D1). With workers it stays off, so it
-            // never competes for the redirect table with an agent that runs
-            // on this host.
-            if local_routing.is_some() && now_served.is_some() {
-                match temps_dns::services::deployment_publisher::worker_bridge_gateways(db.as_ref()).await {
-                    Ok(bridges) => single_server = bridges.is_empty(),
-                    Err(error) => warn!(
-                        error = %error,
-                        single_server,
-                        "Could not list worker nodes; the control plane's internal routing stays as it is"
-                    ),
-                }
-            }
-            let route_on = now_served.filter(|_| single_server);
+            // answers there (ADR-104 D1). With workers too (D6): the names
+            // this resolver gives local containers point here, because a
+            // worker's proxy identifies callers through its own Docker and
+            // would refuse a container of this host. Its redirect is in a
+            // table of its own, so an agent on this host keeps its rule.
+            let route_on = now_served;
             let names_on = route_on.filter(|gateway| {
                 routing.as_ref().is_some_and(|running| running.gateway() == *gateway)
                     && temps_node_agent::internal_routing::current_status().is_some_and(|status| {
@@ -601,6 +593,7 @@ pub fn start_proxy_server(
     console_startup: Arc<temps_core::console_startup::ConsoleStartupState>,
     tunnel_origin: Option<Arc<temps_core::tunnel_origin::ControlPlaneTunnelOrigin>>,
     private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    listeners_bound: temps_proxy::fatal_service::ListenersBound,
 ) -> anyhow::Result<()> {
     let console_address = config.console_address.clone();
     let console_ingress_address = config.public_surface_address().map(str::to_string);
@@ -761,6 +754,8 @@ pub fn start_proxy_server(
         tunnel_origin,
         // ADR-115 D3: node 0's private addresses, once consented.
         private_ingress,
+        // Read by the self-updater (issue #2251).
+        listeners_bound: Some(listeners_bound),
     };
 
     info!(

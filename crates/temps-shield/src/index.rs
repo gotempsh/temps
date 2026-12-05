@@ -31,8 +31,33 @@ struct IndexedList {
     verdict: ListVerdict,
     published_at: i64,
     max_age_secs: Option<u64>,
-    v4: Vec<(u32, u8)>,
-    v6: Vec<(u128, u8)>,
+    v4: Ranges<u32>,
+    v6: Ranges<u128>,
+}
+
+/// Sorted networks, with the prefixes apart from the addresses: next to a
+/// `u128` a one-byte prefix takes sixteen.
+struct Ranges<T> {
+    starts: Box<[T]>,
+    prefixes: Box<[u8]>,
+}
+
+impl<T: Copy + Ord> Ranges<T> {
+    fn new(networks: Vec<(T, u8)>) -> Self {
+        Self {
+            starts: networks.iter().map(|&(start, _)| start).collect(),
+            prefixes: networks.iter().map(|&(_, prefix)| prefix).collect(),
+        }
+    }
+
+    /// The last network starting at or before `address`.
+    fn before(&self, address: T) -> Option<(T, u8)> {
+        let i = self
+            .starts
+            .partition_point(|&start| start <= address)
+            .checked_sub(1)?;
+        Some((*self.starts.get(i)?, *self.prefixes.get(i)?))
+    }
 }
 
 struct IndexedJa4 {
@@ -55,21 +80,19 @@ impl IndexedList {
             verdict: list.verdict,
             published_at: list.published_at,
             max_age_secs: list.max_age_secs,
-            v4,
-            v6,
+            v4: Ranges::new(v4),
+            v6: Ranges::new(v6),
         }
     }
 
     fn find(&self, address: Address) -> Option<Network> {
         match address {
             Address::V4(x) => {
-                let i = self.v4.partition_point(|&(start, _)| start <= x);
-                let (start, prefix) = *self.v4.get(i.checked_sub(1)?)?;
+                let (start, prefix) = self.v4.before(x)?;
                 (x & mask4(prefix) == start).then_some(Network::V4 { start, prefix })
             }
             Address::V6(x) => {
-                let i = self.v6.partition_point(|&(start, _)| start <= x);
-                let (start, prefix) = *self.v6.get(i.checked_sub(1)?)?;
+                let (start, prefix) = self.v6.before(x)?;
                 (x & mask6(prefix) == start).then_some(Network::V6 { start, prefix })
             }
         }
