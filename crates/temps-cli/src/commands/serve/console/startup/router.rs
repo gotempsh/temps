@@ -206,35 +206,26 @@ pub(super) async fn build_router(
     // browsers off the admin listener from untrusted networks; a channel
     // call arrives in-process from a plugin the operator installed, and is
     // authorised by an actor token plus the handler's own permission check).
-    let plugin_api_router = Router::new()
-        .nest("/api", public_router.clone().merge(admin_router.clone()))
-        .layer(axum::middleware::from_fn(
-            temps_core::api_problems::problem_details_for_unhandled,
-        ));
+    //
+    // Nesting or layering a router copies every one of its routes, about a
+    // megabyte per copy at this size, so each set of routes is built once:
+    // `api_router` is shared by this and the node API below, which wrap it
+    // as a service instead of layering it again.
+    let api_router = Router::new().nest("/api", public_router.clone().merge(admin_router.clone()));
+    let plugin_api_router =
+        Router::new()
+            .fallback_service(api_router.clone())
+            .layer(axum::middleware::from_fn(
+                temps_core::api_problems::problem_details_for_unhandled,
+            ));
 
-    // ADR-045 §3: a second clone of `admin_router`, shaped exactly like
-    // `admin_app` below (`nest("/api", ..)` + the static-file fallback) but
-    // taken *before* that router is wrapped in the admin IP-allowlist gate —
-    // for the same reason `plugin_api_router` above omits it: authorization
-    // for a console-proxied request comes from Cloud's own auth plus the
-    // browser's session cookie, not from network topology. Installed into
-    // the shared `ConsoleDispatchSlot` near the `RouterHostApi` wiring below,
-    // for `temps-cloud-client::console_proxy::ConsoleProxyWorker` (started
-    // elsewhere, once the `cloud.console_access_enabled` setting exists) to
-    // drive in-process.
-    let console_router = Router::new()
-        .nest("/api", admin_router.clone())
-        .fallback(serve_static_file)
-        .layer(axum::middleware::from_fn(
-            temps_core::api_problems::problem_details_for_unhandled,
-        ));
     // Nodes paired from the control plane reach it over the WireGuard mesh
     // (ADR 048 D3); that listener serves only the routes nodes call.
     crate::commands::serve::node_api::spawn(
         db.clone(),
         service_context.require_service::<temps_config::ConfigService>(),
         service_context.require_service::<temps_core::EncryptionService>(),
-        Router::new().nest("/api", public_router.clone().merge(admin_router.clone())),
+        api_router,
     );
 
     // Build root-level MCP routes (ADR-039). These live outside /api so the
@@ -298,7 +289,18 @@ pub(super) async fn build_router(
         plugin_manager.apply_middleware_to_router(router, plugin_manager.get_middleware())
     };
 
-    let admin_app = assemble_admin_app(admin_router, gate_authorize_router, &admin_gate_handle);
+    // ADR-045 §3: the console-proxy dispatcher serves the same admin surface
+    // as `admin_app` (see `assemble_admin_app`), but *without* the admin
+    // IP-allowlist gate, for the same reason `plugin_api_router` above omits
+    // it: authorization for a console-proxied request comes from Cloud's own
+    // auth plus the browser's session cookie, not from network topology.
+    // `serve` installs it into the shared `ConsoleDispatchSlot`, for `temps-cloud-client::console_proxy::ConsoleProxyWorker` (started
+    // elsewhere, once the `cloud.console_access_enabled` setting exists) to
+    // drive in-process.
+    let AdminApps {
+        admin_app,
+        console_router,
+    } = assemble_admin_app(admin_router, gate_authorize_router, &admin_gate_handle);
 
     Ok(ConsoleRouters {
         ingress_app,
@@ -339,10 +341,13 @@ pub(super) fn assemble_public_apps(
         .merge(health_router(ready_flag.clone()))
         .merge(mcp_root_router)
         .nest("/api", public_router)
-        .layer(axum::middleware::from_fn(
-            temps_core::api_problems::problem_details_for_unhandled,
-        ))
-        .layer(axum::middleware::from_fn(track_server_errors));
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(track_server_errors))
+                .layer(axum::middleware::from_fn(
+                    temps_core::api_problems::problem_details_for_unhandled,
+                )),
+        );
     // Request spans for OpenTelemetry export; a no-op unless `--otel-export`.
     let public_app = crate::otel_export::layer_requests(public_app);
 
@@ -352,22 +357,38 @@ pub(super) fn assemble_public_apps(
     }
 }
 
-/// Wrap the admin routers into the admin listener's app: the authorize page,
-/// `/api` admin routes and the SPA fallback, behind the admin gate.
+/// The admin surface, built once and served twice.
+pub(super) struct AdminApps {
+    /// The admin listener's app, behind the admin gate.
+    pub(super) admin_app: Router,
+    /// The same surface without the gate, for the console-proxy dispatcher.
+    pub(super) console_router: Router,
+}
+
+/// Wrap the admin routers into the admin surface: the authorize page, `/api`
+/// admin routes and the SPA fallback. The admin listener serves it behind the
+/// admin gate, the console-proxy dispatcher without it. Both share one copy of
+/// the routes: the gate wraps the surface as a service instead of layering
+/// (and so copying) every route again.
 pub(super) fn assemble_admin_app(
     admin_router: Router,
     gate_authorize_router: Router,
     admin_gate_handle: &temps_core::admin_gate::AdminGateHandle,
-) -> Router {
-    let admin_app = Router::new()
+) -> AdminApps {
+    // One layer call, so the routes are wrapped once. `track_server_errors`
+    // reads the matched route, so it must wrap the routes themselves.
+    let console_router = Router::new()
         .merge(gate_authorize_router)
         .nest("/api", admin_router)
         .fallback(serve_static_file)
-        .layer(axum::middleware::from_fn(
-            temps_core::api_problems::problem_details_for_unhandled,
-        ))
-        .layer(axum::middleware::from_fn(track_server_errors));
-    let admin_app = crate::otel_export::layer_requests(admin_app);
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(track_server_errors))
+                .layer(axum::middleware::from_fn(
+                    temps_core::api_problems::problem_details_for_unhandled,
+                )),
+        );
+    let console_router = crate::otel_export::layer_requests(console_router);
 
     // Defense-in-depth: the Pingora proxy is now the primary enforcer (it
     // 404s gated requests before they ever reach this listener). The axum
@@ -376,10 +397,16 @@ pub(super) fn assemble_admin_app(
     // the operator points an external reverse-proxy at console_address
     // instead of going through Pingora. The middleware short-circuits when
     // the active config is a noop, so the perf cost is negligible.
-    admin_app.layer(axum::middleware::from_fn_with_state(
-        admin_gate_handle.clone(),
-        crate::commands::serve::admin_gate::admin_gate,
-    ))
+    let admin_app = Router::new()
+        .fallback_service(console_router.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            admin_gate_handle.clone(),
+            crate::commands::serve::admin_gate::admin_gate,
+        ));
+    AdminApps {
+        admin_app,
+        console_router,
+    }
 }
 
 #[cfg(test)]
@@ -501,7 +528,7 @@ mod tests {
     #[tokio::test]
     async fn the_admin_app_serves_the_admin_api_and_authorize_page() {
         let admin_app =
-            assemble_admin_app(admin_router(), gate_authorize_router(), &admin_gate(&[]));
+            assemble_admin_app(admin_router(), gate_authorize_router(), &admin_gate(&[])).admin_app;
 
         assert_eq!(status(&admin_app, "/api/settings").await, StatusCode::OK);
         assert_eq!(
@@ -524,7 +551,8 @@ mod tests {
             "/probe",
             axum::routing::post(|axum::Json(_): axum::Json<Probe>| async { "ok" }),
         );
-        let admin_app = assemble_admin_app(router, gate_authorize_router(), &admin_gate(&[]));
+        let admin_app =
+            assemble_admin_app(router, gate_authorize_router(), &admin_gate(&[])).admin_app;
 
         let read = |response: Response| async move {
             let status = response.status();
@@ -582,7 +610,8 @@ mod tests {
             admin_router(),
             gate_authorize_router(),
             &admin_gate(&["10.0.0.0/8".to_string()]),
-        );
+        )
+        .admin_app;
 
         assert_eq!(
             status(&admin_app, "/api/settings").await,
@@ -598,5 +627,45 @@ mod tests {
             .await
             .expect("router responds");
         assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    /// The console-proxy dispatcher serves the same surface as the admin
+    /// listener, from the same routes, without the admin gate: its callers
+    /// are authorised by Cloud and the session, not by their address.
+    #[tokio::test]
+    async fn the_console_router_is_the_admin_surface_without_the_gate() {
+        let AdminApps {
+            admin_app,
+            console_router,
+        } = assemble_admin_app(
+            admin_router(),
+            gate_authorize_router(),
+            &admin_gate(&["10.0.0.0/8".to_string()]),
+        );
+
+        assert_eq!(
+            status(&admin_app, "/api/settings").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&console_router, "/api/settings").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(&console_router, temps_core::gate::AUTHORIZE_PATH).await,
+            StatusCode::OK
+        );
+        let unknown = console_router
+            .oneshot(request("/api/not-a-route", "127.0.0.1:50000"))
+            .await
+            .expect("router responds");
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            unknown
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/problem+json")
+        );
     }
 }

@@ -137,7 +137,7 @@ struct TokenResponse {
 impl GcpProvider {
     /// Create a new GCP DNS provider with the given credentials
     pub fn new(credentials: GcpCredentials) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;
@@ -154,7 +154,7 @@ impl GcpProvider {
     /// Create a provider with a custom base URL (for testing)
     #[cfg(test)]
     pub fn with_base_url(credentials: GcpCredentials, base_url: String) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;
@@ -175,7 +175,7 @@ impl GcpProvider {
         base_url: String,
         token: String,
     ) -> Result<Self, DnsError> {
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| DnsError::ApiError(format!("Failed to create HTTP client: {}", e)))?;

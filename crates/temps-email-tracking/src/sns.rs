@@ -133,7 +133,7 @@ pub struct SnsVerifier {
 
 impl SnsVerifier {
     pub fn new() -> Result<Self, EmailTrackingError> {
-        let http_client = reqwest::Client::builder()
+        let http_client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()

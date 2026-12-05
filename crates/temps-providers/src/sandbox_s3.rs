@@ -566,7 +566,7 @@ impl SandboxAccessEngine for S3SandboxAccess {
             }
         })?;
         let endpoint = ServiceEndpoint::from_parameters(service, parameters)?;
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| failure(service.id, "build an HTTP client", error))?;

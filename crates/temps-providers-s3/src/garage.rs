@@ -477,7 +477,7 @@ struct GarageAdmin {
 impl GarageAdmin {
     fn new(service: &str, config: &GarageConfig) -> Result<Self, ManagedS3Error> {
         let port = config.admin_port(service)?;
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(GARAGE_ADMIN_TIMEOUT)
             .build()
             .map_err(|e| ManagedS3Error::Admin {
