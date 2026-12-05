@@ -10,7 +10,9 @@
 use std::path::{Path, PathBuf};
 
 use super::CheckResult;
-use crate::commands::agent_service::{unit_binary, MANAGED_MARKER, SERVICE_NAME, UNIT_PATH};
+use crate::commands::agent_service::{
+    unit_binary, unit_data_dir, MANAGED_MARKER, SERVICE_NAME, UNIT_PATH,
+};
 use crate::commands::agent_service_binary::{
     self as service_binary, executability, BinaryLabel, Executability, SelinuxMode,
 };
@@ -21,6 +23,8 @@ use crate::commands::agent_service_start::{exec_failure_hint, UnitHost, UnitStat
 pub(super) struct Facts {
     /// What the unit's `ExecStart=` runs, when it can be read.
     pub binary: Option<PathBuf>,
+    /// The unit's `TEMPS_DATA_DIR`, which a reinstall must keep.
+    pub data_dir: Option<PathBuf>,
     pub binary_exists: bool,
     pub label: BinaryLabel,
     /// The unit's state, or why it could not be read.
@@ -52,6 +56,7 @@ pub(super) fn gather(unit: &str, host: &impl UnitHost) -> Facts {
     };
     Facts {
         binary,
+        data_dir: unit_data_dir(unit),
         binary_exists,
         label,
         status: host
@@ -91,7 +96,7 @@ fn binary_result(facts: &Facts) -> CheckResult {
                 "{shown} is labelled {}, which systemd may not execute while SELinux is \
                  enforcing: the agent fails with status=203/EXEC.\n         fix: {}",
                 label.context.as_deref().unwrap_or(kind),
-                service_binary::relocation_fix(binary)
+                service_binary::relocation_fix(binary, facts.data_dir.as_deref())
             ))
         }
         (SelinuxMode::Permissive, Some(kind))
@@ -100,7 +105,7 @@ fn binary_result(facts: &Facts) -> CheckResult {
             CheckResult::Warn(format!(
                 "{shown} is labelled {kind}; SELinux is permissive now, but once it enforces \
                  systemd may not execute it.\n         fix: {}",
-                service_binary::relocation_fix(binary)
+                service_binary::relocation_fix(binary, facts.data_dir.as_deref())
             ))
         }
         (mode, Some(kind)) if executability(kind) == Executability::Executable => {
@@ -133,7 +138,7 @@ fn service_result(facts: &Facts) -> CheckResult {
         return CheckResult::Fail(format!(
             "{}: {}",
             status.summary(),
-            exec_failure_hint(binary, &facts.label)
+            exec_failure_hint(binary, facts.data_dir.as_deref(), &facts.label)
         ));
     }
     if status.is_running() {
@@ -171,6 +176,7 @@ mod tests {
     fn facts(binary: &str, mode: SelinuxMode, context: Option<&str>, show: &str) -> Facts {
         Facts {
             binary: Some(PathBuf::from(binary)),
+            data_dir: Some(PathBuf::from("/srv/temps worker")),
             binary_exists: true,
             label: BinaryLabel {
                 mode,
@@ -205,6 +211,11 @@ mod tests {
         assert!(message.contains("status=203/EXEC"), "{message}");
         assert!(
             message.contains("sudo install -m 0755 /root/.temps/bin/temps /usr/local/bin/temps"),
+            "{message}"
+        );
+        // The reinstall keeps the unit's data directory.
+        assert!(
+            message.contains("--data-dir '/srv/temps worker'"),
             "{message}"
         );
         let CheckResult::Fail(message) = service else {
@@ -343,10 +354,13 @@ mod tests {
             }
             fn sleep(&self, _duration: std::time::Duration) {}
         }
-        let unit =
-            format!("{MANAGED_MARKER}\n[Service]\nExecStart=\"/root/.temps/bin/temps\" agent\n");
+        let unit = format!(
+            "{MANAGED_MARKER}\n[Service]\nEnvironment=\"TEMPS_DATA_DIR=/srv/worker\"\n\
+             ExecStart=\"/root/.temps/bin/temps\" agent\n"
+        );
         let facts = gather(&unit, &Host);
         assert_eq!(facts.binary, Some(PathBuf::from("/root/.temps/bin/temps")));
+        assert_eq!(facts.data_dir, Some(PathBuf::from("/srv/worker")));
         assert!(facts.label.blocks_systemd());
         assert!(facts.status.unwrap().is_running());
     }

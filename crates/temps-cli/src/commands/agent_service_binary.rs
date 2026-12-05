@@ -19,6 +19,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::agent_service::TrustedPath;
+
 /// Where the service runs Temps from when the binary it was installed with
 /// lives somewhere systemd may not execute. `/usr/local/bin` exists on every
 /// supported distribution and is labelled `bin_t` on SELinux hosts, so a file
@@ -62,6 +64,20 @@ impl BinaryPlan {
             Self::Relocate { to, .. } => to,
         }
     }
+
+    /// What a root install must find root's, with every directory above it,
+    /// before it runs or copies anything: the binary it runs, or, for a
+    /// relocation, both the binary it copies (whoever could swap it would
+    /// choose what the copy holds) and the directory the copy goes into.
+    pub(super) fn paths_to_trust(&self) -> Vec<(TrustedPath, &Path)> {
+        match self {
+            Self::InPlace(binary) => vec![(TrustedPath::Binary, binary.as_path())],
+            Self::Relocate { from, to } => vec![
+                (TrustedPath::Binary, from.as_path()),
+                (TrustedPath::BinaryDir, to.parent().unwrap_or(to)),
+            ],
+        }
+    }
 }
 
 /// Where the service runs `binary` (canonical) from. An explicit `--binary`
@@ -79,6 +95,36 @@ pub(super) fn plan_service_binary(binary: &Path, explicit: bool) -> BinaryPlan {
     }
 }
 
+/// Follow the symlinks in a relocation's target directory, so the ownership
+/// check walks the directories the copy really lands in and the unit names
+/// the path `temps join` later finds canonical. A target that turns out to be
+/// the source itself (`/usr/local/bin` linking to the directory the binary is
+/// in) is run in place rather than replaced with a link to itself.
+pub(super) fn resolve_target(plan: BinaryPlan) -> Result<BinaryPlan, BinaryInstallError> {
+    let BinaryPlan::Relocate { from, to } = plan else {
+        return Ok(plan);
+    };
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(BinaryInstallError::Inspect {
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", to.display()),
+            ),
+            from,
+            to,
+        });
+    };
+    let resolved = match fs::canonicalize(dir) {
+        Ok(dir) => dir.join(name),
+        Err(source) => return Err(BinaryInstallError::Inspect { from, to, source }),
+    };
+    Ok(if resolved == from {
+        BinaryPlan::InPlace(from)
+    } else {
+        BinaryPlan::Relocate { from, to: resolved }
+    })
+}
+
 fn in_system_bin_dir(binary: &Path) -> bool {
     binary.parent().is_some_and(|dir| {
         SYSTEM_BIN_DIRS
@@ -91,8 +137,12 @@ fn in_system_bin_dir(binary: &Path) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Destination {
     Missing,
-    /// Holds the same bytes as the binary being installed.
+    /// Holds the same bytes as the binary being installed, executable by
+    /// everyone.
     Same,
+    /// The same bytes, but not executable (say mode 0644): systemd and the
+    /// old command could not run it.
+    SameNotExecutable,
     /// A symlink that resolves to the binary being installed.
     LinksToSource,
     /// A different file, which the installed agent unit already runs (an
@@ -114,9 +164,10 @@ pub(super) enum CopyStep {
 
 pub(super) fn copy_step(destination: Destination) -> CopyStep {
     match destination {
-        Destination::Missing | Destination::LinksToSource | Destination::RunByAgentUnit => {
-            CopyStep::Copy
-        }
+        Destination::Missing
+        | Destination::LinksToSource
+        | Destination::SameNotExecutable
+        | Destination::RunByAgentUnit => CopyStep::Copy,
         Destination::Same => CopyStep::Keep,
         Destination::Foreign => CopyStep::Refuse,
     }
@@ -147,6 +198,10 @@ pub(super) enum BinaryInstallError {
         #[source]
         source: io::Error,
     },
+    /// The binary at the target, kept or just copied, failed the ownership
+    /// check; `from` was left as it was.
+    #[error("{reason}")]
+    Untrusted { to: PathBuf, reason: String },
 }
 
 /// What a relocation did, for the install's output.
@@ -160,10 +215,14 @@ pub(super) struct Relocated {
 }
 
 /// Carry out `plan` (root only). `unit_binary` is what the installed agent
-/// unit runs today, if there is one.
+/// unit runs today, if there is one. `trust` is the ownership check for a
+/// binary the root service may run: the target must pass it before the old
+/// path is replaced with a link to it, and a guest agent before it is copied
+/// beside it.
 pub(super) fn apply(
     plan: &BinaryPlan,
     unit_binary: Option<&Path>,
+    trust: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<Relocated, BinaryInstallError> {
     let BinaryPlan::Relocate { from, to } = plan else {
         return Ok(Relocated::default());
@@ -193,26 +252,19 @@ pub(super) fn apply(
             relocated.copied = true;
         }
     }
+    // A kept copy is whatever was there; check it before the old path, which
+    // works today, is pointed at it.
+    trust(to).map_err(|reason| BinaryInstallError::Untrusted {
+        to: to.clone(),
+        reason,
+    })?;
     if let Some(warning) = restore_label(to) {
         relocated.warnings.push(warning);
     }
     if let (Some(from_dir), Some(to_dir)) = (from.parent(), to.parent()) {
         for name in SIBLINGS {
-            let sibling = from_dir.join(name);
-            if !sibling.is_file() {
-                continue;
-            }
-            let target = to_dir.join(name);
-            if same_contents(&sibling, &target).unwrap_or(false) {
-                continue;
-            }
-            if let Err(error) = copy_executable(&sibling, &target) {
-                relocated.warnings.push(format!(
-                    "could not copy {} to {} ({error}); sandbox setup fetches it from the \
-                     release instead",
-                    sibling.display(),
-                    target.display()
-                ));
+            if let Some(warning) = copy_sibling(&from_dir.join(name), &to_dir.join(name), &trust) {
+                relocated.warnings.push(warning);
             }
         }
     }
@@ -230,6 +282,51 @@ pub(super) fn apply(
     Ok(relocated)
 }
 
+/// Copy the guest agent `sibling` (beside the source) to `target` (beside
+/// the copy). Sandbox setup uses a guest agent it finds beside Temps instead
+/// of the release's, so one that cannot be trusted is not copied, and a
+/// failed copy does not leave an older one there. Returns a warning when it
+/// did not copy.
+fn copy_sibling(
+    sibling: &Path,
+    target: &Path,
+    trust: &impl Fn(&Path) -> Result<(), String>,
+) -> Option<String> {
+    // Follow a symlink: what is copied is what it points at, so that is what
+    // must be root's.
+    let resolved = fs::canonicalize(sibling)
+        .ok()
+        .filter(|path| path.is_file())?;
+    if same_contents(&resolved, target).unwrap_or(false) {
+        return None;
+    }
+    let problem = match trust(&resolved) {
+        Err(reason) => format!("did not copy {}: {reason}", sibling.display()),
+        Ok(()) => match copy_executable(&resolved, target) {
+            Ok(()) => return None,
+            Err(error) => format!(
+                "could not copy {} to {} ({error})",
+                sibling.display(),
+                target.display()
+            ),
+        },
+    };
+    Some(match fs::remove_file(target) {
+        Ok(()) => format!(
+            "{problem}; removed the older {} so sandbox setup fetches it from the release",
+            target.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            format!("{problem}; sandbox setup fetches it from the release instead")
+        }
+        Err(error) => format!(
+            "{problem}, and the older {} could not be removed ({error}): sandbox setup would \
+             use it, so remove it to have the release's fetched instead",
+            target.display()
+        ),
+    })
+}
+
 fn inspect_destination(
     from: &Path,
     to: &Path,
@@ -245,7 +342,11 @@ fn inspect_destination(
             return Ok(Destination::LinksToSource);
         }
     } else if same_contents(from, to)? {
-        return Ok(Destination::Same);
+        return Ok(if executable_by_everyone(&metadata) {
+            Destination::Same
+        } else {
+            Destination::SameNotExecutable
+        });
     }
     Ok(if unit_binary == Some(to) {
         Destination::RunByAgentUnit
@@ -298,6 +399,17 @@ fn copy_executable(from: &Path, to: &Path) -> io::Result<()> {
     staged.as_file().sync_all()?;
     staged.persist(to).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn executable_by_everyone(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.is_file() && metadata.permissions().mode() & 0o111 == 0o111
+}
+
+#[cfg(not(unix))]
+fn executable_by_everyone(metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
 }
 
 #[cfg(unix)]
@@ -478,12 +590,24 @@ fn file_context(_path: &Path) -> Option<String> {
     None
 }
 
-/// The fix for a binary systemd may not execute, as commands.
-pub(super) fn relocation_fix(binary: &Path) -> String {
+/// The fix for a binary systemd may not execute, as commands: copy it to
+/// [`SYSTEM_BINARY`] and reinstall the service for the same data directory
+/// (`None` when it is not known), or, for a binary already there, restore
+/// its label and restart.
+pub(super) fn relocation_fix(binary: &Path, data_dir: Option<&Path>) -> String {
+    use super::agent_service::{shell_quoted, SERVICE_NAME};
+    if binary == Path::new(SYSTEM_BINARY) {
+        return format!(
+            "sudo restorecon -v {SYSTEM_BINARY} && sudo systemctl restart {SERVICE_NAME}"
+        );
+    }
+    let data_dir = data_dir
+        .map(|dir| format!(" --data-dir {}", shell_quoted(dir)))
+        .unwrap_or_default();
     format!(
         "sudo install -m 0755 {binary} {SYSTEM_BINARY} && sudo {SYSTEM_BINARY} agent service \
-         install --binary {SYSTEM_BINARY}",
-        binary = super::agent_service::shell_quoted(binary)
+         install --binary {SYSTEM_BINARY}{data_dir}",
+        binary = shell_quoted(binary)
     )
 }
 
@@ -534,8 +658,92 @@ mod tests {
         assert_eq!(copy_step(Destination::Missing), CopyStep::Copy);
         assert_eq!(copy_step(Destination::LinksToSource), CopyStep::Copy);
         assert_eq!(copy_step(Destination::RunByAgentUnit), CopyStep::Copy);
+        assert_eq!(copy_step(Destination::SameNotExecutable), CopyStep::Copy);
         assert_eq!(copy_step(Destination::Same), CopyStep::Keep);
         assert_eq!(copy_step(Destination::Foreign), CopyStep::Refuse);
+    }
+
+    fn trusted(_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_relocation_trusts_the_binary_it_copies_and_the_directory_it_copies_into() {
+        let plan = plan_service_binary(Path::new("/home/someone/.temps/bin/temps"), false);
+        assert_eq!(
+            plan.paths_to_trust(),
+            vec![
+                (
+                    TrustedPath::Binary,
+                    Path::new("/home/someone/.temps/bin/temps")
+                ),
+                (TrustedPath::BinaryDir, Path::new("/usr/local/bin")),
+            ]
+        );
+        let in_place = plan_service_binary(Path::new("/usr/bin/temps"), false);
+        assert_eq!(
+            in_place.paths_to_trust(),
+            vec![(TrustedPath::Binary, Path::new("/usr/bin/temps"))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_directory_is_resolved_and_one_that_is_the_source_runs_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let real_bin = root.join("opt/temps/bin");
+        fs::create_dir_all(&real_bin).unwrap();
+        let linked_bin = root.join("local-bin");
+        std::os::unix::fs::symlink(&real_bin, &linked_bin).unwrap();
+        let home = root.join("home/.temps/bin/temps");
+
+        // The copy lands in the directory the link points at: that is what
+        // the ownership check walks and what the unit names.
+        let plan = resolve_target(BinaryPlan::Relocate {
+            from: home.clone(),
+            to: linked_bin.join("temps"),
+        })
+        .unwrap();
+        assert_eq!(
+            plan,
+            BinaryPlan::Relocate {
+                from: home,
+                to: real_bin.join("temps"),
+            }
+        );
+
+        // The source already is the target: replacing it with a link to
+        // itself would destroy it.
+        let source = real_bin.join("temps");
+        fs::write(&source, b"build").unwrap();
+        let plan = resolve_target(BinaryPlan::Relocate {
+            from: source.clone(),
+            to: linked_bin.join("temps"),
+        })
+        .unwrap();
+        assert_eq!(plan, BinaryPlan::InPlace(source.clone()));
+        assert_eq!(fs::read(&source).unwrap(), b"build");
+
+        let error = resolve_target(BinaryPlan::Relocate {
+            from: source,
+            to: root.join("missing/temps"),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("missing/temps"), "{error}");
     }
 
     #[test]
@@ -551,6 +759,15 @@ mod tests {
             Destination::Missing
         );
         fs::write(&to, b"new build").unwrap();
+        #[cfg(unix)]
+        {
+            set_mode(&to, 0o644);
+            assert_eq!(
+                inspect_destination(&from, &to, None).unwrap(),
+                Destination::SameNotExecutable
+            );
+            set_mode(&to, 0o755);
+        }
         assert_eq!(
             inspect_destination(&from, &to, None).unwrap(),
             Destination::Same
@@ -592,7 +809,7 @@ mod tests {
             to: to.clone(),
         };
 
-        let relocated = apply(&plan, None).unwrap();
+        let relocated = apply(&plan, None, trusted).unwrap();
 
         assert!(relocated.copied && relocated.linked, "{relocated:?}");
         assert_eq!(fs::read(&to).unwrap(), b"temps build");
@@ -607,8 +824,132 @@ mod tests {
             b"guest agent"
         );
         // Running it again finds the link and changes nothing.
-        let again = apply(&plan, None).unwrap();
+        let again = apply(&plan, None, trusted).unwrap();
         assert!(!again.copied, "{again:?}");
+    }
+
+    /// A source `temps` in `home/.temps/bin` and an empty `usr/local/bin`,
+    /// under `dir` resolved (install plans a canonical source).
+    #[cfg(unix)]
+    fn relocation_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        let dir = fs::canonicalize(dir).unwrap();
+        let home_bin = dir.join("home/.temps/bin");
+        let system_bin = dir.join("usr/local/bin");
+        fs::create_dir_all(&home_bin).unwrap();
+        fs::create_dir_all(&system_bin).unwrap();
+        let from = home_bin.join("temps");
+        fs::write(&from, b"temps build").unwrap();
+        set_mode(&from, 0o755);
+        (from, system_bin.join("temps"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_that_links_to_the_source_is_replaced_by_a_real_copy() {
+        // Left by an earlier install that linked the other way: keeping the
+        // link and then linking the source back would make a loop.
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = relocation_fixture(dir.path());
+        std::os::unix::fs::symlink(&from, &to).unwrap();
+        let plan = BinaryPlan::Relocate {
+            from: from.clone(),
+            to: to.clone(),
+        };
+
+        let relocated = apply(&plan, None, trusted).unwrap();
+
+        assert!(relocated.copied && relocated.linked, "{relocated:?}");
+        let target = fs::symlink_metadata(&to).unwrap();
+        assert!(target.file_type().is_file(), "{target:?}");
+        assert_eq!(fs::read(&to).unwrap(), b"temps build");
+        assert_eq!(fs::read_link(&from).unwrap(), to);
+        assert_eq!(fs::read(&from).unwrap(), b"temps build");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identical_target_that_is_not_executable_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = relocation_fixture(dir.path());
+        fs::write(&to, b"temps build").unwrap();
+        set_mode(&to, 0o644);
+        let plan = BinaryPlan::Relocate {
+            from: from.clone(),
+            to: to.clone(),
+        };
+
+        let relocated = apply(&plan, None, trusted).unwrap();
+
+        assert!(relocated.copied, "{relocated:?}");
+        assert_eq!(mode(&to), 0o755);
+        assert_eq!(fs::read_link(&from).unwrap(), to);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_target_is_refused_before_the_source_is_linked_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = relocation_fixture(dir.path());
+        fs::write(&to, b"temps build").unwrap();
+        set_mode(&to, 0o755);
+        let plan = BinaryPlan::Relocate {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        let checked = to.clone();
+
+        let error = apply(&plan, None, |path| {
+            if path == checked {
+                Err(format!("{} is owned by uid 1000", path.display()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, BinaryInstallError::Untrusted { to: path, .. } if *path == to),
+            "{error}"
+        );
+        assert!(error.to_string().contains("uid 1000"), "{error}");
+        // The old path still is the working binary.
+        let source = fs::symlink_metadata(&from).unwrap();
+        assert!(source.file_type().is_file(), "{source:?}");
+        assert_eq!(fs::read(&from).unwrap(), b"temps build");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_guest_agent_is_not_copied_and_an_older_one_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = relocation_fixture(dir.path());
+        let elsewhere = dir.path().join("writable/temps-vm-agent");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, b"swapped agent").unwrap();
+        let elsewhere = fs::canonicalize(&elsewhere).unwrap();
+        // The guest agent beside the source links out of it.
+        std::os::unix::fs::symlink(&elsewhere, from.with_file_name("temps-vm-agent")).unwrap();
+        let stale = to.with_file_name("temps-vm-agent");
+        fs::write(&stale, b"older agent").unwrap();
+        let plan = BinaryPlan::Relocate {
+            from: from.clone(),
+            to: to.clone(),
+        };
+
+        let relocated = apply(&plan, None, |path| {
+            if path == elsewhere {
+                Err(format!("{} is writable by others", path.display()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        assert!(relocated.copied && relocated.linked, "{relocated:?}");
+        assert!(!stale.exists(), "the older guest agent was left in use");
+        let warning = relocated.warnings.join("\n");
+        assert!(warning.contains("writable by others"), "{warning}");
+        assert!(warning.contains("fetches it from the release"), "{warning}");
     }
 
     #[test]
@@ -623,7 +964,7 @@ mod tests {
             to: to.clone(),
         };
 
-        let error = apply(&plan, None).unwrap_err().to_string();
+        let error = apply(&plan, None, trusted).unwrap_err().to_string();
 
         assert!(error.contains("refusing to replace"), "{error}");
         assert!(error.contains(&to.display().to_string()), "{error}");
@@ -693,12 +1034,34 @@ mod tests {
     }
 
     #[test]
-    fn the_fix_copies_to_the_system_path_and_reinstalls() {
-        let fix = relocation_fix(Path::new("/root/.temps/bin/temps"));
+    fn the_fix_copies_to_the_system_path_and_reinstalls_for_the_same_data_dir() {
+        let fix = relocation_fix(Path::new("/root/.temps/bin/temps"), None);
         assert_eq!(
             fix,
             "sudo install -m 0755 /root/.temps/bin/temps /usr/local/bin/temps && sudo \
              /usr/local/bin/temps agent service install --binary /usr/local/bin/temps"
+        );
+        let fix = relocation_fix(
+            Path::new("/root/.temps/bin/temps"),
+            Some(Path::new("/srv/worker data")),
+        );
+        assert!(
+            fix.ends_with(
+                "agent service install --binary /usr/local/bin/temps --data-dir '/srv/worker data'"
+            ),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn the_fix_for_the_system_binary_relabels_it_in_place() {
+        // Copying /usr/local/bin/temps onto itself fails, and `&&` would skip
+        // the rest.
+        let fix = relocation_fix(Path::new(SYSTEM_BINARY), Some(Path::new("/srv/worker")));
+        assert_eq!(
+            fix,
+            "sudo restorecon -v /usr/local/bin/temps && sudo systemctl restart \
+             temps-agent.service"
         );
     }
 }

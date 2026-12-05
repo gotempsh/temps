@@ -68,9 +68,10 @@ impl UnitStatus {
         status
     }
 
-    /// Up and running its main process.
+    /// Up and running its main process. `active (exited)` is not: with
+    /// `RemainAfterExit=yes` a unit whose process ended stays active.
     pub(super) fn is_running(&self) -> bool {
-        self.active_state == "active" && matches!(self.sub_state.as_str(), "running" | "")
+        self.active_state == "active" && self.sub_state == "running"
     }
 
     /// Down, or waiting to be restarted after its process died.
@@ -190,6 +191,8 @@ impl UnitHost for SystemHost {
 pub(super) struct NotRunning {
     pub unit: String,
     pub binary: PathBuf,
+    /// The data directory the unit runs the agent with, for the fix.
+    pub data_dir: Option<PathBuf>,
     pub status: UnitStatus,
     pub label: BinaryLabel,
     /// Its last log lines, or why they could not be read.
@@ -208,13 +211,15 @@ pub(super) enum StartError {
     Unreadable { unit: String, reason: String },
 }
 
-/// Watch `unit`, which runs `binary`, for `window` after a start: every
-/// `interval` it must not have failed, be waiting to restart, or have
-/// restarted, and at the end it must be running.
+/// Watch `unit`, which runs `binary` with `data_dir`, for `window` after a
+/// start: every `interval` it must not have failed, be waiting to restart,
+/// or have restarted, and at the end it must be running. A sample without
+/// the unit's state is unreadable, never a pass.
 pub(super) fn verify_started(
     host: &impl UnitHost,
     unit: &str,
     binary: &Path,
+    data_dir: Option<&Path>,
     window: Duration,
     interval: Duration,
 ) -> Result<UnitStatus, StartError> {
@@ -231,50 +236,80 @@ pub(super) fn verify_started(
             reason,
         })?;
         last = UnitStatus::parse(&show);
+        if last.active_state.is_empty() || last.sub_state.is_empty() {
+            return Err(StartError::Unreadable {
+                unit: unit.to_string(),
+                reason: format!("`systemctl show` returned no ActiveState or SubState: {show:?}"),
+            });
+        }
         let baseline = *baseline.get_or_insert(last.restarts());
         if last.has_failed() || last.restarts() > baseline {
-            return Err(not_running(host, unit, binary, last));
+            return Err(not_running(host, unit, binary, data_dir, last));
         }
     }
     if !last.is_running() {
-        return Err(not_running(host, unit, binary, last));
+        return Err(not_running(host, unit, binary, data_dir, last));
     }
     Ok(last)
 }
 
-fn not_running(host: &impl UnitHost, unit: &str, binary: &Path, status: UnitStatus) -> StartError {
+fn not_running(
+    host: &impl UnitHost,
+    unit: &str,
+    binary: &Path,
+    data_dir: Option<&Path>,
+    status: UnitStatus,
+) -> StartError {
     StartError::NotRunning(Box::new(NotRunning {
         unit: unit.to_string(),
         binary: binary.to_path_buf(),
+        data_dir: data_dir.map(Path::to_path_buf),
         label: host.binary_label(binary),
         journal: host.journal_tail(unit, JOURNAL_LINES),
         status,
     }))
 }
 
-/// Why `binary` could not be executed, and the fix, for a 203/EXEC.
-pub(super) fn exec_failure_hint(binary: &Path, label: &BinaryLabel) -> String {
+/// Why `binary`, run with `data_dir`, could not be executed, and the fix,
+/// for a 203/EXEC.
+pub(super) fn exec_failure_hint(
+    binary: &Path,
+    data_dir: Option<&Path>,
+    label: &BinaryLabel,
+) -> String {
     let shown = binary.display();
+    let fix = binary::relocation_fix(binary, data_dir);
+    // Already where it should be: only its label can be wrong.
+    let at_system_path = binary == Path::new(binary::SYSTEM_BINARY);
     if label.blocks_systemd() {
         let context = label.context.as_deref().unwrap_or_default();
         let kind = label.kind().unwrap_or_default();
+        let remedy = if at_system_path {
+            "Restore its default label and restart the service"
+        } else {
+            "Copy it to a system path and point the service there"
+        };
         return format!(
             "systemd could not execute {shown} (status=203/EXEC): SELinux is enforcing and the \
              binary is labelled {context}. systemd may not execute {kind} files, which is what \
-             files under /root and /home get. Copy it to a system path and point the service \
-             there:\n  {}",
-            binary::relocation_fix(binary)
+             files under /root and /home get. {remedy}:\n  {fix}"
         );
     }
     if label.mode == SelinuxMode::Enforcing {
         let context = label.context.as_deref().unwrap_or("an unknown label");
+        let remedy = if at_system_path {
+            "Restoring its default label fixes a label systemd may not execute".to_string()
+        } else {
+            format!(
+                "Installing it to {} fixes a label systemd may not execute",
+                binary::SYSTEM_BINARY
+            )
+        };
         return format!(
             "systemd could not execute {shown} (status=203/EXEC). SELinux is enforcing and the \
              binary is labelled {context}: look for a denial with `ausearch -m avc -ts recent`. \
-             Also check that it exists, is executable and is built for this CPU. Installing it \
-             to {} fixes a label systemd may not execute:\n  {}",
-            binary::SYSTEM_BINARY,
-            binary::relocation_fix(binary)
+             Also check that it exists, is executable and is built for this CPU. {remedy}:\n  \
+             {fix}"
         );
     }
     format!(
@@ -288,6 +323,7 @@ fn render_not_running(failure: &NotRunning) -> String {
     let NotRunning {
         unit,
         binary,
+        data_dir,
         status,
         label,
         journal,
@@ -295,7 +331,7 @@ fn render_not_running(failure: &NotRunning) -> String {
     let mut message = format!("{unit} is not running: {}.", status.summary());
     if status.exec_failed() {
         message.push('\n');
-        message.push_str(&exec_failure_hint(binary, label));
+        message.push_str(&exec_failure_hint(binary, data_dir.as_deref(), label));
     } else {
         message.push_str(" The agent exits on its own; its log lines below say why.");
     }
@@ -431,6 +467,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/usr/local/bin/temps"),
+            None,
             WINDOW,
             INTERVAL,
         )
@@ -446,6 +483,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/root/.temps/bin/temps"),
+            Some(Path::new("/root/.temps")),
             WINDOW,
             INTERVAL,
         )
@@ -462,6 +500,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/usr/local/bin/temps"),
+            None,
             WINDOW,
             INTERVAL,
         )
@@ -479,6 +518,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/usr/local/bin/temps"),
+            None,
             WINDOW,
             INTERVAL,
         )
@@ -501,6 +541,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/usr/local/bin/temps"),
+            None,
             WINDOW,
             INTERVAL,
         )
@@ -517,6 +558,7 @@ mod tests {
             &host,
             UNIT,
             Path::new("/root/.temps/bin/temps"),
+            Some(Path::new("/root/.temps")),
             WINDOW,
             INTERVAL,
         )
@@ -537,7 +579,8 @@ mod tests {
         assert!(
             error.contains(
                 "sudo install -m 0755 /root/.temps/bin/temps /usr/local/bin/temps && sudo \
-                 /usr/local/bin/temps agent service install --binary /usr/local/bin/temps"
+                 /usr/local/bin/temps agent service install --binary /usr/local/bin/temps \
+                 --data-dir /root/.temps"
             ),
             "{error}"
         );
@@ -553,7 +596,7 @@ mod tests {
 
     #[test]
     fn the_exec_failure_without_selinux_names_the_other_causes() {
-        let hint = exec_failure_hint(Path::new("/srv/temps"), &no_selinux());
+        let hint = exec_failure_hint(Path::new("/srv/temps"), None, &no_selinux());
         assert!(hint.contains("status=203/EXEC"), "{hint}");
         assert!(hint.contains("noexec"), "{hint}");
         assert!(!hint.contains("SELinux"), "{hint}");
@@ -565,9 +608,67 @@ mod tests {
             mode: SelinuxMode::Enforcing,
             context: Some("system_u:object_r:var_lib_t:s0".to_string()),
         };
-        let hint = exec_failure_hint(Path::new("/var/lib/temps/temps"), &label);
+        let hint = exec_failure_hint(Path::new("/var/lib/temps/temps"), None, &label);
         assert!(hint.contains("ausearch -m avc"), "{hint}");
         assert!(hint.contains("var_lib_t"), "{hint}");
+    }
+
+    #[test]
+    fn an_active_unit_whose_process_exited_is_not_running() {
+        // `RemainAfterExit=yes` in a drop-in keeps a unit active after its
+        // process ends: there is no agent.
+        let exited = RUNNING.replace("SubState=running", "SubState=exited");
+        let host = FakeHost::new(&[&exited], no_selinux());
+        let error = verify_started(
+            &host,
+            UNIT,
+            Path::new("/usr/local/bin/temps"),
+            None,
+            WINDOW,
+            INTERVAL,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("temps-agent.service is not running: active (exited)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_sample_without_the_unit_state_is_unreadable() {
+        for show in ["", "ActiveState=active\nNRestarts=0\n"] {
+            let host = FakeHost::new(&[RUNNING, show], no_selinux());
+            let error = verify_started(
+                &host,
+                UNIT,
+                Path::new("/usr/local/bin/temps"),
+                None,
+                WINDOW,
+                INTERVAL,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, StartError::Unreadable { reason, .. }
+                    if reason.contains("no ActiveState or SubState")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_exec_failure_of_the_system_binary_relabels_it_rather_than_copying_it_onto_itself() {
+        let hint = exec_failure_hint(
+            Path::new(binary::SYSTEM_BINARY),
+            Some(Path::new("/root/.temps")),
+            &enforcing_home(),
+        );
+        assert!(hint.contains("Restore its default label"), "{hint}");
+        assert!(
+            hint.contains("sudo restorecon -v /usr/local/bin/temps"),
+            "{hint}"
+        );
+        assert!(!hint.contains("sudo install -m 0755"), "{hint}");
     }
 
     #[test]
@@ -575,6 +676,7 @@ mod tests {
         let message = render_not_running(&NotRunning {
             unit: UNIT.to_string(),
             binary: PathBuf::from("/usr/local/bin/temps"),
+            data_dir: None,
             status: UnitStatus::parse("ActiveState=failed\nSubState=failed\nResult=exit-code\n"),
             label: no_selinux(),
             journal: Err("journalctl is not in /usr/bin or /bin".to_string()),
