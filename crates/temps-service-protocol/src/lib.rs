@@ -297,20 +297,42 @@ pub struct ContainerDnsConfig {
     pub search: Vec<String>,
 }
 
+/// What a container's resolver settings say about whether it resolves
+/// `*.temps.local`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerResolver {
+    /// The settings Temps gives a container with the cluster resolver: a
+    /// nameserver, with the `temps.local` search domain that Temps sets only
+    /// beside that resolver.
+    Cluster,
+    /// No nameserver: Docker's embedded DNS with the host's servers, which
+    /// does not answer `*.temps.local`. Only a new container changes this.
+    DockerEmbedded,
+    /// Nameservers without the `temps.local` search domain, so not set by
+    /// Temps. Whether they answer `*.temps.local` cannot be told from the
+    /// settings: an operator's container may name the cluster resolver
+    /// without the search domain and still resolve a full overlay name.
+    Custom,
+}
+
 impl ContainerDnsConfig {
     /// The search domain Temps sets beside its cluster resolver on every
     /// container it gives that resolver.
     pub const CLUSTER_SEARCH_DOMAIN: &'static str = "temps.local";
 
-    /// Whether these are the settings Temps gives a container that resolves
-    /// `*.temps.local`: a nameserver, with the `temps.local` search domain
-    /// that is set only beside the cluster resolver.
-    pub fn uses_cluster_resolver(&self) -> bool {
-        !self.servers.is_empty()
-            && self
-                .search
-                .iter()
-                .any(|domain| domain == Self::CLUSTER_SEARCH_DOMAIN)
+    /// Which kind of resolver these settings give the container.
+    pub fn resolver(&self) -> ContainerResolver {
+        if self.servers.is_empty() {
+            ContainerResolver::DockerEmbedded
+        } else if self
+            .search
+            .iter()
+            .any(|domain| domain == Self::CLUSTER_SEARCH_DOMAIN)
+        {
+            ContainerResolver::Cluster
+        } else {
+            ContainerResolver::Custom
+        }
     }
 }
 
@@ -1664,31 +1686,36 @@ mod tests {
         ));
         let dns = wired.dns.expect("a container's DNS settings are reported");
         assert_eq!(dns.servers, vec!["10.237.4.1".to_string()]);
-        assert!(dns.uses_cluster_resolver());
+        assert_eq!(dns.resolver(), ContainerResolver::Cluster);
 
         let embedded = ServiceContainerRuntime::from_inspect(&inspect_with_dns(None, None));
         let dns = embedded
             .dns
             .expect("no DNS settings is still a reported answer");
         assert_eq!(dns, ContainerDnsConfig::default());
-        assert!(!dns.uses_cluster_resolver());
+        assert_eq!(dns.resolver(), ContainerResolver::DockerEmbedded);
     }
 
     #[test]
-    fn only_the_cluster_resolver_with_its_search_domain_counts() {
+    fn only_a_container_without_nameservers_is_known_to_lack_the_resolver() {
         let nameserver_only = ContainerDnsConfig {
-            servers: vec!["1.1.1.1".to_string()],
+            servers: vec!["10.237.4.1".to_string()],
             search: Vec::new(),
         };
-        assert!(
-            !nameserver_only.uses_cluster_resolver(),
-            "a custom nameserver without temps.local is not the cluster resolver"
+        assert_eq!(
+            nameserver_only.resolver(),
+            ContainerResolver::Custom,
+            "a nameserver without temps.local may still be the cluster resolver"
         );
         let search_only = ContainerDnsConfig {
             servers: Vec::new(),
             search: vec!["temps.local".to_string()],
         };
-        assert!(!search_only.uses_cluster_resolver());
+        assert_eq!(
+            search_only.resolver(),
+            ContainerResolver::DockerEmbedded,
+            "a search domain without a nameserver still uses Docker's embedded DNS"
+        );
     }
 
     #[test]

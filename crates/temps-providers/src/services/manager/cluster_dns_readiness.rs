@@ -20,7 +20,9 @@
 //! container, and it changes nothing: the operator decides when to recreate
 //! the container.
 
-use crate::remote_service_client::{AgentSupport, ContainerDnsConfig, ServiceContainerRuntime};
+use crate::remote_service_client::{
+    AgentSupport, ContainerDnsConfig, ContainerResolver, ServiceContainerRuntime,
+};
 use crate::services::*;
 use chrono::{DateTime, Utc};
 use sea_orm::EntityTrait;
@@ -55,7 +57,9 @@ pub enum ClusterDnsReadiness {
     /// PostgreSQL containers the resolver. Recreating the container gives it
     /// one; `action` says how.
     CreatedBeforeClusterDns,
-    /// The container's resolver could not be read; `reason` says why.
+    /// Whether the container resolves overlay names is not known: its
+    /// resolver could not be read, or it uses nameservers Temps did not set.
+    /// Backups are not refused; `reason` says why.
     Unknown,
 }
 
@@ -186,6 +190,25 @@ pub(crate) fn control_plane_reason(service_name: &str) -> String {
     )
 }
 
+/// The reason given for a container whose nameservers Temps did not set:
+/// whether they answer overlay names is not known from its settings, so its
+/// backups are not refused for it and the connection check decides.
+pub(crate) fn custom_resolver_reason(
+    service_name: &str,
+    host: &ServiceHost,
+    servers: &[String],
+) -> String {
+    format!(
+        "Service {service_name} on {} uses DNS server(s) {} without the temps.local search \
+         domain, so Temps did not set them and cannot tell from its settings whether they \
+         resolve overlay addresses (*.temps.local). Its backups are not refused for this; the \
+         backup's connection check reports whether the object store is reachable from the \
+         container",
+        host.phrase(),
+        servers.join(", ")
+    )
+}
+
 /// The reason given for an imported container on the control plane without
 /// the resolver: Start only restarts it, so the operator recreates it.
 pub(crate) fn imported_reason(service_name: &str, container: Option<&str>) -> String {
@@ -238,9 +261,18 @@ pub(crate) fn assess_cluster_dns(
         )
     } else {
         match &facts.reading {
-            ContainerDnsReading::Reported(dns) if dns.uses_cluster_resolver() => {
+            ContainerDnsReading::Reported(dns) if dns.resolver() == ContainerResolver::Cluster => {
                 (ClusterDnsReadiness::Ready, None, None)
             }
+            ContainerDnsReading::Reported(dns) if dns.resolver() == ContainerResolver::Custom => (
+                ClusterDnsReadiness::Unknown,
+                Some(custom_resolver_reason(
+                    &facts.service_name,
+                    &facts.host,
+                    &dns.servers,
+                )),
+                None,
+            ),
             ContainerDnsReading::Reported(_) => match facts.host {
                 ServiceHost::ControlPlane if facts.imported => (
                     ClusterDnsReadiness::CreatedBeforeClusterDns,
@@ -767,6 +799,47 @@ mod tests {
             at(),
         );
         assert!(overlay_blocker(&status, "http://archive.temps.local:9000").is_none());
+    }
+
+    /// An operator's container may name the cluster resolver without the
+    /// `temps.local` search domain; a backup uses the full overlay name, so
+    /// it can still work. Such nameservers are not proof of a missing
+    /// resolver: the backup is not refused, and its connection check decides.
+    #[test]
+    fn nameservers_temps_did_not_set_do_not_block_the_backup() {
+        let custom = ContainerDnsConfig {
+            servers: vec!["10.237.0.1".to_string()],
+            search: Vec::new(),
+        };
+        for imported in [true, false] {
+            let mut facts = facts(
+                ServiceHost::ControlPlane,
+                ContainerDnsReading::Reported(custom.clone()),
+            );
+            facts.imported = imported;
+            let status = assess_cluster_dns(facts, at());
+            assert!(!status.cluster_dns_ready);
+            assert_eq!(status.state, ClusterDnsReadiness::Unknown);
+            assert_eq!(status.action, None);
+            let reason = status.reason.clone().expect("a reason is given");
+            assert!(
+                reason.starts_with(
+                    "Service orders-db on the control plane uses DNS server(s) 10.237.0.1 \
+                     without the temps.local search domain"
+                ),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("Its backups are not refused for this"),
+                "{reason}"
+            );
+            assert!(overlay_blocker(&status, "http://archive.temps.local:9000").is_none());
+        }
+
+        let on_worker =
+            assess_cluster_dns(facts(worker(), ContainerDnsReading::Reported(custom)), at());
+        assert_eq!(on_worker.state, ClusterDnsReadiness::Unknown);
+        assert!(overlay_blocker(&on_worker, "http://archive.temps.local:9000").is_none());
     }
 
     #[test]

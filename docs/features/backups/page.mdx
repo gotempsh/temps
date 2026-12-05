@@ -184,6 +184,8 @@ A container gets the cluster resolver only when it is created, and a restart kee
 - **An imported service** runs in your own container, which Temps never recreates, so stopping and starting it only restarts it. Recreate the container yourself with the control plane's cluster resolver as its DNS server and `temps.local` as its search domain, mounting its existing data volume.
 - **On a worker**, recreate the container; restarting it does not help. Temps cannot recreate it for you there yet: a new container that mounts the service's existing data volume keeps its data, while deleting the service deletes it.
 
+A container whose DNS servers Temps did not set (no `temps.local` search domain, as in a container you created yourself) is reported as unknown rather than stale: Temps cannot tell from its settings whether those servers resolve overlay names, so its backups are not refused for it, and the connection check shows whether the store is reachable.
+
 `GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`: `stop_and_start_service` or `recreate_container`).
 
 ## Restore from Backup

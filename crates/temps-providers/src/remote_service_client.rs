@@ -17,7 +17,7 @@ pub use temps_providers_core::remote_params::{RemotePortMapping, RemoteServiceCr
 use crate::services::ExternalServiceError;
 use crate::workload::ServiceWorkloadError;
 pub use temps_service_protocol::{
-    ContainerDnsConfig, MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult,
+    ContainerDnsConfig, ContainerResolver, MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult,
     MariadbBinlogCoordinate, MariadbDumpBackupRequest, MariadbDumpBackupResult,
     MariadbPhysicalBackupRequest, MariadbPhysicalBackupResult, MariadbRestoreRequest,
     MariadbRestoreResult, MongodbBackupMode, MongodbBackupRequest, MongodbBackupResult,
