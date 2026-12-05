@@ -397,7 +397,7 @@ FORCE_WEB_BUILD=1 cargo build                # debug build with the web UI
   failing or pending); Greptile reviewed that head and scored it 5/5, and
   CodeRabbit, if it reviewed, left no open findings; no unresolved thread and
   no review requesting changes; the PR is up to date with `main`, conflict-free
-  and not a draft; the change carries tests that ran in CI; and it does not touch
+  and not a draft; a change in behaviour carries tests that ran in CI; and it does not touch
   migrations that drop, rename or rewrite data, authentication, permissions or
   secrets, CI workflows, release or versioning files, user-data deletion, or
   dependency major versions. Anything else waits for a maintainer. Never
