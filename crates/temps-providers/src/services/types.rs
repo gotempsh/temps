@@ -400,11 +400,21 @@ pub struct ClusterHealthReport {
     /// still being set up" apart from "the cluster has no standby".
     pub configured_standbys: usize,
     /// Data members whose container Temps recorded as not running (stopped,
-    /// exited, failed), by container name. A member like that is not being
-    /// set up: it is down, and the protection verdict says so. Only feeds
-    /// [`Self::protection`]'s sentence; not part of the response.
+    /// exited, failed). A member like that is not being set up: it is down,
+    /// and the protection verdict says so. Only feeds [`Self::protection`]'s
+    /// sentence; not part of the response.
     #[serde(skip)]
-    pub down_members: Vec<String>,
+    pub down_members: Vec<DownMember>,
+}
+
+/// A data member of a cluster that is not running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownMember {
+    pub container_name: String,
+    /// Its provisioning failed, so a Start cannot bring it back: it has to
+    /// be removed and the replica added again. Otherwise it was stopped (or
+    /// exited) and a Start resumes it.
+    pub provisioning_failed: bool,
 }
 
 /// Whether a cluster could fail over if its primary failed right now.
@@ -493,17 +503,45 @@ impl ClusterHealthReport {
                 },
             };
         }
+        // No standby can take over and Temps recorded a data member as down:
+        // that is the cause to act on, whatever state the monitor last saw it
+        // in (a standby stopped during its initial copy still reads as
+        // catching up there). Waiting will not fix it.
+        // Only with a standby configured: starting the only data member
+        // cannot create one, so that case keeps the add-a-replica advice.
+        if self.configured_standbys > 0 && !self.down_members.is_empty() {
+            let names = |failed: bool| {
+                self.down_members
+                    .iter()
+                    .filter(|m| m.provisioning_failed == failed)
+                    .map(|m| m.container_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let (stopped, failed) = (names(false), names(true));
+            let mut detail =
+                "Not protected: no standby can take over if the primary fails.".to_string();
+            if !stopped.is_empty() {
+                detail.push_str(&format!(
+                    " Member(s) {stopped} are not running: start the service's stopped \
+                     members to restore failover."
+                ));
+            }
+            if !failed.is_empty() {
+                detail.push_str(&format!(
+                    " Member(s) {failed} did not finish provisioning: remove them and add the \
+                     replica again."
+                ));
+            }
+            return ClusterProtection {
+                state: ClusterProtectionState::NotProtected,
+                detail,
+            };
+        }
         if standbys.is_empty() {
             return ClusterProtection {
                 state: ClusterProtectionState::NotProtected,
-                detail: if !self.down_members.is_empty() {
-                    format!(
-                        "Not protected: member(s) {} are not running, so no standby can take \
-                         over if the primary fails. Start the service's stopped members to \
-                         restore failover",
-                        self.down_members.join(", ")
-                    )
-                } else if self.configured_standbys > 0 {
+                detail: if self.configured_standbys > 0 {
                     format!(
                         "Not yet protected: {} standby member(s) are still being set up and \
                          have not registered with the monitor. The cluster cannot fail over \
@@ -536,15 +574,10 @@ impl ClusterHealthReport {
                 ),
             };
         }
-        let not_running = if self.down_members.is_empty() {
-            String::new()
-        } else {
-            format!(". Not running: {}", self.down_members.join(", "))
-        };
         ClusterProtection {
             state: ClusterProtectionState::NotProtected,
             detail: format!(
-                "Not protected: no standby is a healthy, promotable secondary ({}){not_running}",
+                "Not protected: no standby is a healthy, promotable secondary ({})",
                 standbys
                     .iter()
                     .map(|m| format!(
@@ -1053,34 +1086,85 @@ mod tests {
     fn a_stopped_standby_is_reported_down_not_being_set_up() {
         let mut report = health_report(vec![cluster_member_health("app-ha-1", "single")]);
         report.configured_standbys = 1;
-        report.down_members = vec!["app-ha-2".to_string()];
+        report.down_members = vec![stopped("app-ha-2")];
         let protection = report.protection();
         assert_eq!(protection.state, ClusterProtectionState::NotProtected);
         assert!(
             protection
                 .detail
-                .starts_with("Not protected: member(s) app-ha-2 are not running")
+                .contains("Member(s) app-ha-2 are not running: start")
                 && !protection.detail.contains("being set up"),
             "{}",
             protection.detail
         );
     }
 
-    /// A stopped standby the monitor still lists is named as not running
-    /// beside its monitor state.
+    fn stopped(name: &str) -> DownMember {
+        DownMember {
+            container_name: name.to_string(),
+            provisioning_failed: false,
+        }
+    }
+
+    /// A standby whose provisioning failed is not resumed by a Start: the
+    /// verdict says how to bring it back instead, beside a stopped one.
     #[test]
-    fn an_unhealthy_listed_standby_that_is_stopped_is_named() {
-        let mut standby = cluster_member_health("app-ha-2", "secondary");
-        standby.health = 0;
-        let mut report = health_report(vec![cluster_member_health("app-ha-1", "primary"), standby]);
-        report.configured_standbys = 1;
-        report.down_members = vec!["app-ha-2".to_string()];
-        let protection = report.protection();
+    fn a_standby_that_failed_provisioning_is_not_told_to_start() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-1", "single")]);
+        report.configured_standbys = 2;
+        report.down_members = vec![
+            stopped("app-ha-2"),
+            DownMember {
+                container_name: "app-ha-3".to_string(),
+                provisioning_failed: true,
+            },
+        ];
+        let detail = report.protection().detail;
         assert!(
-            protection.detail.ends_with("Not running: app-ha-2"),
-            "{}",
-            protection.detail
+            detail.contains("Member(s) app-ha-2 are not running: start")
+                && detail.contains(
+                    "Member(s) app-ha-3 did not finish provisioning: remove them and add the \
+                     replica again"
+                )
+                && !detail.contains("app-ha-2, app-ha-3"),
+            "{detail}"
         );
+    }
+
+    /// A cluster with one data member, stopped, has no standby to start:
+    /// the verdict keeps telling the operator to add one.
+    #[test]
+    fn a_lone_stopped_primary_is_still_told_to_add_a_replica() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-1", "single")]);
+        report.configured_standbys = 0;
+        report.down_members = vec![stopped("app-ha-1")];
+        let detail = report.protection().detail;
+        assert!(detail.ends_with("Add a replica member"), "{detail}");
+    }
+
+    /// A stopped standby the monitor still lists, whether as an unhealthy
+    /// secondary or still catching up (stopped during its initial copy), is
+    /// named as not running, never as something to wait for.
+    #[test]
+    fn a_stopped_standby_the_monitor_still_lists_is_named_not_awaited() {
+        for state in ["secondary", "catchingup", "wait_standby"] {
+            let mut standby = cluster_member_health("app-ha-2", state);
+            standby.health = 0;
+            let mut report =
+                health_report(vec![cluster_member_health("app-ha-1", "primary"), standby]);
+            report.configured_standbys = 1;
+            report.down_members = vec![stopped("app-ha-2")];
+            let protection = report.protection();
+            assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+            assert!(
+                protection
+                    .detail
+                    .contains("Member(s) app-ha-2 are not running: start")
+                    && !protection.detail.contains("catching up"),
+                "{state}: {}",
+                protection.detail
+            );
+        }
     }
 
     /// Seen live: the first member registers as `init` with goal `single`
