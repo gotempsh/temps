@@ -17,8 +17,6 @@ homepage.workspace = true
 temps-core = { path = "../temps-core" }
 clickhouse = { workspace = true }
 chrono = { workspace = true }
-# Only used by the one-shot raw probe that reads the compression method byte
-# off a response the `clickhouse` client could not decode.
 rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
