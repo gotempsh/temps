@@ -95,6 +95,10 @@ export interface AgentSandboxSettings {
   max_memory_limit_mb?: number | null
   max_pids_limit?: number | null
   max_sandboxes_per_user?: number | null
+  /// Range sandbox networks get their subnets from; `null` = 10.204.0.0/14.
+  network_pool_cidr?: string | null
+  /// Prefix length of each sandbox network's block; `null` = /27.
+  network_pool_prefix_len?: number | null
 }
 
 export interface PreviewGatewaySettings {

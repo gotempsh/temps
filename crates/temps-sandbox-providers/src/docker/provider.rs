@@ -265,23 +265,8 @@ impl SandboxProvider for DockerSandboxProvider {
             .iter()
             .any(|network| network.name.as_deref() == Some(network_name))
         {
-            self.docker
-                .create_network(bollard::models::NetworkCreateRequest {
-                    name: network_name.to_string(),
-                    driver: Some("bridge".to_string()),
-                    internal: Some(true),
-                    enable_ipv6: Some(false),
-                    labels: Some(HashMap::from([(
-                        "sh.temps.sandbox-data-network".to_string(),
-                        "true".to_string(),
-                    )])),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| AgentError::SandboxProviderUnavailable {
-                    provider: "docker".to_string(),
-                    reason: format!("create application network '{network_name}': {error}"),
-                })?;
+            self.create_sandbox_data_network(network_name, &handle.sandbox_name)
+                .await?;
         }
 
         // Revoke stale membership before granting new membership. If a later
@@ -559,6 +544,7 @@ impl SandboxProvider for DockerSandboxProvider {
         );
 
         let access_mount = self.close_service_access_for_destroy(handle).await?;
+        let data_networks = self.sandbox_data_networks(&handle.sandbox_id).await;
         // Stop gracefully (5s timeout), then force remove
         let _ = self
             .docker
@@ -608,6 +594,12 @@ impl SandboxProvider for DockerSandboxProvider {
         let _ = self
             .remove_isolated_sandbox_network(&handle.sandbox_name)
             .await;
+        // Its data networks hold subnets too, and only ever joined this
+        // sandbox to its services. A rebuild under the same id creates its
+        // data network again when it joins them.
+        for network in &data_networks {
+            self.remove_data_network_if_unused(network).await;
+        }
 
         // Only remove the named home volume when the caller asks for a
         // full purge (session *delete*, or ephemeral agent runs). On a

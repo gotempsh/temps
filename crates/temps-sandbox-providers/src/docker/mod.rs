@@ -19,17 +19,18 @@ use super::{
     ExecStream, OnStreamEventCallback, PtyAttachment, RuntimeCompatibility, SandboxCreateConfig,
     SandboxEgressPolicy, SandboxExecResult, SandboxHandle, SandboxProvider, PTY_AGENT_SOCKET,
 };
+#[cfg(test)]
+use crate::docker_network_isolation::create_host_isolated_network;
 use crate::docker_network_isolation::{
-    create_host_isolated_network, has_host_isolation, with_host_isolation,
+    create_host_isolated_network_in_pool, has_host_isolation, with_host_isolation,
 };
 #[cfg(test)]
 use crate::docker_network_isolation::{
     BRIDGE_GATEWAY_MODE_IPV4_OPTION, BRIDGE_INHIBIT_IPV4_OPTION,
 };
-use temps_agent_core::error::{
-    is_network_pool_exhausted, network_pool_exhausted_reason, AgentError,
-};
+use temps_agent_core::error::{sandbox_network_range_exhausted_reason, AgentError};
 use temps_agent_core::OnEventCallback;
+use temps_docker_util::subnet_pool::{configured_pool, shared_allocator, SubnetPoolError};
 
 // Items the submodules name as `super::X`, which before the split resolved
 // in `crate::sandbox`.
@@ -39,6 +40,7 @@ use super::{
 };
 
 mod create;
+mod data_network;
 mod service_access;
 pub use service_access::ServiceAccessTarget;
 mod egress;
@@ -69,6 +71,7 @@ pub use image::{
 pub(crate) use create::{HOME_VOLUME_PREFIX, HOME_VOLUME_SCHEME};
 pub use network::{sandbox_network_name, SANDBOX_PREVIEW_GATEWAY_LABEL};
 
+use data_network::SANDBOX_DATA_NETWORK_LABEL;
 use egress::{
     recovered_container_matches_egress_policy, sandbox_container_environment,
     sandbox_egress_proxy_name, sandbox_mcp_relay_url, SANDBOX_EGRESS_POLICY_LABEL,
@@ -83,7 +86,7 @@ use image::ensure_mutable_rebuild_target;
 use network::{
     application_network_connection_order, container_is_parked, docker_network_matches_policy,
     effective_sandbox_network, is_managed_sandbox_network, network_labelled_for_another_gateway,
-    ORPHANED_NETWORK_MIN_AGE, SANDBOX_NETWORK_OWNER_LABEL,
+    sandbox_network_error, ORPHANED_NETWORK_MIN_AGE, SANDBOX_NETWORK_OWNER_LABEL,
 };
 
 #[cfg(test)]

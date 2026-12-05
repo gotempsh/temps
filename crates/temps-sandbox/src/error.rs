@@ -569,7 +569,7 @@ pub fn from_agent_error(sandbox_id: &str, err: AgentError) -> SandboxError {
         };
     }
     if let Some(reason) = err.network_pool_exhaustion() {
-        let reason = if reason.contains("default-address-pools") {
+        let reason = if temps_agent_core::error::carries_network_capacity_guidance(reason) {
             reason.to_string()
         } else {
             temps_agent_core::error::network_pool_exhausted_reason(sandbox_id, reason)
@@ -1066,6 +1066,28 @@ mod tests {
                 assert_eq!(sandbox_id, "sbx_abc");
                 assert!(reason.contains("default-address-pools"), "{reason}");
                 assert!(reason.contains("Stop sandboxes"), "{reason}");
+            }
+            other => panic!("expected NetworkCapacityExhausted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_sandbox_network_range_is_a_capacity_error_passed_on_as_is() {
+        let reason = temps_agent_core::error::sandbox_network_range_exhausted_reason(
+            "temps-sandbox-abc",
+            "no free /27 block left in 10.204.0.0/14",
+        );
+        let err = from_agent_error(
+            "sbx_abc",
+            AgentError::SandboxProviderUnavailable {
+                provider: "docker".into(),
+                reason: reason.clone(),
+            },
+        );
+        match err {
+            SandboxError::NetworkCapacityExhausted { reason: got, .. } => {
+                assert_eq!(got, reason);
+                assert!(!got.contains("default-address-pools"), "{got}");
             }
             other => panic!("expected NetworkCapacityExhausted, got {other:?}"),
         }

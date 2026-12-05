@@ -561,6 +561,7 @@ impl DoctorCommand {
         // Server info (OS, architecture, containers running)
         match timeout(CHECK_TIMEOUT, docker.info()).await {
             Ok(Ok(info)) => {
+                report.add("Address pools", address_pools_result(&info));
                 let os = info
                     .operating_system
                     .unwrap_or_else(|| "unknown".to_string());
@@ -2158,6 +2159,19 @@ fn update_check_result(
             "Newest {channel_name} release is {latest}; this build ({current}) is not a release \
              tag, so the two cannot be compared"
         )),
+    }
+}
+
+/// Whether the daemon still hands out networks from Docker's built-in
+/// address pools, about 31 per host, which every deployment, managed service
+/// and compose project network takes one of.
+fn address_pools_result(info: &bollard::models::SystemInfo) -> CheckResult {
+    use crate::commands::host_preflight::{configured_address_pools, docker_default_pools_message};
+    let pools = configured_address_pools(info);
+    if pools.is_empty() {
+        CheckResult::Warn(docker_default_pools_message())
+    } else {
+        CheckResult::Pass(format!("default-address-pools: {}", pools.join(", ")))
     }
 }
 

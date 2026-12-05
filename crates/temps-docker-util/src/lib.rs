@@ -42,6 +42,7 @@ pub mod image_user;
 pub mod network;
 pub mod own_network;
 pub mod pull;
+pub mod subnet_pool;
 pub mod upload;
 
 #[cfg(test)]

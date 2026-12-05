@@ -1049,6 +1049,10 @@ pub struct ConfigService {
     /// [`ConfigService::subscribe_managed_service_healthchecks`].
     managed_service_healthchecks:
         tokio::sync::watch::Sender<Option<crate::ManagedServiceHealthcheckSettings>>,
+    /// The sandbox network range of the newest settings snapshot that reached
+    /// the cache, fed like `build_limits`. See
+    /// [`ConfigService::subscribe_sandbox_network_pool`].
+    sandbox_network_pool: tokio::sync::watch::Sender<Option<crate::SandboxNetworkPoolSettings>>,
     /// The ClickHouse wire-compression mode this process builds its clients
     /// with. Resolved once at startup from the stored
     /// `clickhouse.compression` setting (see
@@ -1114,6 +1118,7 @@ impl ConfigService {
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
             managed_service_healthchecks: tokio::sync::watch::channel(None).0,
+            sandbox_network_pool: tokio::sync::watch::channel(None).0,
             clickhouse_compression: ClickHouseCompression::default(),
         }
     }
@@ -1144,6 +1149,20 @@ impl ConfigService {
         self.managed_service_healthchecks.subscribe()
     }
 
+    /// Follow the sandbox network range (`agent_sandbox.network_pool_cidr`
+    /// and `agent_sandbox.network_pool_prefix_len`).
+    ///
+    /// Like [`Self::subscribe_build_limits`]: the receiver holds the latest
+    /// value (`None` until settings have been read once) and is notified only
+    /// when the range changes, whichever process saved it. The sandbox
+    /// provider allocates the networks it creates after that from the new
+    /// range.
+    pub fn subscribe_sandbox_network_pool(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::SandboxNetworkPoolSettings>> {
+        self.sandbox_network_pool.subscribe()
+    }
+
     /// Hand the settings that have subscribers, from a snapshot that is
     /// becoming the cached one, to them. Called under the settings-cache
     /// generation guard, like [`publish_process_wide_settings`], so a stale
@@ -1159,6 +1178,14 @@ impl ConfigService {
                 *current = Some(healthchecks);
                 true
             });
+        let pool = settings.agent_sandbox.network_pool();
+        self.sandbox_network_pool.send_if_modified(|current| {
+            if current.as_ref() == Some(&pool) {
+                return false;
+            }
+            *current = Some(pool);
+            true
+        });
     }
 
     fn publish_build_limits(&self, settings: &AppSettings) {
@@ -7025,6 +7052,55 @@ mod tests {
         assert!(
             !defaults.has_changed().expect("sender alive"),
             "a save that leaves the healthcheck defaults alone must not wake subscribers"
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_network_pool_subscribers_see_loaded_and_changed_ranges_only() {
+        let row = |cidr: Option<&str>, preview_domain: &str| {
+            let mut s = AppSettings::default();
+            s.agent_sandbox.network_pool_cidr = cidr.map(str::to_string);
+            let mut data = s.to_json();
+            data["preview_domain"] = serde_json::json!(preview_domain);
+            settings::Model {
+                id: 1,
+                data,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                vec![row(None, "a.example.com")],
+                vec![row(Some("172.30.0.0/16"), "a.example.com")],
+                vec![row(Some("172.30.0.0/16"), "b.example.com")],
+            ])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let mut pool = svc.subscribe_sandbox_network_pool();
+        assert_eq!(*pool.borrow_and_update(), None, "nothing loaded yet");
+
+        svc.invalidate_settings_cache().await;
+        assert!(pool.has_changed().expect("sender alive"));
+        assert_eq!(
+            *pool.borrow_and_update(),
+            Some(crate::SandboxNetworkPoolSettings::default())
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(pool.has_changed().expect("sender alive"));
+        assert_eq!(
+            pool.borrow_and_update()
+                .as_ref()
+                .and_then(|pool| pool.cidr.clone())
+                .as_deref(),
+            Some("172.30.0.0/16")
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(
+            !pool.has_changed().expect("sender alive"),
+            "a save that leaves the sandbox network range alone must not wake subscribers"
         );
     }
 

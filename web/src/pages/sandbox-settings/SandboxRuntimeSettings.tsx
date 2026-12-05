@@ -50,6 +50,13 @@ import {
   type SandboxApiLimitsDraft,
   type WorkspaceFileLimitsDraft,
 } from './sandbox-limits'
+import {
+  BLOCK_PREFIX_RANGE,
+  DEFAULT_BLOCK_PREFIX,
+  DEFAULT_NETWORK_RANGE,
+  networkRangeSummary,
+  validateNetworkRange,
+} from './sandbox-network-range'
 import { SandboxNodesCard } from '@/components/sandboxes/SandboxNodesCard'
 import {
   MicrosandboxBackendOption,
@@ -185,6 +192,8 @@ export function SandboxRuntimeSettings() {
     useState<WorkspaceFileLimitsDraft>(DEFAULT_WORKSPACE_FILE_LIMITS)
   const [apiLimits, setApiLimits] =
     useState<SandboxApiLimitsDraft>(NO_API_LIMITS)
+  const [networkRange, setNetworkRange] = useState('')
+  const [blockPrefix, setBlockPrefix] = useState<number | undefined>(undefined)
   const [isDirty, setIsDirty] = useState(false)
 
   const [rebuilding, setRebuilding] = useState(false)
@@ -228,6 +237,8 @@ export function SandboxRuntimeSettings() {
         max_pids_limit: s.max_pids_limit ?? undefined,
         max_sandboxes_per_user: s.max_sandboxes_per_user ?? undefined,
       })
+      setNetworkRange(s.network_pool_cidr ?? '')
+      setBlockPrefix(s.network_pool_prefix_len ?? undefined)
     }
     if (settings?.ai_config) {
       setGlobalConfigRepo(settings.ai_config.config_repo || '')
@@ -334,6 +345,11 @@ export function SandboxRuntimeSettings() {
       toast.error(apiLimitValues.message)
       return
     }
+    const range = validateNetworkRange(networkRange, blockPrefix)
+    if (!range.ok) {
+      toast.error(range.message)
+      return
+    }
     // An entry the server would never match is a typo, not a choice: hold
     // the save until it is fixed rather than storing it.
     const allowlistProblem = configRepoAllowlistProblem(configRepoAllowlist)
@@ -365,6 +381,8 @@ export function SandboxRuntimeSettings() {
           providers: settings?.agent_sandbox?.providers ?? {},
           sandbox_backend: sandboxBackend,
           ...apiLimitValues.limits,
+          network_pool_cidr: range.cidr,
+          network_pool_prefix_len: range.prefixLen,
         },
         ai_config: {
           ...(settings?.ai_config ?? {}),
@@ -591,6 +609,52 @@ export function SandboxRuntimeSettings() {
               than the host has. Sandboxes already created are not changed, and
               the per-user cap counts a user&apos;s sandboxes that are not
               destroyed; workspace-owned sandboxes and autofix runs are exempt.
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Sandbox networks</CardTitle>
+            <CardDescription>
+              Each sandbox gets its own small network from this range, on every
+              node. Leave the boxes empty for{' '}
+              {`${DEFAULT_NETWORK_RANGE} in /${DEFAULT_BLOCK_PREFIX} blocks`}.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="sandbox-network-range">Network range</Label>
+              <Input
+                id="sandbox-network-range"
+                placeholder={DEFAULT_NETWORK_RANGE}
+                value={networkRange}
+                onChange={(event) => {
+                  setNetworkRange(event.target.value)
+                  setIsDirty(true)
+                }}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="sandbox-network-block">Block size (prefix)</Label>
+              <NumberInput
+                id="sandbox-network-block"
+                min={BLOCK_PREFIX_RANGE.min}
+                max={BLOCK_PREFIX_RANGE.max}
+                inputMode="numeric"
+                placeholder={`/${DEFAULT_BLOCK_PREFIX}`}
+                value={blockPrefix}
+                onValueChange={(value) => {
+                  setBlockPrefix(value)
+                  setIsDirty(true)
+                }}
+              />
+            </div>
+            <p className="text-xs text-muted-foreground sm:col-span-2">
+              {networkRangeSummary(networkRange, blockPrefix)}. Keep it clear of
+              your VPN, VPC and cluster ranges; blocks a Docker network or a
+              host route already uses are skipped. Existing networks keep their
+              subnets.
             </p>
           </CardContent>
         </Card>

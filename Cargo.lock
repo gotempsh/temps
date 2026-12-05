@@ -13477,6 +13477,7 @@ dependencies = [
  "temps-clickhouse",
  "temps-config",
  "temps-core",
+ "temps-docker-util",
  "temps-entities",
  "temps-test-utils",
  "tokio",
@@ -13850,6 +13851,7 @@ dependencies = [
  "futures",
  "http 1.5.0",
  "http-body-util",
+ "ipnet",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -13859,6 +13861,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -15921,6 +15924,7 @@ dependencies = [
  "hex",
  "http 1.5.0",
  "http-body-util",
+ "ipnet",
  "libc",
  "microsandbox",
  "rand 0.10.4",

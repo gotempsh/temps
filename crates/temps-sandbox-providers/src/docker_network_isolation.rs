@@ -4,7 +4,9 @@
 use bollard::errors::Error;
 use bollard::models::NetworkCreateRequest;
 use bollard::Docker;
+use ipnet::Ipv4Net;
 use std::collections::HashMap;
+use temps_docker_util::subnet_pool::{shared_allocator, SubnetPool, SubnetPoolError};
 
 pub const BRIDGE_GATEWAY_MODE_IPV4_OPTION: &str = "com.docker.network.bridge.gateway_mode_ipv4";
 pub const BRIDGE_INHIBIT_IPV4_OPTION: &str = "com.docker.network.bridge.inhibit_ipv4";
@@ -88,6 +90,34 @@ pub async fn create_host_isolated_network(
                 .await
                 .map(|_| ())
         }
+    }
+}
+
+/// Like [`create_host_isolated_network`], with the subnet taken from `pool`
+/// instead of Docker's `default-address-pools` (see
+/// [`temps_docker_util::subnet_pool`]). Returns the block the network got.
+pub async fn create_host_isolated_network_in_pool(
+    docker: &Docker,
+    request: NetworkCreateRequest,
+    pool: &SubnetPool,
+) -> Result<Ipv4Net, SubnetPoolError> {
+    let allocator = shared_allocator();
+    let request = with_host_isolation(request);
+    match allocator
+        .create_network(docker, request.clone(), pool)
+        .await
+    {
+        Err(SubnetPoolError::Create { source, .. }) if rejects_isolated_gateway_mode(&source) => {
+            tracing::warn!(
+                network = %request.name,
+                modern_error = %source,
+                "Docker does not support isolated gateway mode; using the equivalent internal inhibit_ipv4 policy"
+            );
+            allocator
+                .create_network(docker, with_legacy_host_isolation(request), pool)
+                .await
+        }
+        created => created,
     }
 }
 

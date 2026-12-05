@@ -356,16 +356,23 @@ pub fn image_pull_failure_reason(image: &str, cause: &str) -> String {
     format!("{IMAGE_PULL_REASON_PREFIX}{image}: {cause}")
 }
 
+/// What [`sandbox_network_range_exhausted_reason`] says, so the reason is
+/// recognised as exhaustion, with its guidance, after it crossed the worker
+/// HTTP boundary as a string.
+const SANDBOX_NETWORK_RANGE_EXHAUSTED: &str = "the sandbox network range has no free block left";
+
 /// Substrings (lower case) that identify Docker having no subnet left to hand
 /// to a new network. The first is the daemon's message when every
 /// `default-address-pools` range is carved up; the second is the same
-/// condition on older engines; the third is our own reworded message.
-const NETWORK_POOL_EXHAUSTED_MARKERS: [&str; 3] = [
+/// condition on older engines; the third is our own reworded message; the
+/// last is Temps' own sandbox network range running out.
+const NETWORK_POOL_EXHAUSTED_MARKERS: [&str; 4] = [
     "all predefined address pools have been fully subnetted",
     "could not find an available, non-overlapping ipv4 address pool",
     // What `network_pool_exhausted_reason` itself says, so the reworded
     // message is still recognised once the daemon's text is not in it.
     "docker has no free address pool left",
+    SANDBOX_NETWORK_RANGE_EXHAUSTED,
 ];
 
 /// Whether `message` is the Docker daemon refusing to create a network
@@ -394,6 +401,27 @@ pub fn network_pool_exhausted_reason(sandbox: &str, cause: &str) -> String {
          configuration (daemon.json, for example a larger `base` range with a `size` of 24) and \
          restart Docker."
     )
+}
+
+/// Build the reason for a sandbox whose network could not be created because
+/// every block of the sandbox network range Temps allocates from is in use.
+/// `cause` names the range, the block size and what holds it. Stopped
+/// sandboxes have already given their isolated networks back by then.
+pub fn sandbox_network_range_exhausted_reason(sandbox: &str, cause: &str) -> String {
+    format!(
+        "Sandbox '{sandbox}' could not get a network: {SANDBOX_NETWORK_RANGE_EXHAUSTED} \
+         ({cause}). Stopped sandboxes have already released their isolated networks, so the \
+         range is held by running sandboxes, the data networks of sandboxes that still exist, \
+         and other Docker networks or routes of this host inside it. Destroy sandboxes you no \
+         longer need, or give sandboxes a wider network range or smaller blocks in Settings > \
+         Sandboxes (network range)."
+    )
+}
+
+/// Whether `reason` already tells the operator how to get address space back,
+/// so it is passed on as it is rather than wrapped in more guidance.
+pub fn carries_network_capacity_guidance(reason: &str) -> bool {
+    reason.contains("default-address-pools") || reason.contains(SANDBOX_NETWORK_RANGE_EXHAUSTED)
 }
 
 impl AgentError {
@@ -528,6 +556,23 @@ mod image_pull_tests {
         ));
         assert!(!is_network_pool_exhausted(
             "network temps-sandbox-x already exists"
+        ));
+    }
+
+    #[test]
+    fn sandbox_network_range_exhaustion_is_recognised_with_its_remedy() {
+        let reason = sandbox_network_range_exhausted_reason(
+            "temps-sandbox-abc",
+            "no free /27 block left in 10.204.0.0/14",
+        );
+        assert!(is_network_pool_exhausted(&reason), "{reason}");
+        assert!(carries_network_capacity_guidance(&reason), "{reason}");
+        assert!(reason.contains("temps-sandbox-abc"), "{reason}");
+        assert!(reason.contains("10.204.0.0/14"), "{reason}");
+        assert!(reason.contains("Destroy sandboxes"), "{reason}");
+        assert!(reason.contains("Settings > Sandboxes"), "{reason}");
+        assert!(!carries_network_capacity_guidance(
+            "all predefined address pools have been fully subnetted"
         ));
     }
 

@@ -161,6 +161,29 @@ enum HostSandbox {
 /// is always [`HostSandbox::NoLocal`]: neither a reachable daemon nor
 /// `TEMPS_ALLOW_LOCAL_SANDBOX` may put a sandbox on a control plane, and in
 /// particular there is never an unsandboxed fallback there.
+/// Allocate the sandbox networks this process creates from the stored range,
+/// and from every range saved after it (by this process or another one),
+/// without a restart. Networks that already exist keep their subnets.
+fn follow_sandbox_network_pool(
+    settings: &temps_config::AgentSandboxSettings,
+    config: &temps_config::ConfigService,
+) {
+    let initial = settings.network_pool();
+    temps_docker_util::subnet_pool::apply_settings(initial.cidr.as_deref(), initial.prefix_len);
+    let mut changes = config.subscribe_sandbox_network_pool();
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let current = changes.borrow_and_update().clone();
+            if let Some(pool) = current {
+                temps_docker_util::subnet_pool::apply_settings(
+                    pool.cidr.as_deref(),
+                    pool.prefix_len,
+                );
+            }
+        }
+    });
+}
+
 fn host_sandbox_choice(
     local_workloads: bool,
     docker_reachable: bool,
@@ -902,6 +925,7 @@ impl TempsPlugin for AgentsPlugin {
                 decode_platform_settings(record.map(|record| record.data))?
             };
             let global_sandbox = platform_settings.agent_sandbox;
+            follow_sandbox_network_pool(&global_sandbox, &platform_config_service);
             let preview_gateway_settings = platform_settings.preview_gateway;
             // One handle for the sandbox provider and the gateway's settings
             // endpoint, so a rename reaches the sandboxes created after it.

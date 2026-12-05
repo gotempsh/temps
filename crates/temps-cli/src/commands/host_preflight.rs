@@ -169,6 +169,36 @@ pub struct HostFacts {
     pub listeners: Vec<Listener>,
     /// The host's VXLAN devices, each with what it belongs to (ADR 062).
     pub vxlan_devices: Vec<(VxlanDevice, HolderFacts)>,
+    /// The daemon's `default-address-pools` as `base/size` strings: empty
+    /// when it uses Docker's built-in pools, `None` when Docker could not be
+    /// asked.
+    pub docker_address_pools: Option<Vec<String>>,
+}
+
+/// What Docker's built-in address pools hold when `default-address-pools` is
+/// not set: 172.17.0.0/16 to 172.31.0.0/16 in /16s and 192.168.0.0/16 in
+/// /20s.
+pub const DOCKER_BUILT_IN_POOL_NETWORKS: usize = 31;
+
+/// The `daemon.json` setting suggested instead of the built-in pools: the same
+/// private range Docker already uses, in /24 blocks, so it holds 4096
+/// networks and stays clear of the ranges Temps uses itself (the mesh's
+/// `10.201.0.0/16`, the compute pool's `10.202.0.0/16` and sandbox networks'
+/// `10.204.0.0/14`).
+pub const SUGGESTED_DOCKER_ADDRESS_POOLS: &str =
+    r#""default-address-pools": [{"base": "172.16.0.0/12", "size": 24}]"#;
+
+/// The warning for a daemon on Docker's built-in address pools.
+pub fn docker_default_pools_message() -> String {
+    format!(
+        "Docker on this machine uses its built-in address pools, which hold about \
+         {DOCKER_BUILT_IN_POOL_NETWORKS} networks. Temps gives sandbox networks subnets from its \
+         own range, but every deployment, managed service and compose project network still \
+         takes a whole /16 or /20 from these pools, and once they are used up creating one \
+         fails with \"all predefined address pools have been fully subnetted\". Set {} in \
+         /etc/docker/daemon.json and restart Docker; existing networks keep their subnets.",
+        SUGGESTED_DOCKER_ADDRESS_POOLS
+    )
 }
 
 /// One thing a check found.
@@ -219,6 +249,8 @@ pub enum Finding {
         /// default was assumed.
         assumed: bool,
     },
+    /// Docker uses its built-in address pools, about 31 networks per host.
+    DockerDefaultAddressPools,
 }
 
 impl Finding {
@@ -234,6 +266,9 @@ impl Finding {
             // The fix may be on the control plane (a new network ID), which
             // the node must have joined for.
             Self::VxlanIdInUse { .. } => false,
+            // The node works until the pools run out; raising them needs a
+            // Docker restart the operator schedules.
+            Self::DockerDefaultAddressPools => false,
         }
     }
 
@@ -351,6 +386,7 @@ impl Finding {
                 }
                 message
             }
+            Self::DockerDefaultAddressPools => docker_default_pools_message(),
         }
     }
 }
@@ -568,6 +604,14 @@ pub fn assess(
         });
     }
 
+    if facts
+        .docker_address_pools
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        assessment.findings.push(Finding::DockerDefaultAddressPools);
+    }
+
     for port in ports {
         if let Some(listener) = facts.listeners.iter().find(|listener| {
             listener.address.port() == *port
@@ -699,6 +743,7 @@ pub async fn gather(saved: Option<&temps_node_agent::AgentConfig>) -> HostFacts 
         interfaces: interface_names(),
         listeners: if linux { listeners() } else { Vec::new() },
         vxlan_devices: vxlan_devices().await,
+        docker_address_pools: docker_address_pools().await,
     }
 }
 
@@ -796,6 +841,34 @@ fn applied_alloc(mesh_key_dir: &std::path::Path, field: &str) -> Option<String> 
         .get(field)?
         .as_str()
         .map(str::to_string)
+}
+
+/// The daemon's configured `default-address-pools`, or `None` when Docker
+/// does not answer.
+async fn docker_address_pools() -> Option<Vec<String>> {
+    let docker = bollard::Docker::connect_with_defaults().ok()?;
+    let info = tokio::time::timeout(std::time::Duration::from_secs(5), docker.info())
+        .await
+        .ok()?
+        .ok()?;
+    Some(configured_address_pools(&info))
+}
+
+/// The configured pools of a daemon's `info` as `base/size`; empty when
+/// none are set (Docker then reports `null`).
+pub fn configured_address_pools(info: &bollard::models::SystemInfo) -> Vec<String> {
+    info.default_address_pools
+        .iter()
+        .flatten()
+        .map(|pool| {
+            format!(
+                "{} in /{}",
+                pool.base.as_deref().unwrap_or("?"),
+                pool.size
+                    .map_or_else(|| "?".to_string(), |size| size.to_string())
+            )
+        })
+        .collect()
 }
 
 async fn docker_networks() -> Vec<HostNetwork> {
@@ -1090,6 +1163,63 @@ mod tests {
     fn a_clean_host_passes() {
         let assessment = assess(&admin(), join("https://cp.example"), &[80, 443], true);
         assert_eq!(assessment, Assessment::default());
+    }
+
+    #[test]
+    fn docker_on_its_built_in_address_pools_is_a_warning_with_the_fix() {
+        let facts = HostFacts {
+            docker_address_pools: Some(Vec::new()),
+            ..admin()
+        };
+        let assessment = assess(&facts, join("https://cp.example"), &[], true);
+        assert_eq!(
+            assessment.findings,
+            vec![Finding::DockerDefaultAddressPools]
+        );
+        assert_eq!(assessment.blocking(false), None);
+        let message = Finding::DockerDefaultAddressPools.message();
+        assert!(message.contains("default-address-pools"), "{message}");
+        assert!(message.contains("/etc/docker/daemon.json"), "{message}");
+        assert!(message.contains("172.16.0.0/12"), "{message}");
+
+        // Configured pools, or a Docker that did not answer: nothing to say.
+        for pools in [Some(vec!["172.16.0.0/12 in /24".to_string()]), None] {
+            let facts = HostFacts {
+                docker_address_pools: pools,
+                ..admin()
+            };
+            assert!(assess(&facts, Purpose::ServiceInstall, &[], true)
+                .findings
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn configured_address_pools_are_read_from_docker_info() {
+        let info: bollard::models::SystemInfo = serde_json::from_value(serde_json::json!({
+            "DefaultAddressPools": [{"Base": "172.16.0.0/12", "Size": 24}]
+        }))
+        .unwrap();
+        assert_eq!(
+            configured_address_pools(&info),
+            vec!["172.16.0.0/12 in /24"]
+        );
+        let unset: bollard::models::SystemInfo =
+            serde_json::from_value(serde_json::json!({"DefaultAddressPools": null})).unwrap();
+        assert!(configured_address_pools(&unset).is_empty());
+    }
+
+    #[test]
+    fn the_suggested_pools_stay_clear_of_the_ranges_temps_uses() {
+        use temps_docker_util::subnet_pool::{overlaps, DEFAULT_SUBNET_POOL};
+        let suggested: ipnet::Ipv4Net = "172.16.0.0/12".parse().unwrap();
+        assert!(SUGGESTED_DOCKER_ADDRESS_POOLS.contains("172.16.0.0/12"));
+        for temps_range in ["10.201.0.0/16", "10.202.0.0/16", DEFAULT_SUBNET_POOL] {
+            assert!(
+                !overlaps(&suggested, &temps_range.parse().unwrap()),
+                "{temps_range}"
+            );
+        }
     }
 
     #[test]

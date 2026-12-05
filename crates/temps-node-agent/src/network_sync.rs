@@ -330,6 +330,27 @@ struct WirePeerListResponse {
     /// control planes that predate per-cluster network IDs: 42/4789.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vxlan: Option<WireVxlan>,
+    /// The range sandbox networks on this node get their subnets from.
+    /// Absent from control planes that predate it: the agent keeps the range
+    /// it uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_network_pool: Option<WireSandboxNetworkPool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct WireSandboxNetworkPool {
+    #[serde(default)]
+    cidr: Option<String>,
+    #[serde(default)]
+    prefix_len: Option<u8>,
+}
+
+/// Allocate the sandbox networks this agent creates from the range the
+/// control plane sent; keep the current one when it sent none.
+fn apply_sandbox_network_pool(pool: Option<&WireSandboxNetworkPool>) {
+    if let Some(pool) = pool {
+        temps_docker_util::subnet_pool::apply_settings(pool.cidr.as_deref(), pool.prefix_len);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -746,6 +767,11 @@ async fn run(
         // ADR 062: the network ID to follow comes with every payload, also
         // one without an allocation, and is reported from the first poll on
         // so the control plane knows this node can follow a change.
+        // The sandbox network range comes with every payload too: sandboxes
+        // run on workers without multi-host networking as well.
+        if let Ok(payload) = &polled {
+            apply_sandbox_network_pool(payload.sandbox_network_pool.as_ref());
+        }
         let polled =
             polled.and_then(|payload| payload.transport().map(|transport| (payload, transport)));
         if let Ok((payload, transport)) = &polled {
@@ -2062,6 +2088,7 @@ pub async fn bootstrap_mesh(
         cluster_dns_enabled: false,
         wireguard: Some(wire),
         vxlan: None,
+        sandbox_network_pool: None,
     };
     let path = snapshot_path(config);
     tokio::task::spawn_blocking(move || save_snapshot(&path, &snapshot))
@@ -3387,6 +3414,7 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let previous = PreviousOverlay::from_snapshot(&snapshot).unwrap();
         assert_eq!(previous.node_id, "00000000-0000-0000-0000-00000000002a");
@@ -3400,6 +3428,24 @@ mod tests {
             ..snapshot
         };
         assert_eq!(PreviousOverlay::from_snapshot(&unallocated), None);
+    }
+
+    #[test]
+    fn the_sandbox_network_range_is_read_from_the_peer_list_when_sent() {
+        let sent: WirePeerListResponse = serde_json::from_str(
+            r#"{"peers": [], "sandbox_network_pool": {"cidr": "172.30.0.0/16", "prefix_len": 28}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sent.sandbox_network_pool,
+            Some(WireSandboxNetworkPool {
+                cidr: Some("172.30.0.0/16".into()),
+                prefix_len: Some(28),
+            })
+        );
+        // An older control plane sends none: the agent keeps its range.
+        let older: WirePeerListResponse = serde_json::from_str(r#"{"peers": []}"#).unwrap();
+        assert_eq!(older.sandbox_network_pool, None);
     }
 
     // ADR-024: cluster_dns_enabled must default to false when the field is
@@ -3944,6 +3990,7 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let base = overlay_fingerprint(&payload, None);
         assert_eq!(base, overlay_fingerprint(&payload.clone(), None));

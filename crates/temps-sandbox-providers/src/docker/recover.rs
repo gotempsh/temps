@@ -93,6 +93,17 @@ impl DockerSandboxProvider {
                 "Released isolated networks of sandboxes that no longer exist"
             );
         }
+        // Data networks of destroyed sandboxes, left behind by versions that
+        // never removed them.
+        let reaped = self
+            .reap_orphaned_data_networks(ORPHANED_NETWORK_MIN_AGE)
+            .await;
+        if reaped > 0 {
+            tracing::info!(
+                networks = reaped,
+                "Released data networks of sandboxes that no longer exist"
+            );
+        }
         Ok(())
     }
 

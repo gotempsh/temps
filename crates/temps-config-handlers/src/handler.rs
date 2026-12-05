@@ -1171,6 +1171,12 @@ pub struct AgentSandboxSettingsMasked {
     /// Most live sandboxes per user; `null` = unlimited.
     #[schema(minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Range sandbox networks get their subnets from; `null` = `10.204.0.0/14`.
+    #[schema(example = "10.204.0.0/14")]
+    pub network_pool_cidr: Option<String>,
+    /// Prefix length of each sandbox network's block; `null` = /27.
+    #[schema(minimum = 16, maximum = 29)]
+    pub network_pool_prefix_len: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1344,6 +1350,8 @@ impl From<AppSettings> for AppSettingsResponse {
                 max_memory_limit_mb: settings.agent_sandbox.max_memory_limit_mb,
                 max_pids_limit: settings.agent_sandbox.max_pids_limit,
                 max_sandboxes_per_user: settings.agent_sandbox.max_sandboxes_per_user,
+                network_pool_cidr: settings.agent_sandbox.network_pool_cidr,
+                network_pool_prefix_len: settings.agent_sandbox.network_pool_prefix_len,
             },
             ai_config: settings.ai_config,
             preview_gateway: PreviewGatewaySettingsMasked {
@@ -3319,6 +3327,28 @@ fn validate_sandbox_limits(sandbox: &temps_config::AgentSandboxSettings) -> Resu
     Ok(())
 }
 
+/// The sandbox network range must be one every node can allocate from: a
+/// private IPv4 range given by its network address, cut into /16 to /29
+/// blocks. Checked here so a bad value is refused when it is saved, not when
+/// the next sandbox is created on some node.
+fn validate_sandbox_network_pool(
+    sandbox: &temps_config::AgentSandboxSettings,
+) -> Result<(), Problem> {
+    temps_docker_util::subnet_pool::pool_from_settings(
+        sandbox.network_pool_cidr.as_deref(),
+        sandbox.network_pool_prefix_len,
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Sandbox Network Range")
+            .detail(format!(
+                "agent_sandbox.network_pool_cidr / agent_sandbox.network_pool_prefix_len: {error}"
+            ))
+            .build()
+    })
+}
+
 /// Host-default sandbox backend accepted in platform settings. Selecting a
 /// backend this host can't run is allowed (the settings page shows its
 /// onboarding state); the agents plugin only routes to registered backends.
@@ -4034,6 +4064,7 @@ async fn update_settings(
 
     validate_sandbox_backend(settings.agent_sandbox.sandbox_backend.as_deref())?;
     validate_sandbox_limits(&settings.agent_sandbox)?;
+    validate_sandbox_network_pool(&settings.agent_sandbox)?;
 
     validate_monitoring_settings(&settings.monitoring)?;
     validate_scrape_interval_maximum(&settings.monitoring, &stored_settings.monitoring)?;
@@ -5281,6 +5312,39 @@ mod tests {
         };
         let response = serde_json::to_value(AppSettingsResponse::from(settings)).unwrap();
         assert_eq!(response["public_ingress_url"], "https://hooks.example.com");
+    }
+
+    #[test]
+    fn sandbox_network_range_must_be_a_private_range_of_usable_blocks() {
+        assert!(validate_sandbox_network_pool(&AgentSandboxSettings::default()).is_ok());
+        let range = |cidr: Option<&str>, prefix_len: Option<u8>| AgentSandboxSettings {
+            network_pool_cidr: cidr.map(str::to_string),
+            network_pool_prefix_len: prefix_len,
+            ..Default::default()
+        };
+        assert!(validate_sandbox_network_pool(&range(Some("172.30.0.0/16"), Some(28))).is_ok());
+        assert!(validate_sandbox_network_pool(&range(None, Some(24))).is_ok());
+        for (cidr, prefix_len) in [
+            (Some("8.8.0.0/16"), None),
+            (Some("10.204.0.1/14"), None),
+            (Some("not-a-range"), None),
+            (None, Some(30)),
+            (None, Some(12)),
+            (Some("10.204.0.0/24"), Some(20)),
+        ] {
+            let problem = validate_sandbox_network_pool(&range(cidr, prefix_len))
+                .expect_err(&format!("{cidr:?} /{prefix_len:?}"));
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+            let detail = problem
+                .body
+                .get("detail")
+                .and_then(|d| d.as_str())
+                .unwrap_or_default();
+            assert!(
+                detail.contains("agent_sandbox.network_pool_cidr"),
+                "{detail}"
+            );
+        }
     }
 
     #[test]
@@ -7111,11 +7175,18 @@ mod tests {
                 max_memory_limit_mb: None,
                 max_pids_limit: None,
                 max_sandboxes_per_user: None,
+                network_pool_cidr: Some("172.30.0.0/16".into()),
+                network_pool_prefix_len: Some(28),
             },
             ..Default::default()
         };
 
         let response = AppSettingsResponse::from(settings);
+        assert_eq!(
+            response.agent_sandbox.network_pool_cidr.as_deref(),
+            Some("172.30.0.0/16")
+        );
+        assert_eq!(response.agent_sandbox.network_pool_prefix_len, Some(28));
 
         assert_eq!(response.agent_sandbox.cpu_limit, 8.0);
         assert_eq!(response.agent_sandbox.memory_limit_mb, 16_384);

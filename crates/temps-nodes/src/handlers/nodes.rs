@@ -871,6 +871,7 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::network::PeerListResponse,
         crate::handlers::network::WireguardMeshEntry,
         crate::handlers::network::VxlanEntry,
+        crate::handlers::network::SandboxNetworkPoolEntry,
         crate::handlers::network::WireguardMeshSelfEntry,
         crate::handlers::network::WireguardMeshPeerEntry,
         crate::handlers::network::RegisterWireguardMeshRequest,

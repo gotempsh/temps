@@ -1394,6 +1394,21 @@ pub struct AgentSandboxSettings {
     /// Network access level: "full" (unrestricted), "restricted" (Temps network only), "none" (no network)
     #[schema(example = "full")]
     pub network_mode: String,
+    /// Private IPv4 range the networks Temps creates per sandbox (its
+    /// isolated network and its data network) get their subnets from, on the
+    /// control plane and on every worker. `None` = `10.204.0.0/14`. Networks
+    /// that already exist keep their subnets when it changes. Must not
+    /// overlap the cluster's mesh or compute ranges; blocks that overlap a
+    /// Docker network or a route of the host are skipped either way.
+    #[serde(default)]
+    #[schema(example = "10.204.0.0/14")]
+    pub network_pool_cidr: Option<String>,
+    /// Prefix length of each sandbox network's block in `network_pool_cidr`,
+    /// /16 to /29. `None` = /27 (29 usable addresses, 8192 networks in the
+    /// default range).
+    #[serde(default)]
+    #[schema(example = 27, minimum = 16, maximum = 29)]
+    pub network_pool_prefix_len: Option<u8>,
     /// Default isolation backend for sandboxes: "docker" (default),
     /// "firecracker" (ADR-029; requires `temps firecracker setup`) or
     /// "microsandbox" (ADR-050, experimental; requires `temps microsandbox
@@ -1491,6 +1506,8 @@ impl Default for AgentSandboxSettings {
             cpu_limit: 4.0,
             memory_limit_mb: 8192,
             network_mode: "full".to_string(),
+            network_pool_cidr: None,
+            network_pool_prefix_len: None,
             sandbox_backend: None,
             allowed_node_ids: None,
             max_cpu_limit: None,
@@ -1501,7 +1518,23 @@ impl Default for AgentSandboxSettings {
     }
 }
 
+/// The sandbox network range as stored: `None` for the built-in range or
+/// block size. Published by [`crate::ConfigService::subscribe_sandbox_network_pool`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxNetworkPoolSettings {
+    pub cidr: Option<String>,
+    pub prefix_len: Option<u8>,
+}
+
 impl AgentSandboxSettings {
+    /// The configured sandbox network range.
+    pub fn network_pool(&self) -> SandboxNetworkPoolSettings {
+        SandboxNetworkPoolSettings {
+            cidr: self.network_pool_cidr.clone(),
+            prefix_len: self.network_pool_prefix_len,
+        }
+    }
+
     /// Returns the per-provider config, falling back to the deprecated flat
     /// `auth_type` / `api_key_encrypted` fields when the provider entry is
     /// missing. New code reads through this helper so legacy settings rows

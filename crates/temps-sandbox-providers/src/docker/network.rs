@@ -14,7 +14,7 @@ pub(super) fn docker_network_matches_policy(
     let managed_sandbox_data_network = network
         .labels
         .as_ref()
-        .and_then(|labels| labels.get("sh.temps.sandbox-data-network"))
+        .and_then(|labels| labels.get(SANDBOX_DATA_NETWORK_LABEL))
         .is_some_and(|value| value == "true");
     network.enable_ipv6 == Some(false)
         && network.internal == Some(internal)
@@ -44,6 +44,21 @@ pub(super) fn effective_sandbox_network(
         requested_network_mode.unwrap_or(provider_network_mode),
         container_name,
     )
+}
+
+/// The provider error for a network of sandbox `container_name` that could
+/// not be created in the sandbox network range. A full range says how to get
+/// space back; anything else names the network, the block and Docker's answer.
+pub(super) fn sandbox_network_error(container_name: &str, source: &SubnetPoolError) -> AgentError {
+    let reason = if source.is_exhausted() {
+        sandbox_network_range_exhausted_reason(container_name, &source.to_string())
+    } else {
+        format!("create a network for sandbox '{container_name}': {source}")
+    };
+    AgentError::SandboxProviderUnavailable {
+        provider: "docker".to_string(),
+        reason,
+    }
 }
 
 pub fn sandbox_network_name(container_name: &str) -> String {
@@ -644,42 +659,36 @@ impl DockerSandboxProvider {
         let network = match inspected {
             Ok(network) => network,
             Err(error) if docker_error_is_not_found(&error) => {
-                let mut created = create_host_isolated_network(
+                // The subnet comes from the sandbox network range, not
+                // Docker's default pools, which hold about 30 networks.
+                let pool = configured_pool();
+                let mut created = create_host_isolated_network_in_pool(
                     &self.docker,
                     isolated_sandbox_network_request(name, container_name, gateway),
+                    &pool,
                 )
                 .await;
-                // Docker hands out a subnet per network from a finite pool.
-                // Networks of sandboxes that no longer exist hold subnets for
+                // Networks of sandboxes that no longer exist hold blocks for
                 // nothing, so release those and retry once before telling the
-                // operator the host is out of address space.
-                if created
-                    .as_ref()
-                    .err()
-                    .is_some_and(|source| is_network_pool_exhausted(&source.to_string()))
-                    && self
-                        .reap_orphaned_sandbox_networks(gateway, ORPHANED_NETWORK_MIN_AGE)
-                        .await
-                        > 0
+                // operator the range is full.
+                if created.as_ref().is_err_and(SubnetPoolError::is_exhausted)
+                    && self.reap_orphaned_networks(gateway).await > 0
                 {
-                    created = create_host_isolated_network(
+                    created = create_host_isolated_network_in_pool(
                         &self.docker,
                         isolated_sandbox_network_request(name, container_name, gateway),
+                        &pool,
                     )
                     .await;
                 }
-                created.map_err(|source| {
-                    let cause = source.to_string();
-                    let reason = if is_network_pool_exhausted(&cause) {
-                        network_pool_exhausted_reason(container_name, &cause)
-                    } else {
-                        format!("create isolated network for sandbox '{container_name}': {cause}")
-                    };
-                    AgentError::SandboxProviderUnavailable {
-                        provider: "docker".to_string(),
-                        reason,
-                    }
-                })?;
+                let subnet =
+                    created.map_err(|source| sandbox_network_error(container_name, &source))?;
+                tracing::debug!(
+                    network = name,
+                    sandbox = container_name,
+                    %subnet,
+                    "Created isolated sandbox network"
+                );
                 self.docker
                     .inspect_network(
                         name,

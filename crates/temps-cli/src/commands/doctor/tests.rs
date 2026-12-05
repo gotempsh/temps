@@ -1106,3 +1106,25 @@ fn geolite_is_looked_up_where_serve_opens_it() {
         CheckResult::Pass(path) if path == in_data_dir.display().to_string()
     ));
 }
+
+#[test]
+fn docker_on_its_built_in_address_pools_warns_with_the_fix() {
+    let unset = bollard::models::SystemInfo::default();
+    let CheckResult::Warn(message) = address_pools_result(&unset) else {
+        panic!("built-in pools must warn");
+    };
+    assert!(message.contains("default-address-pools"), "{message}");
+    assert!(message.contains("restart Docker"), "{message}");
+
+    let configured = bollard::models::SystemInfo {
+        default_address_pools: Some(vec![bollard::models::SystemInfoDefaultAddressPools {
+            base: Some("172.16.0.0/12".to_string()),
+            size: Some(24),
+        }]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        address_pools_result(&configured),
+        CheckResult::Pass(detail) if detail.contains("172.16.0.0/12 in /24")
+    ));
+}

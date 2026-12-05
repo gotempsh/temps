@@ -222,6 +222,20 @@ pub struct PeerListResponse {
     /// absent field (a control plane older than this) as 42/4789.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vxlan: Option<VxlanEntry>,
+    /// The range this cluster's sandbox networks get their subnets from
+    /// (`agent_sandbox.network_pool_cidr` / `network_pool_prefix_len`), so a
+    /// worker allocates from the range the operator set. Agents keep the
+    /// range they use when it is absent (a control plane older than this).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_network_pool: Option<SandboxNetworkPoolEntry>,
+}
+
+/// The sandbox network range as stored; `null` for the built-in range
+/// (`10.204.0.0/14`) or block size (/27).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SandboxNetworkPoolEntry {
+    pub cidr: Option<String>,
+    pub prefix_len: Option<u8>,
 }
 
 /// The VXLAN network ID and UDP port every overlay of this cluster uses.
@@ -349,20 +363,29 @@ pub async fn list_peers(
     // answer of `false` would make every worker shut its resolver down on a
     // transient DB hiccup, while a failed poll leaves each worker exactly as
     // it was until the next one.
-    let cluster_dns_enabled = match app_state.config_service.get_settings().await {
-        Ok(settings) => settings.cluster_dns.enabled,
-        Err(e) => {
-            warn!(
-                node_id,
-                "could not read the cluster_dns setting for node {}'s peer poll: {}", node_id, e
-            );
-            return Err(problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
-                .with_title("Settings Unavailable")
-                .with_detail(format!(
+    let (cluster_dns_enabled, sandbox_network_pool) =
+        match app_state.config_service.get_settings().await {
+            Ok(settings) => (
+                settings.cluster_dns.enabled,
+                SandboxNetworkPoolEntry {
+                    cidr: settings.agent_sandbox.network_pool_cidr,
+                    prefix_len: settings.agent_sandbox.network_pool_prefix_len,
+                },
+            ),
+            Err(e) => {
+                warn!(
+                    node_id,
+                    "could not read the cluster_dns setting for node {}'s peer poll: {}",
+                    node_id,
+                    e
+                );
+                return Err(problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("Settings Unavailable")
+                    .with_detail(format!(
                     "Could not read the cluster DNS setting for node {node_id}'s peer list: {e}"
                 )));
-        }
-    };
+            }
+        };
 
     let wireguard = mesh_entry(&app_state, &node).await?;
 
@@ -376,6 +399,7 @@ pub async fn list_peers(
         cluster_dns_enabled,
         wireguard,
         vxlan,
+        sandbox_network_pool: Some(sandbox_network_pool),
     }))
 }
 
@@ -809,6 +833,7 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(!json.contains("alloc"), "alloc should be omitted: {}", json);
@@ -864,6 +889,7 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: Some(entry),
+            sandbox_network_pool: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(
@@ -912,10 +938,35 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"alloc\""));
         assert!(json.contains("172.20.1.0/24"));
+    }
+
+    #[test]
+    fn response_carries_the_sandbox_network_range_for_workers() {
+        let resp = PeerListResponse {
+            network: NetworkPoolEntry {
+                compute_pool_cidr: "10.202.0.0/16".into(),
+                subnet_prefix_len: 24,
+            },
+            alloc: None,
+            peers: vec![],
+            cluster_dns_enabled: false,
+            wireguard: None,
+            vxlan: None,
+            sandbox_network_pool: Some(SandboxNetworkPoolEntry {
+                cidr: Some("172.30.0.0/16".into()),
+                prefix_len: None,
+            }),
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            json["sandbox_network_pool"],
+            serde_json::json!({"cidr": "172.30.0.0/16", "prefix_len": null})
+        );
     }
 
     #[test]
@@ -932,6 +983,7 @@ mod tests {
             cluster_dns_enabled: false,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let json = serde_json::to_string(&resp_disabled).unwrap();
         assert!(
@@ -950,6 +1002,7 @@ mod tests {
             cluster_dns_enabled: true,
             wireguard: None,
             vxlan: None,
+            sandbox_network_pool: None,
         };
         let json = serde_json::to_string(&resp_enabled).unwrap();
         assert!(
