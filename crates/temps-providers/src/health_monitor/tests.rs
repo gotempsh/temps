@@ -422,6 +422,137 @@ fn provisioning_and_stopped_services_are_not_checks() {
     }
 }
 
+fn member_watch_with(down: bool) -> ClusterMemberWatchReport {
+    use crate::services::{DownMember, MemberRestartOutcome};
+    ClusterMemberWatchReport {
+        down: down
+            .then(|| DownMember {
+                member_id: 1,
+                container_name: "postgres-orders-monitor".to_string(),
+                role: "monitor".to_string(),
+                node_id: None,
+                state: "exited (exit code 255)".to_string(),
+                outcome: MemberRestartOutcome::Started { attempt: 1 },
+            })
+            .into_iter()
+            .collect(),
+        recovered: Vec::new(),
+    }
+}
+
+/// Regression: a cluster whose monitor container had exited kept an
+/// operational-looking record. A member found down makes the verdict at
+/// least degraded, and the health history says which member and what Temps
+/// did about it.
+#[test]
+fn a_member_found_down_degrades_the_cluster_verdict() {
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Operational,
+        None,
+        &member_watch_with(true),
+    );
+    assert_eq!(status, HealthProbeStatus::Degraded);
+    let message = message.expect("a message");
+    assert!(
+        message.starts_with("cluster member 'postgres-orders-monitor' (monitor) was not running"),
+        "{message}"
+    );
+    assert!(message.contains("Temps started it again"), "{message}");
+
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Down,
+        Some("monitor connection refused".to_string()),
+        &member_watch_with(true),
+    );
+    assert_eq!(status, HealthProbeStatus::Down);
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|m| m.ends_with("; monitor connection refused")),
+        "{message:?}"
+    );
+}
+
+/// CodeRabbit on #2267: a cluster read while a member restart holds it
+/// (`restarting`) kept its outage alarm; clearing the verdict there would
+/// resolve the alarm and reset the failure count with no probe succeeding.
+/// Provisioning and stopped services are still cleared.
+#[test]
+fn a_member_restart_claim_keeps_the_health_verdict() {
+    assert_eq!(
+        lifecycle_probe(MEMBER_RESTART_CLAIM_STATUS),
+        LifecycleProbe::NotApplicable
+    );
+    assert!(!clears_health_verdict(MEMBER_RESTART_CLAIM_STATUS));
+    for status in ["pending", "creating", "starting", "stopping", "stopped"] {
+        assert!(clears_health_verdict(status), "{status}");
+    }
+}
+
+/// Greptile on #2267: the member watch ran inside the health check, and
+/// the cycle waits for every service, so a slow cluster delayed every other
+/// service's checks and alerts. It runs on its own task, one per cluster
+/// at a time, and the check uses its last finished report.
+#[test]
+fn one_member_watch_runs_per_cluster_and_its_report_is_kept() {
+    let watches = Arc::new(MemberWatches::default());
+    let run = watches.try_start(7).expect("no watch is running");
+    assert!(watches.try_start(7).is_none(), "one at a time per cluster");
+    assert!(watches.try_start(8).is_some(), "clusters are independent");
+    assert_eq!(watches.latest(7), ClusterMemberWatchReport::default());
+
+    run.finish(member_watch_with(true));
+    assert_eq!(watches.latest(7), member_watch_with(true));
+    let again = watches
+        .try_start(7)
+        .expect("the finished watch released it");
+
+    // A watch that panics still releases its cluster.
+    let panicked = std::thread::spawn(move || {
+        let _run = again;
+        panic!("watch failed");
+    })
+    .join();
+    assert!(panicked.is_err());
+    assert!(watches.try_start(7).is_some());
+
+    watches.retain(&std::collections::HashSet::from([8]));
+    assert_eq!(watches.latest(7), ClusterMemberWatchReport::default());
+}
+
+/// Greptile and CodeRabbit on #2267: a cluster read as `restarting` had its
+/// member report dropped by the end of the same cycle, although its watch
+/// published it during that cycle; the next check then lost the restart.
+#[test]
+fn reports_of_clusters_a_member_restart_holds_are_kept() {
+    let cluster = |id: i32, topology: &str, status: &str| {
+        let mut service = running_service();
+        service.id = id;
+        service.topology = topology.to_string();
+        service.status = status.to_string();
+        service
+    };
+    let watched = member_watched_clusters(&[
+        cluster(1, "cluster", "running"),
+        cluster(2, "cluster", MEMBER_RESTART_CLAIM_STATUS),
+        cluster(3, "cluster", "stopped"),
+        cluster(4, "cluster", "starting"),
+        cluster(5, "standalone", "running"),
+    ]);
+    assert_eq!(watched, std::collections::HashSet::from([1, 2]));
+}
+
+#[test]
+fn a_watch_that_found_nothing_leaves_the_verdict_alone() {
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Operational,
+        None,
+        &member_watch_with(false),
+    );
+    assert_eq!(status, HealthProbeStatus::Operational);
+    assert_eq!(message, None);
+}
+
 #[test]
 fn failed_and_unknown_services_are_down() {
     assert_eq!(lifecycle_probe("failed"), LifecycleProbe::Down);

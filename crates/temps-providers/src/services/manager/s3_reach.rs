@@ -19,10 +19,9 @@ use crate::externalsvc::tcp_probe::{
 };
 use crate::remote_service_client::RemoteExecParams;
 use crate::services::*;
-use sea_orm::EntityTrait;
 use std::collections::HashMap;
 use std::time::Duration;
-use temps_entities::{external_services, s3_sources, settings};
+use temps_entities::{external_services, nodes, s3_sources};
 use tracing::{info, warn};
 
 /// Service types that can back an S3 source.
@@ -76,22 +75,64 @@ fn host_of(node: Option<i32>) -> Option<i32> {
     node.filter(|id| *id != ExternalServiceManager::CONTROL_PLANE_NODE_ID)
 }
 
+/// Where a store publishes its listener on its own host: the address
+/// [`control_plane_s3_endpoint`] fills in for an S3 source it backs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PublishedListener {
+    /// The host port the store's container publishes.
+    pub port: String,
+    pub host: ListenerHost,
+}
+
+/// The addresses that reach a store's published listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ListenerHost {
+    /// A store on the control plane publishes on loopback only.
+    Loopback,
+    /// A store on a worker is reached at one of that node's registered
+    /// addresses (public, private, mesh).
+    Node { addresses: Vec<String> },
+}
+
+impl PublishedListener {
+    /// Whether `host` (as parsed from an endpoint, IPv6 without brackets)
+    /// is one of the addresses this listener is reached at.
+    fn reached_at(&self, host: &str) -> bool {
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        match &self.host {
+            ListenerHost::Loopback => {
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }
+            ListenerHost::Node { addresses } => addresses.iter().any(|address| {
+                address
+                    .trim()
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .eq_ignore_ascii_case(host)
+            }),
+        }
+    }
+}
+
 /// Decide where a container on `client_node` reaches the store `backing`
 /// (a standalone managed S3 service on `backing.node_id`), given the store's
 /// cross-node `link` and whether cluster DNS is on. Pure.
-/// Only an endpoint that names the store's published listener
-/// (`published_port`) is replaced: one that points somewhere else, such as a
-/// TLS proxy in front of the store, is the operator's choice and is kept.
+/// Only an endpoint that names the store's published listener (`listener`:
+/// its host *and* port) is replaced: one that points somewhere else, such as
+/// a TLS proxy in front of the store, is the operator's choice and is kept,
+/// even when that proxy listens on the same port.
 pub(crate) fn select_container_s3_endpoint(
     configured: Option<&str>,
-    published_port: &str,
+    listener: &PublishedListener,
     backing: &external_services::Model,
     client_node: Option<i32>,
     link: &crate::service_dns::ServiceCrossNodeLink,
     cluster_dns_enabled: bool,
 ) -> ContainerS3Endpoint {
     if host_of(backing.node_id) == host_of(client_node)
-        || !names_published_listener(configured, published_port)
+        || !names_published_listener(configured, listener)
     {
         return ContainerS3Endpoint::Configured;
     }
@@ -112,12 +153,12 @@ pub(crate) fn select_container_s3_endpoint(
     }
 }
 
-/// Whether `configured` reaches the store on the port it publishes on its
-/// host, the address [`control_plane_s3_endpoint`] fills in.
-fn names_published_listener(configured: Option<&str>, published_port: &str) -> bool {
+/// Whether `configured` reaches the store at the address and port it
+/// publishes on its host.
+fn names_published_listener(configured: Option<&str>, listener: &PublishedListener) -> bool {
     configured
         .and_then(endpoint_host_port)
-        .is_some_and(|(_, port)| port.to_string() == published_port)
+        .is_some_and(|(host, port)| port.to_string() == listener.port && listener.reached_at(&host))
 }
 
 fn describe_host(node: Option<i32>) -> String {
@@ -205,18 +246,14 @@ impl ExternalServiceManager {
         let link = self.get_service_cross_node_link(backing_id).await?;
         let (_container, _internal_port, published_port) =
             self.get_service_effective_address(backing_id).await?;
-        let cluster_dns_enabled = settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?
-            .map(|row| {
-                temps_config::AppSettings::from_json(row.data)
-                    .cluster_dns
-                    .enabled
-            })
-            .unwrap_or(false);
+        let listener = PublishedListener {
+            port: published_port,
+            host: self.listener_host(&backing).await?,
+        };
+        let cluster_dns_enabled = self.cluster_dns_enabled().await?;
         let decision = select_container_s3_endpoint(
             source.endpoint.as_deref(),
-            &published_port,
+            &listener,
             &backing,
             client_node,
             &link,
@@ -239,6 +276,34 @@ impl ExternalServiceManager {
             ContainerS3Endpoint::Configured => {}
         }
         Ok(decision)
+    }
+
+    /// The addresses a store's published listener is reached at: loopback on
+    /// the control plane, the node's registered addresses on a worker (none
+    /// when the node record is gone, so no endpoint is taken for it).
+    async fn listener_host(
+        &self,
+        store: &external_services::Model,
+    ) -> Result<ListenerHost, ExternalServiceError> {
+        let Some(node_id) = host_of(store.node_id) else {
+            return Ok(ListenerHost::Loopback);
+        };
+        let addresses = nodes::Entity::find_by_id(node_id)
+            .one(self.db.as_ref())
+            .await?
+            .map(|node| {
+                [
+                    Some(node.address),
+                    Some(node.private_address),
+                    node.mesh_wg_address,
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|address| !address.trim().is_empty())
+                .collect()
+            })
+            .unwrap_or_default();
+        Ok(ListenerHost::Node { addresses })
     }
 
     /// The endpoint and keys of managed object store `service_id`, for an S3
@@ -492,6 +557,28 @@ mod tests {
         }
     }
 
+    /// Store `archive` on node 2, published on port 9100 of the node's
+    /// addresses.
+    fn worker_listener() -> PublishedListener {
+        PublishedListener {
+            port: "9100".to_string(),
+            host: ListenerHost::Node {
+                addresses: vec![
+                    "203.0.113.20".to_string(),
+                    "10.100.0.7".to_string(),
+                    "fd00::7".to_string(),
+                ],
+            },
+        }
+    }
+
+    fn control_plane_listener(port: &str) -> PublishedListener {
+        PublishedListener {
+            port: port.to_string(),
+            host: ListenerHost::Loopback,
+        }
+    }
+
     /// The reported failure: a database on one worker backing up to a
     /// managed store on another, whose configured endpoint is that worker's
     /// mesh address. The container is given the store's overlay name on
@@ -500,7 +587,7 @@ mod tests {
     fn a_store_on_another_host_is_reached_by_its_overlay_name() {
         let decision = select_container_s3_endpoint(
             Some("http://10.100.0.7:9100"),
-            "9100",
+            &worker_listener(),
             &store(Some(2)),
             Some(1),
             &link(true),
@@ -524,7 +611,7 @@ mod tests {
     fn a_control_plane_store_is_reached_from_a_worker_by_its_overlay_name() {
         let decision = select_container_s3_endpoint(
             Some("http://127.0.0.1:9101"),
-            "9101",
+            &control_plane_listener("9101"),
             &store(None),
             Some(1),
             &link(true),
@@ -539,7 +626,7 @@ mod tests {
             assert_eq!(
                 select_container_s3_endpoint(
                     Some("http://10.100.0.7:9100"),
-                    "9100",
+                    &worker_listener(),
                     &store(store_node),
                     client,
                     &link(true),
@@ -554,7 +641,7 @@ mod tests {
     fn without_a_usable_overlay_name_the_configured_endpoint_is_kept_and_why_is_said() {
         let unpublished = select_container_s3_endpoint(
             Some("http://10.100.0.7:9100"),
-            "9100",
+            &worker_listener(),
             &store(Some(2)),
             Some(1),
             &link(false),
@@ -577,7 +664,7 @@ mod tests {
         );
         let dns_off = select_container_s3_endpoint(
             Some("http://10.100.0.7:9100"),
-            "9100",
+            &worker_listener(),
             &store(Some(2)),
             None,
             &link(true),
@@ -775,7 +862,7 @@ mod tests {
             assert_eq!(
                 select_container_s3_endpoint(
                     configured,
-                    "9100",
+                    &worker_listener(),
                     &store(Some(2)),
                     Some(1),
                     &link(true),
@@ -783,6 +870,86 @@ mod tests {
                 ),
                 ContainerS3Endpoint::Configured,
                 "{configured:?}"
+            );
+        }
+    }
+
+    /// A proxy in front of the store that listens on the same port as the
+    /// store's published one is still the operator's choice: matching the
+    /// port alone would send backups past it, to a listener that may not
+    /// speak the proxy's TLS.
+    #[test]
+    fn a_proxy_on_the_store_port_is_kept() {
+        for configured in [
+            "https://archive.example.com:9100",
+            "http://10.100.0.99:9100",
+            "http://localhost:9100",
+        ] {
+            assert_eq!(
+                select_container_s3_endpoint(
+                    Some(configured),
+                    &worker_listener(),
+                    &store(Some(2)),
+                    Some(1),
+                    &link(true),
+                    true
+                ),
+                ContainerS3Endpoint::Configured,
+                "{configured}"
+            );
+        }
+        assert_eq!(
+            select_container_s3_endpoint(
+                Some("http://10.100.0.7:9101"),
+                &control_plane_listener("9101"),
+                &store(None),
+                Some(1),
+                &link(true),
+                true
+            ),
+            ContainerS3Endpoint::Configured,
+            "a control-plane store publishes on loopback only"
+        );
+    }
+
+    /// Every address the store's host is registered under, and every
+    /// spelling of loopback for a control-plane store, names its listener.
+    #[test]
+    fn each_address_of_the_store_host_names_its_listener() {
+        for configured in [
+            "http://203.0.113.20:9100",
+            "10.100.0.7:9100",
+            "http://[fd00::7]:9100",
+        ] {
+            assert!(
+                select_container_s3_endpoint(
+                    Some(configured),
+                    &worker_listener(),
+                    &store(Some(2)),
+                    Some(1),
+                    &link(true),
+                    true
+                )
+                .is_overlay(),
+                "{configured}"
+            );
+        }
+        for configured in [
+            "http://127.0.0.1:9101",
+            "http://LOCALHOST:9101",
+            "http://[::1]:9101",
+        ] {
+            assert!(
+                select_container_s3_endpoint(
+                    Some(configured),
+                    &control_plane_listener("9101"),
+                    &store(None),
+                    Some(1),
+                    &link(true),
+                    true
+                )
+                .is_overlay(),
+                "{configured}"
             );
         }
     }

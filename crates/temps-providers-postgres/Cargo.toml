@@ -52,6 +52,8 @@ webpki-roots = { workspace = true }
 docker-tests = ["temps-providers-core/docker-tests"]
 
 [dev-dependencies]
+# WHATWG URL parser: tests check node-postgres can read the URLs apps get.
+url = { workspace = true }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }

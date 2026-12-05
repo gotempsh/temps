@@ -46,6 +46,8 @@ pub use env_resolver::*;
 pub mod port_resolver;
 pub use port_resolver::*;
 
+pub(crate) mod placement_settings;
+
 pub mod workflow_execution_service;
 pub use workflow_execution_service::*;
 
