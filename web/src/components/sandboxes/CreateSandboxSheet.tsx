@@ -474,7 +474,7 @@ export function CreateSandboxSheet({
                               value={node.name}
                               disabled={!runs}
                             >
-                              {node.name} ({node.live_sandboxes} running)
+                              {node.name} ({node.running_sandboxes} running)
                               {!runs && ` · no ${selectedBackend}`}
                             </SelectItem>
                           )

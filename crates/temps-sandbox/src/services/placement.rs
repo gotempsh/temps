@@ -122,13 +122,31 @@ pub struct PlacementNode {
     pub eligible: bool,
     /// Why the node is not eligible, when it isn't.
     pub reason: Option<String>,
-    /// Sandboxes currently hosted on the node (not destroyed).
+    /// Sandboxes on the node whose compute is running.
+    pub running_sandboxes: u64,
+    /// Sandboxes on the node that are stopped: they keep their files and
+    /// placement and can be resumed, but use no CPU or memory.
+    pub stopped_sandboxes: u64,
+    /// Every sandbox the node holds that is not destroyed: running, stopped
+    /// and still being created.
+    pub hosted_sandboxes: u64,
+    /// Deprecated: the same number as `hosted_sandboxes`. It counts stopped
+    /// sandboxes too, which the name did not say; read `running_sandboxes`
+    /// and `stopped_sandboxes` instead.
+    #[schema(deprecated)]
     pub live_sandboxes: u64,
     /// Labelled `temps.sh/role=dedicated`: automatic placement never picks
     /// it, but a sandbox that requests it by id or name may still run there
     /// when it is `eligible`. Always `false` for the control plane.
     #[serde(default)]
     pub dedicated: bool,
+    /// Whether the node would take a sandbox created without a node, were it
+    /// allowed: `false` for a dedicated worker, a control plane that runs no
+    /// workloads, and a node that cannot take sandboxes right now (offline,
+    /// build-only, being evicted). Lets a client tell, before saving an
+    /// allow-list, whether sandboxes created without a node would fail.
+    #[serde(default)]
+    pub takes_unrequested_sandboxes: bool,
     /// Every backend a sandbox can ask for, and whether this node can run
     /// it. A node that cannot says why, so a client can show the choice and
     /// its fix rather than hide it.
@@ -577,8 +595,10 @@ impl NodeProbe for ResolverNodeProbe {
 pub fn describe(
     policy: &PlacementPolicy,
     workers: &[WorkerNode],
-    live: &HashMap<i32, u64>,
+    counts: &HashMap<i32, NodeSandboxCounts>,
 ) -> Vec<PlacementNode> {
+    let counts_of = |id: i32| counts.get(&id).copied().unwrap_or_default();
+    let control_plane_counts = counts_of(CONTROL_PLANE_NODE_ID);
     let cp_allowed = policy.allows(CONTROL_PLANE_NODE_ID);
     let cp_reason = if policy.control_plane_runs_no_workloads {
         Some(CONTROL_PLANE_RUNS_NO_WORKLOADS_REASON.to_string())
@@ -593,8 +613,12 @@ pub fn describe(
         allowed: cp_allowed,
         eligible: cp_allowed,
         reason: cp_reason,
-        live_sandboxes: live.get(&CONTROL_PLANE_NODE_ID).copied().unwrap_or(0),
+        running_sandboxes: control_plane_counts.running,
+        stopped_sandboxes: control_plane_counts.stopped,
+        hosted_sandboxes: control_plane_counts.hosted(),
+        live_sandboxes: control_plane_counts.hosted(),
         dedicated: false,
+        takes_unrequested_sandboxes: !policy.control_plane_runs_no_workloads,
         // Known only to the control plane's own provider; the service fills
         // it in.
         backends: Vec::new(),
@@ -616,8 +640,12 @@ pub fn describe(
             allowed,
             eligible: allowed && active,
             reason,
-            live_sandboxes: live.get(&w.id).copied().unwrap_or(0),
+            running_sandboxes: counts_of(w.id).running,
+            stopped_sandboxes: counts_of(w.id).stopped,
+            hosted_sandboxes: counts_of(w.id).hosted(),
+            live_sandboxes: counts_of(w.id).hosted(),
             dedicated: w.dedicated,
+            takes_unrequested_sandboxes: active && !w.dedicated,
             backends: worker_backends(),
         });
     }
@@ -676,35 +704,133 @@ pub fn classify(n: nodes::Model, now: chrono::DateTime<chrono::Utc>) -> Option<W
     })
 }
 
+/// The sandboxes one node holds, by state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeSandboxCounts {
+    /// Compute running.
+    pub running: u64,
+    /// Stopped: files and placement kept, no compute.
+    pub stopped: u64,
+    /// Still being created.
+    pub creating: u64,
+}
+
+impl NodeSandboxCounts {
+    /// Every sandbox the node holds that is not destroyed.
+    pub fn hosted(&self) -> u64 {
+        self.running + self.stopped + self.creating
+    }
+
+    fn add(&mut self, status: &str, count: u64) {
+        match status {
+            "running" => self.running += count,
+            "stopped" => self.stopped += count,
+            // `creating`, and any state a later release adds: held by the
+            // node, neither running nor stopped yet.
+            _ => self.creating += count,
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
-struct NodeCount {
+struct NodeStatusCount {
     node_id: Option<i32>,
+    status: String,
     count: i64,
 }
 
-/// Live (non-destroyed) sandbox count per node; the control plane is id 0.
-pub async fn live_counts(db: &DatabaseConnection) -> Result<HashMap<i32, u64>, SandboxError> {
+/// Fold `(node, status, count)` rows into per-node counts; the control plane
+/// (`node_id` NULL) is id 0.
+fn fold_counts(
+    rows: impl IntoIterator<Item = (Option<i32>, String, i64)>,
+) -> HashMap<i32, NodeSandboxCounts> {
+    let mut counts: HashMap<i32, NodeSandboxCounts> = HashMap::new();
+    for (node_id, status, count) in rows {
+        counts
+            .entry(node_id.unwrap_or(CONTROL_PLANE_NODE_ID))
+            .or_default()
+            .add(&status, u64::try_from(count).unwrap_or(0));
+    }
+    counts
+}
+
+/// Sandboxes per node and state (not destroyed); the control plane is id 0.
+pub async fn sandbox_counts(
+    db: &DatabaseConnection,
+) -> Result<HashMap<i32, NodeSandboxCounts>, SandboxError> {
     let rows = sandboxes::Entity::find()
         .select_only()
         .column(sandboxes::Column::NodeId)
+        .column(sandboxes::Column::Status)
         .column_as(
             sea_orm::sea_query::Expr::col(sandboxes::Column::Id).count(),
             "count",
         )
         .filter(sandboxes::Column::Status.ne("destroyed"))
         .group_by(sandboxes::Column::NodeId)
-        .into_model::<NodeCount>()
+        .group_by(sandboxes::Column::Status)
+        .into_model::<NodeStatusCount>()
         .all(db)
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            (
-                r.node_id.unwrap_or(CONTROL_PLANE_NODE_ID),
-                r.count.max(0) as u64,
-            )
-        })
-        .collect())
+    Ok(fold_counts(
+        rows.into_iter().map(|r| (r.node_id, r.status, r.count)),
+    ))
+}
+
+/// Sandboxes held per node (not destroyed, whatever their state): what
+/// automatic placement balances, since a stopped sandbox keeps its files on
+/// the node and can be resumed there. The control plane is id 0.
+pub fn hosted_counts(counts: &HashMap<i32, NodeSandboxCounts>) -> HashMap<i32, u64> {
+    counts
+        .iter()
+        .map(|(node, counts)| (*node, counts.hosted()))
+        .collect()
+}
+
+/// [`hosted_counts`] read from the database.
+pub async fn live_counts(db: &DatabaseConnection) -> Result<HashMap<i32, u64>, SandboxError> {
+    Ok(hosted_counts(&sandbox_counts(db).await?))
+}
+
+/// Whether a sandbox created without a node could be placed right now, and
+/// why not. Shown on the placement settings so an allow-list that leaves
+/// automatic placement nowhere to go (only dedicated workers, say) is caught
+/// when it is saved rather than on the next create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AutomaticPlacement {
+    /// A create that names no node would find a node.
+    pub available: bool,
+    /// Why it would not, phrased as the create would fail; `null` when
+    /// `available`.
+    pub reason: Option<String>,
+}
+
+/// Every node's placement state and where automatic placement would go.
+#[derive(Debug, Clone)]
+pub struct PlacementOverview {
+    pub nodes: Vec<PlacementNode>,
+    pub automatic_placement: AutomaticPlacement,
+}
+
+/// [`AutomaticPlacement`] for `policy`: what [`candidates`] answers for a
+/// create without a node. Nodes are not probed.
+pub fn automatic_placement(
+    policy: &PlacementPolicy,
+    workers: &[WorkerNode],
+    live: &HashMap<i32, u64>,
+) -> AutomaticPlacement {
+    match candidates(policy, workers, live, None) {
+        Ok(_) => AutomaticPlacement {
+            available: true,
+            reason: None,
+        },
+        Err(error) => AutomaticPlacement {
+            available: false,
+            reason: Some(format!(
+                "new sandboxes created without a node will fail: {error}"
+            )),
+        },
+    }
 }
 
 /// Display names for a set of node ids (missing ids are simply absent).
@@ -1171,7 +1297,7 @@ pub(crate) mod tests {
             matches!(&err, SandboxError::NodeNotReady { status, .. } if status == "a build-only node"),
             "{err:?}"
         );
-        let rows = describe(&all(), &ws, &live);
+        let rows = describe(&all(), &ws, &HashMap::new());
         let w1 = rows.iter().find(|n| n.id == 3).unwrap();
         assert!(!w1.eligible);
         assert_eq!(w1.reason.as_deref(), Some("node is a build-only node"));
@@ -1204,10 +1330,29 @@ pub(crate) mod tests {
 
     #[test]
     fn describe_marks_eligibility_and_reasons() {
-        let rows = describe(&only(&[0, 3, 5]), &workers(), &HashMap::from([(3, 2)]));
+        let counts = HashMap::from([(
+            3,
+            NodeSandboxCounts {
+                running: 2,
+                stopped: 13,
+                creating: 1,
+            },
+        )]);
+        let rows = describe(&only(&[0, 3, 5]), &workers(), &counts);
         assert_eq!(rows.len(), 4);
         assert!(rows[0].is_control_plane && rows[0].eligible);
-        assert!(rows[1].eligible && rows[1].live_sandboxes == 2);
+        assert!(rows[1].eligible);
+        assert_eq!(rows[1].running_sandboxes, 2);
+        assert_eq!(rows[1].stopped_sandboxes, 13);
+        assert_eq!(rows[1].hosted_sandboxes, 16);
+        assert_eq!(rows[1].live_sandboxes, 16, "kept for older clients");
+        assert_eq!(rows[0].hosted_sandboxes, 0);
+        assert!(rows[0].takes_unrequested_sandboxes);
+        assert!(
+            rows[2].takes_unrequested_sandboxes,
+            "an excluded but active worker would take them were it allowed"
+        );
+        assert!(!rows[3].takes_unrequested_sandboxes, "offline");
         assert!(!rows[2].allowed && !rows[2].eligible);
         assert!(rows[3].allowed && !rows[3].eligible);
         assert_eq!(rows[3].reason.as_deref(), Some("node is offline"));
@@ -1240,7 +1385,7 @@ pub(crate) mod tests {
             err.to_string().contains("having its sandboxes evicted"),
             "{err}"
         );
-        let rows = describe(&all(), &ws, &live);
+        let rows = describe(&all(), &ws, &HashMap::new());
         let w1 = rows.iter().find(|n| n.id == 3).unwrap();
         assert!(!w1.eligible);
         assert_eq!(
@@ -1592,5 +1737,82 @@ pub(crate) mod tests {
                 "{backend:?}"
             );
         }
+    }
+
+    /// The reported setup: control plane unticked, the only allowed node a
+    /// dedicated worker. Nothing can take a sandbox created without a node,
+    /// and the status says so in the words the create would fail with.
+    #[test]
+    fn only_dedicated_workers_allowed_leaves_automatic_placement_nowhere() {
+        let status = automatic_placement(&only(&[3]), &workers_with_dedicated(), &HashMap::new());
+        assert!(!status.available);
+        let reason = status.reason.expect("a reason");
+        assert!(
+            reason.starts_with("new sandboxes created without a node will fail"),
+            "{reason}"
+        );
+        assert!(reason.contains("dedicated"), "{reason}");
+
+        // An ordinary worker beside it takes them.
+        let status =
+            automatic_placement(&only(&[3, 4]), &workers_with_dedicated(), &HashMap::new());
+        assert_eq!(
+            status,
+            AutomaticPlacement {
+                available: true,
+                reason: None
+            }
+        );
+        // So does the control plane.
+        assert!(
+            automatic_placement(&only(&[0, 3]), &workers_with_dedicated(), &HashMap::new())
+                .available
+        );
+        let rows = describe(&only(&[3]), &workers_with_dedicated(), &HashMap::new());
+        assert!(
+            !rows
+                .iter()
+                .find(|n| n.id == 3)
+                .unwrap()
+                .takes_unrequested_sandboxes
+        );
+        assert!(
+            rows.iter()
+                .find(|n| n.id == 4)
+                .unwrap()
+                .takes_unrequested_sandboxes
+        );
+        let rows = describe(&no_workloads(None), &workers(), &HashMap::new());
+        assert!(
+            !rows[0].takes_unrequested_sandboxes,
+            "a control plane without workloads"
+        );
+        // An empty list disables sandbox creation, and says so.
+        assert!(!automatic_placement(&only(&[]), &workers(), &HashMap::new()).available);
+    }
+
+    #[test]
+    fn counts_are_split_by_state_per_node() {
+        let counts = fold_counts([
+            (None, "running".to_string(), 1),
+            (Some(3), "running".to_string(), 2),
+            (Some(3), "stopped".to_string(), 13),
+            (Some(3), "creating".to_string(), 1),
+            (Some(4), "stopped".to_string(), 5),
+        ]);
+        assert_eq!(
+            counts[&3],
+            NodeSandboxCounts {
+                running: 2,
+                stopped: 13,
+                creating: 1
+            }
+        );
+        assert_eq!(counts[&3].hosted(), 16);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].running, 1);
+        assert_eq!(counts[&4].running, 0);
+        // Placement still balances on every sandbox a node holds: a stopped
+        // one keeps its files there and is resumed there.
+        assert_eq!(hosted_counts(&counts)[&4], 5);
     }
 }
