@@ -71,6 +71,8 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# Test RSA keys for the GCP RS256 signing test.
+rand = { workspace = true }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true }
