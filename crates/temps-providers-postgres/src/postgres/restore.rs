@@ -570,27 +570,35 @@ impl PostgresService {
     }
 
     /// Check, from `container_name`, that WAL-G can open a TCP connection to
-    /// the store a restore reads: `endpoint`, or AWS S3 in `region` without
-    /// one. Bounded by [`CONNECT_PROBE_TIMEOUT_SECS`]; an unreachable store
-    /// fails the restore before anything is fetched or changed. An image
-    /// without bash or nc cannot tell, and the restore goes ahead.
+    /// the store a restore reads at `endpoint`. Bounded by
+    /// [`CONNECT_PROBE_TIMEOUT_SECS`]; an unreachable store fails the restore
+    /// before anything is fetched or changed. An image without bash or nc
+    /// cannot tell, and the restore goes ahead. Without an endpoint WAL-G
+    /// works out AWS's own address for its region and partition, which this
+    /// check would only guess (`amazonaws.com.cn` in China), so nothing is
+    /// checked.
     ///
     /// [`CONNECT_PROBE_TIMEOUT_SECS`]: crate::externalsvc::tcp_probe::CONNECT_PROBE_TIMEOUT_SECS
     pub(super) async fn require_restore_store_reachable(
         &self,
         container_name: &str,
         endpoint: Option<&str>,
-        region: &str,
     ) -> Result<()> {
         use crate::externalsvc::tcp_probe::{
             connect_probe_fragment, endpoint_host_port, probe_env, ConnectProbe,
             CONNECT_PROBE_TIMEOUT_SECS,
         };
-        let endpoint = endpoint
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let Some(endpoint) = endpoint else {
+            debug!(
+                service = %self.name,
+                container = %container_name,
+                "The restore reads AWS S3 at the address WAL-G resolves for its region; not \
+                 checking it from the container"
+            );
+            return Ok(());
+        };
         let node_id = self.node.as_ref().map(|node| node.node_id);
-        let Some((host, port)) = endpoint_host_port(&endpoint) else {
+        let Some((host, port)) = endpoint_host_port(endpoint) else {
             return Err(EngineError::OperationFailed {
                 service: self.name.clone(),
                 reason: format!(
@@ -635,7 +643,7 @@ impl PostgresService {
                 probe.describe(&host, port)
             );
         }
-        match store_unreachable_reason(container_name, node_id, &endpoint, &probe, &host, port) {
+        match store_unreachable_reason(container_name, node_id, endpoint, &probe, &host, port) {
             Some(reason) => Err(EngineError::OperationFailed {
                 service: self.name.clone(),
                 reason,
@@ -780,12 +788,8 @@ impl PostgresService {
         // Before fetching anything: WAL-G against a store this container
         // cannot reach retries for a long time, and the restore hung with
         // nothing to say why.
-        self.require_restore_store_reachable(
-            &container_name,
-            resolved_endpoint.as_deref(),
-            &s3_credentials.region,
-        )
-        .await?;
+        self.require_restore_store_reachable(&container_name, resolved_endpoint.as_deref())
+            .await?;
         if s3_credentials.uses_path_style() {
             walg_env.push("AWS_S3_FORCE_PATH_STYLE=true".to_string());
         }
@@ -1269,6 +1273,22 @@ mod tests {
     /// The reported failure: a restore whose container could not reach the
     /// store hung, with nothing saying why. It now fails at once, naming the
     /// container, the node and the store.
+    /// Without an endpoint the store is AWS S3 at the address WAL-G resolves
+    /// for its region and partition. Probing a guessed `amazonaws.com`
+    /// address refused reachable stores in China (`amazonaws.com.cn`); it is
+    /// not probed at all, so no exec runs (the container does not exist).
+    #[tokio::test]
+    async fn a_restore_from_aws_without_an_endpoint_is_not_probed() {
+        let Ok(docker) = Docker::connect_with_local_defaults() else {
+            return;
+        };
+        let service = PostgresService::new("orders-copy".to_string(), Arc::new(docker));
+        service
+            .require_restore_store_reachable("temps-no-such-container", None)
+            .await
+            .expect("nothing to probe without an endpoint");
+    }
+
     #[test]
     fn an_unreachable_store_fails_the_restore_naming_the_store_and_node() {
         use crate::externalsvc::tcp_probe::ConnectProbe;
@@ -1784,11 +1804,7 @@ mod tests {
             let service = PostgresService::new("orders-copy".to_string(), docker.clone());
             let started = std::time::Instant::now();
             let refused = service
-                .require_restore_store_reachable(
-                    &container,
-                    Some("http://127.0.0.1:1"),
-                    "us-east-1",
-                )
+                .require_restore_store_reachable(&container, Some("http://127.0.0.1:1"))
                 .await
                 .err()
                 .ok_or("a closed port must stop the restore")?
@@ -1810,11 +1826,7 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             loop {
                 match service
-                    .require_restore_store_reachable(
-                        &container,
-                        Some("http://127.0.0.1:5432"),
-                        "us-east-1",
-                    )
+                    .require_restore_store_reachable(&container, Some("http://127.0.0.1:5432"))
                     .await
                 {
                     Ok(()) => return Ok(()),
