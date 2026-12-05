@@ -755,7 +755,9 @@ mod tests {
             "http://store.temps.local:9000"
         );
         assert_eq!(
-            loopback_probe_credentials("http://127.0.0.1:9101").endpoint.as_deref(),
+            loopback_probe_credentials("http://127.0.0.1:9101")
+                .endpoint
+                .as_deref(),
             Some("http://127.0.0.1:9101")
         );
     }
@@ -765,9 +767,20 @@ mod tests {
     /// name would bypass what the operator put in between.
     #[test]
     fn an_endpoint_pointing_elsewhere_than_the_store_is_kept() {
-        for configured in [Some("https://archive.example.com"), Some("https://10.100.0.7:8443"), None] {
+        for configured in [
+            Some("https://archive.example.com"),
+            Some("https://10.100.0.7:8443"),
+            None,
+        ] {
             assert_eq!(
-                select_container_s3_endpoint(configured, "9100", &store(Some(2)), Some(1), &link(true), true),
+                select_container_s3_endpoint(
+                    configured,
+                    "9100",
+                    &store(Some(2)),
+                    Some(1),
+                    &link(true),
+                    true
+                ),
                 ContainerS3Endpoint::Configured,
                 "{configured:?}"
             );

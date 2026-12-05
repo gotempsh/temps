@@ -84,7 +84,8 @@ impl RouteReloadSubscriber {
                 match receiver.recv_delivery().await {
                     Ok(delivery) => {
                         let route_request = route_request(&delivery.job);
-                        let Some((environment_id, deployment_id, request_id)) = route_request else {
+                        let Some((environment_id, deployment_id, request_id)) = route_request
+                        else {
                             if let Some(receipt) = delivery.receipt {
                                 if let Err(error) = queue.acknowledge(receipt).await {
                                     error!(error = %error, "Failed to acknowledge obsolete route command");

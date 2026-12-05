@@ -348,7 +348,12 @@ impl BackupService {
             manager
                 .managed_s3_source_defaults(service_id, use_tls)
                 .await
-                .map(|defaults| (defaults.endpoint, Some((defaults.access_key_id, defaults.secret_key))))
+                .map(|defaults| {
+                    (
+                        defaults.endpoint,
+                        Some((defaults.access_key_id, defaults.secret_key)),
+                    )
+                })
         } else {
             manager
                 .managed_s3_source_endpoint(service_id, use_tls)
@@ -356,20 +361,20 @@ impl BackupService {
                 .map(|endpoint| (endpoint, None))
         };
         let (endpoint, store_keys) = filled.map_err(|error| match error {
-                temps_providers::ExternalServiceError::ServiceNotFound { id } => {
-                    BackupError::Validation(format!("Backing service {id} does not exist"))
-                }
-                temps_providers::ExternalServiceError::ParameterValidationFailed {
-                    reason, ..
-                } => BackupError::Validation(format!(
+            temps_providers::ExternalServiceError::ServiceNotFound { id } => {
+                BackupError::Validation(format!("Backing service {id} does not exist"))
+            }
+            temps_providers::ExternalServiceError::ParameterValidationFailed { reason, .. } => {
+                BackupError::Validation(format!(
                     "Backing service {service_id} cannot supply S3 source '{}': {reason}",
                     request.name
-                )),
-                other => BackupError::ExternalService(format!(
-                    "could not read backing service {service_id} for S3 source '{}': {other}",
-                    request.name
-                )),
-            })?;
+                ))
+            }
+            other => BackupError::ExternalService(format!(
+                "could not read backing service {service_id} for S3 source '{}': {other}",
+                request.name
+            )),
+        })?;
         if request.endpoint.is_none() {
             request.endpoint = Some(endpoint);
         }

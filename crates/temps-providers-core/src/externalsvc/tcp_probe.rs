@@ -281,8 +281,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let file = dir.join(name);
             std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).expect("write");
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         };
         // No bash on this PATH, a `timeout` that just runs its command, and a
         // BusyBox-like `nc` that rejects `-z`.
