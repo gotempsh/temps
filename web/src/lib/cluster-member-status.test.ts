@@ -8,7 +8,10 @@ import type {
   ClusterMemberHealthResponse,
 } from '@/api/client'
 
-import { describeClusterMember } from './cluster-member-status'
+import {
+  clusterDownMembers,
+  describeClusterMember,
+} from './cluster-member-status'
 
 const monitor = {
   role: 'monitor',
@@ -228,4 +231,38 @@ test('only a member a current answer says is not the primary can be removed', ()
     describeClusterMember({ ...dataNode(1), live_state: 'primary' }, {})
       .confirmedNotPrimary
   ).toBe(false)
+})
+
+// Regression: a monitor whose container could not start after a reboot
+// read "running" for as long as nobody looked at the cluster health.
+test('an exited monitor is shown down, not running', () => {
+  const view = describeClusterMember(
+    { ...monitor, status: 'exited' },
+    { report: report([], 'connection refused') }
+  )
+  expect(view.status.label).toBe('Exited')
+  expect(view.status.variant).toBe('destructive')
+  expect(view.status.title).toContain('Temps starts it')
+})
+
+test('an exited data node is shown down even when the monitor still lists it', () => {
+  const view = describeClusterMember(dataNode(1, 'exited'), {
+    report: report([nodeHealth('postgres-orders-1')]),
+  })
+  expect(view.status.label).toBe('Exited')
+  expect(view.status.variant).toBe('destructive')
+})
+
+test('a running cluster with an exited member names it as down', () => {
+  expect(
+    clusterDownMembers('running', [
+      { ...monitor, status: 'exited' },
+      dataNode(1),
+    ])
+  ).toEqual(['postgres-orders-monitor'])
+  expect(clusterDownMembers('running', [monitor, dataNode(1)])).toBeUndefined()
+  // A stopped cluster is what the operator asked for: nothing is "down".
+  expect(
+    clusterDownMembers('stopped', [{ ...monitor, status: 'exited' }])
+  ).toBeUndefined()
 })

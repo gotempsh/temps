@@ -3394,10 +3394,17 @@ async fn test_dns_service_endpoints_migration() -> anyhow::Result<()> {
         "node_dns_state row should cascade-delete with its node"
     );
 
-    // ----- dns_generation singleton: seeded with current=0, then bumped
-    // once on purpose by m20261022_000001_dns_name_claims (it rewrites
-    // record owners, so resolvers must re-read the zone). Another migration
-    // that bumps the generation adds one here. -----
+    // ----- dns_generation singleton: seeded with current=0, then bumped on
+    // purpose by each migration listed in DNS_GENERATION_BUMPS:
+    // - m20261022_000001_dns_name_claims rewrites record owners, so
+    //   resolvers must re-read the zone;
+    // - m20261205_000001_refresh_worker_dns_for_scoped_names makes every
+    //   worker refresh its internal names once on upgrade.
+    // A new migration that bumps the generation adds itself to the list. -----
+    const DNS_GENERATION_BUMPS: &[&str] = &[
+        "m20261022_000001_dns_name_claims",
+        "m20261205_000001_refresh_worker_dns_for_scoped_names",
+    ];
     let g_row = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -3409,8 +3416,9 @@ async fn test_dns_service_endpoints_migration() -> anyhow::Result<()> {
     let g_current: i64 = g_row.try_get("", "current")?;
     assert_eq!(g_id, 1);
     assert_eq!(
-        g_current, 1,
-        "dns_generation is seeded at 0 and bumped once by the DNS name claims migration"
+        g_current,
+        DNS_GENERATION_BUMPS.len() as i64,
+        "dns_generation is seeded at 0 and bumped once by each of {DNS_GENERATION_BUMPS:?}"
     );
 
     // ----- dns_generation singleton CHECK rejects id != 1 -----
