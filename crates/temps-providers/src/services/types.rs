@@ -399,6 +399,12 @@ pub struct ClusterHealthReport {
     /// or not they have registered with the monitor yet. Tells "a standby is
     /// still being set up" apart from "the cluster has no standby".
     pub configured_standbys: usize,
+    /// Data members whose container Temps recorded as not running (stopped,
+    /// exited, failed), by container name. A member like that is not being
+    /// set up: it is down, and the protection verdict says so. Only feeds
+    /// [`Self::protection`]'s sentence; not part of the response.
+    #[serde(skip)]
+    pub down_members: Vec<String>,
 }
 
 /// Whether a cluster could fail over if its primary failed right now.
@@ -490,7 +496,14 @@ impl ClusterHealthReport {
         if standbys.is_empty() {
             return ClusterProtection {
                 state: ClusterProtectionState::NotProtected,
-                detail: if self.configured_standbys > 0 {
+                detail: if !self.down_members.is_empty() {
+                    format!(
+                        "Not protected: member(s) {} are not running, so no standby can take \
+                         over if the primary fails. Start the service's stopped members to \
+                         restore failover",
+                        self.down_members.join(", ")
+                    )
+                } else if self.configured_standbys > 0 {
                     format!(
                         "Not yet protected: {} standby member(s) are still being set up and \
                          have not registered with the monitor. The cluster cannot fail over \
@@ -523,10 +536,15 @@ impl ClusterHealthReport {
                 ),
             };
         }
+        let not_running = if self.down_members.is_empty() {
+            String::new()
+        } else {
+            format!(". Not running: {}", self.down_members.join(", "))
+        };
         ClusterProtection {
             state: ClusterProtectionState::NotProtected,
             detail: format!(
-                "Not protected: no standby is a healthy, promotable secondary ({})",
+                "Not protected: no standby is a healthy, promotable secondary ({}){not_running}",
                 standbys
                     .iter()
                     .map(|m| format!(
@@ -1024,6 +1042,42 @@ mod tests {
             protection
                 .detail
                 .starts_with("Not yet protected: 1 standby member(s)"),
+            "{}",
+            protection.detail
+        );
+    }
+
+    /// A standby that stopped (or exited) and dropped out of the monitor's
+    /// list is down, not "still being set up".
+    #[test]
+    fn a_stopped_standby_is_reported_down_not_being_set_up() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-1", "single")]);
+        report.configured_standbys = 1;
+        report.down_members = vec!["app-ha-2".to_string()];
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+        assert!(
+            protection
+                .detail
+                .starts_with("Not protected: member(s) app-ha-2 are not running")
+                && !protection.detail.contains("being set up"),
+            "{}",
+            protection.detail
+        );
+    }
+
+    /// A stopped standby the monitor still lists is named as not running
+    /// beside its monitor state.
+    #[test]
+    fn an_unhealthy_listed_standby_that_is_stopped_is_named() {
+        let mut standby = cluster_member_health("app-ha-2", "secondary");
+        standby.health = 0;
+        let mut report = health_report(vec![cluster_member_health("app-ha-1", "primary"), standby]);
+        report.configured_standbys = 1;
+        report.down_members = vec!["app-ha-2".to_string()];
+        let protection = report.protection();
+        assert!(
+            protection.detail.ends_with("Not running: app-ha-2"),
             "{}",
             protection.detail
         );

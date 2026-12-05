@@ -15,6 +15,23 @@ use tracing::{info, warn};
 /// callers are expected to walk the chain themselves. This helper does
 /// it so probe error messages surface the *real* failure (pg_hba miss,
 /// auth failure, TLS rejection, etc.) instead of the useless tag.
+/// Member statuses Temps records for a data member whose container is not
+/// running: stopped by an operator or a cluster Stop, exited on its own (the
+/// member watch), or failed to provision.
+const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
+
+/// The data members of a cluster that are down, by container name, for the
+/// protection verdict: a standby that is down is not "being set up".
+fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| {
+            is_role_data_member(&m.role) && DOWN_MEMBER_STATUSES.contains(&m.status.as_str())
+        })
+        .map(|m| m.container_name.clone())
+        .collect()
+}
+
 fn format_pg_error<E: std::error::Error>(err: &E) -> String {
     let mut out = err.to_string();
     let mut cause: Option<&dyn std::error::Error> = err.source();
@@ -390,6 +407,7 @@ impl ExternalServiceManager {
             Err(e) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: 0,
                     members: vec![],
@@ -406,11 +424,13 @@ impl ExternalServiceManager {
             .filter(|m| is_role_data_member(&m.role))
             .count()
             .saturating_sub(1);
+        let down_members = down_data_members(&members);
         let monitor = match members.iter().find(|m| is_role_monitor(&m.role)) {
             Some(m) => m,
             None => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: 0,
                     members: vec![],
@@ -433,6 +453,7 @@ impl ExternalServiceManager {
             Err(reason) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: 0,
                     members: vec![],
@@ -481,6 +502,7 @@ impl ExternalServiceManager {
             Err(_) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: PROBE_TIMEOUT.as_millis() as i64,
                     members: vec![],
@@ -493,6 +515,7 @@ impl ExternalServiceManager {
             Ok(Err(e)) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: 0,
                     members: vec![],
@@ -524,6 +547,7 @@ impl ExternalServiceManager {
             Err(_) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: start.elapsed().as_millis() as i64,
                     members: vec![],
@@ -535,6 +559,7 @@ impl ExternalServiceManager {
             Ok(Err(e)) => {
                 return ClusterHealthReport {
                     configured_standbys: 0,
+                    down_members: Vec::new(),
                     checked_at: chrono::Utc::now(),
                     monitor_response_ms: start.elapsed().as_millis() as i64,
                     members: vec![],
@@ -708,6 +733,7 @@ impl ExternalServiceManager {
 
         ClusterHealthReport {
             configured_standbys,
+            down_members,
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members,
@@ -774,6 +800,21 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use crate::services::test_support::*;
+
+    #[test]
+    fn a_stopped_or_exited_data_member_is_down_and_the_monitor_never_counts() {
+        let members = vec![
+            service_member_info(1, "app-ha-monitor", "monitor", "exited"),
+            service_member_info(2, "app-ha-1", "primary", "running"),
+            service_member_info(3, "app-ha-2", "replica", "exited"),
+            service_member_info(4, "app-ha-3", "replica", "stopped"),
+            service_member_info(5, "app-ha-4", "replica", "provisioning"),
+        ];
+        assert_eq!(
+            super::down_data_members(&members),
+            vec!["app-ha-2".to_string(), "app-ha-3".to_string()]
+        );
+    }
 
     /// `check_service_health` backed `GET /external-services/{id}/health` with
     /// a hardcoded `false`, so the endpoint called every service unhealthy no
