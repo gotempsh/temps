@@ -36,7 +36,7 @@ use ipnet::Ipv4Net;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// How many addresses one attach tries before giving up. A connect only
 /// fails on a free-looking address when another attach raced this one to
@@ -381,6 +381,10 @@ fn is_address_conflict(error: &bollard::errors::Error) -> bool {
 /// running container holds its current one, so its next start works.
 /// `Ok(None)` when there is nothing to do: the container is running, is not
 /// on the network, has no fixed address, or its address is free.
+/// [`NetworkError::NoFreeAddress`] when no address is free, with the
+/// container left attached as it was; when the reconnect fails after the
+/// disconnect, the container is put back on its previous address before the
+/// error is returned.
 pub async fn repin_if_taken(
     docker: &Docker,
     network: &str,
@@ -429,6 +433,29 @@ async fn repin_in(
         .attachment(container)
         .map(|a| a.container_name.clone())
         .unwrap_or_else(|| container.to_string());
+    // Make sure there is somewhere to move it before touching the
+    // attachment: with no free address the container keeps its endpoint and
+    // its pin, so a later pass (or a freed address) can still repair it.
+    let taken = occupancy.taken_by_others(container);
+    if choose_stable_address(
+        occupancy.subnet,
+        occupancy.gateway,
+        occupancy.dynamic_range,
+        &taken,
+        None,
+    )
+    .is_none()
+    {
+        return Err(NetworkError::NoFreeAddress {
+            network: network.to_string(),
+            subnet: occupancy.subnet,
+            container: container_name,
+            reason: format!(
+                "its fixed address {previous} is held by '{holder}' and every other usable \
+                 address is held or pinned; it was left attached on {previous}"
+            ),
+        });
+    }
     docker
         .disconnect_network(
             network,
@@ -439,7 +466,13 @@ async fn repin_in(
         )
         .await
         .map_err(docker_error("disconnect_network", network))?;
-    let address = connect_pinned(docker, occupancy, container, None).await?;
+    let address = match connect_pinned(docker, occupancy, container, None).await {
+        Ok(address) => address,
+        Err(error) => {
+            restore_pin(docker, network, container, &container_name, previous).await;
+            return Err(error);
+        }
+    };
     debug!(
         container = %container_name,
         network,
@@ -455,6 +488,49 @@ async fn repin_in(
         holder,
         address,
     }))
+}
+
+/// Put a stopped container that a failed re-pin detached back on `network`
+/// with its previous fixed address, so it is not left off the overlay and a
+/// later repair pass still finds it. Docker only reserves the address when
+/// the container starts, so this succeeds even while another container
+/// holds it. A failure is logged with the command that fixes it: the caller
+/// already returns the error that made the re-pin fail.
+async fn restore_pin(
+    docker: &Docker,
+    network: &str,
+    container: &str,
+    container_name: &str,
+    previous: Ipv4Addr,
+) {
+    let request = NetworkConnectRequest {
+        container: container.to_string(),
+        endpoint_config: Some(EndpointSettings {
+            ipam_config: Some(EndpointIpamConfig {
+                ipv4_address: Some(previous.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    match docker.connect_network(network, request).await {
+        Ok(()) => warn!(
+            container = %container_name,
+            network,
+            %previous,
+            "re-pinning a stopped container failed; reattached it with its previous fixed \
+             address so a later pass can retry"
+        ),
+        Err(error) => error!(
+            container = %container_name,
+            network,
+            %previous,
+            %error,
+            "re-pinning a stopped container failed and it could not be reattached: it is no \
+             longer on the overlay. Fix: docker network connect --ip <free address> {network} \
+             {container_name}"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -641,7 +717,9 @@ mod tests {
 
     /// Against a real daemon: a pinned container gets its address back, a
     /// stopped container whose address was taken is moved to a free one and
-    /// then starts, and an attach never takes another container's address.
+    /// then starts, an attach never takes another container's address, and a
+    /// re-pin that cannot complete leaves the container attached on its
+    /// previous address.
     #[tokio::test]
     async fn docker_pins_and_repins_addresses() {
         let docker = match Docker::connect_with_local_defaults() {
@@ -669,6 +747,13 @@ mod tests {
 
     struct DockerFixture {
         network: String,
+        /// The network every test container is created on, as a service
+        /// container is created on the app network before it joins the
+        /// overlay. Without one a container uses the default bridge, and a
+        /// daemon run with `--bridge=none` (the kernel test harness) then
+        /// starts it even when its fixed address on `network` is held,
+        /// silently leaving it off that network.
+        home: String,
         containers: Vec<String>,
         subnet: Ipv4Net,
     }
@@ -698,8 +783,24 @@ mod tests {
                     })
                     .await;
                 if created.is_ok() {
+                    let home = format!("{network}-home");
+                    let home_created = docker
+                        .create_network(NetworkCreateRequest {
+                            name: home.clone(),
+                            driver: Some("bridge".into()),
+                            ..Default::default()
+                        })
+                        .await;
+                    if let Err(error) = home_created {
+                        let _ = docker.remove_network(&network).await;
+                        eprintln!(
+                            "could not create the containers' home network, skipping: {error}"
+                        );
+                        return None;
+                    }
                     return Some(Self {
                         network,
+                        home,
                         containers: Vec::new(),
                         subnet,
                     });
@@ -719,7 +820,7 @@ mod tests {
             docker: &Docker,
             name: &str,
         ) -> Result<String, bollard::errors::Error> {
-            use bollard::models::ContainerCreateBody;
+            use bollard::models::{ContainerCreateBody, HostConfig};
             use bollard::query_parameters::CreateContainerOptionsBuilder;
             let name = format!("{}-{name}", self.network);
             let response = docker
@@ -728,6 +829,10 @@ mod tests {
                     ContainerCreateBody {
                         image: Some("alpine:3".into()),
                         cmd: Some(vec!["sleep".into(), "300".into()]),
+                        host_config: Some(HostConfig {
+                            network_mode: Some(self.home.clone()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     },
                 )
@@ -828,6 +933,76 @@ mod tests {
                 format!("other {other_address:?}"),
             )?;
 
+            // With no free address left, re-pinning refuses before touching
+            // the member: it stays attached with its pin, so a later pass
+            // can still repair it.
+            let mut fillers = Vec::new();
+            for (index, last) in [4u8, 3, 2].into_iter().enumerate() {
+                let filler = self
+                    .container(docker, &format!("filler-{index}"))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let address = connect_with_stable_address(docker, &network, &filler, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ensure(
+                    address == Some(self.addr(last)),
+                    format!("filler {index} {address:?}"),
+                )?;
+                fillers.push(filler);
+            }
+            let full = repin_if_taken(docker, &network, &member).await;
+            ensure(
+                matches!(&full, Err(NetworkError::NoFreeAddress { .. })),
+                format!("a full subnet is refused before the disconnect: {full:?}"),
+            )?;
+            let occupancy = inspect_occupancy(docker, &network)
+                .await
+                .map_err(|e| e.to_string())?;
+            let kept = occupancy
+                .attachment(&member)
+                .ok_or("member still attached")?;
+            ensure(
+                kept.pinned == Some(self.addr(6)),
+                format!("member keeps its pin when nothing is free: {kept:?}"),
+            )?;
+            for filler in &fillers {
+                docker
+                    .remove_container(
+                        filler,
+                        Some(
+                            bollard::query_parameters::RemoveContainerOptionsBuilder::new()
+                                .force(true)
+                                .build(),
+                        ),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // The recovery path of a failed re-pin: a detached stopped
+            // member is put back on its previous address even though a
+            // running container holds it.
+            docker
+                .disconnect_network(
+                    &network,
+                    NetworkDisconnectRequest {
+                        container: member.clone(),
+                        force: Some(true),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            restore_pin(docker, &network, &member, &member, self.addr(6)).await;
+            let occupancy = inspect_occupancy(docker, &network)
+                .await
+                .map_err(|e| e.to_string())?;
+            let restored = occupancy.attachment(&member).ok_or("member reattached")?;
+            ensure(
+                restored.pinned == Some(self.addr(6)) && !restored.running,
+                format!("member restored on its previous pin: {restored:?}"),
+            )?;
+
             // Re-pinning moves the stopped member to a free address, and it
             // starts.
             let moved = repin_if_taken(docker, &network, &member)
@@ -870,6 +1045,7 @@ mod tests {
                     .await;
             }
             let _ = docker.remove_network(&self.network).await;
+            let _ = docker.remove_network(&self.home).await;
         }
     }
 }
