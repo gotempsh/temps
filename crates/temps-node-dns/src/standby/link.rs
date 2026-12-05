@@ -46,6 +46,13 @@ pub struct StandbyLinkTimings {
     /// First and longest wait after a failure to reach the standby.
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    /// How long, from the link's start, the standby is not armed with the
+    /// placeholder policy a slot starts with
+    /// ([`crate::is_placeholder_dns_policy`]): a standby answering for the
+    /// previous agent keeps the restrictions it holds until this agent's
+    /// enforcer stores a snapshot. Past it (an enforcer that cannot start),
+    /// the placeholder is what the agent's own resolver answers with too.
+    pub placeholder_grace: Duration,
 }
 
 impl Default for StandbyLinkTimings {
@@ -56,6 +63,7 @@ impl Default for StandbyLinkTimings {
             launch_wait: Duration::from_secs(5),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            placeholder_grace: Duration::from_secs(120),
         }
     }
 }
@@ -82,6 +90,9 @@ pub struct StandbyLinkState {
     /// Why the last attempt to reach or arm the standby failed, until one
     /// succeeds.
     pub last_error: Option<String>,
+    /// How many arms (a configuration or a policy) a standby confirmed
+    /// since the link started: moves on every change that reached it.
+    pub arms: u64,
 }
 
 /// The agent's handle on its standby. Dropping it (the agent exiting)
@@ -116,6 +127,9 @@ impl StandbyLink {
         policy: DnsPolicySlot,
         timings: StandbyLinkTimings,
     ) -> Self {
+        // This process's build, read now: an upgrade that replaces the
+        // executable later must not change what the agent says it runs.
+        let _ = build_identity();
         let (desired, receiver) = watch::channel(Desired::Detached);
         let (state_tx, state) = watch::channel(StandbyLinkState::default());
         let task = tokio::spawn(run(socket, launcher, policy, receiver, state_tx, timings));
@@ -358,16 +372,26 @@ async fn receive(
 
 /// Connect to the standby on `path`, starting one when none answers and
 /// replacing one from another build.
+///
+/// A standby the link starts runs whatever executable is installed now.
+/// After an upgrade replaced it and before the agent restarts, that is a
+/// newer build than the agent's: it is kept (its build is remembered in
+/// `launched`), not replaced over and over, as long as it speaks this
+/// protocol. The restarted agent then finds it current.
 async fn reach(
     path: &Path,
     launcher: &dyn StandbyLauncher,
     timings: &StandbyLinkTimings,
+    launched: &mut Option<String>,
 ) -> Result<Connection, StandbyError> {
     let connection = match Connection::open(path, timings).await {
         Ok(connection) => connection,
-        Err(_) => launch_and_open(path, launcher, timings).await?,
+        Err(_) => return keep_launched(launch_and_open(path, launcher, timings).await?, launched),
     };
-    if connection.is_current_build() {
+    if connection.is_current_build()
+        || (connection.protocol == PROTOCOL_VERSION
+            && launched.as_deref() == Some(connection.build.as_str()))
+    {
         return Ok(connection);
     }
     info!(
@@ -377,16 +401,32 @@ async fn reach(
         "replacing the standby resolver started by another Temps build"
     );
     connection.exit(timings).await?;
-    let replacement = launch_and_open(path, launcher, timings).await?;
-    if replacement.is_current_build() {
-        Ok(replacement)
-    } else {
-        Err(StandbyError::BuildMismatch {
-            path: path.to_path_buf(),
-            found: replacement.build,
-            expected: build_identity(),
-        })
+    keep_launched(launch_and_open(path, launcher, timings).await?, launched)
+}
+
+/// A standby the link just started, if it speaks this protocol.
+fn keep_launched(
+    connection: Connection,
+    launched: &mut Option<String>,
+) -> Result<Connection, StandbyError> {
+    if connection.protocol != PROTOCOL_VERSION {
+        return Err(StandbyError::BuildMismatch {
+            path: connection.path.clone(),
+            found: format!("{} (protocol {})", connection.build, connection.protocol),
+            expected: format!("{} (protocol {PROTOCOL_VERSION})", build_identity()),
+        });
     }
+    if !connection.is_current_build() {
+        info!(
+            socket = %connection.path.display(),
+            standby = %connection.build,
+            agent = %build_identity(),
+            "the standby resolver runs the installed build, not this agent's (an upgrade \
+             replaced the executable); keeping it, the restarted agent runs the same build"
+        );
+    }
+    *launched = Some(connection.build.clone());
+    Ok(connection)
 }
 
 async fn launch_and_open(
@@ -413,9 +453,13 @@ async fn run(
     state: watch::Sender<StandbyLinkState>,
     timings: StandbyLinkTimings,
 ) {
-    let publish = |armed: bool, last_error: Option<String>| {
+    let publish = |armed: bool, last_error: Option<String>, confirmed: bool| {
         state.send_if_modified(|current| {
-            let next = StandbyLinkState { armed, last_error };
+            let next = StandbyLinkState {
+                armed,
+                last_error,
+                arms: current.arms + u64::from(confirmed),
+            };
             if *current == next {
                 false
             } else {
@@ -427,11 +471,15 @@ async fn run(
     let mut connection: Option<Connection> = None;
     let mut backoff = timings.initial_backoff;
     let mut last_error: Option<String> = None;
+    // The build of the last standby this link started.
+    let mut launched: Option<String> = None;
+    let started = tokio::time::Instant::now();
+    let mut held_for_policy = false;
     loop {
         let want = desired.borrow_and_update().clone();
         match want {
             Desired::Detached => {
-                publish(false, None);
+                publish(false, None, false);
                 if connection.take().is_some() {
                     warn!(
                         socket = %path.display(),
@@ -444,23 +492,43 @@ async fn run(
                 }
             }
             Desired::Retired => {
-                publish(false, None);
+                publish(false, None, false);
+                // A standby that does not answer on its socket is gone (or
+                // can no longer be told anything); one that answers is told
+                // to exit until it confirms, however long DNS stays off.
                 let current = match connection.take() {
                     Some(connection) => Some(connection),
                     None => Connection::open(&path, &timings).await.ok(),
                 };
-                if let Some(current) = current {
-                    match current.exit(&timings).await {
+                let stopped = match current {
+                    None => true,
+                    Some(current) => match current.exit(&timings).await {
                         Ok(()) => {
-                            info!(socket = %path.display(), "cluster DNS is off; stopped the standby resolver")
+                            info!(socket = %path.display(), "cluster DNS is off; stopped the standby resolver");
+                            true
                         }
                         Err(error) => {
-                            warn!(socket = %path.display(), %error, "could not stop the standby resolver")
+                            warn!(
+                                socket = %path.display(),
+                                %error,
+                                retry_secs = backoff.as_secs(),
+                                "could not stop the standby resolver; retrying"
+                            );
+                            false
                         }
+                    },
+                };
+                if stopped {
+                    backoff = timings.initial_backoff;
+                    if desired.changed().await.is_err() {
+                        return;
                     }
-                }
-                if desired.changed().await.is_err() {
-                    return;
+                } else {
+                    tokio::select! {
+                        changed = desired.changed() => if changed.is_err() { return },
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(timings.max_backoff);
                 }
             }
             Desired::Armed(config, liveness) => {
@@ -474,14 +542,14 @@ async fn run(
                              until it is back"
                         );
                     }
-                    publish(false, None);
+                    publish(false, None, false);
                     if desired.changed().await.is_err() {
                         return;
                     }
                     continue;
                 }
                 if connection.is_none() {
-                    match reach(&path, launcher.as_ref(), &timings).await {
+                    match reach(&path, launcher.as_ref(), &timings, &mut launched).await {
                         Ok(reached) => connection = Some(reached),
                         Err(error) => {
                             let message = error.to_string();
@@ -494,7 +562,7 @@ async fn run(
                                      while the agent is down; retrying"
                                 );
                             }
-                            publish(false, Some(message.clone()));
+                            publish(false, Some(message.clone()), false);
                             last_error = Some(message);
                             tokio::select! {
                                 changed = desired.changed() => if changed.is_err() { return },
@@ -509,6 +577,37 @@ async fn run(
                     continue;
                 };
                 let latest = policy.load_full();
+                // Nothing enforced yet: arming would replace the policy a
+                // standby answering for the previous agent holds with
+                // "everything open". Hold it until the enforcer's first
+                // snapshot (or the grace runs out).
+                if crate::is_placeholder_dns_policy(&latest)
+                    && started.elapsed() < timings.placeholder_grace
+                {
+                    if !held_for_policy {
+                        info!(
+                            socket = %path.display(),
+                            "not arming the standby resolver until the network policy's first \
+                             pass: it keeps the restrictions it holds meanwhile"
+                        );
+                        held_for_policy = true;
+                    }
+                    publish(false, None, false);
+                    let closed = tokio::select! {
+                        changed = desired.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            false
+                        }
+                        _ = tokio::time::sleep(timings.policy_check) => false,
+                        _ = current.closed() => true,
+                    };
+                    if closed {
+                        connection = None;
+                    }
+                    continue;
+                }
                 let up_to_date = current
                     .armed_with
                     .as_ref()
@@ -516,14 +615,20 @@ async fn run(
                         *held == config && Arc::ptr_eq(held_policy, &latest)
                     });
                 if !up_to_date {
+                    // Reaching the standby can take seconds: a resolver that
+                    // died meanwhile must not have the standby stand down.
+                    // The top of the loop lets go of it instead.
+                    if !liveness.is_alive() {
+                        continue;
+                    }
                     let first = current.armed_with.is_none();
                     if let Err(error) = current.arm(&config, latest, &timings).await {
                         warn!(socket = %path.display(), %error, "could not arm the standby resolver; reconnecting");
-                        publish(false, Some(error.to_string()));
+                        publish(false, Some(error.to_string()), false);
                         connection = None;
                         continue;
                     }
-                    publish(true, None);
+                    publish(true, None, true);
                     if first {
                         info!(
                             socket = %path.display(),
@@ -546,7 +651,7 @@ async fn run(
                 };
                 if closed {
                     warn!(socket = %path.display(), "the standby resolver exited; starting another");
-                    publish(false, None);
+                    publish(false, None, false);
                     connection = None;
                 }
             }

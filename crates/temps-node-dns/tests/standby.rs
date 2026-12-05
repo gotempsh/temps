@@ -27,8 +27,8 @@ use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
 use temps_node_dns::resolve::{parse_test_query_name, resolve_over_udp, ResolveAnswer};
 use temps_node_dns::standby::{
-    bind_control_socket, serve, StandbyError, StandbyLauncher, StandbyLink, StandbyLinkTimings,
-    StandbyTimings, CONTROL_SOCKET_NAME,
+    bind_control_socket, lock_control_socket, serve, StandbyError, StandbyLauncher, StandbyLink,
+    StandbyLinkTimings, StandbyTimings, CONTROL_SOCKET_NAME,
 };
 use temps_node_dns::{DnsPolicySlot, ResolverConfig, ResolverHandle, ResolverLiveness, ZoneRecord};
 use temps_workload::{WorkloadKind, WorkloadRef};
@@ -185,6 +185,7 @@ fn fast_link() -> StandbyLinkTimings {
         launch_wait: Duration::from_secs(2),
         initial_backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(200),
+        placeholder_grace: Duration::ZERO,
     }
 }
 
@@ -421,17 +422,19 @@ async fn a_restricted_workload_stays_restricted_while_the_standby_answers() {
         fast_link(),
     );
     link.arm(agent.standby_config(), agent.liveness());
-    link.wait_for(Duration::from_secs(5), |state| state.armed)
+    let open = link
+        .wait_for(Duration::from_secs(5), |state| state.armed)
         .await
         .expect("armed with the open policy");
 
     // The enforcer restricts this source; the link passes the new policy
-    // on without being asked.
+    // on without being asked, and the standby confirms that arm too.
     policy.store(Arc::new(restricted_localhost()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    link.wait_for(Duration::from_secs(5), |state| state.armed)
-        .await
-        .expect("still armed");
+    link.wait_for(Duration::from_secs(5), |state| {
+        state.armed && state.arms > open.arms
+    })
+    .await
+    .expect("the standby confirmed the restricted policy");
 
     agent.shutdown().await;
     drop(link);
@@ -500,6 +503,237 @@ async fn a_second_standby_refuses_to_replace_a_live_one() {
         "{second:?}"
     );
     first.abort();
+}
+
+/// A restarted agent's policy slot holds a placeholder until its enforcer's
+/// first pass. Arming with it would replace the restrictions a standby
+/// answering for the previous agent holds; the link waits for a snapshot.
+#[tokio::test]
+async fn the_standby_is_not_armed_with_the_policy_placeholder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _) = fake_upstream().await;
+    let listen = free_address();
+    let socket = socket_in(dir.path());
+    let standby = spawn_standby(&socket);
+    let policy = temps_node_dns::open_dns_policy_slot();
+    let agent = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        policy.clone(),
+        true,
+    )
+    .await;
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        policy.clone(),
+        StandbyLinkTimings {
+            placeholder_grace: Duration::from_secs(60),
+            ..fast_link()
+        },
+    );
+    link.arm(agent.standby_config(), agent.liveness());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let state = link.state();
+    assert!(!state.armed && state.arms == 0, "{state:?}");
+
+    // The enforcer's first pass, even one that finds the node open.
+    policy.store(Arc::new(DnsPolicy::open()));
+    link.wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("armed once a snapshot is enforced");
+
+    agent.shutdown().await;
+    standby.abort();
+}
+
+/// The agent hands DNS back only on its own resolver's answer: the standby
+/// answers the readiness probe too (any Temps resolver serves the address),
+/// but never passes for the agent's.
+#[tokio::test]
+async fn the_agents_probe_does_not_take_the_standby_for_its_resolver() {
+    use temps_node_dns::probe::{probe_agent_resolver, probe_resolver};
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _) = fake_upstream().await;
+    let listen = free_address();
+    let socket = socket_in(dir.path());
+    let standby = spawn_standby(&socket);
+    let policy = open_policy();
+    let agent = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        policy.clone(),
+        true,
+    )
+    .await;
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        policy.clone(),
+        fast_link(),
+    );
+    link.arm(agent.standby_config(), agent.liveness());
+    link.wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("armed");
+    assert!(probe_agent_resolver(listen).await, "the agent answers");
+
+    // The agent goes down; the standby answers in its place.
+    agent.shutdown().await;
+    drop(link);
+    query_until_answered(listen, INTERNAL_NAME).await;
+    assert!(probe_resolver(listen).await, "a Temps resolver answers");
+    assert!(
+        !probe_agent_resolver(listen).await,
+        "the standby's answer is not the agent's"
+    );
+
+    standby.abort();
+}
+
+#[tokio::test]
+async fn one_standby_at_a_time_owns_the_control_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
+    let first = lock_control_socket(&socket, Duration::ZERO).expect("the first lock");
+    // A second standby started at the same time waits, then gives up
+    // without touching the socket.
+    let second = lock_control_socket(&socket, Duration::from_millis(100));
+    assert!(
+        matches!(second, Err(StandbyError::AlreadyRunning { .. })),
+        "{second:?}"
+    );
+    // Once the first exits, the next one takes over.
+    drop(first);
+    lock_control_socket(&socket, Duration::ZERO).expect("the lock is free again");
+}
+
+/// A stand-in standby that says it runs `build` and confirms every arm. It
+/// ignores the first `ignore_exits` exit requests (as a stuck standby does)
+/// and counts every exit it receives.
+fn spawn_fake_standby(
+    socket: &Path,
+    build: &'static str,
+    ignore_exits: usize,
+) -> (tokio::task::JoinHandle<()>, Arc<Mutex<usize>>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec};
+    let listener = bind_control_socket(socket).expect("bind the control socket");
+    let exits = Arc::new(Mutex::new(0usize));
+    let seen = exits.clone();
+    let path = socket.to_path_buf();
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut framed = Framed::new(stream, LinesCodec::new());
+            let hello = format!(
+                r#"{{"type":"hello","protocol":1,"build":"{build}","pid":1,"serving":false}}"#
+            );
+            if framed.send(hello).await.is_err() {
+                continue;
+            }
+            while let Some(Ok(line)) = framed.next().await {
+                if line.contains(r#""type":"arm""#) {
+                    let _ = framed.send(r#"{"type":"armed"}"#.to_string()).await;
+                } else if line.contains(r#""type":"exit""#) {
+                    let count = {
+                        let mut exits = seen.lock().unwrap();
+                        *exits += 1;
+                        *exits
+                    };
+                    if count > ignore_exits {
+                        let _ = std::fs::remove_file(&path);
+                        return;
+                    }
+                    // Stuck: neither exits nor closes the connection.
+                    held.push(framed);
+                    break;
+                }
+            }
+        }
+    });
+    (task, exits)
+}
+
+#[tokio::test]
+async fn turning_cluster_dns_off_retries_until_the_standby_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
+    let (fake, exits) = spawn_fake_standby(&socket, "any-build", 1);
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        open_policy(),
+        StandbyLinkTimings {
+            reply_timeout: Duration::from_millis(200),
+            ..fast_link()
+        },
+    );
+    link.retire();
+    // The first exit is never confirmed; the link asks again on its own,
+    // without another `retire`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while *exits.lock().unwrap() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the link stopped asking the standby to exit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), fake)
+        .await
+        .expect("the standby exits on the second request")
+        .unwrap();
+}
+
+/// After an upgrade replaced the executable and before the agent restarts,
+/// a standby the link starts runs the new build. The agent keeps it rather
+/// than replacing it over and over with the same file.
+#[tokio::test]
+async fn a_standby_the_link_started_from_a_newer_build_is_kept() {
+    struct NewerBuild {
+        launches: Mutex<u32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StandbyLauncher for NewerBuild {
+        async fn launch(&self, socket: &Path) -> Result<(), StandbyError> {
+            *self.launches.lock().unwrap() += 1;
+            let _ = spawn_fake_standby(socket, "9.9.9+upgraded", usize::MAX);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _) = fake_upstream().await;
+    let listen = free_address();
+    let socket = socket_in(dir.path());
+    let policy = open_policy();
+    let agent = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        policy.clone(),
+        true,
+    )
+    .await;
+    let launcher = Arc::new(NewerBuild {
+        launches: Mutex::new(0),
+    });
+    let link = StandbyLink::start_with(socket.clone(), launcher.clone(), policy, fast_link());
+    link.arm(agent.standby_config(), agent.liveness());
+    let state = link
+        .wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("the newer standby is armed");
+    assert_eq!(state.last_error, None);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        *launcher.launches.lock().unwrap(),
+        1,
+        "started once, then kept"
+    );
+    assert!(link.state().armed);
+    agent.shutdown().await;
 }
 
 #[tokio::test]

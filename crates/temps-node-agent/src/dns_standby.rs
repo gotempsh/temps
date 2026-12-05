@@ -105,13 +105,44 @@ impl ProcessLauncher {
     }
 }
 
+/// The description [`STANDBY_UNIT`] is started with: how the agent tells its
+/// own standby unit from another unit that took the name.
+pub const STANDBY_DESCRIPTION: &str =
+    "Temps standby DNS resolver (answers for containers while temps-agent is down)";
+
+/// The environment the detached standby keeps from the agent's: what it
+/// needs to find programs and to log. Nothing else, so no credential the
+/// agent was started with (`TEMPS_AGENT_TOKEN`) outlives the agent in the
+/// standby's environment. A systemd unit starts with a clean environment.
+const STANDBY_ENV: [&str; 10] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "TEMPS_LOG_LEVEL",
+    "TEMPS_LOG_FORMAT",
+];
+
+/// The variables of `env` the standby keeps.
+pub fn standby_env(
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    env.into_iter()
+        .filter(|(name, _)| STANDBY_ENV.iter().any(|kept| name == kept))
+        .collect()
+}
+
 /// The `systemd-run` arguments starting the standby as [`STANDBY_UNIT`].
 pub fn systemd_run_args(program: &Path, socket: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--unit",
         STANDBY_UNIT,
         "--description",
-        "Temps standby DNS resolver (answers for containers while temps-agent is down)",
+        STANDBY_DESCRIPTION,
         "--collect",
         "--quiet",
         "--property=UMask=0077",
@@ -121,8 +152,28 @@ pub fn systemd_run_args(program: &Path, socket: &Path) -> Vec<OsString> {
     .map(OsString::from)
     .collect();
     args.push(program.as_os_str().to_os_string());
-    args.extend(standby_args(socket));
+    // systemd expands `$NAME` and `${NAME}` in a unit's command line: a data
+    // directory with a literal `$` in its path would make the standby bind a
+    // different socket than the one the agent connects to. `$$` is a
+    // literal `$`.
+    args.extend(standby_args(socket).into_iter().map(escape_for_systemd));
     args
+}
+
+/// `arg` with every `$` doubled, as systemd reads it back literally.
+fn escape_for_systemd(arg: OsString) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    if !arg.as_bytes().contains(&b'$') {
+        return arg;
+    }
+    let mut escaped = Vec::with_capacity(arg.len() + 1);
+    for byte in arg.into_vec() {
+        if byte == b'$' {
+            escaped.push(b'$');
+        }
+        escaped.push(byte);
+    }
+    OsString::from_vec(escaped)
 }
 
 /// The standby's own arguments.
@@ -154,11 +205,16 @@ pub enum StandbyCommandError {
 }
 
 async fn run_quietly(program: &str, args: &[OsString]) -> Result<(), StandbyCommandError> {
+    run_command(program, args).await.map(|_| ())
+}
+
+/// Run `program`, bounded by [`SYSTEMD_TIMEOUT`], and return its stdout.
+async fn run_command(program: &str, args: &[OsString]) -> Result<String, StandbyCommandError> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMD_TIMEOUT, command.output())
@@ -172,7 +228,7 @@ async fn run_quietly(program: &str, args: &[OsString]) -> Result<(), StandbyComm
             source,
         })?;
     if output.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(StandbyCommandError::Failed {
             program: program.to_string(),
@@ -198,6 +254,11 @@ impl StandbyLauncher for ProcessLauncher {
                     // gone only once the process is), or by one that does
                     // not answer on its socket (the file was removed, the
                     // process hung). Neither can serve this agent: stop it.
+                    // Only a unit this agent's launcher started, though: one
+                    // an administrator named the same is left alone.
+                    if !standby_unit_is_ours().await {
+                        return Err(failed(first));
+                    }
                     info!(unit = STANDBY_UNIT, error = %first, "the standby resolver unit name is still taken; stopping that unit and starting it again");
                     let stop = [OsString::from("stop"), OsString::from(STANDBY_UNIT)];
                     let _ = run_quietly("systemctl", &stop).await;
@@ -209,6 +270,8 @@ impl StandbyLauncher for ProcessLauncher {
                 let mut command = tokio::process::Command::new(&self.program);
                 command
                     .args(standby_args(socket))
+                    .env_clear()
+                    .envs(standby_env(std::env::vars_os()))
                     .stdin(Stdio::null())
                     // Its own process group: a terminal's Ctrl-C to the agent
                     // does not reach it.
@@ -228,6 +291,25 @@ impl StandbyLauncher for ProcessLauncher {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether [`STANDBY_UNIT`] is the standby unit this launcher starts: one
+/// with [`STANDBY_DESCRIPTION`]. A unit that is not loaded, or whose
+/// description cannot be read, is not.
+async fn standby_unit_is_ours() -> bool {
+    let show = [
+        OsString::from("show"),
+        OsString::from("--property=Description"),
+        OsString::from("--value"),
+        OsString::from(STANDBY_UNIT),
+    ];
+    match run_command("systemctl", &show).await {
+        Ok(description) => description.trim() == STANDBY_DESCRIPTION,
+        Err(error) => {
+            warn!(unit = STANDBY_UNIT, %error, "could not read the standby resolver unit's description; leaving it as it is");
+            false
+        }
     }
 }
 
@@ -261,6 +343,38 @@ mod tests {
             args.contains(&"--collect".to_string()),
             "a failed standby does not keep the unit name"
         );
+    }
+
+    #[test]
+    fn systemd_reads_a_dollar_in_the_socket_path_literally() {
+        let socket = Path::new("/opt/temps-${WORKER}/dns/standby.sock");
+        let args = systemd_run_args(Path::new("/usr/local/bin/temps"), socket);
+        assert_eq!(
+            args.last().unwrap(),
+            "/opt/temps-$${WORKER}/dns/standby.sock"
+        );
+        // The detached child gets the path as it is.
+        assert_eq!(
+            standby_args(socket).last().unwrap(),
+            "/opt/temps-${WORKER}/dns/standby.sock"
+        );
+    }
+
+    #[test]
+    fn the_detached_standby_keeps_no_agent_credential() {
+        let env = [
+            ("PATH", "/usr/bin"),
+            ("RUST_LOG", "info"),
+            ("TEMPS_AGENT_TOKEN", "token-value"),
+            ("TEMPS_LOG_FORMAT", "full"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let kept: Vec<String> = standby_env(env)
+            .into_iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, ["PATH", "RUST_LOG", "TEMPS_LOG_FORMAT"]);
     }
 
     #[test]

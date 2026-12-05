@@ -60,6 +60,7 @@ impl StandbyConfig {
         let mut config = ResolverConfig::new_local_feed(0, gateway, self.snapshot_dir.clone());
         config.listen_addrs = self.listen_addrs.clone();
         config.upstream_resolvers = self.upstream_resolvers.clone();
+        config.standby = true;
         config
     }
 }
@@ -105,12 +106,22 @@ impl StandbyMessage {
 /// the executable file, so two nightlies with the same version still differ.
 /// An upgrade replaces the file, so a standby started before it reports the
 /// old file and the restarted agent replaces it.
+///
+/// Read once, the first time it is asked (the standby and the agent's link
+/// ask as they start) and kept: outside Linux the file is found by its path,
+/// which names the replacement after an upgrade, so reading it again would
+/// make an old standby claim the new build.
 pub fn build_identity() -> String {
-    format!(
-        "{}+{}",
-        env!("CARGO_PKG_VERSION"),
-        executable_identity().unwrap_or_else(|| "unknown".to_string())
-    )
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            format!(
+                "{}+{}",
+                env!("CARGO_PKG_VERSION"),
+                executable_identity().unwrap_or_else(|| "unknown".to_string())
+            )
+        })
+        .clone()
 }
 
 #[cfg(target_os = "linux")]

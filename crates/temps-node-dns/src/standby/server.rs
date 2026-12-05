@@ -112,8 +112,69 @@ impl State {
     }
 }
 
+/// How long a starting standby waits for the one before it to let go of the
+/// control socket's lock: a standby told to exit releases it as it exits.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The lock file next to the control socket `path`.
+pub fn control_socket_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// Take the lock that makes one standby at a time own the control socket
+/// at `path`, waiting up to `wait` for one that is exiting. Held for the
+/// standby's whole life, from before it probes the socket until after it
+/// removed it: two standbys started together cannot both find the socket
+/// free, and one can never unlink the socket of another that is live. The
+/// lock file stays; only the lock on it is released.
+pub fn lock_control_socket(path: &Path, wait: Duration) -> Result<std::fs::File, StandbyError> {
+    let lock_path = control_socket_lock_path(path);
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|source| StandbyError::ControlSocket {
+            path: path.to_path_buf(),
+            operation: "create its directory",
+            source,
+        })?;
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|source| StandbyError::ControlSocket {
+            path: lock_path.clone(),
+            operation: "open its lock file",
+            source,
+        })?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StandbyError::AlreadyRunning {
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(StandbyError::ControlSocket {
+                    path: lock_path,
+                    operation: "lock",
+                    source,
+                })
+            }
+        }
+    }
+}
+
 /// Bind the control socket at `path`, readable and writable by this user
-/// only. Refuses when a standby already answers there; a socket file left
+/// only. The standby process takes [`lock_control_socket`] first. Refuses when a standby already answers there; a socket file left
 /// by a standby that died is replaced.
 pub fn bind_control_socket(path: &Path) -> Result<UnixListener, StandbyError> {
     if std::os::unix::net::UnixStream::connect(path).is_ok() {
@@ -157,6 +218,16 @@ pub fn bind_control_socket(path: &Path) -> Result<UnixListener, StandbyError> {
 
 /// The standby process: bind `path` and [`serve`] until an agent says exit.
 pub async fn run(path: &Path, timings: StandbyTimings) -> Result<(), StandbyError> {
+    // This process's build, read before anything can replace its file.
+    let _ = build_identity();
+    let lock_path = path.to_path_buf();
+    let _lock = tokio::task::spawn_blocking(move || lock_control_socket(&lock_path, LOCK_WAIT))
+        .await
+        .map_err(|error| StandbyError::ControlSocket {
+            path: path.to_path_buf(),
+            operation: "lock",
+            source: std::io::Error::other(error.to_string()),
+        })??;
     let listener = bind_control_socket(path)?;
     info!(
         socket = %path.display(),

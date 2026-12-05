@@ -41,7 +41,9 @@ pub mod sync_client;
 pub mod upstream;
 pub mod zone_store;
 
-pub use authority::{ZoneAuthority, RESOLVER_MARKER_NAME, RESOLVER_MARKER_VALUE};
+pub use authority::{
+    ZoneAuthority, RESOLVER_MARKER_NAME, RESOLVER_MARKER_VALUE, STANDBY_MARKER_VALUE,
+};
 pub use config::ResolverConfig;
 pub use error::ResolverError;
 #[cfg(feature = "sync")]
@@ -69,7 +71,25 @@ pub type DnsPolicySlot = std::sync::Arc<arc_swap::ArcSwap<temps_workload_netpol:
 /// A slot answering every source as unrestricted until the enforcer's first
 /// pass stores a snapshot.
 pub fn open_dns_policy_slot() -> DnsPolicySlot {
-    std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
-        temps_workload_netpol::DnsPolicy::open(),
-    ))
+    std::sync::Arc::new(arc_swap::ArcSwap::new(placeholder_dns_policy()))
+}
+
+/// The open policy every [`open_dns_policy_slot`] starts with. One shared
+/// `Arc`, so [`is_placeholder_dns_policy`] can tell it apart.
+fn placeholder_dns_policy() -> std::sync::Arc<temps_workload_netpol::DnsPolicy> {
+    static PLACEHOLDER: std::sync::OnceLock<std::sync::Arc<temps_workload_netpol::DnsPolicy>> =
+        std::sync::OnceLock::new();
+    PLACEHOLDER
+        .get_or_init(|| std::sync::Arc::new(temps_workload_netpol::DnsPolicy::open()))
+        .clone()
+}
+
+/// Whether `policy` is the placeholder a slot starts with, before any
+/// enforcer pass stored a snapshot: open because nothing is known yet, not
+/// because the node's policy is open. An enforcer that finds the node open
+/// stores its own open snapshot, which is not the placeholder.
+pub fn is_placeholder_dns_policy(
+    policy: &std::sync::Arc<temps_workload_netpol::DnsPolicy>,
+) -> bool {
+    std::sync::Arc::ptr_eq(policy, &placeholder_dns_policy())
 }

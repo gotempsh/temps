@@ -18,11 +18,19 @@
 > answers. When that connection closes, the standby binds the same addresses
 > (both sides use `SO_REUSEPORT`) and answers in the agent's place:
 > `*.temps.local` from the last persisted snapshot, never forwarded; other
-> names forwarded upstream; restricted workloads refused exactly as before.
+> names forwarded upstream; restricted workloads refused under the last DNS
+> policy the agent sent. The agent passes each policy change on within a
+> second, so a workload restricted in the last second before the agent stopped
+> can stay unrestricted while the standby answers. A restarted agent sends no
+> policy until its enforcer's first pass (or two minutes without one), so the
+> standby keeps the restrictions it holds meanwhile.
 > The standby holds no node credentials and does not sync, so internal names
 > stay at the last generation the agent applied until it is back. A restarted
-> agent binds next to the standby and only then tells it to stand down, so the
-> address is never unbound. It replaces a standby from another build. Giving
+> agent binds next to the standby and only tells it to stand down once its own
+> resolver answers the readiness probe; the standby answers that probe with a
+> marker of its own, so its answer never counts as the agent's. The address is
+> never unbound. The agent replaces a standby from another build, but keeps
+> one it just started from an executable an upgrade replaced. Giving
 > containers a second, public nameserver was rejected: names that fail on the
 > first server would leak to the second, and restricted workloads would bypass
 > the DNS policy (ADR-055 §9). Systemd socket activation was rejected because

@@ -45,7 +45,9 @@ mod server;
 
 pub use link::{StandbyLauncher, StandbyLink, StandbyLinkState, StandbyLinkTimings};
 pub use protocol::{build_identity, StandbyConfig, PROTOCOL_VERSION};
-pub use server::{bind_control_socket, run, serve, StandbyTimings};
+pub use server::{
+    bind_control_socket, control_socket_lock_path, lock_control_socket, run, serve, StandbyTimings,
+};
 
 use std::path::PathBuf;
 

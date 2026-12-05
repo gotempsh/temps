@@ -238,10 +238,10 @@ fn uninstall() -> anyhow::Result<()> {
         .args(["disable", "--now", SERVICE_NAME])
         .status();
     // The standby resolver outlives agent restarts on purpose; with the
-    // agent removed, it goes too. Not running is not an error.
-    let _ = Command::new("systemctl")
-        .args(["stop", temps_node_agent::dns_standby::STANDBY_UNIT])
-        .status();
+    // agent removed, it goes too. Not running is not an error; one that
+    // keeps running is, before the agent unit goes, so uninstall can run
+    // again: a standby left behind answers from a zone nothing updates.
+    stop_standby()?;
     // The agent is stopped, so nothing reinstalls it (ADR-098 D3). Its
     // liveness would expire within 90 s anyway; removing it says so now.
     // Before the unit goes, so a failure below still leaves no redirect.
@@ -1287,6 +1287,50 @@ fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> 
     }
 }
 
+/// Stop the standby resolver unit, or fail while it still runs.
+fn stop_standby() -> anyhow::Result<()> {
+    let unit = temps_node_agent::dns_standby::STANDBY_UNIT;
+    let stopped = Command::new("systemctl").args(["stop", unit]).output();
+    let still_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .map(|status| status.success());
+    standby_stop_outcome(unit, stopped, still_active)
+}
+
+/// Whether stopping the standby unit succeeded: it stopped, or it was not
+/// running (`systemctl stop` fails for a unit that does not exist). A stop
+/// that failed while `systemctl is-active` still reports the unit active,
+/// or that cannot be checked, is an error.
+fn standby_stop_outcome(
+    unit: &str,
+    stopped: std::io::Result<std::process::Output>,
+    still_active: std::io::Result<bool>,
+) -> anyhow::Result<()> {
+    let stop_error = match stopped {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => format!(
+            "exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => format!("could not run systemctl: {error}"),
+    };
+    match still_active {
+        Ok(false) => Ok(()),
+        Ok(true) => anyhow::bail!(
+            "could not stop the standby DNS resolver {unit} ({stop_error}); it still runs, so \
+             the agent was left installed. Stop it with `sudo systemctl stop {unit}` and run \
+             `temps agent service uninstall` again"
+        ),
+        Err(error) => anyhow::bail!(
+            "could not stop the standby DNS resolver {unit} ({stop_error}), and could not check \
+             whether it still runs ({error}); the agent was left installed. Check it with \
+             `systemctl status {unit}` and run `temps agent service uninstall` again"
+        ),
+    }
+}
+
 fn systemctl(args: &[&str]) -> anyhow::Result<()> {
     let status = Command::new("systemctl")
         .args(args)
@@ -1332,6 +1376,39 @@ pub fn start_agent_hint(mac: bool, mac_worker: bool) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_stops_only_once_the_standby_is_stopped_or_absent() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |code: i32, stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let unit = "temps-dns-standby.service";
+
+        // Stopped.
+        assert!(standby_stop_outcome(unit, Ok(output(0, "")), Ok(false)).is_ok());
+        // Never started: `stop` fails, but nothing runs.
+        assert!(standby_stop_outcome(unit, Ok(output(5, "Unit not loaded.")), Ok(false)).is_ok());
+        // The stop failed and the standby still answers: keep the agent
+        // installed so uninstall can run again.
+        let error = standby_stop_outcome(unit, Ok(output(1, "Access denied")), Ok(true))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Access denied"), "{error}");
+        assert!(error.contains("uninstall` again"), "{error}");
+        // Neither the stop nor the check could run.
+        let error = standby_stop_outcome(
+            unit,
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("could not check"), "{error}");
+    }
 
     #[test]
     fn the_start_hint_names_the_platform_service() {

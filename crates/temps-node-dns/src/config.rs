@@ -76,6 +76,10 @@ pub struct ResolverConfig {
     pub control_plane_ca_pem: Option<Vec<u8>>,
     /// Optional independently provisioned exact legacy control-plane leaf pin.
     pub control_plane_legacy_cert_pem: Option<Vec<u8>>,
+    /// A node's standby resolver, answering on the agent's address: its
+    /// readiness marker says so ([`crate::STANDBY_MARKER_VALUE`]), so the
+    /// agent's probe of that address never takes it for its own resolver.
+    pub standby: bool,
 }
 
 impl ResolverConfig {
@@ -103,6 +107,7 @@ impl ResolverConfig {
             disable_sync: false,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
+            standby: false,
         }
     }
 
@@ -126,6 +131,7 @@ impl ResolverConfig {
             disable_sync: true,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
+            standby: false,
         }
     }
 

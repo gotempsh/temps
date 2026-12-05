@@ -195,7 +195,7 @@ impl DnsPolicy {
                 allowed,
             });
             for addr in identities.addresses(&policy.subject) {
-                sources.insert(addr, view.clone());
+                insert_source(&mut sources, addr, &view);
             }
         }
         Self { sources, aliases }
@@ -280,7 +280,7 @@ impl DnsPolicy {
                     .collect(),
             });
             for address in &source.addresses {
-                sources.insert(canonical_source(*address), view.clone());
+                insert_source(&mut sources, *address, &view);
             }
         }
         let aliases = wire
@@ -307,6 +307,33 @@ pub struct WireSource {
     pub addresses: Vec<IpAddr>,
     pub workload: WorkloadRef,
     pub allowed: Vec<String>,
+}
+
+/// Record that `address` asks as `view`, keyed by its canonical form (what
+/// [`DnsPolicy::decide`] looks up). When another workload already claims
+/// the same canonical address (an IPv4 address and its `::ffff:` form are
+/// one source), the address may resolve only the names both may. The same
+/// rule applies in [`DnsPolicy::build`] and [`DnsPolicy::from_wire`], so a
+/// policy handed to the standby decides every source as the agent does.
+fn insert_source(
+    sources: &mut HashMap<IpAddr, Arc<SourceView>>,
+    address: IpAddr,
+    view: &Arc<SourceView>,
+) {
+    let key = canonical_source(address);
+    let merged = match sources.get(&key) {
+        None => view.clone(),
+        Some(existing) if Arc::ptr_eq(existing, view) || **existing == **view => return,
+        Some(existing) => Arc::new(SourceView {
+            workload: existing.workload,
+            allowed: existing
+                .allowed
+                .intersection(&view.allowed)
+                .cloned()
+                .collect(),
+        }),
+    };
+    sources.insert(key, merged);
 }
 
 /// An IPv4 client reaching a dual-stack socket shows up as `::ffff:a.b.c.d`.
@@ -537,6 +564,56 @@ mod tests {
             rebuilt.decide("10.237.2.5".parse().unwrap(), "example.com"),
             DnsDecision::Refuse
         );
+    }
+
+    /// Two workloads claiming one source, once as IPv4 and once in its
+    /// mapped IPv6 form: the agent and the standby (after the wire round
+    /// trip) decide alike, and the source sees only what both may.
+    #[test]
+    fn a_source_two_workloads_claim_decides_the_same_after_the_wire() {
+        let restricted = |subject: WorkloadRef, peer: WorkloadRef| WorkloadPolicy {
+            subject,
+            egress: Profile::Restricted,
+            ingress: Profile::Open,
+            rules: vec![allow(peer)],
+        };
+        let ids = IdentityMap::new()
+            .with(sandbox(1), "10.237.1.5".parse().unwrap())
+            .with(sandbox(2), "::ffff:10.237.1.5".parse().unwrap());
+        let names = [
+            NamedWorkload {
+                fqdn: "a.temps.local".into(),
+                owner: service(9),
+            },
+            NamedWorkload {
+                fqdn: "b.temps.local".into(),
+                owner: service(10),
+            },
+            NamedWorkload {
+                fqdn: "both.temps.local".into(),
+                owner: service(11),
+            },
+        ];
+        let mut first = restricted(sandbox(1), service(9));
+        first.rules.push(allow(service(11)));
+        let mut second = restricted(sandbox(2), service(10));
+        second.rules.push(allow(service(11)));
+        let agent = DnsPolicy::build(&[first, second], &ids, &names, &[]);
+        let standby = DnsPolicy::from_wire(&agent.to_wire());
+        assert_eq!(standby, agent);
+        for source in ["10.237.1.5", "::ffff:10.237.1.5"] {
+            let source: IpAddr = source.parse().unwrap();
+            for policy in [&agent, &standby] {
+                assert_eq!(policy.decide(source, "a.temps.local"), DnsDecision::Refuse);
+                assert_eq!(policy.decide(source, "b.temps.local"), DnsDecision::Refuse);
+                assert_eq!(
+                    policy.decide(source, "both.temps.local"),
+                    DnsDecision::Answer {
+                        lookup: "both.temps.local"
+                    }
+                );
+            }
+        }
     }
 
     #[test]

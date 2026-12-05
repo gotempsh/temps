@@ -298,6 +298,9 @@ impl ResolverHandle {
 
         // ----- DNS server -----
         let mut authority = ZoneAuthority::new(zone.clone());
+        if config.standby {
+            authority = authority.as_standby();
+        }
         if let Some(upstream) = upstream {
             authority = authority.with_upstream(upstream);
         }

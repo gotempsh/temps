@@ -2766,9 +2766,12 @@ async fn reconcile_resolver(
     publish_dns_health(dns_health, running, status.as_ref(), start_error);
 }
 
-/// Whether the resolver on `bridge_address` answers its readiness marker.
+/// Whether this agent's own resolver on `bridge_address` answers its
+/// readiness marker. Not the node's standby, which may share the address:
+/// handing DNS back to the agent on the standby's answer would leave the
+/// address silent if the agent's resolver does not answer.
 async fn resolver_answers(bridge_address: IpAddr) -> bool {
-    temps_node_dns::probe::probe_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
+    temps_node_dns::probe::probe_agent_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
 }
 
 /// Set (or clear) the resolver address handed to new containers.
