@@ -707,8 +707,8 @@ mod tests {
             assert_eq!(app.call(port80), "temps 10.205.0.2", "renewed");
 
             // Removal deletes only this table, and is idempotent.
-            apply(&removal_ruleset()).expect("remove");
-            apply(&removal_ruleset()).expect("remove again");
+            apply(&removal_ruleset(TABLE)).expect("remove");
+            apply(&removal_ruleset(TABLE)).expect("remove again");
             assert_eq!(app.call(port80), "docker 10.205.0.2", "removed");
             let listed = Command::new("nft")
                 .args(["list", "tables"])
