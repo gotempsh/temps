@@ -140,12 +140,18 @@ fn to_zone_record(m: service_endpoints::Model) -> ZoneRecord {
 /// with it, restricted workloads only resolve the names their rules allow.
 /// `observer` counts and logs what the resolver answers (ADR-095); pass the
 /// same one to every restart.
+///
+/// `serving_gateway` holds the gateway while the control plane's internal
+/// proxy serves there (the publisher's slot, ADR-104 D3). The feeder reads it
+/// on every pass, so environment names stop pointing at this gateway as soon
+/// as its proxy stops, not when the resolver is next restarted.
 pub async fn start_control_plane_resolver(
     db: Arc<DatabaseConnection>,
     bridge_gateway: IpAddr,
     snapshot_dir: PathBuf,
     policy: Option<DnsPolicySlot>,
     observer: Option<Arc<DnsObserver>>,
+    serving_gateway: Option<OverlayDnsSlot>,
 ) -> Option<ControlPlaneResolver> {
     // node_id 0 is conventional for the control plane; the DB-direct feeder
     // ignores it (it serves the full zone, with environment names narrowed to
@@ -153,7 +159,7 @@ pub async fn start_control_plane_resolver(
     // binds ONLY the bridge gateway (not 127.0.0.53, which systemd-resolved owns)
     // and disables the HTTP sync loop.
     let config = ResolverConfig::new_local_feed(0, bridge_gateway, snapshot_dir);
-    start_resolver(db, config, policy, observer).await
+    start_resolver(db, config, policy, observer, serving_gateway).await
 }
 
 /// Configurable entrypoint used by integration tests and alternate proxy
@@ -163,7 +169,33 @@ pub async fn start_control_plane_resolver_with_config(
     db: Arc<DatabaseConnection>,
     config: ResolverConfig,
 ) -> Option<ControlPlaneResolver> {
-    start_resolver(db, config, None, None).await
+    start_resolver(db, config, None, None, None).await
+}
+
+/// The gateway the control plane's internal proxy serves now, or `None`
+/// (no slot, nothing serving, or a poisoned slot).
+fn serving_now(slot: Option<&OverlayDnsSlot>) -> Option<IpAddr> {
+    let slot = slot?;
+    match slot.read() {
+        Ok(gateway) => *gateway,
+        Err(_) => {
+            warn!("the control plane's internal names slot is poisoned; answering as if its proxy were not serving");
+            None
+        }
+    }
+}
+
+/// The zone the control-plane resolver serves: environment names narrowed
+/// to its own proxy while `serving` is its gateway, and the workers'
+/// addresses otherwise (ADR-104 D9).
+fn control_plane_view(
+    records: Vec<service_endpoints::Model>,
+    serving: Option<IpAddr>,
+) -> Vec<ZoneRecord> {
+    scope_internal_names(records, ResolverScope::ControlPlane { gateway: serving })
+        .into_iter()
+        .map(to_zone_record)
+        .collect()
 }
 
 async fn start_resolver(
@@ -171,6 +203,7 @@ async fn start_resolver(
     config: ResolverConfig,
     policy: Option<DnsPolicySlot>,
     observer: Option<Arc<DnsObserver>>,
+    serving_gateway: Option<OverlayDnsSlot>,
 ) -> Option<ControlPlaneResolver> {
     let listen_address = *config.listen_addrs.first()?;
     let bridge_gateway = listen_address.ip();
@@ -201,24 +234,21 @@ async fn start_resolver(
     // Keep ownership with the caller so gateway reconciliation can shut down
     // both the feeder and the bound DNS listener.
     let feeder = tokio::spawn(async move {
-        let mut last_generation: i64 = -1;
+        // What the zone was last built from: the registry generation and
+        // the gateway the proxy served. Either changing rebuilds it.
+        let mut applied: Option<(i64, Option<IpAddr>)> = None;
         loop {
+            let serving = serving_now(serving_gateway.as_ref());
             match registry.get_full_zone().await {
                 Ok(snapshot) => {
-                    if snapshot.generation != last_generation {
+                    let built_from = (snapshot.generation, serving);
+                    if applied != Some(built_from) {
                         // The control plane's containers get its own
-                        // internal proxy for environment names (ADR-104 D6).
-                        let records: Vec<ZoneRecord> = scope_internal_names(
-                            snapshot.records,
-                            ResolverScope::ControlPlane {
-                                gateway: Some(bridge_gateway),
-                            },
-                        )
-                        .into_iter()
-                        .map(to_zone_record)
-                        .collect();
+                        // internal proxy for environment names while it
+                        // serves (ADR-104 D9, D10).
+                        let records = control_plane_view(snapshot.records, serving);
                         zone.replace(snapshot.generation, records);
-                        last_generation = snapshot.generation;
+                        applied = Some(built_from);
                     }
                 }
                 Err(e) => {
@@ -242,6 +272,62 @@ async fn start_resolver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(id: i64, fqdn: &str, ip: &str, node_id: Option<i32>) -> service_endpoints::Model {
+        service_endpoints::Model {
+            id,
+            fqdn: fqdn.into(),
+            record_type: "A".into(),
+            target_ip: Some(ip.into()),
+            target_port: Some(80),
+            ttl: 10,
+            owner_kind: "environment".into(),
+            owner_id: 7,
+            node_id,
+            generation: 1,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn addresses(view: &[ZoneRecord]) -> Vec<String> {
+        view.iter()
+            .filter_map(|record| record.target_ip.clone())
+            .collect()
+    }
+
+    /// A worker bridge at the control plane's gateway address: its record is
+    /// the control plane's own only while the control plane's proxy serves
+    /// there. Once it stops, its containers get the workers again instead of
+    /// an address nothing serves.
+    #[test]
+    fn the_view_follows_whether_the_control_plane_proxy_serves() {
+        let gateway: IpAddr = "172.20.0.1".parse().unwrap();
+        let zone = || {
+            vec![
+                record(1, "production.shop.temps.local", "172.20.0.1", Some(3)),
+                record(2, "production.shop.temps.local", "10.206.0.1", Some(4)),
+            ]
+        };
+        assert_eq!(
+            addresses(&control_plane_view(zone(), Some(gateway))),
+            ["172.20.0.1"]
+        );
+        assert_eq!(
+            addresses(&control_plane_view(zone(), None)),
+            ["172.20.0.1", "10.206.0.1"]
+        );
+    }
+
+    #[test]
+    fn the_serving_gateway_is_read_from_the_slot_on_every_call() {
+        let gateway: IpAddr = "172.20.0.1".parse().unwrap();
+        let slot: OverlayDnsSlot = Arc::new(std::sync::RwLock::new(Some(gateway)));
+        assert_eq!(serving_now(Some(&slot)), Some(gateway));
+        *slot.write().unwrap() = None;
+        assert_eq!(serving_now(Some(&slot)), None);
+        assert_eq!(serving_now(None), None);
+    }
 
     #[test]
     fn a_gateway_that_is_not_on_this_machine_is_unsupported() {
@@ -340,7 +426,7 @@ mod tests {
 
         let slot = temps_node_dns::open_dns_policy_slot();
         let observer = DnsObserver::spawn();
-        let resolver = start_resolver(db, config, Some(slot.clone()), Some(observer.clone()))
+        let resolver = start_resolver(db, config, Some(slot.clone()), Some(observer.clone()), None)
             .await
             .expect("resolver starts");
         // The mock database has no rows, so the feeder never replaces this.

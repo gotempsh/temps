@@ -334,6 +334,10 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                             Ok(()) => match temps_dns::start_control_plane_resolver(
                                 db.clone(), gateway, snapshot_dir.clone(), dns_policy.clone(),
                                 Some(reporter.observer()),
+                                // Names point here only while the internal
+                                // proxy serves (ADR-104 D3); the feeder
+                                // follows that slot on every pass.
+                                local_routing.as_ref().map(|local| local.names_slot.clone()),
                             ).await {
                                 Some(resolver) => {
                                     active = Some(resolver);
