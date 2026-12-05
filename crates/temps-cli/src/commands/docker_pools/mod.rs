@@ -446,10 +446,12 @@ pub fn config_file_from_args(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-/// Whether a `dockerd` started with `args` listens on the Unix socket
-/// `socket`. Without `-H`/`--host` it listens on the default socket;
-/// `fd://` is systemd's socket activation of the same default socket.
-pub fn serves_socket(args: &[String], socket: &str) -> bool {
+/// Whether a `dockerd` started with `args`, whose `daemon.json` lists
+/// `config_hosts` under `hosts`, listens on the Unix socket `socket`. Its
+/// hosts come from `-H`/`--host`, else from `hosts` (Docker refuses both at
+/// once), else it listens on the default socket; `fd://` is systemd's
+/// socket activation of that same default socket.
+pub fn serves_socket(args: &[String], config_hosts: &[String], socket: &str) -> bool {
     fn normalize(path: &str) -> &str {
         path.strip_prefix("/var").unwrap_or(path)
     }
@@ -469,6 +471,9 @@ pub fn serves_socket(args: &[String], socket: &str) -> bool {
             hosts.push(value.to_string());
         }
     }
+    if hosts.is_empty() {
+        hosts.extend(config_hosts.iter().cloned());
+    }
     let default = normalize(DEFAULT_SOCKET);
     let wanted = normalize(socket);
     if hosts.is_empty() {
@@ -480,6 +485,23 @@ pub fn serves_socket(args: &[String], socket: &str) -> bool {
                 .strip_prefix("unix://")
                 .is_some_and(|path| normalize(path) == wanted)
     })
+}
+
+/// The `hosts` a `daemon.json` lists; none for a file without them or one
+/// that is not valid JSON.
+pub fn hosts_in_config(contents: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(contents)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("hosts")
+                .and_then(|hosts| hosts.as_array())
+                .cloned()
+        })
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|host| host.as_str().map(str::to_string))
+        .collect()
 }
 
 /// Docker's default socket.
@@ -500,6 +522,13 @@ impl SystemDaemon {
     /// never another user's process.
     pub fn config_path(&self) -> PathBuf {
         config_file_from_args(&self.args).unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_JSON))
+    }
+
+    /// Whether this daemon listens on the Unix socket `socket`, from its
+    /// arguments and the `hosts` of its `daemon.json`.
+    pub fn serves(&self, socket: &str) -> bool {
+        let config = std::fs::read_to_string(self.config_path()).unwrap_or_default();
+        serves_socket(&self.args, &hosts_in_config(&config), socket)
     }
 }
 
@@ -964,7 +993,7 @@ pub async fn ensure(
         Err(reason) => return Ok(Ensured::Skipped(reason)),
     };
     let socket = endpoint.host.trim_start_matches("unix://");
-    if !serves_socket(&daemon.args, socket) {
+    if !daemon.serves(socket) {
         return Ok(Ensured::Skipped(format!(
             "Docker at {} is not the daemon systemd runs as docker.service",
             endpoint.host

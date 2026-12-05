@@ -54,7 +54,7 @@ async fn pending_path(state: &DockerPoolState) -> Option<PathBuf> {
     let endpoint = crate::docker_context::docker_endpoint();
     let socket = endpoint.host.strip_prefix("unix://")?;
     let daemon = pools::system_daemon().await.ok()?;
-    if !pools::serves_socket(&daemon.args, socket) {
+    if !daemon.serves(socket) {
         return None;
     }
     let path = daemon.config_path();
@@ -106,7 +106,7 @@ pub(super) async fn run(args: &DockerPoolsDoctorArgs) -> anyhow::Result<()> {
     let daemon = pools::system_daemon()
         .await
         .map_err(|reason| anyhow::anyhow!("{reason}; --fix only configures that daemon"))?;
-    if !pools::serves_socket(&daemon.args, socket) {
+    if !daemon.serves(socket) {
         anyhow::bail!(
             "Docker at {} is not the daemon systemd runs as docker.service (pid {}); --fix only \
              configures that one",

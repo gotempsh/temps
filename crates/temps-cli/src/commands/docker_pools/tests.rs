@@ -451,21 +451,34 @@ fn the_restarted_daemon_must_serve_the_inspected_socket() {
         "fd://",
         "--containerd=/run/containerd/containerd.sock",
     ]);
-    assert!(serves_socket(&packaged, "/var/run/docker.sock"));
-    assert!(serves_socket(&packaged, "/run/docker.sock"));
-    assert!(!serves_socket(&packaged, "/run/user/1000/docker.sock"));
+    assert!(serves_socket(&packaged, &[], "/var/run/docker.sock"));
+    assert!(serves_socket(&packaged, &[], "/run/docker.sock"));
+    assert!(!serves_socket(&packaged, &[], "/run/user/1000/docker.sock"));
     // No -H: the default socket only.
-    assert!(serves_socket(&args(&["dockerd"]), "/var/run/docker.sock"));
-    assert!(!serves_socket(&args(&["dockerd"]), "/srv/other.sock"));
+    assert!(serves_socket(
+        &args(&["dockerd"]),
+        &[],
+        "/var/run/docker.sock"
+    ));
+    assert!(!serves_socket(&args(&["dockerd"]), &[], "/srv/other.sock"));
     // Explicit sockets, in each spelling.
     let explicit = args(&[
         "dockerd",
         "--host=unix:///srv/a.sock",
         "-Hunix:///srv/b.sock",
     ]);
-    assert!(serves_socket(&explicit, "/srv/a.sock"));
-    assert!(serves_socket(&explicit, "/srv/b.sock"));
-    assert!(!serves_socket(&explicit, "/var/run/docker.sock"));
+    assert!(serves_socket(&explicit, &[], "/srv/a.sock"));
+    assert!(serves_socket(&explicit, &[], "/srv/b.sock"));
+    assert!(!serves_socket(&explicit, &[], "/var/run/docker.sock"));
+    // Without -H, the hosts daemon.json lists.
+    let configured =
+        hosts_in_config(r#"{"hosts": ["unix:///srv/c.sock", "tcp://127.0.0.1:2375"]}"#);
+    assert_eq!(configured, ["unix:///srv/c.sock", "tcp://127.0.0.1:2375"]);
+    let plain = args(&["/usr/bin/dockerd"]);
+    assert!(serves_socket(&plain, &configured, "/srv/c.sock"));
+    assert!(!serves_socket(&plain, &configured, "/var/run/docker.sock"));
+    assert!(hosts_in_config("{}").is_empty());
+    assert!(hosts_in_config("not json").is_empty());
 }
 
 #[cfg(unix)]
