@@ -145,10 +145,12 @@ pub(super) fn start_node_control(
                 if let Some(ref deployment_service) = deployment_service_for_failover {
                     let restored =
                         restore_recovered_replicas(&health_node_service, deployment_service).await;
-                    if restored > 0 {
+                    if restored != Default::default() {
                         tracing::info!(
-                            "Node health check: queued {} recovery redeploy(s) for recovered node(s)",
-                            restored
+                            reinstated = restored.reinstated,
+                            dropped = restored.dropped,
+                            redeployed = restored.redeployed,
+                            "Node health check: reconciled the failed-over replicas of recovered                              node(s)"
                         );
                     }
                 }
