@@ -729,15 +729,6 @@ impl NodeSandboxCounts {
         self.running + self.stopped + self.starting
     }
 
-    /// Move `count` sandboxes this process is still creating from `running`
-    /// to `starting`: the create inserts the row as `running` before the
-    /// image pull, so the stored status alone cannot tell them apart.
-    fn mark_starting(&mut self, count: u64) {
-        let moved = count.min(self.running);
-        self.running -= moved;
-        self.starting += moved;
-    }
-
     fn add(&mut self, status: &str, count: u64) {
         match status {
             "running" => self.running += count,
@@ -754,85 +745,68 @@ struct NodeStatusCount {
     node_id: Option<i32>,
     status: String,
     count: i64,
+    /// How many of `count` are creates this process has in progress.
+    creating: i64,
 }
 
-/// Fold `(node, status, count)` rows into per-node counts; the control plane
-/// (`node_id` NULL) is id 0.
+/// Fold `(node, status, count, creating)` rows into per-node counts; the
+/// control plane (`node_id` NULL) is id 0. `creating` of a row's `count` are
+/// sandboxes this process is still creating: the create inserts the row as
+/// `running` before the image pull, so the stored status alone cannot tell
+/// them from running ones, and they count as starting.
 fn fold_counts(
-    rows: impl IntoIterator<Item = (Option<i32>, String, i64)>,
+    rows: impl IntoIterator<Item = (Option<i32>, String, i64, i64)>,
 ) -> HashMap<i32, NodeSandboxCounts> {
     let mut counts: HashMap<i32, NodeSandboxCounts> = HashMap::new();
-    for (node_id, status, count) in rows {
-        counts
+    for (node_id, status, count, creating) in rows {
+        let count = u64::try_from(count).unwrap_or(0);
+        let node = counts
             .entry(node_id.unwrap_or(CONTROL_PLANE_NODE_ID))
-            .or_default()
-            .add(&status, u64::try_from(count).unwrap_or(0));
+            .or_default();
+        if status == "running" {
+            let creating = u64::try_from(creating).unwrap_or(0).min(count);
+            node.add("starting", creating);
+            node.add("running", count - creating);
+        } else {
+            node.add(&status, count);
+        }
     }
     counts
 }
 
-/// Move the creates still in progress, `(node, count)` with the control
-/// plane as `None`, from `running` to `starting` in `counts`.
-fn apply_starting(
-    counts: &mut HashMap<i32, NodeSandboxCounts>,
-    starting: impl IntoIterator<Item = (Option<i32>, i64)>,
-) {
-    for (node_id, count) in starting {
-        if let Some(node) = counts.get_mut(&node_id.unwrap_or(CONTROL_PLANE_NODE_ID)) {
-            node.mark_starting(u64::try_from(count).unwrap_or(0));
-        }
-    }
-}
-
-#[derive(FromQueryResult)]
-struct NodeCount {
-    node_id: Option<i32>,
-    count: i64,
-}
-
 /// Sandboxes per node and state (not destroyed); the control plane is id 0.
 /// `creating` are the public ids of the sandboxes this process is still
-/// creating, counted as starting rather than running.
+/// creating, counted as starting rather than running. One statement, so a
+/// create that fails while this reads is either counted (before its row is
+/// destroyed) or not, never split between two snapshots.
 pub async fn sandbox_counts(
     db: &DatabaseConnection,
     creating: &[String],
 ) -> Result<HashMap<i32, NodeSandboxCounts>, SandboxError> {
+    use sea_orm::sea_query::{Expr, Func, SimpleExpr};
+    // SUM(CASE WHEN public_id IN (...) THEN 1 ELSE 0 END): inside the
+    // aggregate, so the bound list need not match a GROUP BY expression.
+    // An empty list renders as a false condition.
+    let in_progress =
+        Expr::col(sandboxes::Column::PublicId).is_in(creating.iter().map(String::as_str));
+    let creating_count =
+        Func::sum(Expr::case(in_progress, Expr::val(1i32)).finally(Expr::val(0i32)));
     let rows = sandboxes::Entity::find()
         .select_only()
         .column(sandboxes::Column::NodeId)
         .column(sandboxes::Column::Status)
-        .column_as(
-            sea_orm::sea_query::Expr::col(sandboxes::Column::Id).count(),
-            "count",
-        )
+        .column_as(Expr::col(sandboxes::Column::Id).count(), "count")
+        .column_as(SimpleExpr::from(creating_count), "creating")
         .filter(sandboxes::Column::Status.ne("destroyed"))
         .group_by(sandboxes::Column::NodeId)
         .group_by(sandboxes::Column::Status)
         .into_model::<NodeStatusCount>()
         .all(db)
         .await?;
-    let mut counts = fold_counts(rows.into_iter().map(|r| (r.node_id, r.status, r.count)));
-    if creating.is_empty() {
-        return Ok(counts);
-    }
-    let starting = sandboxes::Entity::find()
-        .select_only()
-        .column(sandboxes::Column::NodeId)
-        .column_as(
-            sea_orm::sea_query::Expr::col(sandboxes::Column::Id).count(),
-            "count",
-        )
-        .filter(sandboxes::Column::Status.eq("running"))
-        .filter(sandboxes::Column::PublicId.is_in(creating.iter().map(String::as_str)))
-        .group_by(sandboxes::Column::NodeId)
-        .into_model::<NodeCount>()
-        .all(db)
-        .await?;
-    apply_starting(
-        &mut counts,
-        starting.into_iter().map(|r| (r.node_id, r.count)),
-    );
-    Ok(counts)
+    Ok(fold_counts(
+        rows.into_iter()
+            .map(|r| (r.node_id, r.status, r.count, r.creating)),
+    ))
 }
 
 /// Sandboxes held per node (not destroyed, whatever their state): what
@@ -1854,11 +1828,11 @@ pub(crate) mod tests {
     #[test]
     fn counts_are_split_by_state_per_node() {
         let counts = fold_counts([
-            (None, "running".to_string(), 1),
-            (Some(3), "running".to_string(), 2),
-            (Some(3), "stopped".to_string(), 13),
-            (Some(3), "pending".to_string(), 1),
-            (Some(4), "stopped".to_string(), 5),
+            (None, "running".to_string(), 1, 0),
+            (Some(3), "running".to_string(), 2, 0),
+            (Some(3), "stopped".to_string(), 13, 0),
+            (Some(3), "pending".to_string(), 1, 0),
+            (Some(4), "stopped".to_string(), 5, 0),
         ]);
         assert_eq!(
             counts[&3],
@@ -1881,12 +1855,16 @@ pub(crate) mod tests {
     /// holds is unchanged.
     #[test]
     fn creates_in_progress_count_as_starting_not_running() {
-        let mut counts = fold_counts([
-            (None, "running".to_string(), 3),
-            (Some(4), "running".to_string(), 1),
-            (Some(4), "stopped".to_string(), 2),
+        let counts = fold_counts([
+            (None, "running".to_string(), 3, 2),
+            (Some(4), "running".to_string(), 1, 1),
+            (Some(4), "stopped".to_string(), 2, 0),
+            // A stopped row is never a create in progress, whatever the
+            // id list says.
+            (Some(5), "stopped".to_string(), 1, 1),
+            // Never more starting than the row count.
+            (Some(6), "running".to_string(), 1, 5),
         ]);
-        apply_starting(&mut counts, [(None, 2), (Some(4), 1), (Some(9), 1)]);
         assert_eq!(counts[&CONTROL_PLANE_NODE_ID].running, 1);
         assert_eq!(counts[&CONTROL_PLANE_NODE_ID].starting, 2);
         assert_eq!(counts[&CONTROL_PLANE_NODE_ID].hosted(), 3);
@@ -1898,12 +1876,13 @@ pub(crate) mod tests {
                 starting: 1
             }
         );
+        assert_eq!(counts[&5].stopped, 1);
+        assert_eq!(counts[&5].starting, 0);
+        assert_eq!(counts[&6].starting, 1);
+        assert_eq!(counts[&6].running, 0);
         assert!(
             !counts.contains_key(&9),
             "a node with no sandbox rows is not invented"
         );
-        // Never more starting than running rows.
-        apply_starting(&mut counts, [(Some(4), 5)]);
-        assert_eq!(counts[&4].starting, 1);
     }
 }

@@ -68,6 +68,9 @@ struct FakeProvider {
     failing_stops: std::sync::atomic::AtomicUsize,
     /// `create` takes this long, like a first image build.
     create_delay: Option<Duration>,
+    /// `create` waits for a permit here before it finishes, so a test can
+    /// observe the create in progress for as long as it needs.
+    create_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The backends this host registered; `None` claims every one.
     backends: Option<Vec<SandboxBackend>>,
     /// Every command run in a sandbox with its environment, in order.
@@ -98,6 +101,7 @@ impl FakeProvider {
             fail_egress: false,
             failing_stops: Default::default(),
             create_delay: None,
+            create_gate: None,
             backends: None,
             execs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -127,6 +131,12 @@ impl SandboxProvider for FakeProvider {
     async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
         if let Some(delay) = self.create_delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(gate) = &self.create_gate {
+            gate.acquire()
+                .await
+                .expect("the test never closes the create gate")
+                .forget();
         }
         if self.fail_create {
             return Err(AgentError::SandboxCreationFailed {
@@ -4285,8 +4295,11 @@ async fn placement_counts_a_create_in_progress_as_starting() {
         .expect("seed the owner");
     let data_root = unique_data_root("placement-starting");
     std::fs::create_dir_all(&data_root).expect("data root");
+    // The create stays in progress until the test opens the gate, however
+    // slow scheduling or the database is.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut provider = FakeProvider::new();
-    provider.create_delay = Some(Duration::from_secs(2));
+    provider.create_gate = Some(Arc::clone(&gate));
     let (service, _) = build_service_shared(db.connection_arc(), provider, data_root.clone());
 
     let (held, hold) = tokio::sync::oneshot::channel::<()>();
@@ -4313,6 +4326,7 @@ async fn placement_counts_a_create_in_progress_as_starting() {
     assert_eq!(during.running_sandboxes, 0, "{during:?}");
     assert_eq!(during.hosted_sandboxes, 1, "{during:?}");
 
+    gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(10), hold)
         .await
         .expect("the create must finish")
