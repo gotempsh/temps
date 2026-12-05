@@ -203,6 +203,32 @@ describe('automatic placement warning', () => {
     expect(JSON.parse(out()).automatic_placement).toEqual(nowhere)
   })
 
+  it('warns on stderr when listing an unplaceable list with --json', async () => {
+    route = (req) =>
+      req.path === '/v1/sandboxes/placement'
+        ? {
+            status: 200,
+            body: { allowed_node_ids: [3], nodes: [controlPlane, dedicated], automatic_placement: nowhere },
+          }
+        : undefined
+    await run('nodes', 'list', '--json')
+    expect(err()).toContain('new sandboxes created without a node will fail')
+    expect(err()).toContain('--node <worker>')
+    expect(JSON.parse(out()).automatic_placement).toEqual(nowhere)
+  })
+
+  it('lists without a warning on stderr when creates can be placed', async () => {
+    route = (req) =>
+      req.path === '/v1/sandboxes/placement'
+        ? {
+            status: 200,
+            body: { allowed_node_ids: null, nodes: [controlPlane], automatic_placement: { available: true, reason: null } },
+          }
+        : undefined
+    await run('nodes', 'list', '--json')
+    expect(err()).not.toContain('will fail')
+  })
+
   it('shows running and stopped sandboxes apart', async () => {
     route = (req) =>
       req.path === '/v1/sandboxes/placement'

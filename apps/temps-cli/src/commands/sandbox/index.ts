@@ -1314,6 +1314,26 @@ function allowedIds(data: SandboxPlacementResponse): number[] | null {
   return data.allowed_node_ids ?? null
 }
 
+/**
+ * The warning for a saved allow-list that leaves sandboxes created without a
+ * node nowhere to go, or `null` when they can be placed. Every command that
+ * reads or writes the list prints it on stderr, `--json` included, so
+ * scripts see it without corrupting stdout.
+ */
+export function automaticPlacementWarning(data: SandboxPlacementResponse): string | null {
+  if (data.automatic_placement?.available !== false) return null
+  return (
+    `${data.automatic_placement.reason ?? 'New sandboxes created without a node will fail.'} ` +
+    'Allow the control plane or a worker that is not dedicated, or create every sandbox with `--node <worker>`.'
+  )
+}
+
+/** Print [`automaticPlacementWarning`] when there is one. */
+function warnAutomaticPlacement(data: SandboxPlacementResponse): void {
+  const text = automaticPlacementWarning(data)
+  if (text) warning(text)
+}
+
 function printPlacement(data: SandboxPlacementResponse): void {
   const allowed = allowedIds(data)
   newline()
@@ -1348,12 +1368,9 @@ function printPlacement(data: SandboxPlacementResponse): void {
     },
   ]
   printTable(data.nodes, columns, { style: 'minimal' })
-  if (data.automatic_placement?.available === false) {
+  if (automaticPlacementWarning(data)) {
     newline()
-    warning(
-      `${data.automatic_placement.reason ?? 'New sandboxes created without a node will fail.'} ` +
-        'Allow the control plane or a worker that is not dedicated, or create every sandbox with `--node <worker>`.',
-    )
+    warnAutomaticPlacement(data)
   }
   if (data.nodes.length === 1) {
     newline()
@@ -1372,6 +1389,7 @@ async function nodesListAction(options: { json?: boolean }): Promise<void> {
     apiRequest<SandboxPlacementResponse>(api, '/placement'),
   )
   if (options.json) {
+    warnAutomaticPlacement(data)
     json(data)
     return
   }
@@ -1455,10 +1473,7 @@ async function applyPlacement(
     }),
   )
   if (options.json) {
-    // stderr, so stdout stays parseable; `printPlacement` says it otherwise.
-    if (data.automatic_placement?.available === false) {
-      warning(data.automatic_placement.reason ?? 'New sandboxes created without a node will fail.')
-    }
+    warnAutomaticPlacement(data)
     json(data)
     return
   }
