@@ -537,6 +537,22 @@ pub(super) fn unreachable_docker_manager() -> ExternalServiceManager {
     )
 }
 
+/// [`unreachable_docker_manager`] over `db`.
+pub(super) fn unreachable_docker_manager_with_db(
+    db: Arc<DatabaseConnection>,
+) -> ExternalServiceManager {
+    let docker = Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+        .expect("an HTTP Docker client is built without connecting");
+    ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "unreachable-docker-test",
+        )),
+        Arc::new(docker),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    )
+}
+
 /// A control-plane-profile manager (no Docker handle) over `db`, holding the
 /// key [`encrypted_service_model`] encrypts parameters with.
 pub(super) fn control_plane_manager_with_db(db: Arc<DatabaseConnection>) -> ExternalServiceManager {

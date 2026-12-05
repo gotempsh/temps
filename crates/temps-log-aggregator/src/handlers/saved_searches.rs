@@ -638,7 +638,7 @@ mod tests {
                 metadata_service.clone(),
             )),
             metadata_service: metadata_service.clone(),
-            tail_service: Arc::new(TailService::new(tokio::sync::broadcast::channel(16).0)),
+            tail_service: Arc::new(TailService::new(crate::services::tail::TailSender::new(16))),
             retention_service: Arc::new(RetentionService::new(
                 Arc::new(ManifestRepo::new(db.clone())),
                 metadata_service,

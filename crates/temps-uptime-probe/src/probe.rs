@@ -817,7 +817,7 @@ mod tests {
     #[tokio::test]
     async fn http_failures_never_repeat_the_url_and_its_token() {
         // A real connection failure, which reqwest reports with the URL.
-        let error = reqwest::Client::new()
+        let error = temps_core::http_client::client()
             .get("http://127.0.0.1:9/health?token=synthetic-secret")
             .timeout(Duration::from_secs(5))
             .send()

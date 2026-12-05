@@ -22,7 +22,6 @@ temps-docker-util = { path = "../temps-docker-util" }
 serde = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
-reqwest = { workspace = true }
 thiserror = { workspace = true }
 sea-orm = { workspace = true }
 tracing = { workspace = true }

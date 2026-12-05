@@ -144,7 +144,7 @@ impl GitPrCommenter {
         // (MAJOR finding from the security review). On builder failure we
         // keep the error and fail every comment attempt with it rather than
         // silently falling back to a timeout-less, redirect-following client.
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(10))
             .user_agent("Temps-PR-Commenter/1.0")
             .redirect(reqwest::redirect::Policy::none())
@@ -1376,7 +1376,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = github_upsert(
             &http,
             &server.url(),
@@ -1424,7 +1424,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = github_upsert(
             &http,
             &server.url(),
@@ -1453,7 +1453,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = github_upsert(
             &http,
             &server.url(),
@@ -1484,7 +1484,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = github_upsert(
             &http,
             &server.url(),
@@ -1536,7 +1536,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = gitlab_upsert(
             &http,
             &server.url(),
@@ -1588,7 +1588,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = gitlab_upsert(
             &http,
             &server.url(),
@@ -1617,7 +1617,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let res = gitlab_upsert(
             &http,
             &server.url(),
@@ -1740,7 +1740,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let url = server.url();
 
         // Patch the URL: substitute base URL by making a tiny wrapper that
@@ -1841,7 +1841,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let url = server.url();
 
         // Simulate the find-or-update flow: marker is present in comment 55,
@@ -1893,7 +1893,7 @@ mod tests {
             .create_async()
             .await;
 
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let url = server.url();
 
         // Simulate bitbucket_find_open_pr logic: empty values → NoOpenPullRequest.

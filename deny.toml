@@ -144,6 +144,11 @@ multiple-versions = "warn"
 # cargo-deny reports as a wildcard; no registry dependency uses `*`.
 wildcards = "allow"
 highlight = "all"
+deny = [
+    # Present only when something enables reqwest's default OpenSSL backend:
+    # one `reqwest` with default features turns it on for the whole workspace.
+    { crate = "hyper-tls", reason = "every idle OpenSSL client keeps its own parsed copy of the system roots, about 1 MB each; use reqwest with rustls (default-features = false)" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -1773,7 +1773,7 @@ jobs:
         and not binary(oidc_discovery_live)
         and not binary(cloud_query_proxy_live_test)
         and not binary(dns_registry_test))
-        or (kind(=bin) and (package(temps-example-plugin) or
+        or (kind(=bin) and (package(temps-cli) or package(temps-example-plugin) or
         package(temps-git-credential) or package(temps-google-indexing-plugin) or
         package(temps-indexnow-plugin) or package(temps-lighthouse-plugin) or
         package(temps-preview-gateway) or package(temps-pty-agent) or package(temps-vm-agent)))

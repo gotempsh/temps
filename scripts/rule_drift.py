@@ -54,6 +54,7 @@ METRICS: dict[str, str] = {
     "anyhow_in_library": "anyhow usage in library crates (use a thiserror enum)",
     "files_over_3000_lines": f"production files over {FILE_LINE_LIMIT} lines (split by responsibility)",
     "functions_over_300_lines": f"functions over {FUNCTION_LINE_LIMIT} lines (extract steps)",
+    "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
 }
 
@@ -358,12 +359,41 @@ _ERROR_DERIVE = re.compile(r"#\[derive\([^)]*\bError\b[^)]*\)\]")
 _ENUM_HEAD = re.compile(r"\benum\s+\w+[^{;]*\{")
 _STRING_VARIANT = re.compile(r"^\s*(\w+)\s*\(\s*(?:std::string::)?String\s*\)\s*,?\s*$")
 _ANYHOW = re.compile(r"\banyhow\b")
+# Each such client parses its own copy of the trusted roots; the shared
+# builder is the one place allowed to start from reqwest's.
+# Qualified paths always count; a bare `Client::new()` counts only in a file
+# that imports reqwest's `Client` (or `ClientBuilder`) under that name.
+_REQWEST_OWN_TLS = re.compile(
+    r"\breqwest::(?:Client::(?:builder|new)|ClientBuilder::new)\s*\(\s*\)"
+)
+_REQWEST_IMPORT = re.compile(r"\buse\s+reqwest::(\{[^}]*\}|\w+(?:\s+as\s+\w+)?)\s*;")
+_IMPORTED_NAME = re.compile(r"\b(Client|ClientBuilder)\b(?:\s+as\s+(\w+))?")
+_SHARED_HTTP_CLIENT = "crates/temps-core/src/http_client.rs"
 # ADR-117 D1: an ingress provider lives in its own module, and the rest of
 # temps-ingress reaches it only through the registry and the traits.
 _PROVIDER_CRATE = "temps-ingress"
 _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
+
+
+def reqwest_own_tls_pattern(text: str) -> re.Pattern[str]:
+    """The calls that build a reqwest client with its own TLS configuration,
+    including the bare `Client::builder()` / `ClientBuilder::new()` of a file
+    that imports reqwest's types."""
+    clients: set[str] = set()
+    builders: set[str] = set()
+    for imported in _REQWEST_IMPORT.finditer(text):
+        for name in _IMPORTED_NAME.finditer(imported.group(1)):
+            local = name.group(2) or name.group(1)
+            (clients if name.group(1) == "Client" else builders).add(local)
+    if not clients and not builders:
+        return _REQWEST_OWN_TLS
+    bare = [rf"{re.escape(c)}::(?:builder|new)" for c in sorted(clients)]
+    bare += [rf"{re.escape(b)}::new" for b in sorted(builders)]
+    return re.compile(
+        _REQWEST_OWN_TLS.pattern + rf"|(?<![\w:])(?:{'|'.join(bare)})\s*\(\s*\)"
+    )
 
 
 def is_provider_module(rel: str) -> bool:
@@ -447,6 +477,12 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
         open_index = head.end() - 1
         close = matching_brace(masked, open_index)
         findings.extend(lazy_variants(source.rel, stripped_text, masked, open_index, close))
+
+    if source.rel != _SHARED_HTTP_CLIENT:
+        own_tls = reqwest_own_tls_pattern(masked)
+        for idx, line in enumerate(lines, start=1):
+            if own_tls.search(line):
+                findings.append(Finding("reqwest_client_own_tls", source.rel, idx, line.strip()[:80]))
 
     if source.crate not in ANYHOW_ALLOWED_CRATES and not source.is_binary_root:
         for idx, line in enumerate(lines, start=1):

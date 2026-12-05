@@ -23,6 +23,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
+mod member_addresses;
 mod networking;
 mod node_loss;
 mod persistence;
@@ -41,6 +42,7 @@ pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use node_loss::{
     ClusterMemberRemoval, LostNode, OrphanedServiceContainer, ServiceDeletion, ServiceOnLostNode,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,

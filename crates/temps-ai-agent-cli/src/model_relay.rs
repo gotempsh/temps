@@ -252,7 +252,7 @@ pub struct SandboxModelRelayService {
 
 impl SandboxModelRelayService {
     pub fn new() -> Result<Self, AiError> {
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1728,7 +1728,7 @@ mod tests {
         let credential = RequestCredential::ClaudeOauthToken("host-token".to_string());
 
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &credential,
             &headers,
@@ -1749,7 +1749,7 @@ mod tests {
         let credential = RequestCredential::ClaudeOauthToken("host-token".to_string());
 
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &credential,
             &HeaderMap::new(),
@@ -1775,7 +1775,7 @@ mod tests {
         let credential = RequestCredential::ClaudeOauthToken("host-token".to_string());
 
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &credential,
             &headers,
@@ -1802,7 +1802,7 @@ mod tests {
         let credential = RequestCredential::ClaudeOauthToken("host-token".to_string());
 
         let result = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &credential,
             &headers,
@@ -1826,7 +1826,7 @@ mod tests {
         let credential = RequestCredential::AnthropicApiKey("host-key".to_string());
 
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &credential,
             &headers,
@@ -1859,7 +1859,7 @@ mod tests {
             );
 
             let request = apply_forwarded_request_headers(
-                reqwest::Client::new().post("https://example.test/responses"),
+                temps_core::http_client::client().post("https://example.test/responses"),
                 &RelayRequestKind::CodexResponse,
                 &credential,
                 &headers,
@@ -1885,7 +1885,7 @@ mod tests {
             HeaderValue::from_static("true"),
         );
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/responses"),
+            temps_core::http_client::client().post("https://example.test/responses"),
             &RelayRequestKind::CodexResponse,
             &credential,
             &duplicate_headers,
@@ -1909,7 +1909,7 @@ mod tests {
         );
         let api_key = RequestCredential::OpenAiApiKey("api-key".to_string());
         let api_key_request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/responses"),
+            temps_core::http_client::client().post("https://example.test/responses"),
             &RelayRequestKind::CodexResponse,
             &api_key,
             &headers,
@@ -1929,7 +1929,7 @@ mod tests {
             account_id: "account-id".to_string(),
         };
         let models_request = apply_forwarded_request_headers(
-            reqwest::Client::new().get("https://example.test/models"),
+            temps_core::http_client::client().get("https://example.test/models"),
             &RelayRequestKind::CodexModels,
             &subscription,
             &headers,
@@ -2179,7 +2179,7 @@ mod tests {
         headers.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1"));
 
         let request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://api.example.com/v1/chat/completions"),
+            temps_core::http_client::client().post("https://api.example.com/v1/chat/completions"),
             &RelayRequestKind::ChatCompletions,
             &compatible_credential(),
             &headers,
@@ -2217,7 +2217,7 @@ mod tests {
         );
 
         let anthropic_request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/v1/messages"),
+            temps_core::http_client::client().post("https://example.test/v1/messages"),
             &RelayRequestKind::Anthropic,
             &RequestCredential::AnthropicApiKey("host-key".to_string()),
             &headers,
@@ -2231,7 +2231,7 @@ mod tests {
         assert!(!anthropic_request.headers().contains_key("x-api-key"));
 
         let codex_request = apply_forwarded_request_headers(
-            reqwest::Client::new().post("https://example.test/responses"),
+            temps_core::http_client::client().post("https://example.test/responses"),
             &RelayRequestKind::CodexResponse,
             &RequestCredential::CodexChatGpt {
                 access_token: "host-token".to_string(),

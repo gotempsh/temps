@@ -56,6 +56,8 @@ pub async fn notify_node_recovered(
 }
 
 /// Close the open outage alarms of nodes that are back or were removed.
+/// An environment's alarm that it could not fail over off the node closes
+/// when the node is back, not when it is removed.
 ///
 /// Run by [`spawn_node_alarm_recovery`], judging each open alarm against the
 /// node as it is now, so an alarm whose [`notify_node_recovered`] was missed (a
@@ -70,7 +72,7 @@ pub async fn close_recovered_node_alarms(
 ) {
     let mut open = Vec::new();
     for alarm_type in OUTAGE_ALARMS {
-        match alarm_service.open_system_alarms(alarm_type).await {
+        match alarm_service.open_node_alarms(alarm_type).await {
             Ok(alarms) => open.push((alarm_type, alarms)),
             Err(e) => tracing::error!(
                 alarm = alarm_type.as_str(),
@@ -105,8 +107,14 @@ pub async fn close_recovered_node_alarms(
         let mut ended: Vec<alarms::Model> = alarms
             .into_iter()
             .filter(|alarm| {
-                alarm_node_id(alarm)
-                    .is_some_and(|node_id| outage_ended(alarm, nodes.get(&node_id), now))
+                alarm_node_id(alarm).is_some_and(|node_id| {
+                    let node = nodes.get(&node_id);
+                    // An environment that could not fail over off a node is
+                    // still down when the node is removed; only the node
+                    // coming back (or the environment deploying, which closes
+                    // it elsewhere) ends it.
+                    (alarm.project_id.is_none() || node.is_some()) && outage_ended(alarm, node, now)
+                })
             })
             .collect();
         ended.sort_by_key(|alarm| alarm.id);
@@ -420,6 +428,39 @@ mod tests {
         assert!(sql.contains("WHERE id IN (3, 4, 6) "), "{sql}");
         // Alarms of two types and one query for all their nodes.
         assert_eq!(sql.matches("FROM \\\"nodes\\\"").count(), 1, "{sql}");
+    }
+
+    /// An environment's "can't fail over" alarm closes with its node's
+    /// recovery, and stays while the node it is pinned to is removed.
+    #[tokio::test]
+    async fn an_environments_failover_alarm_closes_when_its_node_is_back_not_when_removed() {
+        let day = 24 * 60 * 60;
+        let environment_alarm = |id, node_id| alarms::Model {
+            project_id: Some(3),
+            environment_id: Some(7),
+            deployment_id: Some(41),
+            ..outage_alarm(id, AlarmType::NodeFailover, node_id, day)
+        };
+        let sql = swept(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![],
+                    vec![environment_alarm(5, 7), environment_alarm(6, 9)],
+                ])
+                .append_query_results([vec![node(7, "active", Some(10))]])
+                .append_query_results([closed_ids(&[5])]),
+        )
+        .await;
+        assert!(sql.contains("WHERE id IN (5) "), "{sql}");
+        assert!(
+            !sql.contains("WHERE id IN (5, 6)") && !sql.contains("WHERE id IN (6)"),
+            "the removed node's environment stays down: {sql}"
+        );
+        assert!(
+            sql.contains("metadata->>'node_id' IS NOT NULL"),
+            "environment alarms are read too: {sql}"
+        );
+        assert!(!sql.contains("\\\"project_id\\\" IS NULL"), "{sql}");
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ struct RegisterResponse {
 pub async fn register_with_origin(config: &mut EdgeConfig) -> Result<(), EdgeError> {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| EdgeError::RegistrationFailed(format!("HTTP client error: {}", e)))?;
@@ -112,7 +112,7 @@ async fn sync_routes(
     table: &EdgeRouteTable,
     cert_store: &crate::tls::EdgeCertStore,
 ) -> Result<(), EdgeError> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| EdgeError::RouteSync(format!("HTTP client error: {}", e)))?;
@@ -166,7 +166,7 @@ async fn send_heartbeat(config: &EdgeConfig, cache_stats: CacheStats) {
         None => return,
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match temps_core::http_client::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {

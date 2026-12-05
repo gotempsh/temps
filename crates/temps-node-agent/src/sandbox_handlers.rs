@@ -2649,7 +2649,7 @@ mod tests {
             "worker-2".into(),
             format!("http://{addr}"),
             "round-trip-token".into(),
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
         )
         .with_sealing(temps_core::sealed_request::NodeSealing::Key(public_key))
     }
