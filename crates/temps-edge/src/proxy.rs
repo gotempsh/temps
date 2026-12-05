@@ -69,7 +69,7 @@ impl EdgeProxy {
         let origin_tls = parsed.scheme() == "https";
         let origin_port = parsed.port().unwrap_or(if origin_tls { 443 } else { 80 });
 
-        let origin_client = reqwest::Client::builder()
+        let origin_client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|e| panic!("EdgeProxy::new failed to create HTTP client: {}", e));

@@ -462,7 +462,7 @@ impl IngressConnectorService {
         records: Arc<ManagedDnsRecordService>,
         peer_table: Arc<CachedPeerTable>,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();

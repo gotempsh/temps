@@ -115,6 +115,45 @@ fn a_caller_from_another_project_without_a_grant_is_refused() {
     );
 }
 
+/// ADR-104 D10 (F-app-3): with workers, a replica on the control plane is
+/// answered with the control plane's own proxy, which must admit it for its
+/// project even though the route's other replicas run on workers, and must
+/// still refuse another project's replica on the control plane without a
+/// grant.
+#[test]
+fn with_workers_a_control_plane_replica_is_admitted_for_its_project_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let replicas = |host: &str, project_id: i32, environment_id: i32, prefix: &str| {
+        let mut route = dto(host, project_id, environment_id, &format!("{prefix}-cp"));
+        // Two replicas on workers, reached over the overlay.
+        for (index, address) in ["10.205.0.5:3000", "10.206.0.5:3000"].iter().enumerate() {
+            route.backends.push(RouteBackendDto {
+                address: address.to_string(),
+                container_id: Some(format!("{prefix}-worker-{index}")),
+                container_name: None,
+            });
+        }
+        route
+    };
+    let routes = vec![
+        replicas(API_HOST, API_PROJECT, API_ENV, "api"),
+        replicas(WORKER_HOST, WORKER_PROJECT, WORKER_ENV, "worker"),
+    ];
+    let store = RouteStore::new(snapshot_path(dir.path()));
+    store.apply_snapshot(9, routes.into_iter().map(route_entry).collect());
+
+    assert_eq!(
+        decision(&store, "api-cp", API_HOST),
+        AccessDecision::SameProject {
+            caller_project_id: API_PROJECT
+        }
+    );
+    assert_eq!(
+        decision(&store, "worker-cp", API_HOST),
+        AccessDecision::Denied(DenyReason::NotGranted)
+    );
+}
+
 #[test]
 fn a_grant_admits_the_caller_project_on_the_target_only() {
     let (_dir, store) = store_with(&[grant(

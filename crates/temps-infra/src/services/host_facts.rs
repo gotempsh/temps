@@ -216,7 +216,7 @@ pub struct TempsProxy {
 async fn proxy_identifies(http: SocketAddr, key: &str) -> bool {
     use temps_core::probe_auth;
     let nonce = probe_auth::identity_nonce();
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = temps_core::http_client::client_builder()
         .timeout(PORT_PROBE_TIMEOUT * 2)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

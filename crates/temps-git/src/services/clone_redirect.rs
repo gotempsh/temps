@@ -51,7 +51,7 @@ async fn follow(
     original: &Url,
     credentials: Option<(&str, &str)>,
 ) -> Result<Option<Url>, reqwest::Error> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(PROBE_TIMEOUT)
         .user_agent("git/temps")

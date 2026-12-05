@@ -16,7 +16,7 @@ mod remote_collector;
 mod retention;
 pub(crate) mod saved_search;
 pub(crate) mod search;
-mod tail;
+pub(crate) mod tail;
 
 /// Startup's activate-index-backend transition (`crate::plugin`) reuses the
 /// seal path's retry helper — same "transient DB hiccup, not a reason to
@@ -50,4 +50,4 @@ pub use saved_search::{
     SavedSearchQuery, SavedSearchUpdate, MAX_SAVED_SEARCHES_PER_PROJECT, SAVED_SEARCH_TIME_RANGES,
 };
 pub use search::LogSearchService;
-pub use tail::TailService;
+pub use tail::{TailSender, TailService};

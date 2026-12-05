@@ -3,11 +3,11 @@
 
 //! Build a [`DeployImageJob`] from its `deployment_jobs` row.
 
-use crate::services::placement_settings::{outgoing_replica_nodes, PlacementSettings};
 use super::{FromJobRecord, JobRecord, WorkflowExecutionError};
 use crate::jobs::{
     DeployImageJob, DeployImageJobBuilder, DeploymentTarget, PullExternalImageJob, ResourceUsage,
 };
+use crate::services::placement_settings::{outgoing_replica_nodes, PlacementSettings};
 use async_trait::async_trait;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use temps_entities::deployments;
@@ -126,7 +126,6 @@ impl FromJobRecord for DeployImageJob {
         } else {
             None
         };
-
 
         // Resolve CPU/memory limits + requests from environment first,
         // then project. Each field is resolved independently so an

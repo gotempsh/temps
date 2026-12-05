@@ -629,6 +629,10 @@ async fn run(
     // container scan repeats for the containers it started.
     let (route_sweep_tx, route_sweep_rx) =
         tokio::sync::watch::channel(None::<crate::stranded_start::RouteSweep>);
+    // Installs a container's overlay routes as soon as it starts, and runs
+    // the full route pass each tick publishes. Started before the first
+    // apply, and again on a later tick if Docker could not be reached.
+    let mut route_events: Option<temps_network::overlay_route_events::RouteEvents> = None;
     let slots = SharedSlots {
         route_sweep: &route_sweep_tx,
         overlay_bridge_address: &overlay_bridge_address,
@@ -1057,6 +1061,9 @@ async fn run(
                         }
                     },
                 };
+                if route_events.is_none() && OVERLAY_SUPPORTED {
+                    route_events = start_route_events(&route_sweep_rx);
+                }
                 let snapshot = (!offline).then(|| payload.clone());
                 let payload_peer_subnets = peer_subnets.clone();
                 if let Err(e) = apply(
@@ -2137,6 +2144,51 @@ pub fn mesh_doctor_expectations(
     }))
 }
 
+/// Where containers on this node call `<environment>.<project>.temps.local`,
+/// as the last network snapshot describes it, for `temps doctor mesh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalProxyTarget {
+    /// The overlay's Docker network: a container on it calls the proxy.
+    pub docker_network: String,
+    /// What those calls are addressed to: the bridge address, port 80.
+    pub address: std::net::SocketAddr,
+}
+
+/// `Ok(None)` when there is nothing to call: the snapshot has no overlay
+/// allocation yet (cluster networking off, or the agent has not synced), or
+/// cluster DNS is off. Without cluster DNS no internal name resolves and the
+/// agent does not open the proxy's port in the host firewall, so a probe would
+/// fail on a default-drop host and advise opening a port for a feature that is
+/// off.
+pub fn internal_proxy_target(config: &AgentConfig) -> Result<Option<InternalProxyTarget>, String> {
+    let path = snapshot_path(config);
+    let snapshot =
+        load_snapshot(&path).ok_or_else(|| format!("no network snapshot at {}", path.display()))?;
+    internal_proxy_target_of(&snapshot)
+}
+
+fn internal_proxy_target_of(
+    snapshot: &WirePeerListResponse,
+) -> Result<Option<InternalProxyTarget>, String> {
+    if !snapshot.cluster_dns_enabled {
+        return Ok(None);
+    }
+    let Some(alloc) = snapshot.alloc.as_ref() else {
+        return Ok(None);
+    };
+    let bridge = IpAddr::from_str(&alloc.bridge_address).map_err(|error| {
+        format!(
+            "alloc.bridge_address {:?} in the network snapshot: {error}",
+            alloc.bridge_address
+        )
+    })?;
+    let names = alloc.overlay_names().map_err(|error| error.to_string())?;
+    Ok(Some(InternalProxyTarget {
+        docker_network: names.docker_network,
+        address: std::net::SocketAddr::new(bridge, crate::internal_redirect::CONTAINER_HTTP_PORT),
+    }))
+}
+
 /// Whether the control plane answers where this node's agent calls it, with
 /// the agent's TLS trust. Any HTTP response counts: the request carries no
 /// credentials.
@@ -2376,14 +2428,16 @@ async fn apply(
         }
     }
 
-    // Re-inject per-peer routes inside every overlay-attached
-    // container's netns. The routes don't survive a container netns
-    // recreate (Docker auto-restart on crash, worker reboot, image
-    // update), so a sync-loop sweep is the simplest way to heal
-    // automatically. `ip route replace` is idempotent — re-running
-    // when nothing changed is a no-op.
-    // Published first, so a stranded-container scan that starts containers
-    // after this sweep listed the running ones installs their routes too.
+    // Re-inject per-peer routes inside every overlay-attached container's
+    // netns. The routes don't survive a container netns recreate (Docker
+    // auto-restart on crash, a stopped service started, worker reboot,
+    // image update). Publishing the inputs runs that full pass in the
+    // overlay route reconciler (`temps_network::overlay_route_events`),
+    // which also installs them the moment a container starts; this tick is
+    // its fallback. `ip route replace` is idempotent, so repeating it when
+    // nothing changed is a no-op.
+    // Also read by a stranded-container scan, which installs the routes of
+    // the containers it starts itself.
     slots
         .route_sweep
         .send_replace(Some(crate::stranded_start::RouteSweep {
@@ -2391,28 +2445,33 @@ async fn apply(
             bridge_gateway: bridge_v4.clone(),
             peers: peers.clone(),
         }));
-    let swept = match Docker::connect_with_local_defaults() {
-        Ok(docker) => {
-            temps_network::overlay_routes::sweep_container_routes(
-                &docker,
-                &overlay_name::current().docker_network,
-                &bridge_v4,
-                &peers,
-                // A full pass every sync, as before.
-                &mut std::collections::HashSet::new(),
-            )
-            .await
-        }
-        Err(e) => Err(format!("connect_with_local_defaults: {e}")),
-    };
-    if let Err(e) = swept {
-        debug!(
-            error = %e,
-            "Container route sweep skipped (will retry next tick)"
-        );
-    }
 
     Ok(())
+}
+
+/// Start the overlay route reconciler on this host's Docker daemon. `None`
+/// (retried on the next tick) when no Docker client can be built; until
+/// then no route pass runs, as before when the tick's own sweep could not
+/// connect.
+fn start_route_events(
+    targets: &tokio::sync::watch::Receiver<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<temps_network::overlay_route_events::RouteEvents> {
+    match Docker::connect_with_local_defaults() {
+        Ok(docker) => {
+            debug!("overlay route reconciler started on Docker container events");
+            Some(temps_network::overlay_route_events::spawn(
+                docker,
+                targets.clone(),
+            ))
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                "cannot reach Docker to install overlay routes; retrying on the next tick"
+            );
+            None
+        }
+    }
 }
 
 fn validate_cluster_topology(
@@ -2700,10 +2759,11 @@ fn publish_resolver_address(
     }
 }
 
-/// Keep the host firewall open for DNS from this node's bridge to its
-/// resolver (see `temps_network::resolver_access`). Reads the firewall at
-/// most every `RESOLVER_ACCESS_RECHECK`; a failure is logged once until it
-/// changes or clears.
+/// Keep the host firewall open from this node's bridge to its resolver and
+/// its internal proxy (see `temps_network::resolver_access`): DNS on port 53,
+/// and the `*.temps.local` calls nftables redirects to the proxy's own port.
+/// Reads the firewall at most every `RESOLVER_ACCESS_RECHECK`; a failure is
+/// logged once until it changes or clears.
 async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: std::net::Ipv4Addr) {
     use temps_network::resolver_access::{
         ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
@@ -2724,7 +2784,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
         return;
     };
     if !report.changed.is_empty() {
-        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS to the node resolver through the host firewall");
+        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS and internal-name calls to this node through the host firewall");
     }
     let failure = resolver_access_failure(&access, &report);
     if failure != *last_failure {
@@ -2734,11 +2794,12 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
                 gateway = %gateway,
                 reason = %reason,
                 manual_rule = %access.manual_rule_hint(),
-                "Could not install the host firewall rule that lets containers reach the node DNS resolver; \
-                 on a host whose firewall drops inbound traffic, containers here cannot resolve names"
+                "Could not install the host firewall rules that let containers reach this node's DNS resolver \
+                 and internal proxy; on a host whose firewall drops inbound traffic, containers here cannot \
+                 resolve names, and calls to <environment>.<project>.temps.local time out"
             ),
             None => {
-                info!(bridge, gateway = %gateway, "Host firewall rule for container DNS is in place again")
+                info!(bridge, gateway = %gateway, "Host firewall rules for container DNS and the internal proxy are in place again")
             }
         }
         *last_failure = failure;
@@ -3374,6 +3435,44 @@ mod tests {
 
         alloc.overlay_network_name = Some("br0; rm -rf".into());
         assert!(alloc.overlay_names().is_err());
+    }
+
+    #[test]
+    fn the_doctor_probes_port_80_of_the_bridge_on_the_overlay_network() {
+        let mut snapshot = WirePeerListResponse {
+            network: None,
+            alloc: None,
+            peers: Vec::new(),
+            cluster_dns_enabled: true,
+            wireguard: None,
+            vxlan: None,
+        };
+        // No allocation yet: nothing to probe, and not an error.
+        assert_eq!(internal_proxy_target_of(&snapshot), Ok(None));
+
+        let mut alloc = wire_alloc();
+        alloc.overlay_network_name = Some("temps1".into());
+        snapshot.alloc = Some(alloc.clone());
+        assert_eq!(
+            internal_proxy_target_of(&snapshot),
+            Ok(Some(InternalProxyTarget {
+                docker_network: "temps1".into(),
+                // Port 80, not the proxy's own port: the probe takes the
+                // container's path, through the redirect and `INPUT`.
+                address: "172.20.5.1:80".parse().unwrap(),
+            }))
+        );
+
+        // Cluster DNS off: no name resolves and the port is not opened, so
+        // there is nothing to probe (and no port to advise opening).
+        snapshot.cluster_dns_enabled = false;
+        assert_eq!(internal_proxy_target_of(&snapshot), Ok(None));
+        snapshot.cluster_dns_enabled = true;
+
+        alloc.bridge_address = "not-an-address".into();
+        snapshot.alloc = Some(alloc);
+        let error = internal_proxy_target_of(&snapshot).unwrap_err();
+        assert!(error.contains("not-an-address"), "{error}");
     }
 
     #[test]

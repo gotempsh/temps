@@ -71,7 +71,9 @@ fn distinct_nodes(node_ids: impl IntoIterator<Item = Option<i32>>) -> Vec<i32> {
 /// `image_tags_by_platform` output. Empty for a single-platform control-plane
 /// build, which records no per-platform tags: its one image has to be
 /// inspected instead. Sorted.
-pub(crate) fn recorded_image_platforms(image_tags_by_platform: &HashMap<String, String>) -> Vec<String> {
+pub(crate) fn recorded_image_platforms(
+    image_tags_by_platform: &HashMap<String, String>,
+) -> Vec<String> {
     let mut platforms: Vec<String> = image_tags_by_platform.keys().cloned().collect();
     platforms.sort_unstable();
     platforms

@@ -2554,15 +2554,17 @@ impl NodeService {
         Ok(count)
     }
 
-    /// Move service members on `node_id` whose container now holds a
-    /// different overlay address than the one recorded, together with their
-    /// DNS records. `observed` comes from the node's heartbeat; entries that
-    /// are not addresses are dropped. Returns how many members moved.
+    /// Keep the DNS records of the cluster members on `node_id` true to the
+    /// overlay addresses its containers hold now: move the members whose
+    /// address changed, withdraw the records of members not running, and
+    /// republish them once they run again (see
+    /// `temps_dns::DnsRegistry::follow_member_addresses`). `observed` comes
+    /// from the node's heartbeat; entries that are not addresses are dropped.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
         observed: Vec<(String, String)>,
-    ) -> Result<u64, NodeError> {
+    ) -> Result<temps_dns::MemberFollow, NodeError> {
         let observed: Vec<(String, std::net::IpAddr)> = observed
             .into_iter()
             .take(MAX_REPORTED_OVERLAY_ADDRESSES)
@@ -2573,7 +2575,7 @@ impl NodeService {
             .collect();
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
-            .follow_member_addresses(node_id, &observed)
+            .follow_member_addresses(Some(node_id), &observed)
             .await?)
     }
 
@@ -4374,7 +4376,10 @@ mod tests {
 
         dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
         assert!(dep.moves_on_drain());
-        let [warning] = dep.drain_warnings().try_into().expect("a shared node is reported");
+        let [warning] = dep
+            .drain_warnings()
+            .try_into()
+            .expect("a shared node is reported");
         assert!(warning.contains("deployment 3 of project 1"), "{warning}");
         assert!(
             warning.contains("anti-affinity is a preference"),

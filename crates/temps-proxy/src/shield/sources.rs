@@ -137,7 +137,7 @@ impl ShieldSources {
         db: Arc<DatabaseConnection>,
         feeds: &'static [Feed],
     ) -> Result<Self, reqwest::Error> {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .user_agent(concat!("temps/", env!("CARGO_PKG_VERSION"), " (shield)"))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))

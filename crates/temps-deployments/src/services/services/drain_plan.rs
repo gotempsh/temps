@@ -167,13 +167,14 @@ impl DeploymentService {
         // left out, as it is of the candidates.
         let mut outgoing: HashMap<i32, Vec<&deployment_containers::Model>> = HashMap::new();
         for replica in &replicas {
-            outgoing.entry(replica.deployment_id).or_default().push(replica);
+            outgoing
+                .entry(replica.deployment_id)
+                .or_default()
+                .push(replica);
         }
         let outgoing_nodes: HashMap<i32, Vec<i32>> = outgoing
             .into_iter()
-            .map(|(deployment_id, containers)| {
-                (deployment_id, outgoing_replica_nodes(containers))
-            })
+            .map(|(deployment_id, containers)| (deployment_id, outgoing_replica_nodes(containers)))
             .collect();
         let confirmed = self.confirm_running(replicas, &reachable.ids).await;
 
@@ -218,7 +219,14 @@ impl DeploymentService {
                 (environment.id, rules)
             })
             .collect();
-        let platforms = self.deployed_image_platforms(&current_ids, &projects).await?;
+        // Every replica count is checked before the scheduler is asked
+        // anything, so a count above the limit stops the drain even for a
+        // deployment with nowhere else to go, whose placement pass would
+        // otherwise never ask for its full count.
+        check_replica_limits(affected, &rules, node_id)?;
+        let platforms = self
+            .deployed_image_platforms(&current_ids, &projects)
+            .await?;
 
         // Environments mostly share their placement rules, and each scheduling
         // pass reads the node list.
@@ -245,12 +253,14 @@ impl DeploymentService {
             )
             .await?;
             let environment = environments.get(&dep.environment_id);
-            let project =
-                environment.and_then(|environment| projects.get(&environment.project_id));
+            let project = environment.and_then(|environment| projects.get(&environment.project_id));
             dep.image_platforms_unknown = platforms_unknown_for(
                 &decision,
                 image_platforms.as_deref(),
-                &project.map_or_else(|| dep.project_id.to_string(), |project| project.slug.clone()),
+                &project.map_or_else(
+                    || dep.project_id.to_string(),
+                    |project| project.slug.clone(),
+                ),
                 &environment.map_or_else(
                     || dep.environment_id.to_string(),
                     |environment| environment.slug.clone(),
@@ -329,9 +339,11 @@ impl DeploymentService {
     /// The platforms of `image` in the control plane's store, as the deploy
     /// reads them. `None` when it isn't there, or doesn't say.
     async fn local_image_platforms(&self, deployment_id: i32, image: &str) -> Option<Vec<String>> {
-        let answer =
-            tokio::time::timeout(DRAIN_PROBE_TIMEOUT, self.image_builder.image_platforms(image))
-                .await;
+        let answer = tokio::time::timeout(
+            DRAIN_PROBE_TIMEOUT,
+            self.image_builder.image_platforms(image),
+        )
+        .await;
         match answer {
             Ok(Ok(mut platforms)) if !platforms.is_empty() => {
                 platforms.sort_unstable();
@@ -513,6 +525,7 @@ async fn assess_replacement(
         can_place(
             scheduler,
             PlacementAsk {
+                // Checked against the limit by `check_replica_limits`.
                 replicas: rules.replicas,
                 anti_affinity: rules.anti_affinity,
                 // The deploy only excludes them under anti-affinity.
@@ -572,9 +585,7 @@ fn platform_lookup(
 ) -> PlatformLookup {
     let recorded = build_outputs
         .and_then(|outputs| outputs.get("image_tags_by_platform"))
-        .and_then(|tags| {
-            serde_json::from_value::<HashMap<String, String>>(tags.clone()).ok()
-        })
+        .and_then(|tags| serde_json::from_value::<HashMap<String, String>>(tags.clone()).ok())
         .map(|tags| recorded_image_platforms(&tags))
         .unwrap_or_default();
     if !recorded.is_empty() {
@@ -659,6 +670,47 @@ impl PlacementRules {
             host_access_slug: host_access_slug.map(str::to_string),
         }
     }
+}
+
+/// The replica count to ask the scheduler for, refused above
+/// `MAX_REPLICAS` as the deploy is: a row saved before the limit was checked
+/// on save can hold any count, and the scheduler allocates one assignment per
+/// replica. A planning error, not a refusal, so a bad setting stops the drain
+/// rather than retiring a replica.
+fn replacement_replicas(
+    configured: u32,
+    dep: &AffectedDeployment,
+    node_id: i32,
+) -> Result<u32, DeploymentError> {
+    let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+    if configured > max {
+        return Err(DeploymentError::InvalidInput(format!(
+            "environment {} of project {} is set to {configured} replicas, above the maximum of \
+             {max}, so the drain of node {node_id} cannot plan where deployment {} goes; lower \
+             it in the environment settings and drain again",
+            dep.environment_id, dep.project_id, dep.deployment_id
+        )));
+    }
+    Ok(configured)
+}
+
+/// Refuse the drain if any current deployment's environment asks for more
+/// replicas than the limit ([`replacement_replicas`]), whatever the placement
+/// would answer: the count comes from the deploy's own [`PlacementSettings`],
+/// and is checked before the scheduler is asked anything.
+fn check_replica_limits(
+    affected: &[AffectedDeployment],
+    rules: &HashMap<i32, PlacementRules>,
+    node_id: i32,
+) -> Result<(), DeploymentError> {
+    for dep in affected.iter().filter(|dep| dep.is_current) {
+        let configured = rules.get(&dep.environment_id).map_or_else(
+            || PlacementRules::default().replicas,
+            |rules| rules.replicas,
+        );
+        replacement_replicas(configured, dep, node_id)?;
+    }
+    Ok(())
 }
 
 /// What one scheduling pass answered.
@@ -822,6 +874,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(PlacementRules::resolve(Some(&zero), None, None).replicas, 1);
+    }
+
+    /// A count saved before the limit existed stops the drain with an error
+    /// naming the environment, before the scheduler is asked to allocate it.
+    #[test]
+    fn a_replica_count_above_the_limit_stops_the_plan() {
+        let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+        assert_eq!(
+            replacement_replicas(max, &dep(), 1).expect("at the limit"),
+            max
+        );
+        let resolved = PlacementRules::resolve(
+            Some(&DeploymentConfig {
+                replicas: i32::MAX,
+                ..Default::default()
+            }),
+            None,
+            None,
+        )
+        .replicas;
+        let error = replacement_replicas(resolved, &dep(), 1).expect_err("above the limit");
+        let message = error.to_string();
+        assert!(
+            matches!(error, DeploymentError::InvalidInput(_)),
+            "{message}"
+        );
+        assert!(message.contains("environment 2 of project 1"), "{message}");
+        assert!(message.contains("node 1"), "{message}");
+    }
+
+    /// The limit is checked for every current deployment before any
+    /// placement, so one with nowhere else to go (whose placement pass would
+    /// not ask for its full count) still stops the drain instead of being
+    /// retired. A deployment the environment no longer serves is not checked.
+    #[test]
+    fn every_current_deployment_has_its_replica_count_checked_before_placement() {
+        let over = PlacementRules::resolve(
+            Some(&DeploymentConfig {
+                replicas: i32::MAX,
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+        let rules = HashMap::from([(2, over)]);
+        let error = check_replica_limits(&[dep()], &rules, 1).expect_err("above the limit");
+        assert!(matches!(error, DeploymentError::InvalidInput(_)), "{error}");
+        assert!(
+            error.to_string().contains("environment 2 of project 1"),
+            "{error}"
+        );
+
+        let mut superseded = dep();
+        superseded.is_current = false;
+        check_replica_limits(&[superseded], &rules, 1).expect("not current, not planned");
+        check_replica_limits(&[dep()], &HashMap::new(), 1).expect("no rules: one replica");
     }
 
     /// A scheduler refusal is an answer the drain decides on; a failure to read
@@ -1050,7 +1158,9 @@ mod tests {
     async fn test_db() -> Option<TestDatabase> {
         match TestDatabase::with_migrations().await {
             Ok(db) => Some(db),
-            Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("Docker unavailable; skipping: {error}");
                 None
             }
@@ -1101,11 +1211,16 @@ mod tests {
         let test_db = test_db().await?;
         let db = test_db.connection_arc();
         let draining = worker(&db, "node-a", "linux/amd64", serde_json::json!({})).await;
-        let b = worker(&db, "node-b", "linux/amd64", serde_json::json!({"gpu": "true"})).await;
+        let b = worker(
+            &db,
+            "node-b",
+            "linux/amd64",
+            serde_json::json!({"gpu": "true"}),
+        )
+        .await;
         let c = worker(&db, "node-c", "linux/amd64", serde_json::json!({})).await;
-        let scheduler =
-            NodeScheduler::new(Arc::new(crate::services::NodeService::new(db.clone())))
-                .with_local_workloads_enabled(false);
+        let scheduler = NodeScheduler::new(Arc::new(crate::services::NodeService::new(db.clone())))
+            .with_local_workloads_enabled(false);
         Some(Cluster {
             _db: test_db,
             scheduler,
@@ -1141,7 +1256,10 @@ mod tests {
     }
 
     fn platforms(platforms: &[&str]) -> Vec<String> {
-        platforms.iter().map(|platform| platform.to_string()).collect()
+        platforms
+            .iter()
+            .map(|platform| platform.to_string())
+            .collect()
     }
 
     /// The redeploy's node pool is the environment's or project's labels and
@@ -1227,8 +1345,7 @@ mod tests {
         assert_eq!(decision, DrainDecision::Redeploy { shares_node: false });
 
         let mut dep = dep();
-        dep.image_platforms_unknown =
-            platforms_unknown_for(&decision, None, "shop", "production");
+        dep.image_platforms_unknown = platforms_unknown_for(&decision, None, "shop", "production");
         dep.drain_decision = Some(decision);
         let [warning] = dep.drain_warnings().try_into().expect("one warning");
         assert!(
@@ -1255,7 +1372,10 @@ mod tests {
             platforms_unknown_for(&redeploy, Some(&amd64), "shop", "production"),
             None
         );
-        assert_eq!(platforms_unknown_for(&retire, None, "shop", "production"), None);
+        assert_eq!(
+            platforms_unknown_for(&retire, None, "shop", "production"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1337,7 +1457,8 @@ mod tests {
         assert_eq!(
             platform_lookup(
                 None,
-                Some("registry.example.com/app:1"), None,
+                Some("registry.example.com/app:1"),
+                None,
                 Some(SourceType::DockerImage)
             ),
             PlatformLookup::Unknown

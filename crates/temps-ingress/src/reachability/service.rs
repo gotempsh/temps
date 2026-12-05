@@ -311,7 +311,7 @@ pub(super) struct Gathered {
 
 impl ReachabilityService {
     pub fn new(deps: ReachabilityDeps) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();

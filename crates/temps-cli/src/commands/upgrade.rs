@@ -1593,7 +1593,7 @@ fn pick_latest_installable(
 
 /// Every release in the repository, all pages.
 async fn fetch_all_releases(releases_api: &str) -> anyhow::Result<Vec<GitHubRelease>> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let mut releases = Vec::new();
     let mut page = 1_u32;
     loop {
@@ -1795,7 +1795,7 @@ async fn fetch_specific_release_from(
         .push(&tag);
     let url = url.to_string();
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1826,7 +1826,7 @@ async fn fetch_specific_release_from(
 
 /// Download a release asset as bytes.
 pub(crate) async fn download_asset(url: &str) -> anyhow::Result<Vec<u8>> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1850,7 +1850,7 @@ pub(crate) async fn download_asset(url: &str) -> anyhow::Result<Vec<u8>> {
 
 /// Download a release asset as text (for checksums).
 pub(crate) async fn download_asset_text(url: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1883,7 +1883,7 @@ pub(crate) async fn download_asset_to_file(
     dest: &mut fs::File,
     dest_path: &Path,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3063,7 +3063,7 @@ async fn fetch_latest_ee_version(api: &str) -> anyhow::Result<String> {
     }
 
     let url = format!("{}/api/ee/releases", api);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3096,7 +3096,7 @@ async fn fetch_ee_checksum(
     license_jwt: &str,
 ) -> anyhow::Result<String> {
     let url = format!("{}/api/ee/download/{}/{}/sha256", api, version, asset);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3129,7 +3129,7 @@ async fn download_ee_asset_to_file(
     dest_path: &Path,
 ) -> anyhow::Result<String> {
     let url = format!("{}/api/ee/download/{}/{}", api, version, asset);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
