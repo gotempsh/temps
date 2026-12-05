@@ -18,7 +18,9 @@
 //! A shared configuration replaces every TLS option of the builder, so a
 //! client that sets one (`add_root_certificate`, `danger_accept_invalid_certs`,
 //! `min_tls_version`, `identity`, `http1_only`, ...) is built with
-//! `reqwest::Client::builder()` instead.
+//! `reqwest::Client::builder()` instead. The same holds for a helper that
+//! takes a builder and narrows its trust: it must replace the configuration
+//! with `use_preconfigured_tls`, since a TLS option would be ignored.
 
 use std::sync::{Arc, OnceLock};
 
