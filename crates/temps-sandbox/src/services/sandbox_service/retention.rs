@@ -16,7 +16,7 @@
 
 use super::*;
 use chrono::{DateTime, Utc};
-use sea_orm::{QueryOrder, QuerySelect, Select};
+use sea_orm::{Condition, QueryOrder, QuerySelect, Select};
 
 /// Most sandboxes one pass destroys. The rest wait for the next pass, so a
 /// first pass after an upgrade over months of stopped sandboxes does not
@@ -31,6 +31,10 @@ const RETENTION_WORKER_DEADLINE: std::time::Duration = std::time::Duration::from
 /// database the rest of the time.
 pub(crate) const RETENTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// Where a retention pass starts: after the `(last_activity_at, id)` of the
+/// last sandbox the previous pass listed, or from the oldest when `None`.
+pub type RetentionCursor = Option<(DateTime<Utc>, i32)>;
+
 /// What one retention pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetentionPass {
@@ -39,16 +43,27 @@ pub struct RetentionPass {
     /// Sandboxes left for a later pass: their node did not answer, they were
     /// resumed meanwhile, or the destroy failed.
     pub skipped: usize,
+    /// Where the next pass starts. Set after a full batch, so sandboxes that
+    /// keep failing (a worker that is down) cannot fill every batch and keep
+    /// the newer ones from ever being reached; `None` once the end was
+    /// reached, so the next pass starts again from the oldest and retries
+    /// what was skipped.
+    pub resume_after: RetentionCursor,
 }
 
-/// Ephemeral sandboxes stopped since before `cutoff`, oldest first.
+/// Ephemeral sandboxes stopped since before `cutoff`, oldest first, starting
+/// after `after`.
 ///
-/// `last_activity_at` is set when a sandbox stops (idle expiry or an explicit
-/// stop) and a stopped ephemeral sandbox cannot be used, so it is when the
-/// sandbox stopped. `expires_at` is checked too: a sandbox stopped early has
-/// an idle deadline still ahead of it, and is kept until both are past.
-pub(crate) fn stopped_ephemeral_sandboxes(cutoff: DateTime<Utc>) -> Select<sandboxes::Entity> {
-    sandboxes::Entity::find()
+/// `last_activity_at` is set when a sandbox stops (idle expiry, an explicit
+/// stop, or its VM found down) and a stopped ephemeral sandbox cannot be
+/// used, so it is when the sandbox stopped. `expires_at` is checked too: a
+/// sandbox stopped early has an idle deadline still ahead of it, and is kept
+/// until both are past.
+pub(crate) fn stopped_ephemeral_sandboxes(
+    cutoff: DateTime<Utc>,
+    after: RetentionCursor,
+) -> Select<sandboxes::Entity> {
+    let query = sandboxes::Entity::find()
         .filter(sandboxes::Column::Status.eq("stopped"))
         .filter(sandboxes::Column::Lifecycle.eq(SandboxLifecycle::Ephemeral.as_str()))
         .filter(sandboxes::Column::AgentRunId.is_null())
@@ -57,9 +72,32 @@ pub(crate) fn stopped_ephemeral_sandboxes(cutoff: DateTime<Utc>) -> Select<sandb
                 .not_like(format!("{APPLICATION_WORKSPACE_NAME_PREFIX}%").as_str()),
         )
         .filter(sandboxes::Column::LastActivityAt.lt(cutoff))
-        .filter(sandboxes::Column::ExpiresAt.lt(cutoff))
+        .filter(sandboxes::Column::ExpiresAt.lt(cutoff));
+    let query = match after {
+        Some((stopped_at, id)) => query.filter(
+            Condition::any()
+                .add(sandboxes::Column::LastActivityAt.gt(stopped_at))
+                .add(
+                    Condition::all()
+                        .add(sandboxes::Column::LastActivityAt.eq(stopped_at))
+                        .add(sandboxes::Column::Id.gt(id)),
+                ),
+        ),
+        None => query,
+    };
+    query
         .order_by_asc(sandboxes::Column::LastActivityAt)
+        .order_by_asc(sandboxes::Column::Id)
         .limit(RETENTION_BATCH)
+}
+
+/// Where the pass after one that listed `rows` starts: after the last of a
+/// full batch, or from the oldest again when fewer were left.
+pub(crate) fn next_cursor(rows: &[sandboxes::Model]) -> RetentionCursor {
+    if u64::try_from(rows.len()).unwrap_or(u64::MAX) < RETENTION_BATCH {
+        return None;
+    }
+    rows.last().map(|row| (row.last_activity_at, row.id))
 }
 
 /// Whether `row` may be destroyed by a retention pass with `cutoff`: the same
@@ -76,27 +114,36 @@ pub(crate) fn past_retention(row: &sandboxes::Model, cutoff: DateTime<Utc>) -> b
 
 impl SandboxService {
     /// Run [`Self::destroy_expired_stopped_sandboxes`] every
-    /// [`RETENTION_INTERVAL`], forever. Spawned by the plugin; a failed pass
-    /// is logged and the next one runs on schedule.
+    /// [`RETENTION_INTERVAL`], forever, each pass starting where the previous
+    /// one stopped. Spawned by the plugin; a failed pass is logged and the
+    /// next one runs on schedule, from the oldest again.
     pub async fn run_stopped_sandbox_retention(&self) {
         tracing::info!(
             interval_secs = RETENTION_INTERVAL.as_secs(),
             "Stopped-sandbox retention started"
         );
+        let mut cursor: RetentionCursor = None;
         loop {
             tokio::time::sleep(RETENTION_INTERVAL).await;
-            if let Err(error) = self.destroy_expired_stopped_sandboxes().await {
-                tracing::error!(error = %error, "Stopped-sandbox retention pass failed");
-            }
+            cursor = match self.destroy_expired_stopped_sandboxes(cursor).await {
+                Ok(pass) => pass.resume_after,
+                Err(error) => {
+                    tracing::error!(error = %error, "Stopped-sandbox retention pass failed");
+                    None
+                }
+            };
         }
     }
 
     /// Destroy ephemeral sandboxes stopped for longer than the retention
-    /// period, at most [`RETENTION_BATCH`] per call.
+    /// period, at most [`RETENTION_BATCH`] per call, starting after `after`.
     ///
     /// The policy is read from the stored settings on every pass and never
     /// assumed: when it cannot be read the pass destroys nothing.
-    pub async fn destroy_expired_stopped_sandboxes(&self) -> Result<RetentionPass, SandboxError> {
+    pub async fn destroy_expired_stopped_sandboxes(
+        &self,
+        after: RetentionCursor,
+    ) -> Result<RetentionPass, SandboxError> {
         let settings = self
             .platform_config
             .get_agent_sandbox_settings()
@@ -105,18 +152,23 @@ impl SandboxService {
         let Some(retention) = settings.stopped_sandbox_retention() else {
             return Ok(RetentionPass::default());
         };
-        self.destroy_stopped_before(Utc::now() - retention).await
+        self.destroy_stopped_before(Utc::now() - retention, after)
+            .await
     }
 
     /// [`Self::destroy_expired_stopped_sandboxes`] for a given cutoff.
     pub(crate) async fn destroy_stopped_before(
         &self,
         cutoff: DateTime<Utc>,
+        after: RetentionCursor,
     ) -> Result<RetentionPass, SandboxError> {
-        let rows = stopped_ephemeral_sandboxes(cutoff)
+        let rows = stopped_ephemeral_sandboxes(cutoff, after)
             .all(self.db.as_ref())
             .await?;
-        let mut pass = RetentionPass::default();
+        let mut pass = RetentionPass {
+            resume_after: next_cursor(&rows),
+            ..RetentionPass::default()
+        };
         for row in rows {
             if self.destroy_if_still_past_retention(row, cutoff).await {
                 pass.destroyed += 1;
@@ -315,6 +367,48 @@ mod tests {
         public_id
     }
 
+    /// Sandboxes whose worker does not answer: the registry cannot reach
+    /// their node, so destroying them fails and their rows are kept.
+    struct NodeDown {
+        node_id: i32,
+        sandboxes: std::collections::HashSet<i32>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::registry::SandboxNodeLookup for NodeDown {
+        async fn node_of(
+            &self,
+            sandbox_id: i32,
+        ) -> Result<Option<i32>, temps_agent_core::error::AgentError> {
+            if self.sandboxes.contains(&sandbox_id) {
+                return Err(
+                    temps_agent_core::error::AgentError::SandboxNodeUnavailable {
+                        node_id: self.node_id,
+                        node_name: "worker-down".to_string(),
+                        reason: "it did not answer".to_string(),
+                    },
+                );
+            }
+            Ok(None)
+        }
+    }
+
+    /// The node row the unreachable sandboxes point at.
+    async fn unreachable_worker(db: &TestDatabase) -> i32 {
+        db.connection()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+                 labels, capacity) VALUES ('worker-down', 'x', 'https://127.0.0.1:9', \
+                 '10.0.0.9', 'worker', 'offline', '{}', '{}') RETURNING id",
+            ))
+            .await
+            .expect("insert node")
+            .expect("node id")
+            .try_get::<i32>("", "id")
+            .expect("id")
+    }
+
     async fn status_of(db: &TestDatabase, public_id: &str) -> String {
         sandboxes::Entity::find()
             .filter(sandboxes::Column::PublicId.eq(public_id))
@@ -361,7 +455,7 @@ mod tests {
 
         let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
         let pass = service
-            .destroy_stopped_before(Utc::now() - chrono::Duration::days(7))
+            .destroy_stopped_before(Utc::now() - chrono::Duration::days(7), None)
             .await
             .expect("retention pass");
 
@@ -369,7 +463,8 @@ mod tests {
             pass,
             RetentionPass {
                 destroyed: 1,
-                skipped: 0
+                skipped: 0,
+                resume_after: None,
             }
         );
         assert_eq!(status_of(&db, &old_ephemeral).await, "destroyed");
@@ -380,7 +475,7 @@ mod tests {
 
         // Nothing is left for a second pass.
         let again = service
-            .destroy_stopped_before(Utc::now() - chrono::Duration::days(7))
+            .destroy_stopped_before(Utc::now() - chrono::Duration::days(7), None)
             .await
             .expect("second pass");
         assert_eq!(again, RetentionPass::default());
@@ -412,11 +507,96 @@ mod tests {
 
         let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
         let pass = service
-            .destroy_expired_stopped_sandboxes()
+            .destroy_expired_stopped_sandboxes(None)
             .await
             .expect("retention pass");
 
         assert_eq!(pass, RetentionPass::default());
         assert_eq!(status_of(&db, &old_ephemeral).await, "stopped");
+    }
+
+    #[test]
+    fn the_cursor_moves_on_after_a_full_batch_and_wraps_otherwise() {
+        let batch = usize::try_from(RETENTION_BATCH).expect("batch");
+        let rows: Vec<_> = (0..batch)
+            .map(|i| {
+                let mut row = row("ephemeral", "stopped", 30);
+                row.id = i32::try_from(i).expect("id") + 1;
+                row
+            })
+            .collect();
+        let last = rows.last().expect("rows");
+        assert_eq!(next_cursor(&rows), Some((last.last_activity_at, last.id)));
+        assert_eq!(next_cursor(&rows[..batch - 1]), None);
+        assert_eq!(next_cursor(&[]), None);
+    }
+
+    /// A full batch of sandboxes on a worker that is down is skipped on
+    /// every pass. The next pass starts after them, so a newer sandbox on a
+    /// healthy host is still destroyed; the one after that starts from the
+    /// oldest again and retries the skipped ones.
+    #[tokio::test]
+    async fn sandboxes_that_keep_failing_do_not_hold_back_newer_ones() {
+        let db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if !temps_test_utils::docker_available().await => {
+                eprintln!("Docker unavailable, skipping retention test: {error}");
+                return;
+            }
+            Err(error) => panic!("the test database could not be prepared: {error}"),
+        };
+        db.connection()
+            .execute_unprepared(&format!(
+                "INSERT INTO users (id, name, email) VALUES ({OWNER}, 'Owner', 'owner@example.com')"
+            ))
+            .await
+            .expect("seed user");
+        let worker = unreachable_worker(&db).await;
+        let batch = i32::try_from(RETENTION_BATCH).expect("batch");
+        // The oldest `batch` sandboxes live on the worker that is down.
+        for id in 1..=batch {
+            insert(&db, id, "ephemeral", "stopped", None, 200 - i64::from(id)).await;
+        }
+        db.connection()
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE sandboxes SET node_id = $1",
+                [worker.into()],
+            ))
+            .await
+            .expect("place on the worker");
+        let healthy = insert(&db, batch + 1, "ephemeral", "stopped", None, 30).await;
+
+        let service = super::super::tests::preview_test_service_with_db_and_nodes(
+            db.connection_arc(),
+            Arc::new(NodeDown {
+                node_id: worker,
+                sandboxes: (1..=batch).collect(),
+            }),
+        );
+        let cutoff = Utc::now() - chrono::Duration::days(7);
+        let first = service
+            .destroy_stopped_before(cutoff, None)
+            .await
+            .expect("first pass");
+        assert_eq!(first.destroyed, 0);
+        assert_eq!(first.skipped, usize::try_from(batch).expect("batch"));
+        assert!(first.resume_after.is_some(), "a full batch moves on");
+        assert_eq!(status_of(&db, &healthy).await, "stopped");
+
+        let second = service
+            .destroy_stopped_before(cutoff, first.resume_after)
+            .await
+            .expect("second pass");
+        assert_eq!(second.destroyed, 1, "{second:?}");
+        assert_eq!(status_of(&db, &healthy).await, "destroyed");
+        assert_eq!(second.resume_after, None, "the end was reached");
+
+        // From the oldest again: the worker's sandboxes are retried.
+        let third = service
+            .destroy_stopped_before(cutoff, second.resume_after)
+            .await
+            .expect("third pass");
+        assert_eq!(third.skipped, usize::try_from(batch).expect("batch"));
     }
 }

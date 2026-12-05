@@ -608,6 +608,18 @@ pub(crate) fn image_preparation_for(
 }
 
 pub(crate) fn preview_test_service_with_db(db: Arc<DatabaseConnection>) -> SandboxService {
+    preview_test_service_with_db_and_nodes(
+        db,
+        Arc::new(crate::services::registry::ControlPlaneOnly),
+    )
+}
+
+/// [`preview_test_service_with_db`] with the registry finding each
+/// sandbox's node through `nodes`.
+pub(crate) fn preview_test_service_with_db_and_nodes(
+    db: Arc<DatabaseConnection>,
+    nodes: Arc<dyn crate::services::registry::SandboxNodeLookup>,
+) -> SandboxService {
     let platform_config = Arc::new(ConfigService::new(
         Arc::new(test_server_config()),
         db.clone(),
@@ -619,9 +631,10 @@ pub(crate) fn preview_test_service_with_db(db: Arc<DatabaseConnection>) -> Sandb
         platform_config.clone(),
         Arc::new(temps_core::NoopAuditLogger),
     ));
-    let registry = Arc::new(StandaloneSandboxRegistry::local_only(Arc::new(
-        temps_sandbox_providers::local::LocalSandboxProvider::new(),
-    )));
+    let registry = Arc::new(StandaloneSandboxRegistry::new(
+        Arc::new(temps_sandbox_providers::local::LocalSandboxProvider::new()),
+        nodes,
+    ));
     SandboxService::new(
         db.clone(),
         registry,
