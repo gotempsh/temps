@@ -102,6 +102,10 @@ pub struct RemoteServiceStatus {
     pub container_id: Option<String>,
     pub running: bool,
     pub health: Option<String>,
+    /// Docker's lifecycle state (`running`, `restarting`, `exited`, ...).
+    /// `None` from agents that predate it.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 /// Request body for `exec_in_service`. Mirrors `temps_node_agent::ServiceExecRequest`

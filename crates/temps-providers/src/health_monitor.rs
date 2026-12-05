@@ -18,8 +18,9 @@ use crate::externalsvc::mariadb::{BinlogArchiveInterval, MariaDbConfig, MariaDbS
 use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
-    record_wal_outcome, ContainerStatsBaseline, ExternalServiceManager, PolledContainerStats,
-    WalProbeOutcome,
+    abandoned_cluster_claim, record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline,
+    ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
+    MEMBER_RESTART_CLAIM_STATUS,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -198,6 +199,92 @@ pub struct ExternalServiceHealthMonitor {
     /// that are sampled (`samples_container_metrics`), and per service only
     /// for its current containers.
     stats_baselines: Arc<StatsBaselines>,
+    /// Restart backoff of cluster members found not running, shared by the
+    /// services checked concurrently in a cycle (see
+    /// `ExternalServiceManager::watch_cluster_members`).
+    member_restarts: Arc<MemberRestartBackoff>,
+    /// Each cluster's member watch, run off the health cycle (see
+    /// [`MemberWatches`]).
+    member_watches: Arc<MemberWatches>,
+}
+
+/// The clusters' member watches, which run on their own tasks: reading
+/// every member and starting the ones that are down can take minutes on a
+/// slow Docker daemon or worker, and the health cycle waits for every
+/// service before the next one, so running them inline would delay every
+/// other service's checks and outage alerts. At most one watch per cluster
+/// runs at a time, and a cluster's health check uses the report of its last
+/// finished watch.
+///
+/// Bounded by the number of clusters: reports of clusters no longer
+/// checked are dropped every cycle. The locks are only held for map
+/// operations, never across an `await`.
+#[derive(Debug, Default)]
+pub(crate) struct MemberWatches {
+    running: std::sync::Mutex<std::collections::HashSet<i32>>,
+    reports: std::sync::Mutex<HashMap<i32, ClusterMemberWatchReport>>,
+}
+
+/// Marks a cluster's member watch as running until dropped, even if the
+/// watch panics, so a later one can start.
+#[derive(Debug)]
+pub(crate) struct MemberWatchRun {
+    watches: Arc<MemberWatches>,
+    service_id: i32,
+}
+
+impl Drop for MemberWatchRun {
+    fn drop(&mut self) {
+        self.watches
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.service_id);
+    }
+}
+
+impl MemberWatchRun {
+    /// Record the finished watch's report for the cluster's next checks.
+    pub(crate) fn finish(self, report: ClusterMemberWatchReport) {
+        self.watches
+            .reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.service_id, report);
+    }
+}
+
+impl MemberWatches {
+    /// Start a watch of cluster `service_id`, unless one is running.
+    pub(crate) fn try_start(self: &Arc<Self>, service_id: i32) -> Option<MemberWatchRun> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(service_id)
+            .then(|| MemberWatchRun {
+                watches: Arc::clone(self),
+                service_id,
+            })
+    }
+
+    /// The report of cluster `service_id`'s last finished watch, or an
+    /// empty one.
+    pub(crate) fn latest(&self, service_id: i32) -> ClusterMemberWatchReport {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&service_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keep only the reports of `service_ids`.
+    pub(crate) fn retain(&self, service_ids: &std::collections::HashSet<i32>) {
+        self.reports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id, _| service_ids.contains(id));
+    }
 }
 
 /// Idle polls are not backup operations; one event per completed shipping batch.
@@ -266,6 +353,8 @@ impl ExternalServiceHealthMonitor {
             binlog_archive_credentials: Arc::new(Mutex::new(HashMap::new())),
             metrics_store: None,
             stats_baselines: Arc::new(StatsBaselines::default()),
+            member_restarts: Arc::new(MemberRestartBackoff::default()),
+            member_watches: Arc::new(MemberWatches::default()),
         }
     }
 
@@ -330,6 +419,8 @@ impl ExternalServiceHealthMonitor {
             .map(|s| s.id)
             .collect();
 
+        let watched_clusters = member_watched_clusters(&services);
+
         const MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
         stream::iter(services)
             .for_each_concurrent(MAX_CONCURRENT_HEALTH_CHECKS, |service| async move {
@@ -343,6 +434,8 @@ impl ExternalServiceHealthMonitor {
             .await;
 
         self.stats_baselines.retain(&sampled_ids).await;
+        self.member_restarts.prune(Instant::now());
+        self.member_watches.retain(&watched_clusters);
 
         Ok(())
     }
@@ -360,11 +453,40 @@ impl ExternalServiceHealthMonitor {
         self.check_service(&service).await
     }
 
+    /// Start a watch of cluster `service`'s members on its own task, unless
+    /// one is already running. Returns its task, if one was started.
+    fn spawn_member_watch(
+        &self,
+        service: &external_services::Model,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let run = self.member_watches.try_start(service.id)?;
+        let manager = self.manager.clone();
+        let backoff = self.member_restarts.clone();
+        let service = service.clone();
+        Some(tokio::spawn(async move {
+            let report = manager.watch_cluster_members(&service, &backoff).await;
+            run.finish(report);
+        }))
+    }
+
     /// Check one service and record the result.
     async fn check_service(
         &self,
         service: &external_services::Model,
     ) -> Result<(), HealthMonitorError> {
+        // A running cluster's members are checked against their containers:
+        // one that is not running is recorded `exited` and started again
+        // (with backoff). That runs on its own task (see `MemberWatches`);
+        // the verdict below says what its last finished run found.
+        let member_watch = if lifecycle_probe(&service.status) == LifecycleProbe::Probe
+            && service.topology == "cluster"
+        {
+            self.spawn_member_watch(service);
+            self.member_watches.latest(service.id)
+        } else {
+            ClusterMemberWatchReport::default()
+        };
+
         let (mut status, response_time_ms, mut error_message) =
             match lifecycle_probe(&service.status) {
                 LifecycleProbe::Probe => self.probe_service(service).await,
@@ -377,13 +499,37 @@ impl ExternalServiceHealthMonitor {
                     // down, and after three ticks of a slow image pull, fire
                     // a "Service down" alert). Clear any verdict left over
                     // from before, so the first real probe after `running`
-                    // is the first one the UI shows.
-                    self.clear_health_verdict(service).await;
+                    // is the first one the UI shows. Not while a member
+                    // restart holds the cluster (see
+                    // `clears_health_verdict`).
+                    if clears_health_verdict(&service.status) {
+                        self.clear_health_verdict(service).await;
+                    }
                     // A `starting` service waits on a readiness watch, which
                     // a restart of Temps loses; pick it back up so the
                     // service still reaches `running` or `failed`.
                     if service.status == crate::readiness::STARTING_STATUS {
                         self.manager.resume_readiness_watch(service).await;
+                    }
+                    // A cluster's `starting`/`restarting` is a claim, not a
+                    // readiness wait: one whose owner died is recovered so
+                    // the cluster is checked and healed again. Finishing an
+                    // interrupted Start can take minutes, so it runs on its
+                    // own task; it refreshes the claim at once, so the next
+                    // tick does not start a second one.
+                    if abandoned_cluster_claim(
+                        &service.topology,
+                        &service.status,
+                        service.updated_at,
+                        Utc::now(),
+                    )
+                    .is_some()
+                    {
+                        let manager = self.manager.clone();
+                        let service = service.clone();
+                        tokio::spawn(async move {
+                            manager.recover_abandoned_cluster_claim(&service).await;
+                        });
                     }
                     return Ok(());
                 }
@@ -396,6 +542,8 @@ impl ExternalServiceHealthMonitor {
                     )),
                 ),
             };
+
+        (status, error_message) = with_member_watch(status, error_message, &member_watch);
 
         // Postgres standalone services get an additional WAL/archive probe.
         // The result is persisted under `health_metadata.postgres_wal` so the
@@ -582,14 +730,7 @@ impl ExternalServiceHealthMonitor {
         {
             return;
         }
-        let active = external_services::ActiveModel {
-            id: Set(service.id),
-            health_status: Set(None),
-            last_health_error: Set(None),
-            consecutive_health_failures: Set(0),
-            ..Default::default()
-        };
-        if let Err(e) = active.update(self.db.as_ref()).await {
+        if let Err(e) = write_cleared_health_verdict(self.db.as_ref(), service.id).await {
             warn!(
                 "Failed to clear health_status on service {} ('{}', status '{}'): {}",
                 service.id, service.name, service.status, e
@@ -1503,6 +1644,83 @@ fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> 
             })
         })
         .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// Clear service `service_id`'s health verdict and failure count.
+///
+/// `update_many`, not a model save: the save stamps `updated_at`, and a
+/// cluster's `starting` claim is judged abandoned by its age, which a
+/// health reset must not extend.
+pub(crate) async fn write_cleared_health_verdict(
+    db: &DatabaseConnection,
+    service_id: i32,
+) -> Result<(), sea_orm::DbErr> {
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::HealthStatus,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::LastHealthError,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::ConsecutiveHealthFailures,
+            sea_orm::sea_query::Expr::value(0),
+        )
+        .filter(external_services::Column::Id.eq(service_id))
+        .exec(db)
+        .await
+        .map(|_| ())
+}
+
+/// The clusters whose member-watch reports are kept this cycle: running
+/// ones, and ones a member restart holds (`restarting`), whose watch
+/// publishes its report during the cycle for the next one.
+fn member_watched_clusters(
+    services: &[external_services::Model],
+) -> std::collections::HashSet<i32> {
+    services
+        .iter()
+        .filter(|s| {
+            s.topology == "cluster"
+                && matches!(s.status.as_str(), "running" | MEMBER_RESTART_CLAIM_STATUS)
+        })
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Fold what the member watch found into a cluster's probe verdict: a
+/// member that was not running makes an otherwise operational cluster
+/// `degraded` (never better than the probe said), and its message, which
+/// says what Temps did about it, leads the health error.
+fn with_member_watch(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    watch: &ClusterMemberWatchReport,
+) -> (HealthProbeStatus, Option<String>) {
+    let Some(summary) = watch.summary() else {
+        return (status, error_message);
+    };
+    let status = match status {
+        HealthProbeStatus::Operational => HealthProbeStatus::Degraded,
+        other => other,
+    };
+    let message = match error_message {
+        Some(probe) => format!("{summary}; {probe}"),
+        None => summary,
+    };
+    (status, Some(message))
+}
+
+/// Whether a service skipped as [`LifecycleProbe::NotApplicable`] in
+/// `status` has its last verdict cleared. A cluster the health monitor
+/// holds (`restarting`) to start members that exited is still meant to be
+/// running: clearing would resolve an active outage alarm and reset the
+/// failure counter without any probe succeeding. Its verdict stays until
+/// the next probe, once the claim is released, decides.
+fn clears_health_verdict(status: &str) -> bool {
+    status != MEMBER_RESTART_CLAIM_STATUS
 }
 
 fn lifecycle_probe(status: &str) -> LifecycleProbe {
