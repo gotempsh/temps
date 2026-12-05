@@ -821,6 +821,9 @@ async fn run(
                     .map(|alloc| alloc.compute_cidr.clone());
                 if !on_mesh {
                     publish_mesh_address(&mesh_address, None);
+                    // Take back what was opened for the mesh in the host
+                    // firewall; a no-op once done.
+                    temps_network::mesh_host_access::ensure(None).await;
                 }
                 if let Some(wire) = &payload.wireguard {
                     let compute_pool = payload
@@ -1588,9 +1591,21 @@ async fn reconcile_mesh(
     // The lockdown comes before the interface: the tunnel must never exist
     // as an open way into this host. Checked every tick so a flushed
     // ruleset is repaired.
-    temps_network::mesh::ensure_lockdown(&mesh_lockdown(config, cidr, wire.hub, vxlan_port))
+    let lockdown = mesh_lockdown(config, cidr, wire.hub, vxlan_port);
+    temps_network::mesh::ensure_lockdown(&lockdown)
         .await
         .map_err(|e| SyncError::Mesh(format!("mesh firewall: {e}")))?;
+    // What the lockdown admits must get through the host firewall too (ufw,
+    // firewalld): VXLAN, and the agent API from the control plane. Best
+    // effort and throttled; a failure is logged with the rules to add.
+    match temps_network::mesh_host_access::MeshHostAccess::new(address, &lockdown) {
+        Ok(access) => temps_network::mesh_host_access::ensure(Some(&access)).await,
+        Err(error) => warn!(
+            error = %error,
+            %address,
+            "cannot describe the WireGuard mesh paths for the host firewall"
+        ),
+    }
 
     let mtu = match state.mtu {
         Some(mtu) => mtu,
@@ -2090,6 +2105,28 @@ pub enum MeshBootstrapError {
     Task(#[from] tokio::task::JoinError),
 }
 
+/// For `temps doctor mesh`'s VXLAN probe: per overlay peer's underlay (its
+/// mesh address, on the mesh), the first address of its overlay subnet,
+/// where its bridge sits. Empty unless this node runs a VXLAN overlay of its
+/// own to route the probe through.
+fn overlay_gateways(
+    snapshot: &WirePeerListResponse,
+    transport: &temps_network::Transport,
+) -> std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr> {
+    if !matches!(transport, temps_network::Transport::Vxlan { .. }) || snapshot.alloc.is_none() {
+        return std::collections::HashMap::new();
+    }
+    snapshot
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let underlay = std::net::Ipv4Addr::from_str(&peer.underlay_address).ok()?;
+            let gateway = Ipv4Net::from_str(&peer.compute_cidr).ok()?.hosts().next()?;
+            Some((underlay, gateway))
+        })
+        .collect()
+}
+
 /// This node's end of the mesh as its last network snapshot describes it,
 /// for `temps doctor mesh`. `Ok(None)` when the cluster's mesh is off.
 pub fn mesh_doctor_expectations(
@@ -2106,7 +2143,9 @@ pub fn mesh_doctor_expectations(
             path.display()
         )
     })?;
-    let vxlan_port = vxlan_port_of(&snapshot.transport().map_err(|e| e.to_string())?);
+    let transport = snapshot.transport().map_err(|e| e.to_string())?;
+    let vxlan_port = vxlan_port_of(&transport);
+    let gateways = overlay_gateways(&snapshot, &transport);
     let Some(wire) = snapshot.wireguard else {
         return Ok(None);
     };
@@ -2123,7 +2162,10 @@ pub fn mesh_doctor_expectations(
                     name: peer.name.clone(),
                     public_key: parsed.public_key,
                     endpoint: parsed.endpoint,
+                    overlay_gateway: gateways.get(&parsed.address).copied(),
                     address: parsed.address,
+                    // Only the control plane calls agent APIs.
+                    agent_api: None,
                 })
                 .map_err(|e| e.to_string())
         })

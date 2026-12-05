@@ -9,6 +9,11 @@
 //! [`observe`] reads the host; [`diagnose`] turns both into checks, each
 //! failing one with the action that fixes it. The rules live in
 //! [`diagnose`] so they are testable without a kernel.
+//!
+//! The host firewall is judged by probing the paths that must cross it
+//! (see [`crate::mesh_host_access`]), never by reading its configuration: a
+//! rule can be present and still lose to another table's drop. A path this
+//! host cannot probe is reported as not checked, never as passing.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -19,6 +24,7 @@ use serde::Serialize;
 use crate::mesh::{
     LockdownState, MeshInterfaceState, MeshKey, MeshLockdown, LIVE_HANDSHAKE, MESH_INTERFACE,
 };
+use crate::mesh_host_access::{MeshPath, MeshPathKind, Protocol};
 
 /// Which kind of host is being diagnosed; decides what "restart" means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +64,12 @@ pub struct ExpectedPeer {
     /// Where this host dials the peer; `None` when the peer dials in.
     pub endpoint: Option<SocketAddr>,
     pub address: Ipv4Addr,
+    /// An address on the peer's overlay bridge, reached through VXLAN over
+    /// the mesh: `None` when either end has no VXLAN overlay.
+    pub overlay_gateway: Option<Ipv4Addr>,
+    /// Where this host calls the peer's agent API over the mesh (only the
+    /// control plane does): `None` when it does not.
+    pub agent_api: Option<SocketAddr>,
 }
 
 /// Whether something else holds the mesh port.
@@ -81,6 +93,30 @@ pub struct Observed {
     /// no peer had a live handshake to probe.
     pub mtu_probe: Option<(String, Result<(), String>)>,
     pub node_api: Option<NodeApiProbe>,
+    /// The mesh paths probed from this host, one per peer and path.
+    pub paths: Vec<PathProbe>,
+}
+
+/// One mesh path to a peer, and what probing it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathProbe {
+    pub peer: String,
+    /// The path on the peer's side: what its firewall must let in.
+    pub path: MeshPath,
+    pub outcome: ProbeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// It answered; says what.
+    Reached(String),
+    /// Nothing answered (timed out, or rejected on the way): a firewall
+    /// drops it.
+    Blocked(String),
+    /// The peer's host answered that nothing listens there.
+    Refused(String),
+    /// The probe could not run; says why. Says nothing about the path.
+    NotRun(String),
 }
 
 /// Whether the control plane's node API answered.
@@ -99,6 +135,8 @@ pub enum CheckStatus {
     Warn,
     Fail,
     Info,
+    /// The path exists but this host cannot probe it: never a pass.
+    NotChecked,
 }
 
 /// One finding: a state, plus the action that fixes it when it fails.
@@ -158,6 +196,10 @@ pub async fn observe(expected: &Expected, key_dir: &Path) -> Observed {
         },
         _ => None,
     };
+    let paths = match &interface {
+        Ok(Some(state)) => probe_paths(expected, state, SystemTime::now()).await,
+        _ => Vec::new(),
+    };
     Observed {
         key_file,
         interface,
@@ -165,6 +207,116 @@ pub async fn observe(expected: &Expected, key_dir: &Path) -> Observed {
         lockdown,
         mtu_probe,
         node_api: None,
+        paths,
+    }
+}
+
+/// How long a path probe waits for an answer.
+const PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether `peer` has a live handshake on `state`.
+fn is_live(state: &MeshInterfaceState, peer: &ExpectedPeer, now: SystemTime) -> bool {
+    state
+        .peers
+        .iter()
+        .find(|held| held.public_key == peer.public_key)
+        .and_then(|held| held.last_handshake)
+        .and_then(|at| now.duration_since(at).ok())
+        .is_some_and(|age| age < LIVE_HANDSHAKE)
+}
+
+/// The paths from this host to each peer that this host can probe: VXLAN
+/// to every peer with an overlay, and (on the control plane) each worker's
+/// agent API. Probed concurrently; a peer whose tunnel is down is not probed
+/// (its peer check already fails, and a probe would blame the firewall).
+pub fn paths_to_probe(expected: &Expected) -> Vec<(&ExpectedPeer, MeshPath)> {
+    let mesh = expected.lockdown.mesh.trunc();
+    let mut paths = Vec::new();
+    for peer in &expected.peers {
+        if peer.overlay_gateway.is_some() {
+            paths.push((
+                peer,
+                MeshPath {
+                    kind: MeshPathKind::Vxlan,
+                    protocol: Protocol::Udp,
+                    port: expected.lockdown.vxlan_port,
+                    source: mesh,
+                    destination: peer.address,
+                },
+            ));
+        }
+        if let Some(api) = peer.agent_api {
+            paths.push((
+                peer,
+                MeshPath {
+                    kind: MeshPathKind::AgentApi,
+                    protocol: Protocol::Tcp,
+                    port: api.port(),
+                    source: ipnet::Ipv4Net::from(expected.address),
+                    destination: peer.address,
+                },
+            ));
+        }
+    }
+    paths
+}
+
+async fn probe_paths(
+    expected: &Expected,
+    state: &MeshInterfaceState,
+    now: SystemTime,
+) -> Vec<PathProbe> {
+    let probes = paths_to_probe(expected).into_iter().map(|(peer, path)| {
+        let live = is_live(state, peer, now);
+        async move {
+            let outcome = if !live {
+                ProbeOutcome::NotRun(format!(
+                    "the tunnel to {} is down; fix its peer check first",
+                    peer.name
+                ))
+            } else {
+                match (path.kind, peer.overlay_gateway, peer.agent_api) {
+                    (MeshPathKind::Vxlan, Some(gateway), _) => probe_overlay(gateway).await,
+                    (MeshPathKind::AgentApi, _, Some(api)) => probe_tcp(api).await,
+                    _ => ProbeOutcome::NotRun("nothing to probe".to_string()),
+                }
+            };
+            PathProbe {
+                peer: peer.name.clone(),
+                path,
+                outcome,
+            }
+        }
+    });
+    futures::future::join_all(probes).await
+}
+
+/// An echo request to an address on the peer's overlay bridge: it leaves
+/// through this host's VXLAN device, crosses the mesh as VXLAN to the
+/// peer's port, and its reply comes back the same way. An answer proves
+/// VXLAN passes both host firewalls.
+async fn probe_overlay(gateway: Ipv4Addr) -> ProbeOutcome {
+    match ping(gateway, None).await {
+        Ok(()) => ProbeOutcome::Reached(format!("{gateway} answered over the overlay")),
+        Err(error) if error.starts_with("could not run ping") => ProbeOutcome::NotRun(error),
+        Err(error) => ProbeOutcome::Blocked(format!("{gateway} did not answer: {error}")),
+    }
+}
+
+/// Open a TCP connection, and close it: whether the peer's firewall lets
+/// this host in. A reset is an answer from the peer's host (nothing
+/// listens); silence or an ICMP rejection is a firewall.
+async fn probe_tcp(target: SocketAddr) -> ProbeOutcome {
+    match tokio::time::timeout(PATH_PROBE_TIMEOUT, tokio::net::TcpStream::connect(target)).await {
+        Ok(Ok(_)) => ProbeOutcome::Reached(format!("{target} accepted a connection")),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            ProbeOutcome::Refused(format!("{target} refused the connection"))
+        }
+        Ok(Err(error)) => ProbeOutcome::Blocked(format!("{target}: {error}")),
+        Err(_) => ProbeOutcome::Blocked(format!(
+            "{target} did not answer within {}s",
+            PATH_PROBE_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -174,26 +326,28 @@ fn live_peer<'a>(
     state: &MeshInterfaceState,
     now: SystemTime,
 ) -> Option<&'a ExpectedPeer> {
-    expected.peers.iter().find(|peer| {
-        state
-            .peers
-            .iter()
-            .find(|held| held.public_key == peer.public_key)
-            .and_then(|held| held.last_handshake)
-            .and_then(|at| now.duration_since(at).ok())
-            .is_some_and(|age| age < LIVE_HANDSHAKE)
-    })
+    expected.peers.iter().find(|peer| is_live(state, peer, now))
 }
 
 /// Send one `mtu`-byte packet with Don't Fragment set to `address` over the
 /// mesh (`ping -M do`).
 async fn probe_mtu(address: Ipv4Addr, mtu: u32) -> Result<(), String> {
     // 20 bytes of IPv4 header and 8 of ICMP ride inside the MTU.
-    let payload = mtu.saturating_sub(28).to_string();
-    let output = tokio::process::Command::new("ping")
-        .args(["-c", "1", "-W", "2", "-M", "do", "-s", &payload])
+    ping(address, Some(mtu.saturating_sub(28))).await
+}
+
+/// One echo request to `address`, unfragmentable at `payload` bytes when
+/// given.
+async fn ping(address: Ipv4Addr, payload: Option<u32>) -> Result<(), String> {
+    let mut command = tokio::process::Command::new("ping");
+    command.args(["-c", "1", "-W", "2"]);
+    if let Some(payload) = payload {
+        command.args(["-M", "do", "-s", &payload.to_string()]);
+    }
+    let output = command
         .arg(address.to_string())
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| format!("could not run ping: {error}"))?;
@@ -393,28 +547,34 @@ pub fn diagnose(expected: &Expected, observed: &Observed, now: SystemTime) -> Ve
         });
     }
 
+    // The lockdown's own state. Whether the host firewall lets the mesh
+    // through is not read here but probed below.
     checks.push(match &observed.lockdown {
         Ok(LockdownState::Current) => MeshCheck::new(
-            "Firewall",
+            LOCKDOWN_LABEL,
             Pass,
             "the mesh lockdown (nftables table inet temps_mesh) is current",
         ),
         Ok(LockdownState::Outdated) => MeshCheck::new(
-            "Firewall",
+            LOCKDOWN_LABEL,
             Warn,
             "the mesh lockdown is installed for other settings or an older version",
         )
         .fix(restart.clone()),
         Ok(LockdownState::Missing) => MeshCheck::new(
-            "Firewall",
+            LOCKDOWN_LABEL,
             Fail,
             "the mesh lockdown (nftables table inet temps_mesh) is missing: every peer can reach \
              anything this host listens on",
         )
         .fix(restart.clone()),
-        Err(error) => MeshCheck::new("Firewall", Warn, format!("could not inspect: {error}"))
+        Err(error) => MeshCheck::new(LOCKDOWN_LABEL, Warn, format!("could not inspect: {error}"))
             .fix("Run this as root on a host with nftables (`nft`)."),
     });
+
+    if interface.is_some() {
+        checks.extend(path_checks(expected, observed));
+    }
 
     if let Some(probe) = &observed.node_api {
         checks.push(match &probe.result {
@@ -425,12 +585,23 @@ pub fn diagnose(expected: &Expected, observed: &Observed, now: SystemTime) -> Ve
             ),
             Err(error) => {
                 let fix = match expected.role {
-                    HostRole::Node => format!(
-                        "If the control plane's handshake above fails, fix that first. Otherwise \
-                         the control plane is not serving {}: upgrade it and check its logs for \
-                         \"node API\".",
-                        probe.target
-                    ),
+                    HostRole::Node => match node_api_over_mesh(expected, &probe.target) {
+                        Some(path) if !error.to_ascii_lowercase().contains("refused") => format!(
+                            "If the control plane's handshake above fails, fix that first. \
+                             Otherwise the control plane's host firewall drops {} ({}): on the \
+                             control plane, {}. {}.",
+                            path.summary(),
+                            path.kind.describe(),
+                            path.manual_commands(),
+                            installs_itself()
+                        ),
+                        _ => format!(
+                            "If the control plane's handshake above fails, fix that first. \
+                             Otherwise the control plane is not serving {}: upgrade it and check \
+                             its logs for \"node API\".",
+                            probe.target
+                        ),
+                    },
                     HostRole::ControlPlane => format!(
                         "`temps serve` serves the node API once its end of the mesh is up; check \
                          its logs for \"node API\" (another process may hold {}).",
@@ -448,6 +619,183 @@ pub fn diagnose(expected: &Expected, observed: &Observed, now: SystemTime) -> Ve
     }
 
     checks
+}
+
+const LOCKDOWN_LABEL: &str = "Mesh lockdown";
+
+/// What Temps adds to the host firewall itself, for fixes.
+fn installs_itself() -> String {
+    format!(
+        "`temps agent` (and `temps serve` on the control plane) adds these rules itself on \
+         ufw/iptables and firewalld hosts (iptables comment {}, firewalld zone {}); if they are \
+         missing, its log says why",
+        crate::mesh_host_access::MESH_ACCESS_MARKER,
+        crate::mesh_host_access::FIREWALLD_ZONE
+    )
+}
+
+/// The node API path on the control plane, when this node calls `target`
+/// over the mesh (a URL or `ip:port` on the control plane's mesh address).
+fn node_api_over_mesh(expected: &Expected, target: &str) -> Option<MeshPath> {
+    let authority = target
+        .split_once("://")
+        .map_or(target, |(_, rest)| rest)
+        .split('/')
+        .next()?;
+    let socket: SocketAddr = authority.parse().ok()?;
+    let std::net::IpAddr::V4(address) = socket.ip() else {
+        return None;
+    };
+    let mesh = expected.lockdown.mesh.trunc();
+    mesh.contains(&address).then_some(MeshPath {
+        kind: MeshPathKind::NodeApi,
+        protocol: Protocol::Tcp,
+        port: socket.port(),
+        source: mesh,
+        destination: address,
+    })
+}
+
+/// One check per probed path, plus what this host cannot probe.
+fn path_checks(expected: &Expected, observed: &Observed) -> Vec<MeshCheck> {
+    use CheckStatus::*;
+    let mut checks: Vec<MeshCheck> = observed
+        .paths
+        .iter()
+        .map(|probe| path_check(expected, probe))
+        .collect();
+    let mesh = expected.lockdown.mesh.trunc();
+    if !observed
+        .paths
+        .iter()
+        .any(|probe| probe.path.kind == MeshPathKind::Vxlan)
+    {
+        checks.push(MeshCheck::new(
+            "VXLAN",
+            NotChecked,
+            format!(
+                "not checked: no peer's overlay can be reached from here (this host or its \
+                 peers have no VXLAN overlay yet, or the cluster routes natively). VXLAN needs \
+                 UDP {} allowed on {MESH_INTERFACE} on every member",
+                expected.lockdown.vxlan_port
+            ),
+        ));
+    }
+    match expected.role {
+        HostRole::Node => {
+            if let Some(api) = expected.lockdown.agent_api {
+                let path = MeshPath {
+                    kind: MeshPathKind::AgentApi,
+                    protocol: Protocol::Tcp,
+                    port: api.port,
+                    source: ipnet::Ipv4Net::from(api.from),
+                    destination: expected.address,
+                };
+                checks.push(MeshCheck::new(
+                    "Agent API from the control plane",
+                    NotChecked,
+                    format!(
+                        "not checked from this host: a connection from here never crosses \
+                         {MESH_INTERFACE}. Run `temps doctor mesh` on the control plane: it \
+                         connects to {} over the mesh",
+                        path.summary()
+                    ),
+                ));
+            }
+        }
+        HostRole::ControlPlane => {
+            if let Some(port) = expected.lockdown.node_api_port {
+                let path = MeshPath {
+                    kind: MeshPathKind::NodeApi,
+                    protocol: Protocol::Tcp,
+                    port,
+                    source: mesh,
+                    destination: expected.address,
+                };
+                checks.push(MeshCheck::new(
+                    "Node API from nodes",
+                    NotChecked,
+                    format!(
+                        "not checked from this host: a connection from here never crosses \
+                         {MESH_INTERFACE}. Run `temps doctor mesh` on a node: it calls the node \
+                         API, {}, over the mesh",
+                        path.summary()
+                    ),
+                ));
+            }
+        }
+    }
+    checks
+}
+
+fn path_check(expected: &Expected, probe: &PathProbe) -> MeshCheck {
+    use CheckStatus::*;
+    let label = match probe.path.kind {
+        MeshPathKind::Vxlan => format!("VXLAN to {}", probe.peer),
+        MeshPathKind::AgentApi => format!("Agent API on {}", probe.peer),
+        MeshPathKind::NodeApi => format!("Node API on {}", probe.peer),
+    };
+    let path = &probe.path;
+    match &probe.outcome {
+        ProbeOutcome::Reached(answer) => {
+            MeshCheck::new(label, Pass, format!("{}: {answer}", path.summary()))
+        }
+        ProbeOutcome::NotRun(reason) => MeshCheck::new(
+            label,
+            NotChecked,
+            format!("not checked ({}): {reason}", path.summary()),
+        ),
+        ProbeOutcome::Refused(answer) => MeshCheck::new(
+            label,
+            Fail,
+            format!(
+                "{answer}: the firewalls let it through, but nothing listens on {}",
+                path.summary()
+            ),
+        )
+        .fix(format!(
+            "Check that `temps agent` runs on {} and serves its API on the mesh (its log says \
+             \"mesh\").",
+            probe.peer
+        )),
+        ProbeOutcome::Blocked(error) => {
+            let fix = match path.kind {
+                MeshPathKind::Vxlan => {
+                    let own = MeshPath {
+                        destination: expected.address,
+                        ..*path
+                    };
+                    format!(
+                        "VXLAN must be allowed arriving on {MESH_INTERFACE} on both hosts: UDP \
+                         {port}. On {peer}: {theirs}. On this host: {ours}. {itself}.",
+                        port = path.port,
+                        peer = probe.peer,
+                        theirs = path.manual_commands(),
+                        ours = own.manual_commands(),
+                        itself = installs_itself(),
+                    )
+                }
+                MeshPathKind::AgentApi | MeshPathKind::NodeApi => format!(
+                    "{}'s host firewall drops {}: on {}, {}. {}.",
+                    probe.peer,
+                    path.summary(),
+                    probe.peer,
+                    path.manual_commands(),
+                    installs_itself(),
+                ),
+            };
+            MeshCheck::new(
+                label,
+                Fail,
+                format!(
+                    "{} ({}) is blocked: {error}",
+                    path.summary(),
+                    path.kind.describe()
+                ),
+            )
+            .fix(fix)
+        }
+    }
 }
 
 fn peer_check(
@@ -551,6 +899,8 @@ mod tests {
                 public_key: key(9),
                 endpoint: None,
                 address: "10.201.0.1".parse().unwrap(),
+                overlay_gateway: Some("172.20.0.1".parse().unwrap()),
+                agent_api: None,
             }],
             lockdown: MeshLockdown {
                 vxlan_port: 4789,
@@ -586,6 +936,14 @@ mod tests {
                 target: "https://10.201.0.1:51820".into(),
                 result: Ok("HTTP 401".into()),
             }),
+            paths: paths_to_probe(&expected())
+                .into_iter()
+                .map(|(peer, path)| PathProbe {
+                    peer: peer.name.clone(),
+                    path,
+                    outcome: ProbeOutcome::Reached("172.20.0.1 answered over the overlay".into()),
+                })
+                .collect(),
         }
     }
 
@@ -604,7 +962,12 @@ mod tests {
             checks.iter().all(|check| check.status == CheckStatus::Pass),
             "{checks:#?}"
         );
-        assert_eq!(checks.len(), 6);
+        assert_eq!(checks.len(), 7);
+        assert_eq!(
+            status_of(&checks, "VXLAN to control-plane").detail,
+            "UDP 4789 on temps-wg0 from 10.201.0.0/24 to 10.201.0.1: 172.20.0.1 answered over the \
+             overlay"
+        );
     }
 
     #[test]
@@ -712,7 +1075,7 @@ mod tests {
         });
         let checks = diagnose(&expected, &observed, now);
         assert_eq!(status_of(&checks, "Mesh key").status, CheckStatus::Fail);
-        let firewall = status_of(&checks, "Firewall");
+        let firewall = status_of(&checks, "Mesh lockdown");
         assert_eq!(firewall.status, CheckStatus::Fail);
         assert!(firewall.fix.as_deref().unwrap().contains("temps serve"));
         assert_eq!(
@@ -733,5 +1096,181 @@ mod tests {
         let mtu = status_of(&checks, "MTU");
         assert_eq!(mtu.status, CheckStatus::Fail);
         assert!(mtu.fix.as_deref().unwrap().contains("--underlay-mtu"));
+    }
+
+    fn blocked(path: MeshPath, outcome: ProbeOutcome) -> Observed {
+        let now = SystemTime::now();
+        let mut observed = healthy(now);
+        observed.paths = vec![PathProbe {
+            peer: "worker-2".into(),
+            path,
+            outcome,
+        }];
+        observed
+    }
+
+    fn vxlan_path() -> MeshPath {
+        paths_to_probe(&expected())[0].1
+    }
+
+    /// The reported bug: VXLAN dropped by a host firewall. The doctor fails
+    /// with the port, the interface and the command for both ends, instead
+    /// of passing because the lockdown table is in place.
+    #[test]
+    fn a_blocked_vxlan_path_fails_with_the_port_interface_and_command() {
+        let now = SystemTime::now();
+        let observed = blocked(
+            vxlan_path(),
+            ProbeOutcome::Blocked("172.20.0.1 did not answer: 100% packet loss".into()),
+        );
+        let checks = diagnose(&expected(), &observed, now);
+        assert_eq!(
+            status_of(&checks, "Mesh lockdown").status,
+            CheckStatus::Pass
+        );
+        let vxlan = status_of(&checks, "VXLAN to worker-2");
+        assert_eq!(vxlan.status, CheckStatus::Fail);
+        assert!(
+            vxlan.detail.contains("UDP 4789 on temps-wg0"),
+            "{}",
+            vxlan.detail
+        );
+        let fix = vxlan.fix.as_deref().unwrap();
+        for fragment in [
+            "sudo ufw allow in on temps-wg0 from 10.201.0.0/24 to 10.201.0.1 port 4789 proto udp",
+            "sudo ufw allow in on temps-wg0 from 10.201.0.0/24 to 10.201.0.5 port 4789 proto udp",
+            "firewall-cmd",
+            "temps-mesh-access-v1",
+        ] {
+            assert!(fix.contains(fragment), "{fragment} not in {fix}");
+        }
+    }
+
+    /// The control plane probes each worker's agent API over the mesh.
+    #[test]
+    fn a_blocked_agent_api_fails_with_the_workers_command() {
+        let now = SystemTime::now();
+        let mut expected = expected();
+        expected.role = HostRole::ControlPlane;
+        expected.address = "10.201.0.1".parse().unwrap();
+        expected.peers = vec![ExpectedPeer {
+            name: "worker-2".into(),
+            public_key: key(9),
+            endpoint: None,
+            address: "10.201.0.5".parse().unwrap(),
+            overlay_gateway: None,
+            agent_api: Some("10.201.0.5:3100".parse().unwrap()),
+        }];
+        let paths = paths_to_probe(&expected);
+        assert_eq!(paths.len(), 1);
+        let path = paths[0].1;
+        assert_eq!(path.kind, MeshPathKind::AgentApi);
+        assert_eq!(path.source.to_string(), "10.201.0.1/32");
+
+        let observed = blocked(
+            path,
+            ProbeOutcome::Blocked("10.201.0.5:3100 did not answer within 3s".into()),
+        );
+        let checks = diagnose(&expected, &observed, now);
+        let agent = status_of(&checks, "Agent API on worker-2");
+        assert_eq!(agent.status, CheckStatus::Fail);
+        assert!(
+            agent.detail.contains("TCP 3100 on temps-wg0"),
+            "{}",
+            agent.detail
+        );
+        assert!(agent.fix.as_deref().unwrap().contains(
+            "sudo ufw allow in on temps-wg0 from 10.201.0.1/32 to 10.201.0.5 port 3100 proto tcp"
+        ));
+
+        let refused = blocked(path, ProbeOutcome::Refused("refused".into()));
+        let checks = diagnose(&expected, &refused, now);
+        let agent = status_of(&checks, "Agent API on worker-2");
+        assert_eq!(agent.status, CheckStatus::Fail);
+        assert!(agent.detail.contains("nothing listens"), "{}", agent.detail);
+
+        let reached = blocked(path, ProbeOutcome::Reached("accepted".into()));
+        let checks = diagnose(&expected, &reached, now);
+        assert_eq!(
+            status_of(&checks, "Agent API on worker-2").status,
+            CheckStatus::Pass
+        );
+        // The node API is reached from nodes only: not checked here.
+        let node_api = status_of(&checks, "Node API from nodes");
+        assert_eq!(node_api.status, CheckStatus::NotChecked);
+        assert!(
+            node_api.detail.starts_with("not checked"),
+            "{}",
+            node_api.detail
+        );
+    }
+
+    /// What this host cannot probe is reported as not checked, never as a
+    /// pass: a worker cannot originate the control plane's call to its agent
+    /// API, and a probe that could not run says nothing about the path.
+    #[test]
+    fn paths_that_cannot_be_probed_are_not_checked_never_passed() {
+        let now = SystemTime::now();
+        let mut expected = expected();
+        expected.lockdown.agent_api = Some(crate::mesh::MeshAgentApi {
+            from: "10.201.0.1".parse().unwrap(),
+            port: 3100,
+        });
+        expected.peers[0].overlay_gateway = None;
+        let mut observed = healthy(now);
+        observed.paths.clear();
+        let checks = diagnose(&expected, &observed, now);
+        let agent = status_of(&checks, "Agent API from the control plane");
+        assert_eq!(agent.status, CheckStatus::NotChecked);
+        assert!(
+            agent.detail.contains("TCP 3100 on temps-wg0"),
+            "{}",
+            agent.detail
+        );
+        assert!(
+            agent.detail.contains("on the control plane"),
+            "{}",
+            agent.detail
+        );
+        let vxlan = status_of(&checks, "VXLAN");
+        assert_eq!(vxlan.status, CheckStatus::NotChecked);
+        assert!(vxlan.detail.contains("UDP 4789"), "{}", vxlan.detail);
+
+        let not_run = blocked(
+            vxlan_path(),
+            ProbeOutcome::NotRun("could not run ping: not found".into()),
+        );
+        let checks = diagnose(&expected, &not_run, now);
+        assert_eq!(
+            status_of(&checks, "VXLAN to worker-2").status,
+            CheckStatus::NotChecked
+        );
+    }
+
+    /// A node that calls the node API on the control plane's mesh address
+    /// and gets no answer is told which firewall rule the control plane
+    /// needs; one that calls a public URL is not.
+    #[test]
+    fn an_unanswered_node_api_on_the_mesh_names_the_control_planes_rule() {
+        let now = SystemTime::now();
+        let mut observed = healthy(now);
+        observed.node_api = Some(NodeApiProbe {
+            target: "https://10.201.0.1:8443".into(),
+            result: Err("timed out".into()),
+        });
+        let checks = diagnose(&expected(), &observed, now);
+        let fix = status_of(&checks, "Control plane").fix.clone().unwrap();
+        assert!(
+            fix.contains("sudo ufw allow in on temps-wg0 from 10.201.0.0/24 to 10.201.0.1 port 8443 proto tcp"),
+            "{fix}"
+        );
+
+        observed.node_api = Some(NodeApiProbe {
+            target: "https://203.0.113.10".into(),
+            result: Err("timed out".into()),
+        });
+        let checks = diagnose(&expected(), &observed, now);
+        let fix = status_of(&checks, "Control plane").fix.clone().unwrap();
+        assert!(!fix.contains("ufw"), "{fix}");
     }
 }
