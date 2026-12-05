@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent;
+pub mod agent_dns_standby;
 pub mod agent_edge;
 pub mod agent_ingress;
 pub mod agent_labels;

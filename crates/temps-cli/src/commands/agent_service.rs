@@ -71,6 +71,25 @@ impl AgentServiceCommand {
                 if !status.success() && status.code() != Some(3) {
                     anyhow::bail!("systemctl status failed ({status})");
                 }
+                // The standby resolver answers containers' DNS while the
+                // agent is down; it is a unit of its own the agent starts.
+                println!();
+                let standby = Command::new("systemctl")
+                    .args([
+                        "status",
+                        temps_node_agent::dns_standby::STANDBY_UNIT,
+                        "--no-pager",
+                    ])
+                    .status()
+                    .map_err(|error| anyhow::anyhow!("could not run systemctl: {error}"))?;
+                // 4 = no such unit: the agent has not started one (cluster
+                // DNS off, or the agent never answered DNS yet).
+                if standby.code() == Some(4) {
+                    println!(
+                        "{} is not running: the agent starts it once its DNS resolver answers.",
+                        temps_node_agent::dns_standby::STANDBY_UNIT
+                    );
+                }
                 Ok(())
             }
         }
@@ -217,6 +236,11 @@ fn uninstall() -> anyhow::Result<()> {
     // Stopping a unit that is not running is not an error worth failing on.
     let _ = Command::new("systemctl")
         .args(["disable", "--now", SERVICE_NAME])
+        .status();
+    // The standby resolver outlives agent restarts on purpose; with the
+    // agent removed, it goes too. Not running is not an error.
+    let _ = Command::new("systemctl")
+        .args(["stop", temps_node_agent::dns_standby::STANDBY_UNIT])
         .status();
     // The agent is stopped, so nothing reinstalls it (ADR-098 D3). Its
     // liveness would expire within 90 s anyway; removing it says so now.

@@ -41,6 +41,45 @@ use crate::zone_store::ZoneStore;
 /// most DNS traffic is UDP.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pending TCP connections the kernel queues per listener.
+const TCP_BACKLOG: i32 = 1024;
+
+/// A UDP socket on `addr` that shares the address with other sockets of the
+/// same user (`SO_REUSEPORT`). The agent's resolver and the node's standby
+/// resolver ([`crate::standby`]) both bind the bridge address: while the
+/// agent is down the standby answers, and when the agent comes back it binds
+/// next to the standby before the standby lets go, so no query finds the
+/// address unbound. Only another process of this user can join the group;
+/// a foreign resolver on the address still fails the bind as before.
+fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// [`bind_udp`] for the TCP listener.
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(TCP_BACKLOG)?;
+    TcpListener::from_std(socket.into())
+}
+
 /// Snapshot of resolver health, for the agent heartbeat and any local
 /// troubleshooting surface (see `ResolverHandle::status`).
 #[derive(Debug, Clone)]
@@ -138,6 +177,9 @@ impl ResolverView {
 pub struct ResolverHandle {
     pub zone: Arc<ZoneStore>,
     view: ResolverView,
+    /// What a standby needs to answer in this resolver's place.
+    #[cfg(unix)]
+    standby: crate::standby::StandbyConfig,
     shutdown: Arc<Notify>,
     sync_task: JoinHandle<()>,
     server_task: JoinHandle<()>,
@@ -213,22 +255,16 @@ impl ResolverHandle {
         let mut server = Server::new(SharedAuthority(authority.clone()));
 
         for addr in &config.listen_addrs {
-            let udp =
-                UdpSocket::bind(addr)
-                    .await
-                    .map_err(|source| ResolverError::UdpBindFailed {
-                        addr: *addr,
-                        source,
-                    })?;
+            let udp = bind_udp(*addr).map_err(|source| ResolverError::UdpBindFailed {
+                addr: *addr,
+                source,
+            })?;
             server.register_socket(udp);
 
-            let tcp =
-                TcpListener::bind(addr)
-                    .await
-                    .map_err(|source| ResolverError::TcpBindFailed {
-                        addr: *addr,
-                        source,
-                    })?;
+            let tcp = bind_tcp(*addr).map_err(|source| ResolverError::TcpBindFailed {
+                addr: *addr,
+                source,
+            })?;
             // 65535 = the maximum DNS-over-TCP message size (2-byte length
             // prefix), so a single response never has to be split.
             server.register_listener(tcp, TCP_IDLE_TIMEOUT, u16::MAX as usize);
@@ -291,6 +327,8 @@ impl ResolverHandle {
         });
 
         Ok(Self {
+            #[cfg(unix)]
+            standby: crate::standby::StandbyConfig::from_resolver(&config),
             view: ResolverView {
                 authority,
                 zone: zone.clone(),
@@ -332,6 +370,14 @@ impl ResolverHandle {
         !self.sync_task.is_finished() && !self.server_task.is_finished()
     }
 
+    /// The configuration the node's standby resolver is armed with, so it
+    /// answers on the same addresses, from the same snapshot, through the
+    /// same upstreams when this resolver's process is gone.
+    #[cfg(unix)]
+    pub fn standby_config(&self) -> crate::standby::StandbyConfig {
+        self.standby.clone()
+    }
+
     /// A view for reporting on this resolver (ADR-095).
     pub fn view(&self) -> ResolverView {
         self.view.clone()
@@ -369,12 +415,20 @@ mod tests {
         let handle = ResolverHandle::start(config.clone())
             .await
             .expect("first bind");
+        // The resolver shares its address (SO_REUSEPORT), so a second
+        // resolver would bind next to a leaked one. A plain bind only
+        // succeeds once nothing holds the address any more.
+        assert!(
+            std::net::UdpSocket::bind(address).is_err(),
+            "a plain bind must fail while the resolver holds the address"
+        );
         drop(handle);
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(restarted) = ResolverHandle::start(config.clone()).await {
-                    restarted.shutdown().await;
+                if std::net::UdpSocket::bind(address).is_ok()
+                    && std::net::TcpListener::bind(address).is_ok()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -382,5 +436,28 @@ mod tests {
         })
         .await
         .expect("dropped handle must release listener");
+    }
+
+    #[tokio::test]
+    async fn two_resolvers_can_share_one_address() {
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve port");
+        let address = reservation.local_addr().expect("test address");
+        drop(reservation);
+        let dir = tempfile::tempdir().expect("snapshot dir");
+        let mut config = ResolverConfig::new_local_feed(0, address.ip(), dir.path().to_path_buf());
+        config.listen_addrs = vec![address];
+        config.upstream_resolvers.clear();
+        let first = ResolverHandle::start(config.clone())
+            .await
+            .expect("first bind");
+        let second = ResolverHandle::start(config)
+            .await
+            .expect("a second resolver of this user binds the same address");
+        first.shutdown().await;
+        assert!(
+            crate::probe::probe_resolver(address).await,
+            "the remaining resolver answers on the shared address"
+        );
+        second.shutdown().await;
     }
 }

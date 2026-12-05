@@ -227,6 +227,86 @@ impl DnsPolicy {
     pub fn restricted_sources(&self) -> usize {
         self.sources.len()
     }
+
+    /// This snapshot as plain data, for handing it to another process: the
+    /// node resolver's standby, which answers while the agent is down and
+    /// must refuse restricted sources exactly as the agent did. Sources
+    /// sharing one view (a workload with several addresses) stay one entry.
+    pub fn to_wire(&self) -> DnsPolicyWire {
+        let mut sources: Vec<WireSource> = Vec::new();
+        let mut index: HashMap<*const SourceView, usize> = HashMap::new();
+        for (address, view) in &self.sources {
+            let slot = *index.entry(Arc::as_ptr(view)).or_insert_with(|| {
+                let mut allowed: Vec<String> = view.allowed_names().map(str::to_string).collect();
+                allowed.sort_unstable();
+                sources.push(WireSource {
+                    addresses: Vec::new(),
+                    workload: view.workload,
+                    allowed,
+                });
+                sources.len() - 1
+            });
+            if let Some(source) = sources.get_mut(slot) {
+                source.addresses.push(*address);
+            }
+        }
+        for source in &mut sources {
+            source.addresses.sort_unstable();
+        }
+        sources.sort_unstable_by(|a, b| a.addresses.cmp(&b.addresses));
+        let mut aliases: Vec<Alias> = self
+            .aliases
+            .iter()
+            .map(|(alias, canonical)| Alias {
+                alias: alias.to_string(),
+                canonical: canonical.to_string(),
+            })
+            .collect();
+        aliases.sort_unstable_by(|a, b| a.alias.cmp(&b.alias));
+        DnsPolicyWire { sources, aliases }
+    }
+
+    /// The snapshot [`DnsPolicy::to_wire`] described. Names are normalised
+    /// again, so a hand-built description decides like a built policy.
+    pub fn from_wire(wire: &DnsPolicyWire) -> Self {
+        let mut sources = HashMap::new();
+        for source in &wire.sources {
+            let view = Arc::new(SourceView {
+                workload: source.workload,
+                allowed: source
+                    .allowed
+                    .iter()
+                    .map(|name| normalize(name).into_boxed_str())
+                    .collect(),
+            });
+            for address in &source.addresses {
+                sources.insert(canonical_source(*address), view.clone());
+            }
+        }
+        let aliases = wire
+            .aliases
+            .iter()
+            .map(|a| (normalize(&a.alias).into(), normalize(&a.canonical).into()))
+            .collect();
+        Self { sources, aliases }
+    }
+}
+
+/// [`DnsPolicy`] as plain, serialisable data ([`DnsPolicy::to_wire`]).
+/// Empty is the open policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DnsPolicyWire {
+    pub sources: Vec<WireSource>,
+    pub aliases: Vec<Alias>,
+}
+
+/// One restricted workload: the addresses it asks from and the names it
+/// may resolve (normalised).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WireSource {
+    pub addresses: Vec<IpAddr>,
+    pub workload: WorkloadRef,
+    pub allowed: Vec<String>,
 }
 
 /// An IPv4 client reaching a dual-stack socket shows up as `::ffff:a.b.c.d`.
@@ -412,6 +492,49 @@ mod tests {
         let dns = DnsPolicy::build(&[policy], &ids, &names, &[]);
         assert_eq!(
             dns.decide("10.237.1.5".parse().unwrap(), "shop-db.temps.local"),
+            DnsDecision::Refuse
+        );
+    }
+
+    #[test]
+    fn the_wire_form_decides_exactly_like_the_policy() {
+        let original = fixture(Profile::Restricted);
+        let json = serde_json::to_string(&original.to_wire()).unwrap();
+        let rebuilt = DnsPolicy::from_wire(&serde_json::from_str(&json).unwrap());
+        assert_eq!(rebuilt, original);
+        let me: IpAddr = "10.237.1.5".parse().unwrap();
+        assert_eq!(rebuilt.decide(me, "example.com"), DnsDecision::Refuse);
+        assert_eq!(
+            rebuilt.decide(me, "db.shop.grp.temps.local"),
+            DnsDecision::Answer {
+                lookup: "shop-db.temps.local"
+            }
+        );
+        assert_eq!(
+            DnsPolicy::from_wire(&DnsPolicyWire::default()),
+            DnsPolicy::open()
+        );
+    }
+
+    #[test]
+    fn a_workload_with_two_addresses_is_one_wire_source() {
+        let policy = WorkloadPolicy {
+            subject: sandbox(1),
+            egress: Profile::None,
+            ingress: Profile::Open,
+            rules: vec![],
+        };
+        let ids = IdentityMap::new()
+            .with(sandbox(1), "10.237.1.5".parse().unwrap())
+            .with(sandbox(1), "10.237.2.5".parse().unwrap());
+        let dns = DnsPolicy::build(&[policy], &ids, &[], &[]);
+        let wire = dns.to_wire();
+        assert_eq!(wire.sources.len(), 1);
+        assert_eq!(wire.sources[0].addresses.len(), 2);
+        let rebuilt = DnsPolicy::from_wire(&wire);
+        assert_eq!(rebuilt.restricted_sources(), 2);
+        assert_eq!(
+            rebuilt.decide("10.237.2.5".parse().unwrap(), "example.com"),
             DnsDecision::Refuse
         );
     }

@@ -190,6 +190,10 @@ pub enum AgentSubcommand {
     /// `TEMPS_DATA_DIR`: what a Mac worker's edge container runs (ADR-123)
     #[command(hide = true)]
     Edge(super::agent_edge::AgentEdgeCommand),
+    /// Run the node's standby DNS resolver, which answers containers while
+    /// the agent is down. The agent starts it.
+    #[command(hide = true)]
+    DnsStandby(super::agent_dns_standby::AgentDnsStandbyCommand),
 }
 
 impl AgentCommand {
@@ -199,6 +203,7 @@ impl AgentCommand {
             Some(AgentSubcommand::Ingress(command)) => return command.execute(),
             Some(AgentSubcommand::Labels(command)) => return command.execute(),
             Some(AgentSubcommand::Edge(command)) => return command.execute(),
+            Some(AgentSubcommand::DnsStandby(command)) => return command.execute(),
             None => {}
         }
         // A Mac worker (ADR 090): pin the Docker app `temps join` recorded

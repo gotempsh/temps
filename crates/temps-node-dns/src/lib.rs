@@ -21,6 +21,8 @@
 //! Failure model: every failure mode is "keep serving stale". Control plane
 //! down = serve last snapshot. Disk write fails = log and keep serving from
 //! memory. Bind fails = log and exit (the agent continues without DNS).
+//! Agent down (stopped, crashed, restarting, upgrading) = the node's
+//! [`standby`] resolver answers from the last snapshot until it is back.
 
 pub mod authority;
 pub mod config;
@@ -32,6 +34,8 @@ pub mod observe;
 pub mod probe;
 pub mod record;
 pub mod resolve;
+#[cfg(all(unix, feature = "sync"))]
+pub mod standby;
 #[cfg(feature = "sync")]
 pub mod sync_client;
 pub mod upstream;

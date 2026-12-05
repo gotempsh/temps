@@ -22,6 +22,7 @@ pub mod compose_handlers;
 pub mod connectors;
 mod control_plane_answer;
 pub mod dns_report;
+pub mod dns_standby;
 pub mod edge;
 pub mod edge_cache;
 mod exec_timeout;

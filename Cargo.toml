@@ -180,6 +180,11 @@ tokio = { version = ">=1.47.1, <1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3.31"
 futures-util = "0.3.31"
+# Socket options std and tokio don't expose before bind (SO_REUSEPORT on a UDP
+# socket, so a node's standby resolver can take over the agent's DNS address
+# without a gap). Already in the tree through tokio, hyper and quinn; `all`
+# adds the option setters, not code from another crate.
+socket2 = { version = "0.6", features = ["all"] }
 async-trait = "0.1.68"
 async-stream = "0.3"
 
