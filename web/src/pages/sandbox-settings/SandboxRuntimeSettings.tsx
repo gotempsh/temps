@@ -143,6 +143,8 @@ function getResourcePresetLabel(cpu: number, memory: number): string {
   return match ? match.label : 'Custom'
 }
 
+/** Where ⌘K's "stopped sandbox retention" entry lands. */
+const STOPPED_SANDBOX_RETENTION_ANCHOR = 'setting-stopped-sandbox-retention'
 export function SandboxRuntimeSettings() {
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
   const updateSettings = useUpdateSettings()
@@ -570,7 +572,15 @@ export function SandboxRuntimeSettings() {
           </CardHeader>
           <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {SANDBOX_API_LIMIT_FIELDS.map((field) => (
-              <div className="space-y-2" key={field.key}>
+              <div
+                className="space-y-2"
+                key={field.key}
+                id={
+                  field.key === 'stopped_sandbox_retention_days'
+                    ? STOPPED_SANDBOX_RETENTION_ANCHOR
+                    : undefined
+                }
+              >
                 <Label htmlFor={`api-limit-${field.key}`}>{field.label}</Label>
                 <NumberInput
                   id={`api-limit-${field.key}`}
@@ -595,8 +605,9 @@ export function SandboxRuntimeSettings() {
               the per-user cap counts a user&apos;s sandboxes that are not
               destroyed; workspace-owned sandboxes and autofix runs are exempt.
               Ephemeral sandboxes stopped for longer than the retention are
-              destroyed with their files; 0 keeps them. Workspace sandboxes
-              are never destroyed.
+              destroyed with their files; 0 keeps them. Workspace sandboxes, AI
+              application workspaces and sandboxes of agent runs are never
+              destroyed by it.
             </p>
           </CardContent>
         </Card>
