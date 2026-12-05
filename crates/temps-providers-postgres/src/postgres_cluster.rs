@@ -527,9 +527,21 @@ fi"#;
 /// a process's arguments are readable by every process in the container
 /// through `/proc/<pid>/cmdline`, its environment is not. Backquote
 /// expansion in `\set` works in every psql version (`\getenv` needs 15+).
+///
+/// psql still substitutes the password into the statements it sends, so
+/// the session first switches off everything that would write their text
+/// to the server log or to `pg_stat_statements` (a failed `ALTER ROLE`,
+/// e.g. on `lock_timeout`, is logged with its statement by default), as
+/// the restored-login path does.
 macro_rules! app_user_sql {
     () => {
         r#"\set app_password `printenv POSTGRES_PASSWORD`
+SET log_statement = 'none';
+SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_transaction_sample_rate = 0;
+SET log_min_error_statement = 'panic';
+SET pg_stat_statements.track_utility = off;
 SET password_encryption = 'scram-sha-256';
 SELECT format('CREATE ROLE %I LOGIN SUPERUSER', :'app_user')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user')\gexec
@@ -2844,6 +2856,20 @@ host app_db app_user 10.0.0.0/8 md5
         assert!(
             APP_USER_SQL.contains("format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user')")
         );
+        // Nothing that carries the password reaches the server log or
+        // pg_stat_statements: the session silences them first.
+        let first_password_use = APP_USER_SQL.find(":'app_password'").unwrap();
+        for control in [
+            "SET log_statement = 'none';",
+            "SET log_min_duration_statement = -1;",
+            "SET log_min_error_statement = 'panic';",
+            "SET pg_stat_statements.track_utility = off;",
+        ] {
+            let at = APP_USER_SQL
+                .find(control)
+                .unwrap_or_else(|| panic!("{control} missing"));
+            assert!(at < first_password_use, "{control} comes too late");
+        }
         // The stored password is a SCRAM verifier whatever the server default.
         let pin = APP_USER_SQL
             .find("SET password_encryption = 'scram-sha-256';")
@@ -3662,6 +3688,29 @@ mod scram_docker_tests {
             format!("{state}\nlast log lines of {container}:\n{tail}")
         }
 
+        /// Everything `container` has written to its stdout and stderr,
+        /// plus PostgreSQL's own log files when the logging collector is on.
+        async fn all_logs(&self, container: &str) -> String {
+            let mut logs = self.docker.logs(
+                container,
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    tail: "all".to_string(),
+                    ..Default::default()
+                }),
+            );
+            let mut all = String::new();
+            while let Some(Ok(chunk)) = logs.next().await {
+                all.push_str(&chunk.to_string());
+            }
+            let (_, files) = self
+                .sh(container, "cat \"$PGDATA\"/log/* 2>/dev/null || true")
+                .await;
+            all.push_str(&files);
+            all
+        }
+
         /// Wait until `container` runs and its PostgreSQL accepts
         /// connections. After a restart the monitor still reports the
         /// member's last state, so `wait_for` alone can pass before the
@@ -4183,14 +4232,61 @@ mod scram_docker_tests {
             let (code, out) = fx.sh(&n1, &login(&n2)).await;
             assert_ne!(code, 0, "apps are refused without the password: {out}");
             assert!(out.contains("password authentication failed"), "{out}");
-            let (code, out) = fx.exec(&n2, repair, &env).await;
-            assert_eq!(code, 0, "repair on the primary: {out}");
+
+            // A repair whose ALTER ROLE fails, with every statement logged:
+            // another session holds the role's row, so the repair's
+            // lock_timeout fires. PostgreSQL logs a failed statement's text
+            // by default; the repair must keep the password out of it.
+            let (code, out) = fx
+                .sh(
+                    &n2,
+                    "gosu postgres psql -X -q -p 5432 -d postgres \
+                     -c \"ALTER SYSTEM SET log_statement = 'all'\" -c 'SELECT pg_reload_conf()'",
+                )
+                .await;
+            assert_eq!(code, 0, "log every statement: {out}");
+            let (code, out) = fx
+                .sh(
+                    &n2,
+                    "nohup gosu postgres psql -X -q -p 5432 -d postgres -c 'BEGIN' \
+                     -c 'ALTER ROLE appuser CONNECTION LIMIT -1' -c 'SELECT pg_sleep(25)' \
+                     -c 'COMMIT' >/dev/null 2>&1 &",
+                )
+                .await;
+            assert_eq!(code, 0, "hold the role's row: {out}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let (code, out) = fx.exec(&n2, repair.clone(), &env).await;
+            assert_eq!(
+                code, SUPERUSER_APPLY_FAILED_EXIT,
+                "the repair gives up on the lock instead of waiting: {out}"
+            );
+            assert!(!out.contains(password), "{out}");
+
+            // Once the lock is released, the repair puts it back.
+            let start = Instant::now();
+            let out = loop {
+                let (code, out) = fx.exec(&n2, repair.clone(), &env).await;
+                if code == 0 {
+                    break out;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(90),
+                    "repair on the primary: {code} {out}"
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            };
             assert!(!out.contains(password), "{out}");
             let (code, out) = fx.sh(&n1, &login(&n2)).await;
             assert!(code == 0 && out.contains('1'), "login after the repair: {out}");
-            // The members' own logs never carry it either.
+            // Neither the members' output nor PostgreSQL's logs carry it,
+            // although the failed ALTER ROLE was logged.
+            let primary_logs = fx.all_logs(&n2).await;
+            assert!(
+                primary_logs.contains("lock timeout"),
+                "the failed repair reached the server log:\n{primary_logs}"
+            );
             for node in [&n1, &n2] {
-                let logs = fx.describe(node).await;
+                let logs = fx.all_logs(node).await;
                 assert!(!logs.contains(password), "{node} logged the password:\n{logs}");
             }
         })

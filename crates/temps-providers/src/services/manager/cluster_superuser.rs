@@ -229,20 +229,30 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     let mut last_repair_at: Option<Instant> = None;
     let mut repairs = 0u32;
     let mut last_repair_error: Option<String> = None;
-    // Both are set by every probe that does not return, before they are read.
-    let mut last_rejection: Option<(String, String)>;
+    // The last completed refusal: kept through a later login attempt that
+    // never finishes, so the final error still names the member and why.
+    let mut last_rejection: Option<(String, String)> = None;
+    // Set by every attempt before it is read.
     let mut last_reason: String;
 
     loop {
         let remaining = deadline_at.saturating_duration_since(Instant::now());
-        let probe = tokio::time::timeout(remaining, credentials.probe())
-            .await
-            .unwrap_or_else(|_| SuperuserProbe::Unavailable {
-                reason: format!(
-                    "the login attempt did not finish within the gate's {}s",
-                    policy.deadline.as_secs()
-                ),
-            });
+        let Ok(probe) = tokio::time::timeout(remaining, credentials.probe()).await else {
+            last_reason = format!(
+                "the login attempt did not finish within the gate's {}s",
+                policy.deadline.as_secs()
+            );
+            // Out of time: this attempt ended at the deadline.
+            let waited_secs = started.elapsed().as_secs();
+            return Err(Box::new(gate_failure(
+                subject,
+                waited_secs,
+                last_rejection,
+                last_reason,
+                repairs,
+                last_repair_error,
+            )));
+        };
         match probe {
             SuperuserProbe::Authenticated { member } => {
                 info!(
@@ -313,28 +323,48 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
         }
         if Instant::now() >= deadline_at {
             let waited_secs = started.elapsed().as_secs();
-            return Err(Box::new(match last_rejection {
-                Some((member, reason)) => ClusterSuperuserError::StillRejected {
-                    service_id: subject.service_id,
-                    service_name: subject.service_name.to_string(),
-                    username: subject.username.to_string(),
-                    member,
-                    waited_secs,
-                    reason,
-                    repairs,
-                    last_repair: last_repair_error
-                        .map(|e| format!("; the last attempt failed: {e}"))
-                        .unwrap_or_default(),
-                },
-                None => ClusterSuperuserError::NoLogin {
-                    service_id: subject.service_id,
-                    service_name: subject.service_name.to_string(),
-                    username: subject.username.to_string(),
-                    waited_secs,
-                    reason: last_reason,
-                },
-            }));
+            return Err(Box::new(gate_failure(
+                subject,
+                waited_secs,
+                last_rejection,
+                last_reason,
+                repairs,
+                last_repair_error,
+            )));
         }
+    }
+}
+
+/// The gate's error at its deadline: the last refusal when the primary
+/// refused the credentials, otherwise the last reason no login happened.
+fn gate_failure(
+    subject: GateSubject<'_>,
+    waited_secs: u64,
+    last_rejection: Option<(String, String)>,
+    last_reason: String,
+    repairs: u32,
+    last_repair_error: Option<String>,
+) -> ClusterSuperuserError {
+    match last_rejection {
+        Some((member, reason)) => ClusterSuperuserError::StillRejected {
+            service_id: subject.service_id,
+            service_name: subject.service_name.to_string(),
+            username: subject.username.to_string(),
+            member,
+            waited_secs,
+            reason,
+            repairs,
+            last_repair: last_repair_error
+                .map(|e| format!("; the last attempt failed: {e}"))
+                .unwrap_or_default(),
+        },
+        None => ClusterSuperuserError::NoLogin {
+            service_id: subject.service_id,
+            service_name: subject.service_name.to_string(),
+            username: subject.username.to_string(),
+            waited_secs,
+            reason: last_reason,
+        },
     }
 }
 
@@ -927,6 +957,8 @@ mod tests {
         repair_error: Option<String>,
         /// How long each probe and each repair takes.
         probe_delay: Duration,
+        /// Probes before this many have been made are not delayed.
+        delay_probes_after: u32,
         repair_delay: Duration,
         probes: AtomicU32,
     }
@@ -939,6 +971,7 @@ mod tests {
                 heals_after_repairs: None,
                 repair_error: None,
                 probe_delay: Duration::ZERO,
+                delay_probes_after: 0,
                 repair_delay: Duration::ZERO,
                 probes: AtomicU32::new(0),
             }
@@ -955,8 +988,10 @@ mod tests {
 
     impl SuperuserCredentials for FakeCluster {
         async fn probe(&self) -> SuperuserProbe {
-            self.probes.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(self.probe_delay).await;
+            let earlier = self.probes.fetch_add(1, Ordering::SeqCst);
+            if earlier >= self.delay_probes_after {
+                tokio::time::sleep(self.probe_delay).await;
+            }
             if let Some(n) = self.heals_after_repairs {
                 if self.repairs() >= n {
                     return authenticated();
@@ -1410,6 +1445,35 @@ mod tests {
             matches!(*error, ClusterSuperuserError::NoLogin { .. }),
             "{error}"
         );
+    }
+
+    /// A login that hangs after the primary refused the credentials does
+    /// not erase that refusal: the error still names the member and why.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_login_after_a_refusal_keeps_the_refusal_in_the_error() {
+        let mut cluster = FakeCluster::new(vec![refused()]);
+        cluster.probe_delay = Duration::from_secs(10_000);
+        cluster.delay_probes_after = 1;
+        let started = Instant::now();
+        let error = wait_for_superuser_login(&cluster, subject(), FAST_GATE)
+            .await
+            .expect_err("never logs in");
+        assert_eq!(started.elapsed(), FAST_GATE.deadline);
+        match *error {
+            ClusterSuperuserError::StillRejected {
+                ref member,
+                ref reason,
+                ..
+            } => {
+                assert_eq!(member, "postgres-db-1");
+                assert!(
+                    reason.contains("password authentication failed"),
+                    "{reason}"
+                );
+            }
+            ref other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(cluster.repairs(), 1);
     }
 
     /// The wait between attempts never sleeps past the deadline, and no
