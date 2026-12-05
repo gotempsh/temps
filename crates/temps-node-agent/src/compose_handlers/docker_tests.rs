@@ -39,7 +39,17 @@ impl Worker {
             println!("Docker Compose is unavailable; skipping runtime test");
             return None;
         }
-        let data_dir = tempfile::tempdir().unwrap();
+        let Some(root) = daemon_visible_root() else {
+            println!(
+                "The Docker daemon cannot see this host's temporary or home directory, so a \
+                 worker's bind-mounted volumes cannot be tested; skipping runtime test"
+            );
+            return None;
+        };
+        let data_dir = tempfile::Builder::new()
+            .prefix("temps-compose-it-")
+            .tempdir_in(root)
+            .unwrap();
         let (private, public) = temps_core::worker_ingress::generate_ingress_key().unwrap();
         let state = ComposeHostState::new(
             Some(docker),
@@ -227,6 +237,59 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
+}
+
+/// A directory on this host that the Docker daemon sees at the same path, to
+/// hold the worker's data directory: its volumes are bind mounts.
+///
+/// The host's temporary directory first, which is the daemon's own on Linux.
+/// A daemon in a VM (Colima, a remote context) shares only some host paths:
+/// Colima shares the home directory but not macOS's `/var/folders`, where the
+/// daemon then creates an empty, root-owned directory for every bind mount
+/// and the stack's user cannot write its volume. So when the daemon does not
+/// see a file written under the temporary directory, a directory under the
+/// home directory is tried. `None` when the daemon sees neither.
+fn daemon_visible_root() -> Option<&'static Path> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let home = std::env::home_dir().map(|home| home.join(".cache").join("temps-tests"));
+        [Some(std::env::temp_dir()), home]
+            .into_iter()
+            .flatten()
+            .find(|root| daemon_sees(root))
+    })
+    .as_deref()
+}
+
+/// Whether a file written under `root` shows up in a container that
+/// bind-mounts its directory.
+fn daemon_sees(root: &Path) -> bool {
+    if std::fs::create_dir_all(root).is_err() {
+        return false;
+    }
+    let Ok(probe) = tempfile::Builder::new()
+        .prefix("temps-bind-probe-")
+        .tempdir_in(root)
+    else {
+        return false;
+    };
+    if std::fs::write(probe.path().join("marker"), b"seen").is_err() {
+        return false;
+    }
+    let mount = format!("{}:/probe:ro", probe.path().display());
+    std::process::Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "-v",
+            &mount,
+            IMAGE,
+            "test",
+            "-f",
+            "/probe/marker",
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// Runs as this test's user, so what it writes can be removed with the test's
