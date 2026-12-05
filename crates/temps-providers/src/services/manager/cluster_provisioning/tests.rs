@@ -714,32 +714,21 @@ fn overlay_node(id: i32, overlay: Option<&str>, resolver: Option<bool>) -> nodes
     }
 }
 
-/// Creating a cluster and adding a member to one both go through this: with
-/// overlay names a missing control-plane host address must not refuse them.
+/// Creating a cluster and adding a member to one both go through this.
+/// Regression: a cluster with its monitor on the control plane and data
+/// nodes on workers published the monitor's port on the control plane's
+/// mesh address even though its members dialled its overlay name. After a
+/// reboot that address did not exist yet when Docker started the monitor,
+/// so the container could not bind its port and stayed exited.
 #[test]
-fn a_missing_control_plane_address_only_matters_without_overlay_names() {
-    let missing = || {
-        Err(ExternalServiceError::ControlPlaneAddressRequired {
-            name: "orders-db".to_string(),
-            reason: "no private address is configured".to_string(),
-        })
-    };
-    assert!(matches!(
-        control_plane_address_for_members("orders-db", missing(), true),
-        Ok(None)
-    ));
-    assert!(matches!(
-        control_plane_address_for_members("orders-db", missing(), false),
-        Err(ExternalServiceError::ControlPlaneAddressRequired { .. })
-    ));
-    let address: std::net::IpAddr = "10.0.0.5".parse().expect("ip");
-    for overlay_names in [true, false] {
-        assert_eq!(
-            control_plane_address_for_members("orders-db", Ok(address), overlay_names)
-                .expect("an address"),
-            Some(address)
-        );
-    }
+fn control_plane_members_publish_on_a_host_address_only_without_overlay_names() {
+    // Across the control plane and workers, by overlay names: loopback only.
+    assert!(!control_plane_members_publish_on_host_address(true, true));
+    // Across them by host addresses: workers dial the control plane's address.
+    assert!(control_plane_members_publish_on_host_address(true, false));
+    // On one side only: nothing on another host dials them.
+    assert!(!control_plane_members_publish_on_host_address(false, false));
+    assert!(!control_plane_members_publish_on_host_address(false, true));
 }
 
 #[test]
