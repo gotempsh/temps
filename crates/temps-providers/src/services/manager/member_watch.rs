@@ -191,6 +191,22 @@ pub fn member_watch_decision(
     }
 }
 
+/// Whether a cluster recorded as `status`, last changed at `updated_at`,
+/// holds a `starting` claim nobody finished: see
+/// [`ExternalServiceManager::recover_abandoned_cluster_start_claim`].
+/// Standalone services also use `starting` (waiting for readiness), which
+/// their own readiness watch resolves, so only clusters qualify.
+pub fn start_claim_is_abandoned(
+    topology: &str,
+    status: &str,
+    updated_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    topology == "cluster"
+        && status == ClusterLifecycleAction::Start.claim_status()
+        && now - updated_at >= CLUSTER_CLAIM_STALE_AFTER
+}
+
 /// The wait after a member's `attempts`-th restart attempt before the next
 /// one: [`MEMBER_RESTART_BASE_DELAY`], doubled per attempt, capped at
 /// [`MEMBER_RESTART_MAX_DELAY`].
@@ -314,10 +330,10 @@ pub enum MemberRestartOutcome {
     },
     /// Backing off from an earlier attempt.
     Waiting { retry_in: Duration },
-    /// Not attempted: the cluster could not be held for it, typically
-    /// because it stopped being `running` (an operator's Stop or Start took
-    /// it), which then decides. `cluster_status` says what was found.
-    Skipped { cluster_status: String },
+    /// Not attempted this tick, and why: the cluster could not be held for
+    /// it (an operator's Stop or Start took it, which then decides), or the
+    /// member's row changed since it was read (an operator stopped it).
+    Skipped { reason: String },
 }
 
 /// One member the watch found not running.
@@ -356,8 +372,8 @@ impl DownMember {
             MemberRestartOutcome::Waiting { retry_in } => {
                 format!("next start attempt in {}s", retry_in.as_secs())
             }
-            MemberRestartOutcome::Skipped { cluster_status } => {
-                format!("not started this time: the cluster is {cluster_status}")
+            MemberRestartOutcome::Skipped { reason } => {
+                format!("not started this time: {reason}")
             }
         };
         format!(
@@ -549,11 +565,16 @@ impl ExternalServiceManager {
                 }
                 MemberWatchDecision::Restart => {
                     let state = observed.describe();
-                    if member.status == "running"
-                        && self
+                    if member.status == "running" {
+                        // A row that no longer says `running` was changed
+                        // since it was read (a Stop recorded it stopped):
+                        // that decision stands, so it is not restarted.
+                        if !self
                             .record_member_status(member, "running", MEMBER_EXITED_STATUS)
                             .await
-                    {
+                        {
+                            continue;
+                        }
                         warn!(
                             service_id = service.id,
                             cluster = %service.name,
@@ -577,8 +598,25 @@ impl ExternalServiceManager {
                 }
             }
         }
+        report.down = self
+            .restart_down_members(service, to_restart, backoff)
+            .await;
+        report
+    }
+
+    /// Start the members `to_restart` (each with what its container was
+    /// doing) that are due under `backoff`, holding the cluster while doing
+    /// so, and say what happened to each. A member is started only if its
+    /// row still says `exited` once the cluster is held.
+    pub(super) async fn restart_down_members(
+        &self,
+        service: &external_services::Model,
+        mut to_restart: Vec<(&service_members::Model, String)>,
+        backoff: &MemberRestartBackoff,
+    ) -> Vec<DownMember> {
+        let mut down = Vec::new();
         if to_restart.is_empty() {
-            return report;
+            return down;
         }
         to_restart.sort_by_key(|(member, _)| (!is_role_monitor(&member.role), member.ordinal));
 
@@ -618,6 +656,33 @@ impl ExternalServiceManager {
         };
         let holds_claim = claim == Ok(true);
 
+        // What each member's row says now that the cluster is held. A Stop
+        // that stopped some members and then failed on another hands the
+        // cluster back as `running` with those members `stopped`; the rows
+        // read above predate it, and those members must stay stopped.
+        let current: HashMap<i32, String> = if holds_claim {
+            let ids: Vec<i32> = to_restart.iter().map(|(member, _)| member.id).collect();
+            match service_members::Entity::find()
+                .filter(service_members::Column::Id.is_in(ids))
+                .all(self.db.as_ref())
+                .await
+            {
+                Ok(rows) => rows.into_iter().map(|row| (row.id, row.status)).collect(),
+                Err(error) => {
+                    warn!(
+                        service_id = service.id,
+                        cluster = %service.name,
+                        %error,
+                        "Could not read the cluster's members again before starting them; \
+                         trying next tick"
+                    );
+                    HashMap::new()
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+
         for ((member, state), gate) in to_restart.into_iter().zip(gates) {
             let outcome = match (gate, &claim) {
                 (RestartGate::Wait { remaining }, _) => {
@@ -632,17 +697,36 @@ impl ExternalServiceManager {
                     }
                 }
                 (RestartGate::Attempt { attempt }, Ok(true)) => {
-                    self.restart_member(service, member, &state, attempt, backoff)
-                        .await
+                    match current.get(&member.id).map(String::as_str) {
+                        Some(MEMBER_EXITED_STATUS) => {
+                            self.restart_member(service, member, &state, attempt, backoff)
+                                .await
+                        }
+                        Some(status) => {
+                            info!(
+                                service_id = service.id,
+                                cluster = %service.name,
+                                member = %member.container_name,
+                                status,
+                                "Not starting cluster member: its status changed since it was read"
+                            );
+                            MemberRestartOutcome::Skipped {
+                                reason: format!("the member is now '{status}'"),
+                            }
+                        }
+                        None => MemberRestartOutcome::Skipped {
+                            reason: "its current status could not be read".to_string(),
+                        },
+                    }
                 }
                 (RestartGate::Attempt { .. }, Ok(false)) => MemberRestartOutcome::Skipped {
-                    cluster_status: "not held".to_string(),
+                    reason: "the cluster was not held".to_string(),
                 },
                 (RestartGate::Attempt { .. }, Err(status)) => MemberRestartOutcome::Skipped {
-                    cluster_status: status.clone(),
+                    reason: format!("the cluster is {status}"),
                 },
             };
-            report.down.push(DownMember {
+            down.push(DownMember {
                 member_id: member.id,
                 container_name: member.container_name.clone(),
                 role: member.role.clone(),
@@ -670,7 +754,7 @@ impl ExternalServiceManager {
                 );
             }
         }
-        report
+        down
     }
 
     /// Start one member while the cluster is held, and record the attempt.
@@ -759,6 +843,75 @@ impl ExternalServiceManager {
                     member = %member.container_name,
                     %error,
                     "Could not record cluster member status '{to}' (was '{from}')"
+                );
+                false
+            }
+        }
+    }
+
+    /// Return a cluster whose `starting` claim was abandoned to `running`.
+    ///
+    /// A Start, and the member restart above, hold a cluster as `starting`
+    /// and refresh the claim after every member (each bounded well under
+    /// [`CLUSTER_CLAIM_STALE_AFTER`]). A claim older than that belongs to a
+    /// process that died or whose release could not be written. Left alone,
+    /// the cluster would never be health-checked or have its members
+    /// restarted again, because both only act on `running` clusters, until
+    /// an operator happened to take the claim over. `running` is what an
+    /// abandoned `starting` claim falls back to elsewhere too
+    /// (`cluster_status_before_claim`); the members' real state is checked
+    /// on the next tick.
+    ///
+    /// Returns whether the cluster was recovered. Only `starting` is
+    /// recovered: an abandoned `stopping` claim may have stopped members on
+    /// an operator's behalf, so it is left for the operator.
+    pub async fn recover_abandoned_cluster_start_claim(
+        &self,
+        service: &external_services::Model,
+    ) -> bool {
+        let now = Utc::now();
+        if !start_claim_is_abandoned(&service.topology, &service.status, service.updated_at, now) {
+            return false;
+        }
+        let recovered = external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::Status,
+                sea_orm::sea_query::Expr::value("running"),
+            )
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(external_services::Column::Id.eq(service.id))
+            .filter(
+                external_services::Column::Status.eq(ClusterLifecycleAction::Start.claim_status()),
+            )
+            .filter(external_services::Column::UpdatedAt.lt(now - CLUSTER_CLAIM_STALE_AFTER))
+            .exec(self.db.as_ref())
+            .await;
+        match recovered {
+            Ok(result) if result.rows_affected > 0 => {
+                warn!(
+                    service_id = service.id,
+                    cluster = %service.name,
+                    claimed_at = %service.updated_at,
+                    "Cluster was left 'starting' by a start that did not finish; returned it to \
+                     'running' so its members are checked and started again"
+                );
+                // A Start that died before it finished never started the
+                // role reconciler, which only boot starts for running
+                // clusters. Idempotent when one is already running.
+                self.spawn_role_reconciler(service.id, service.name.clone())
+                    .await;
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    cluster = %service.name,
+                    %error,
+                    "Could not return a cluster with an abandoned 'starting' claim to 'running'"
                 );
                 false
             }

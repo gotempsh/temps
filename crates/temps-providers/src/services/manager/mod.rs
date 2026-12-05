@@ -41,10 +41,10 @@ pub use healthcheck::{
     ServiceHealthcheckUpdate,
 };
 pub use member_watch::{
-    member_restart_delay, member_watch_decision, ClusterMemberWatchReport, DownMember,
-    MemberContainerState, MemberRestartBackoff, MemberRestartOutcome, MemberWatchDecision,
-    RestartGate, MEMBER_EXITED_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_MAX_DELAY,
-    MEMBER_RESTART_STABLE_AFTER,
+    member_restart_delay, member_watch_decision, start_claim_is_abandoned,
+    ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
+    MemberRestartOutcome, MemberWatchDecision, RestartGate, MEMBER_EXITED_STATUS,
+    MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

@@ -403,6 +403,13 @@ impl ExternalServiceHealthMonitor {
                     // service still reaches `running` or `failed`.
                     if service.status == crate::readiness::STARTING_STATUS {
                         self.manager.resume_readiness_watch(service).await;
+                        // A cluster's `starting` is a Start's (or a member
+                        // restart's) claim, not a readiness wait: one whose
+                        // owner died goes back to `running`, so the next
+                        // tick checks it and restarts its members again.
+                        self.manager
+                            .recover_abandoned_cluster_start_claim(service)
+                            .await;
                     }
                     return Ok(());
                 }

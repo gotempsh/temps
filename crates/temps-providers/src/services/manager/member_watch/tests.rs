@@ -299,6 +299,33 @@ fn the_report_says_what_was_down_and_what_temps_did() {
     assert!(waiting.ends_with("next start attempt in 45s"), "{waiting}");
 }
 
+/// Regression: a member restart (or a Start) whose process died left the
+/// cluster `starting` for good, so it was never checked or healed again.
+#[test]
+fn only_a_stale_cluster_start_claim_is_abandoned() {
+    let now = Utc::now();
+    let stale = now - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::minutes(1);
+    let fresh = now - chrono::Duration::minutes(1);
+    assert!(start_claim_is_abandoned("cluster", "starting", stale, now));
+    assert!(start_claim_is_abandoned(
+        "cluster",
+        "starting",
+        now - CLUSTER_CLAIM_STALE_AFTER,
+        now
+    ));
+    assert!(!start_claim_is_abandoned("cluster", "starting", fresh, now));
+    // A stop may have stopped members for an operator: theirs to finish.
+    assert!(!start_claim_is_abandoned("cluster", "stopping", stale, now));
+    assert!(!start_claim_is_abandoned("cluster", "running", stale, now));
+    // A standalone service's `starting` is a readiness wait.
+    assert!(!start_claim_is_abandoned(
+        "standalone",
+        "starting",
+        stale,
+        now
+    ));
+}
+
 #[cfg(feature = "docker-tests")]
 mod docker {
     use super::*;
@@ -306,7 +333,7 @@ mod docker {
     use bollard::query_parameters::{
         CreateContainerOptionsBuilder, InspectContainerOptions, RemoveContainerOptions,
     };
-    use sea_orm::{ActiveModelTrait, Set};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
     const IMAGE: &str = "busybox:1.36";
 
@@ -561,5 +588,103 @@ mod docker {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Regression: a Stop that stopped a member and then failed on another
+    /// hands the cluster back as `running` with that member `stopped`. A
+    /// watch that read the member before the Stop must not start it.
+    #[tokio::test]
+    async fn a_member_stopped_after_it_was_read_is_not_started() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("race");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "exited")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let service = manager.get_service(service_id).await.unwrap();
+        // Read as the watch read it, before the Stop.
+        let read = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the member");
+        // The Stop records it stopped and gives the cluster back as running.
+        service_members::ActiveModel {
+            id: Set(read.id),
+            status: Set("stopped".to_string()),
+            ..Default::default()
+        }
+        .update(manager.db.as_ref())
+        .await
+        .unwrap();
+
+        let backoff = MemberRestartBackoff::default();
+        let down = manager
+            .restart_down_members(&service, vec![(&read, "exited".to_string())], &backoff)
+            .await;
+
+        assert_eq!(
+            down[0].outcome,
+            MemberRestartOutcome::Skipped {
+                reason: "the member is now 'stopped'".to_string()
+            }
+        );
+        assert!(!is_running(&containers, &container).await);
+        assert_eq!(member_status(&manager, service_id).await, "stopped");
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+    }
+
+    /// A cluster left `starting` by a start that died goes back to
+    /// `running` once the claim is stale, and not before.
+    #[tokio::test]
+    async fn an_abandoned_start_claim_is_returned_to_running() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("abandoned");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        // `update_many`: a model save would stamp `updated_at` with now.
+        let set_claim = |age: chrono::Duration| {
+            let db = manager.db.clone();
+            async move {
+                external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::Status,
+                        sea_orm::sea_query::Expr::value("starting"),
+                    )
+                    .col_expr(
+                        external_services::Column::UpdatedAt,
+                        sea_orm::sea_query::Expr::value(Utc::now() - age),
+                    )
+                    .filter(external_services::Column::Id.eq(service_id))
+                    .exec(db.as_ref())
+                    .await
+                    .unwrap();
+                external_services::Entity::find_by_id(service_id)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .expect("the cluster")
+            }
+        };
+
+        let fresh = set_claim(chrono::Duration::minutes(1)).await;
+        assert!(!manager.recover_abandoned_cluster_start_claim(&fresh).await);
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "starting"
+        );
+
+        let stale = set_claim(CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1)).await;
+        assert!(manager.recover_abandoned_cluster_start_claim(&stale).await);
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+        manager.stop_role_reconciler(service_id).await;
     }
 }
