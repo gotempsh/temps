@@ -90,6 +90,8 @@ async fn reconcile_control_plane_overlay(
             .map_err(temps_network::control_plane::ControlPlaneSetupError::from)?
             .is_none()
     {
+        // Mesh off: take back what was opened for it in the host firewall.
+        temps_network::mesh_host_access::ensure(None).await;
         return Ok(None);
     }
 
