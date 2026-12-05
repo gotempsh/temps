@@ -3034,6 +3034,40 @@ async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// The stopped-sandbox retention destroys sandboxes nobody asked to
+/// destroy, so unlike a user's destroy it never marks a row destroyed
+/// while its container may still be running: a failed removal keeps the
+/// row and its files for a later pass.
+#[tokio::test]
+async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
+    let data_root = unique_data_root("retention-destroy-fails");
+    let dir = seed_work_dir(&data_root, PUBLIC_ID);
+    // No query result is queued: marking the row destroyed would fail the
+    // test with a database error instead of the provider's.
+    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    let mut provider = FakeProvider::new();
+    provider.fail_destroy = true;
+    let (service, _) = build_service(db, provider, data_root.clone());
+
+    let error = service
+        .destroy_row(
+            row(PUBLIC_ID, None),
+            false,
+            DestroyMode::Retention {
+                worker_deadline: std::time::Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect_err("a removal that failed must not look like a destroy");
+
+    assert!(
+        matches!(error, SandboxError::Provider(_)),
+        "expected the provider's error, got {error:?}"
+    );
+    assert!(dir.exists(), "a kept sandbox keeps its files");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// A worker that accepts the connection but never answers gives up at
 /// the deadline instead of holding the request for the provider's
 /// lifecycle timeout, and the sandbox is kept.

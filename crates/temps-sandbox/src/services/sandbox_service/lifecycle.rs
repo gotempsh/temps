@@ -407,6 +407,11 @@ impl SandboxService {
                 ),
             });
         }
+        // The stopped-sandbox retention destroys a sandbox while holding its
+        // start lock. Taking it here makes an extension that lands during
+        // that destroy wait for it and find the sandbox gone, rather than
+        // succeed on a sandbox removed moments later.
+        let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         let sandbox_id = row.id;
         let new_expires = row.expires_at + chrono::Duration::seconds(extra_secs as i64);

@@ -54,8 +54,8 @@ pub struct RetentionPass {
 /// Ephemeral sandboxes stopped since before `cutoff`, oldest first, starting
 /// after `after`.
 ///
-/// `last_activity_at` is set when a sandbox stops (idle expiry, an explicit
-/// stop, or its VM found down) and a stopped ephemeral sandbox cannot be
+/// `last_activity_at` is set when a sandbox stops (idle expiry, a pause, or
+/// its VM found down) and a stopped ephemeral sandbox cannot be
 /// used, so it is when the sandbox stopped. `expires_at` is checked too: a
 /// sandbox stopped early has an idle deadline still ahead of it, and is kept
 /// until both are past.
@@ -220,7 +220,7 @@ impl SandboxService {
             .destroy_row(
                 current,
                 false,
-                DestroyMode::Single {
+                DestroyMode::Retention {
                     worker_deadline: RETENTION_WORKER_DEADLINE,
                 },
             )
@@ -427,7 +427,12 @@ mod tests {
     async fn a_pass_destroys_only_ephemeral_sandboxes_stopped_past_retention() {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) if !temps_test_utils::docker_available().await => {
+            // Skipped only without any database to run on; a configured
+            // external database that fails to prepare fails the test.
+            Err(error)
+                if !temps_test_utils::external_database_configured()
+                    && !temps_test_utils::docker_available().await =>
+            {
                 eprintln!("Docker unavailable, skipping retention test: {error}");
                 return;
             }
@@ -487,7 +492,12 @@ mod tests {
     async fn zero_retention_destroys_nothing() {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) if !temps_test_utils::docker_available().await => {
+            // Skipped only without any database to run on; a configured
+            // external database that fails to prepare fails the test.
+            Err(error)
+                if !temps_test_utils::external_database_configured()
+                    && !temps_test_utils::docker_available().await =>
+            {
                 eprintln!("Docker unavailable, skipping retention test: {error}");
                 return;
             }
@@ -539,7 +549,12 @@ mod tests {
     async fn sandboxes_that_keep_failing_do_not_hold_back_newer_ones() {
         let db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) if !temps_test_utils::docker_available().await => {
+            // Skipped only without any database to run on; a configured
+            // external database that fails to prepare fails the test.
+            Err(error)
+                if !temps_test_utils::external_database_configured()
+                    && !temps_test_utils::docker_available().await =>
+            {
                 eprintln!("Docker unavailable, skipping retention test: {error}");
                 return;
             }

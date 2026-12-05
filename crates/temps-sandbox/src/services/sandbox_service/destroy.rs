@@ -76,6 +76,13 @@ pub(super) enum DestroyMode<'a> {
     /// Part of evicting a node. The row is marked destroyed whatever the
     /// node does, and the outcome says whether the container is gone.
     Evict(&'a EvictionGate),
+    /// Destroyed by the stopped-sandbox retention, which nobody asked for:
+    /// the row is only marked destroyed once the container is confirmed
+    /// gone. Any provider failure keeps the row, so a later pass retries
+    /// it, rather than leaving a container that nothing tracks any more.
+    Retention {
+        worker_deadline: std::time::Duration,
+    },
 }
 
 /// What happened to a sandbox's container when its row was destroyed.
@@ -216,6 +223,43 @@ impl SandboxService {
                     Err(_) => format!("it did not answer within {}s", worker_deadline.as_secs()),
                 };
                 return Err(self.node_unreachable(&row, &unreachable).await);
+            }
+            DestroyMode::Retention { worker_deadline } => {
+                // Like `Single`, only a worker's destroy is bounded: a local
+                // destroy dropped halfway would leave its state half done.
+                let destroyed = if row.node_id.is_none() {
+                    Ok(self.registry.destroy(row.id, public_id_value).await)
+                } else {
+                    tokio::time::timeout(
+                        worker_deadline,
+                        self.registry.destroy(row.id, public_id_value),
+                    )
+                    .await
+                };
+                return match destroyed {
+                    Ok(Ok(())) => self.finish_destroy(&row, Ok(())).await,
+                    Ok(Err(
+                        e @ (AgentError::SandboxNodeUnavailable { .. }
+                        | AgentError::SandboxProviderUnavailable { .. }),
+                    )) if row.node_id.is_some() => {
+                        Err(self.node_unreachable(&row, &e.to_string()).await)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            sandbox_id = %public_id_value,
+                            error = %e,
+                            "Stopped-sandbox retention: the container could not be removed; \
+                             the sandbox is kept and retried on a later pass"
+                        );
+                        Err(SandboxError::Provider(e))
+                    }
+                    Err(_) => Err(self
+                        .node_unreachable(
+                            &row,
+                            &format!("it did not answer within {}s", worker_deadline.as_secs()),
+                        )
+                        .await),
+                };
             }
             DestroyMode::Evict(gate) if gate.is_down() => {
                 Err(AgentError::SandboxProviderUnavailable {

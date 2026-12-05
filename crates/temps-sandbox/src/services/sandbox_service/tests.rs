@@ -1253,6 +1253,33 @@ async fn extend_timeout_pushes_the_deadline_forward_and_records_an_event() {
     assert!(statements.contains("timeout_extended"), "log: {statements}");
 }
 
+/// Retention destroys a sandbox under its start lock; an extension waits
+/// for that lock instead of succeeding on a sandbox about to be removed.
+#[tokio::test]
+async fn extend_timeout_waits_for_the_sandbox_start_lock() {
+    let row = agent_run_row(None);
+    let mut updated = row.clone();
+    updated.expires_at = row.expires_at + chrono::Duration::seconds(600);
+    let (service, _db) = preview_test_service(vec![vec![row], vec![updated]]);
+
+    let held = service.lock_start("sbx_deadbeef01234567").await;
+    let extending = {
+        let service = service.clone();
+        tokio::spawn(async move { service.extend_timeout("sbx_deadbeef01234567", 1, 600).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !extending.is_finished(),
+        "an extension must wait while the sandbox's start lock is held"
+    );
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), extending)
+        .await
+        .expect("the extension finishes once the lock is released")
+        .expect("the extension task must not panic")
+        .expect("the owner may extend a live sandbox");
+}
+
 #[tokio::test]
 async fn extend_timeout_hides_other_users_sandboxes() {
     let (service, _) = preview_test_service(vec![vec![protected_preview_row(2)]]);
