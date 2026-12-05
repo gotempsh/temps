@@ -199,6 +199,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // the assistant explain why a container is checked as often as it is.
     "get_service_healthcheck",
     "get_healthcheck_defaults",
+    // Whether a service's container resolves overlay addresses, and if not
+    // why and what fixes it: a state, a sentence naming the service and its
+    // node, and the container's name. Read from `docker inspect`, nothing
+    // sensitive. Lets the assistant explain a refused backup.
+    "get_service_cluster_dns",
     // ── Agentic follow-up reads: what a change did, and what to do next ──
     "list_container_history",
     "tail_deployment_job_logs",
