@@ -1196,6 +1196,51 @@ fn every_runtime_keeps_its_base_image_path() {
     }
 }
 
+/// A caller that sets PATH replaces the image's, so the shared toolchain
+/// PATH must name every directory a preset's base image puts its toolchain
+/// in (the golang image: GOPATH bin and /usr/local/go/bin; the rust image:
+/// /usr/local/cargo/bin) and the Bun install every preset shares.
+#[test]
+fn the_toolchain_path_covers_every_preset_toolchain() {
+    let dirs: Vec<&str> = SANDBOX_TOOLCHAIN_PATH.split(':').collect();
+    for dir in [
+        "/go/bin",
+        "/usr/local/go/bin",
+        "/usr/local/cargo/bin",
+        "/usr/local/bun/bin",
+    ] {
+        assert!(
+            dirs.contains(&dir),
+            "{dir} missing from {SANDBOX_TOOLCHAIN_PATH}"
+        );
+    }
+    // The full preset copies Go to the directory the go preset has it in.
+    assert!(dockerfile_for_runtime("full").contains("/usr/local/go /usr/local/go\n"));
+    // Every non-bun preset installs Bun where the PATH expects it.
+    assert!(dockerfile_for_runtime("node").contains("BUN_INSTALL=/usr/local/bun "));
+}
+
+/// Workspace terminal tabs get the PTY agent's pinned PATH, not the image's,
+/// so it must carry every preset toolchain directory too. The agent is built
+/// from the bundled sources inside the image, so check the bundled copy.
+#[test]
+fn terminal_shells_keep_every_preset_toolchain() {
+    let server = crate::pty_agent_bundle::BUNDLE
+        .iter()
+        .find(|file| file.path == "pty-agent/src/server.rs")
+        .expect("the bundle carries the agent's server");
+    let source = std::str::from_utf8(server.contents).expect("utf-8 source");
+    let shell_path = source
+        .lines()
+        .find_map(|line| line.strip_prefix("const SHELL_PATH: &str = \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .expect("the agent pins SHELL_PATH");
+    let dirs: Vec<&str> = shell_path.split(':').collect();
+    for dir in SANDBOX_TOOLCHAIN_PATH.split(':') {
+        assert!(dirs.contains(&dir), "{dir} missing from {shell_path}");
+    }
+}
+
 /// uv lands where the sandbox user can run it (and where its sudoers entry
 /// points), not in root's home, which that user cannot read.
 #[test]
