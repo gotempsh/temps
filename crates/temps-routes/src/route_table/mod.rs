@@ -2847,6 +2847,7 @@ impl RouteTableListener {
                             environment_id: None,
                             deployment_id: None,
                             route_count,
+                            request_id: None,
                         });
                     if let Err(e) = queue.send(event).await {
                         error!("Failed to send RouteTableUpdated event: {}", e);

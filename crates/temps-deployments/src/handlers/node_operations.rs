@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::types::AppState;
-use crate::jobs::mark_deployment_complete::superseded_stop_grace;
+use crate::jobs::mark_deployment_complete::stop_graces;
 use crate::services::MAX_REDEPLOY_PLAN_BATCH;
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -260,14 +260,28 @@ async fn retire_on_drain(
     else {
         warn!(
             node_id,
-            "Drain: no agent connection to stop the retired containers; cleanup removes them"
+            retired = outcome.retired,
+            kept_for_undrain = outcome.shortfall,
+            "Drain: no agent connection to stop the retired containers; they are out of routing \
+             but may still be running on the node until it is removed"
         );
         return outcome;
     };
-    let mut graces = Vec::with_capacity(retired_deps.len());
-    for dep in &retired_deps {
-        graces.push(superseded_stop_grace(app_state.db.as_ref(), dep.environment_id).await);
-    }
+    let environment_ids: Vec<i32> = retired_deps.iter().map(|dep| dep.environment_id).collect();
+    let by_environment = stop_graces(app_state.db.as_ref(), &environment_ids).await;
+    let graces: Vec<std::time::Duration> = retired_deps
+        .iter()
+        .map(|dep| {
+            by_environment
+                .get(&dep.environment_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    std::time::Duration::from_secs(
+                        temps_config::deployment_config::resolve_stop_timeout_seconds(None),
+                    )
+                })
+        })
+        .collect();
     let stops = to_stop.into_iter().map(|(index, container_id)| {
         let deployer = deployer.clone();
         let dep = retired_deps[index];

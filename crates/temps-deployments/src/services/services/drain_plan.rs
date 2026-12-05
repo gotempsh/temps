@@ -20,7 +20,8 @@ use tracing::warn;
 
 use super::{DeploymentError, DeploymentService};
 use crate::services::node_scheduler::{
-    is_dedicated_node, NodeScheduler, ReplicaPlacementRequest, CONTROL_PLANE_NODE_ID,
+    is_dedicated_node, NodeAssignment, NodeScheduler, ReplicaPlacementRequest,
+    CONTROL_PLANE_NODE_ID,
 };
 use crate::services::node_service::{AffectedDeployment, DrainDecision};
 use crate::services::workflow_execution_service::resolve_placement_constraints;
@@ -40,25 +41,28 @@ struct DrainFacts {
     confirmed_elsewhere: usize,
     /// A reachable node other than this one can run it.
     can_place_elsewhere: bool,
-    /// One of those can take this replica while honouring anti-affinity.
-    has_spare_node: bool,
     /// The scheduler places every replica of the deployment on those nodes, with
     /// its anti-affinity setting: what the redeploy will ask for. Anti-affinity is
     /// a preference, so replicas share a node when there are too few, but a node
     /// excluded for a lasting reason (architecture, role, a socket grant) still
     /// refuses a spread that cannot be met.
     replicas_fit_elsewhere: bool,
+    /// In that placement, anti-affinity is on and two replicas land on the
+    /// same node: the redeploy will stack them, which the drain warns about.
+    replicas_share_node: bool,
 }
 
 fn decide(facts: DrainFacts, dep: &AffectedDeployment) -> DrainDecision {
-    if facts.has_spare_node {
-        return DrainDecision::Redeploy { shares_node: false };
-    }
-    // No node without one of its replicas: anti-affinity is a preference, so the
-    // replacement shares a node rather than the deployment running short.
+    // Every replica fits: redeploy. Without a node for each replica,
+    // anti-affinity is a preference, so replicas share a node rather than the
+    // deployment running short.
     if facts.can_place_elsewhere && facts.replicas_fit_elsewhere {
-        return DrainDecision::Redeploy { shares_node: true };
+        return DrainDecision::Redeploy {
+            shares_node: facts.replicas_share_node,
+        };
     }
+    // The redeploy is the only way to keep it up when nothing else is serving,
+    // even if the scheduler may not spread all of it.
     if facts.confirmed_elsewhere == 0 && facts.can_place_elsewhere {
         return DrainDecision::Redeploy { shares_node: false };
     }
@@ -154,13 +158,6 @@ impl DeploymentService {
             )
             .all(self.db.as_ref())
             .await?;
-        let mut hosting: HashMap<i32, HashSet<i32>> = HashMap::new();
-        for replica in &replicas {
-            hosting
-                .entry(replica.deployment_id)
-                .or_default()
-                .insert(replica.node_id.unwrap_or(CONTROL_PLANE_NODE_ID));
-        }
         let confirmed = self.confirm_running(replicas, &reachable.ids).await;
 
         let environment_ids: Vec<i32> = affected
@@ -204,7 +201,7 @@ impl DeploymentService {
 
         // Environments mostly share their placement rules, and each scheduling
         // pass reads the node list.
-        let mut placeable: HashMap<PlacementQuestion, bool> = HashMap::new();
+        let mut placeable: HashMap<PlacementQuestion, Placed> = HashMap::new();
         let local_workloads = scheduler.local_workloads_enabled();
         for dep in affected.iter_mut().filter(|dep| dep.is_current) {
             let config = rules.get(&dep.environment_id).cloned().unwrap_or_default();
@@ -214,16 +211,6 @@ impl DeploymentService {
                 node_id,
                 local_workloads,
             );
-            let spare: Vec<i32> = if config.anti_affinity {
-                let hosts = hosting.get(&dep.deployment_id);
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|id| !hosts.is_some_and(|hosts| hosts.contains(id)))
-                    .collect()
-            } else {
-                candidates.clone()
-            };
             let one = |nodes: Vec<i32>| PlacementAsk {
                 candidates: nodes,
                 labels: config.target_labels.as_ref(),
@@ -231,12 +218,12 @@ impl DeploymentService {
                 replicas: 1,
                 anti_affinity: false,
             };
-            let can_place_elsewhere =
-                can_place(scheduler, one(candidates.clone()), &mut placeable).await;
-            let has_spare_node = can_place(scheduler, one(spare), &mut placeable).await;
-            // Only asked when it decides something: a deployment with a spare
-            // node, or nowhere to go at all, doesn't need it.
-            let replicas_fit_elsewhere = if can_place_elsewhere && !has_spare_node {
+            let can_place_elsewhere = can_place(scheduler, one(candidates.clone()), &mut placeable)
+                .await
+                .placed_all;
+            // What the redeploy will ask for. Only asked when there is
+            // somewhere to go at all.
+            let full = if can_place_elsewhere {
                 let replicas =
                     u32::try_from(dep.total_active_containers.max(1)).unwrap_or(u32::MAX);
                 can_place(
@@ -250,13 +237,13 @@ impl DeploymentService {
                 )
                 .await
             } else {
-                false
+                Placed::default()
             };
             let facts = DrainFacts {
                 confirmed_elsewhere: confirmed.get(&dep.deployment_id).copied().unwrap_or(0),
                 can_place_elsewhere,
-                has_spare_node,
-                replicas_fit_elsewhere,
+                replicas_fit_elsewhere: full.placed_all,
+                replicas_share_node: config.anti_affinity && full.shares_node,
             };
             dep.drain_decision = Some(decide(facts, dep));
         }
@@ -408,14 +395,39 @@ impl PlacementRules {
 
 /// Whether the scheduler would place `ask.replicas` replicas on these nodes under
 /// these labels.
+/// What one scheduling pass answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Placed {
+    /// Every replica asked for got a node.
+    placed_all: bool,
+    /// Two of them got the same node.
+    shares_node: bool,
+}
+
+impl Placed {
+    fn of(assignments: &[NodeAssignment], replicas: u32) -> Self {
+        let nodes: HashSet<Option<i32>> = assignments
+            .iter()
+            .map(|assignment| match assignment {
+                NodeAssignment::Local => None,
+                NodeAssignment::Remote { node_id, .. } => Some(*node_id),
+            })
+            .collect();
+        Self {
+            placed_all: assignments.len() >= replicas as usize,
+            shares_node: nodes.len() < assignments.len(),
+        }
+    }
+}
+
 async fn can_place(
     scheduler: &NodeScheduler,
     ask: PlacementAsk<'_>,
-    known: &mut HashMap<PlacementQuestion, bool>,
-) -> bool {
+    known: &mut HashMap<PlacementQuestion, Placed>,
+) -> Placed {
     // Empty target ids mean "no constraint" to the scheduler, not "nowhere".
     if ask.candidates.is_empty() {
-        return false;
+        return Placed::default();
     }
     let key = (
         ask.candidates.clone(),
@@ -439,7 +451,8 @@ async fn can_place(
             exclude_control_plane: false,
         })
         .await
-        .is_ok_and(|outcome| outcome.assignments.len() >= ask.replicas as usize);
+        .map(|outcome| Placed::of(&outcome.assignments, ask.replicas))
+        .unwrap_or_default();
     known.insert(key, answer);
     answer
 }
@@ -515,9 +528,54 @@ mod tests {
         DrainFacts {
             confirmed_elsewhere: confirmed,
             can_place_elsewhere: place,
-            has_spare_node: spare,
             replicas_fit_elsewhere: place,
+            replicas_share_node: place && !spare,
         }
+    }
+
+    fn remote(node_id: i32) -> NodeAssignment {
+        NodeAssignment::Remote {
+            node_id,
+            node_name: format!("node-{node_id}"),
+            address: String::new(),
+            private_address: String::new(),
+            platform: None,
+        }
+    }
+
+    /// Whether replicas share a node comes from where the scheduler put every
+    /// one of them, not from whether one node is free: two replicas moving
+    /// to one spare node still share it.
+    #[test]
+    fn sharing_is_read_from_the_whole_placement() {
+        assert_eq!(
+            Placed::of(&[remote(2), remote(3)], 2),
+            Placed {
+                placed_all: true,
+                shares_node: false
+            }
+        );
+        assert_eq!(
+            Placed::of(&[remote(2), remote(2), NodeAssignment::Local], 3),
+            Placed {
+                placed_all: true,
+                shares_node: true
+            }
+        );
+        assert_eq!(
+            Placed::of(&[NodeAssignment::Local, NodeAssignment::Local], 2),
+            Placed {
+                placed_all: true,
+                shares_node: true
+            }
+        );
+        assert_eq!(
+            Placed::of(&[remote(2)], 2),
+            Placed {
+                placed_all: false,
+                shares_node: false
+            }
+        );
     }
 
     /// The reported outage: the row for the other replica is there, but its worker
@@ -572,16 +630,21 @@ mod tests {
         );
     }
 
-    /// The scheduler won't stack the replicas (a node is excluded for a lasting
-    /// reason, so the spread can't be met), or no other node can run it at all:
-    /// the confirmed replica keeps serving and this one is restored on undrain.
+    /// The scheduler won't place every replica (a node is excluded for a
+    /// lasting reason, so the spread can't be met), even with a spare node, or
+    /// no other node can run it at all: the confirmed replica keeps serving and
+    /// this one is restored on undrain, rather than a redeploy that fails.
     #[test]
     fn a_confirmed_replica_that_cannot_be_replaced_retires_and_restores_on_undrain() {
         let refused_spread = DrainFacts {
             replicas_fit_elsewhere: false,
             ..facts(1, true, false)
         };
-        for facts in [refused_spread, facts(1, false, false)] {
+        let refused_with_a_spare = DrainFacts {
+            replicas_fit_elsewhere: false,
+            ..facts(1, true, true)
+        };
+        for facts in [refused_spread, refused_with_a_spare, facts(1, false, false)] {
             assert_eq!(
                 decide(facts, &dep()),
                 DrainDecision::Retire {

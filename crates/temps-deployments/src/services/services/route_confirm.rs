@@ -43,15 +43,14 @@ impl DeploymentService {
     }
 }
 
-/// Whether `job` is the proxy's confirmation of the reload asked for
-/// `environment_id` and `deployment_id`. Every reload reads the whole route
-/// table, but only one asked for after the rows changed proves they are gone.
-fn confirms(job: &Job, environment_id: i32, deployment_id: i32) -> bool {
+/// Whether `job` is the proxy's confirmation of the reload asked for with
+/// `request_id`. Every reload reads the whole route table, but only the one
+/// asked for after the rows changed proves they are gone: a reload already
+/// running when they changed may confirm the same environment and deployment.
+fn confirms(job: &Job, request_id: uuid::Uuid) -> bool {
     matches!(
         job,
-        Job::RouteTableUpdated(update)
-            if update.environment_id == Some(environment_id)
-                && update.deployment_id == Some(deployment_id)
+        Job::RouteTableUpdated(update) if update.request_id == Some(request_id)
     )
 }
 
@@ -63,25 +62,21 @@ async fn reload_and_confirm(
     timeout: Duration,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
+    let request_id = uuid::Uuid::new_v4();
     // Subscribed before asking, so the confirmation can't be missed.
     let mut receiver = queue.subscribe();
-    if let Err(error) = queue
-        .send(Job::ForceRouteReload(ForceRouteReloadJob {
+    let asked = tokio::time::timeout_at(
+        deadline,
+        queue.send(Job::ForceRouteReload(ForceRouteReloadJob {
             environment_id: Some(environment_id),
             deployment_id: Some(deployment_id),
-        }))
-        .await
-    {
-        warn!(
-            environment_id,
-            deployment_id,
-            %error,
-            "Could not ask the proxy to reload its routes after retiring replicas"
-        );
-        return false;
-    }
-    // A proxy in another process learns through the route NOTIFY channel. The
-    // payload is a bound parameter; the channel name is a literal.
+            request_id: Some(request_id),
+        })),
+    )
+    .await;
+    // A proxy in another process learns through the route NOTIFY channel,
+    // sent even when the queue refused the request. The payload is a bound
+    // parameter; the channel name is a literal.
     let payload = serde_json::json!({
         "action": "ENVIRONMENT_UPDATE",
         "environment_id": environment_id,
@@ -89,24 +84,48 @@ async fn reload_and_confirm(
         "deployment_id": deployment_id,
         "timestamp": chrono::Utc::now().to_rfc3339(),
     });
-    if let Err(error) = db
-        .execute(sea_orm::Statement::from_sql_and_values(
+    let notified = tokio::time::timeout_at(
+        deadline,
+        db.execute(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT pg_notify('project_route_change', $1)",
             [payload.to_string().into()],
-        ))
-        .await
-    {
-        warn!(
+        )),
+    )
+    .await;
+    match notified {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => warn!(
             environment_id,
             deployment_id,
             %error,
             "Could not notify other processes to reload their routes after retiring replicas"
+        ),
+        Err(_) => warn!(
+            environment_id,
+            deployment_id,
+            timeout_secs = timeout.as_secs(),
+            "Notifying other processes to reload their routes did not finish in time"
+        ),
+    }
+    let failure = match asked {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some(format!("not queued within {} seconds", timeout.as_secs())),
+    };
+    if let Some(error) = failure {
+        warn!(
+            environment_id,
+            deployment_id,
+            %error,
+            "Could not ask the proxy to reload its routes after retiring replicas"
         );
+        // Nothing was queued, so no confirmation is coming.
+        return false;
     }
     loop {
         match tokio::time::timeout_at(deadline, receiver.recv()).await {
-            Ok(Ok(job)) if confirms(&job, environment_id, deployment_id) => {
+            Ok(Ok(job)) if confirms(&job, request_id) => {
                 debug!(
                     environment_id,
                     deployment_id, "The proxy confirmed it reloaded its routes"
@@ -138,26 +157,30 @@ mod tests {
             .into_connection()
     }
 
-    fn updated(environment_id: Option<i32>, deployment_id: Option<i32>) -> Job {
+    fn updated(request_id: Option<uuid::Uuid>) -> Job {
         Job::RouteTableUpdated(RouteTableUpdatedJob {
-            environment_id,
-            deployment_id,
+            environment_id: Some(2),
+            deployment_id: Some(3),
             route_count: 3,
+            request_id,
         })
     }
 
+    /// A reload already running when the rows changed confirms the same
+    /// environment and deployment; only the token tells the two apart.
     #[test]
     fn only_the_reload_asked_for_confirms() {
-        assert!(confirms(&updated(Some(2), Some(3)), 2, 3));
-        assert!(!confirms(&updated(Some(2), Some(4)), 2, 3));
-        assert!(!confirms(&updated(None, None), 2, 3));
+        let token = uuid::Uuid::new_v4();
+        assert!(confirms(&updated(Some(token)), token));
+        assert!(!confirms(&updated(None), token));
+        assert!(!confirms(&updated(Some(uuid::Uuid::new_v4())), token));
         assert!(!confirms(
             &Job::ForceRouteReload(ForceRouteReloadJob {
                 environment_id: Some(2),
                 deployment_id: Some(3),
+                request_id: Some(token),
             }),
-            2,
-            3
+            token
         ));
     }
 
@@ -172,17 +195,53 @@ mod tests {
         let proxy_task = tokio::spawn(async move {
             while let Ok(job) = proxy.recv().await {
                 if let Job::ForceRouteReload(request) = job {
-                    answering.send(updated(Some(9), Some(9))).await.ok();
-                    answering
-                        .send(updated(request.environment_id, request.deployment_id))
-                        .await
-                        .ok();
+                    // An earlier reload for the same deployment, then ours.
+                    answering.send(updated(None)).await.ok();
+                    answering.send(updated(request.request_id)).await.ok();
                     break;
                 }
             }
         });
         assert!(reload_and_confirm(queue.as_ref(), &db(), 2, 3, Duration::from_secs(5)).await);
         proxy_task.await.expect("the proxy task finishes");
+    }
+
+    /// A queue that refuses every send, as a saturated durable queue does.
+    struct RefusingQueue {
+        sender: tokio::sync::broadcast::Sender<Job>,
+    }
+
+    #[async_trait::async_trait]
+    impl JobQueue for RefusingQueue {
+        async fn send(&self, _job: Job) -> Result<(), QueueError> {
+            Err(QueueError::ChannelClosed)
+        }
+
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            JobQueue::subscribe(&temps_queue::BroadcastQueueService::new(
+                self.sender.clone(),
+            ))
+        }
+    }
+
+    /// Other processes still get the NOTIFY when this process's queue refuses
+    /// the reload request, and the drain does not wait for a confirmation
+    /// that cannot come.
+    #[tokio::test]
+    async fn a_refused_request_still_notifies_other_processes() {
+        let (sender, _keep) = tokio::sync::broadcast::channel(16);
+        let queue = RefusingQueue { sender };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let started = tokio::time::Instant::now();
+        assert!(!reload_and_confirm(&queue, &db, 2, 3, Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let log = format!("{:?}", db.into_transaction_log());
+        assert!(log.contains("pg_notify"), "{log}");
     }
 
     #[tokio::test]

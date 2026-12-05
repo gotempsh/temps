@@ -22,7 +22,7 @@ yaml_serde = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 chrono = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
