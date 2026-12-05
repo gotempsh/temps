@@ -109,6 +109,9 @@ pub struct PlaneConfig {
     /// deployments. Worker nodes use their own resolver (the node
     /// runtime's), never this one.
     pub cluster_dns: Option<temps_workload::ResolverSource>,
+    /// The control plane's own host entries for deployments it runs (the
+    /// PostgreSQL HA primary endpoint), read at each create.
+    pub node_hosts: Option<temps_workload::HostsSource>,
 }
 
 impl PlaneConfig {
@@ -123,6 +126,7 @@ impl PlaneConfig {
             publish_host_ip: "127.0.0.1".to_string(),
             pass_limit: crate::reconciler::PASS_LIMIT,
             cluster_dns: None,
+            node_hosts: None,
         }
     }
 }
@@ -1416,6 +1420,9 @@ impl WorkloadPlane {
         let mut attachments = attachments.clone();
         if let Some(dns) = &self.config.cluster_dns {
             dns.apply(&mut attachments.network);
+        }
+        if let Some(hosts) = &self.config.node_hosts {
+            hosts.apply(&mut attachments.network);
         }
         attachments
     }

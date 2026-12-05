@@ -329,6 +329,9 @@ impl AgentCommand {
                     temps_node_agent::network_sync::initial_bind_address(Some(&host_bind_address)),
                 ));
 
+            // Where this node's PostgreSQL HA primary endpoints listen once
+            // the agent serves them; app containers get the name from it.
+            let node_endpoint = temps_network::primary_endpoint::NodeEndpointSlot::new();
             let mut runtime_builder = temps_deployer::docker::DockerRuntime::new(
                 Arc::new(docker.clone()),
                 true,
@@ -336,7 +339,10 @@ impl AgentCommand {
             )
             .with_host_bind_slot(host_bind_slot.clone())
             .with_docker_socket_grant(docker_socket_grant.clone())
-            .with_overlay_dns_slot(overlay_bridge_address.clone());
+            .with_overlay_dns_slot(overlay_bridge_address.clone())
+            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
+                node_endpoint.clone(),
+            ));
             match overlay_network {
                 Some(name) if name.is_empty() => {}
                 Some(name) => {
@@ -538,6 +544,7 @@ impl AgentCommand {
                     overlay_peers,
                     host_bind_address: host_bind_slot,
                     dns_policy,
+                    node_endpoint,
                 },
                 docker_socket_grant,
                 temps_node_agent::server::AgentServerOptions {

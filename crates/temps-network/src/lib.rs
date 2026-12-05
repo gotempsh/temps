@@ -41,6 +41,7 @@ pub mod occupied;
 pub mod overlay_name;
 pub mod overlay_route_events;
 pub mod overlay_routes;
+pub mod primary_endpoint;
 pub mod resolver_access;
 pub mod static_address;
 pub mod vm;

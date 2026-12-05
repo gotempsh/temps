@@ -48,6 +48,15 @@ use temps_core::DockerHandle;
 /// upstream selection.
 pub use temps_node_dns::host_dns::dns_with_fallback;
 
+/// The host entries new app containers get from `slot`: this node's
+/// PostgreSQL HA primary endpoint name once its forwarder listens
+/// ([`temps_network::primary_endpoint`]), nothing before.
+pub fn node_endpoint_hosts(
+    slot: temps_network::primary_endpoint::NodeEndpointSlot,
+) -> temps_workload::HostsSource {
+    temps_workload::HostsSource::new(move || slot.extra_host().into_iter().collect())
+}
+
 /// The one bind a project granted host Docker access receives, or `None`.
 ///
 /// Pure so the decision — the single most security-relevant branch in the
@@ -166,6 +175,9 @@ pub struct DockerRuntime {
     /// Passed through [`dns_with_fallback`], which adds no other
     /// nameserver (ADR-096).
     overlay_dns_slot: Option<Arc<std::sync::RwLock<Option<std::net::IpAddr>>>>,
+    /// Node-local `/etc/hosts` entries for new app containers, read at each
+    /// create: the PostgreSQL HA primary endpoint once this node serves it.
+    node_hosts: Option<temps_workload::HostsSource>,
     /// Shared snapshot of overlay peers, refreshed by the agent's
     /// `network_sync` loop. After dual-attaching a container to the
     /// overlay, we install one route per peer inside the container's

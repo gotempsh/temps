@@ -54,6 +54,10 @@ pub struct SharedNetwork {
     /// answers restricted workloads from. The same slot must be given to
     /// [`crate::network_policy::spawn_worker_enforcer`].
     pub dns_policy: temps_node_dns::DnsPolicySlot,
+    /// Where this node's PostgreSQL HA primary endpoints listen, once they
+    /// do: the app runtimes map their name from it. The same slot must be
+    /// given to the legacy deployer ([`temps_deployer::docker::DockerRuntime::with_node_hosts`]).
+    pub node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 }
 
 /// Build the agent Axum router with authentication middleware.
@@ -1483,6 +1487,7 @@ pub async fn start_agent_server_with(
             network.host_bind_address.clone(),
             network.overlay_bridge_address.clone(),
             network.overlay_peers.clone(),
+            network.node_endpoint.clone(),
         ) {
             Ok(runtime) => Some(runtime),
             Err(e) => {
@@ -1509,6 +1514,19 @@ pub async fn start_agent_server_with(
             None
         }
     };
+
+    // This node's PostgreSQL HA primary endpoints, for the apps it runs.
+    match &docker {
+        Some(docker) => crate::primary_endpoint_sync::start(
+            &config,
+            Arc::new(docker.clone()),
+            network.node_endpoint.clone(),
+        ),
+        None => tracing::info!(
+            node_id = config.node_id,
+            "No Docker daemon; this node serves no PostgreSQL HA primary endpoints"
+        ),
+    }
 
     // Start heartbeat background loop (with deployer for container inventory on first beat)
     spawn_heartbeat_loop(
@@ -2204,6 +2222,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2461,6 +2480,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2563,6 +2583,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2606,6 +2627,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {

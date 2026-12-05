@@ -80,6 +80,7 @@ impl DockerRuntime {
             extra_networks: Vec::new(),
             dns_servers: Vec::new(),
             overlay_dns_slot: None,
+            node_hosts: None,
             overlay_peers: None,
             secrets_root,
             docker_socket_grant: DockerSocketGrant::default(),
@@ -185,6 +186,13 @@ impl DockerRuntime {
         slot: Arc<std::sync::RwLock<Option<std::net::IpAddr>>>,
     ) -> Self {
         self.overlay_dns_slot = Some(slot);
+        self
+    }
+
+    /// Give new app containers this node's own host entries (the
+    /// PostgreSQL HA primary endpoint, [`temps_network::primary_endpoint`]).
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
         self
     }
 

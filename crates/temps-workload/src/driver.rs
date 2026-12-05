@@ -188,6 +188,11 @@ pub struct NetworkAttachment {
     pub optional: Vec<String>,
     /// Resolvers. `None` keeps the runtime's default.
     pub dns: Option<Vec<String>>,
+    /// Node-local `/etc/hosts` entries (`name:address`) a deployment gets,
+    /// such as the node's PostgreSQL HA primary endpoint. Filled on the node
+    /// at create time ([`HostsSource`]); ignored for every other profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// Answers the resolvers a new instance should use, read at each create:
@@ -220,6 +225,38 @@ impl fmt::Debug for ResolverSource {
         f.debug_tuple("ResolverSource")
             .field(&self.resolvers())
             .finish()
+    }
+}
+
+/// Answers the node-local host entries a new instance should get, read at
+/// each create: the name of this node's PostgreSQL HA primary endpoint once
+/// it listens, nothing before.
+#[derive(Clone)]
+pub struct HostsSource(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
+
+impl HostsSource {
+    pub fn new(hosts: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(hosts))
+    }
+
+    pub fn hosts(&self) -> Vec<String> {
+        (self.0)()
+    }
+
+    /// Add this node's entries to `network.hosts`, keeping any the template
+    /// carries.
+    pub fn apply(&self, network: &mut NetworkAttachment) {
+        for entry in self.hosts() {
+            if !network.hosts.contains(&entry) {
+                network.hosts.push(entry);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for HostsSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HostsSource").field(&self.hosts()).finish()
     }
 }
 

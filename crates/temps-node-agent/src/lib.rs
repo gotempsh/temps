@@ -42,6 +42,7 @@ mod output_buffer;
 pub mod overlay_addresses;
 mod overlay_driver;
 pub mod plugin_build_handler;
+pub mod primary_endpoint_sync;
 pub mod private_check;
 pub mod public_ingress;
 pub mod public_ingress_manager;

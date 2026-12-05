@@ -41,6 +41,7 @@ use std::time::Duration;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use temps_dns::{DnsRegistry, EndpointDraft, InternalOwnerKind, InternalRecordType};
 use temps_entities::{service_endpoints, service_members};
+use temps_network::primary_endpoint::{ClusterPrimary, PrimaryEndpointTable, Upstream};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
@@ -236,11 +237,7 @@ pub fn drafts_for_snapshot(
     // appear (mid-failover edge case), we take the first by nodeid for
     // determinism — apps will just retry against whichever still accepts
     // `target_session_attrs=read-write`.
-    let primary = monitor_nodes
-        .iter()
-        .filter(|n| n.is_primary())
-        .min_by_key(|n| n.nodeid);
-    if let Some(p) = primary {
+    if let Some(p) = writable_primary(monitor_nodes) {
         if let Some(ip) = lookup_ip(p, member_ip_by_hostname) {
             drafts.push(EndpointDraft {
                 fqdn: primary_fqdn.clone(),
@@ -292,6 +289,218 @@ pub fn drafts_for_snapshot(
     drafts
 }
 
+/// The member writes go to: the first node, by node id, that reports a
+/// primary state the monitor still wants and that passes its health check.
+/// In a healthy cluster there is exactly one; mid-failover the lowest id
+/// keeps the choice deterministic. The DNS record and the stable primary
+/// endpoint both follow it.
+fn writable_primary(monitor_nodes: &[MonitorNode]) -> Option<&MonitorNode> {
+    monitor_nodes
+        .iter()
+        .filter(|n| n.is_primary())
+        .min_by_key(|n| n.nodeid)
+}
+
+/// The `service_members` row of the data member the monitor reports as
+/// `node`.
+///
+/// Every member of a cluster listens on a port of its own, which is also
+/// what the monitor records, so the port decides. If several rows share it
+/// (clusters whose members all listen on 5432 on one host), the host the
+/// member registered under decides: its hostname, container name, or its
+/// worker's data address (`data_address_by_node`).
+fn member_for_monitor_node<'a>(
+    node: &MonitorNode,
+    members: &'a [service_members::Model],
+    data_address_by_node: &HashMap<i32, String>,
+) -> Option<&'a service_members::Model> {
+    let data_members: Vec<&service_members::Model> = members
+        .iter()
+        .filter(|m| super::ClusterRole::from_str(&m.role).ok() != Some(super::ClusterRole::Monitor))
+        .collect();
+    let by_port: Vec<&service_members::Model> = data_members
+        .iter()
+        .copied()
+        .filter(|m| m.port == Some(node.nodeport))
+        .collect();
+    if let [only] = by_port.as_slice() {
+        return Some(only);
+    }
+    let named = |m: &service_members::Model| {
+        m.hostname.as_deref() == Some(node.nodehost.as_str())
+            || m.container_name == node.nodehost
+            || m.node_id
+                .and_then(|id| data_address_by_node.get(&id))
+                .is_some_and(|address| *address == node.nodehost)
+    };
+    let candidates = if by_port.is_empty() {
+        data_members
+    } else {
+        by_port
+    };
+    let mut matching = candidates.into_iter().filter(|m| named(m));
+    let member = matching.next()?;
+    // Two members on one host with one port cannot both be the node.
+    matching.next().is_none().then_some(member)
+}
+
+/// The fixed port of a cluster's primary endpoint, from its members'
+/// `(role, port)`: the monitor's, the base of the port block the cluster was
+/// given, so no other cluster has it. `None` for a cluster whose monitor has
+/// no recorded port. The apps' variables and every node's endpoint use this
+/// one definition.
+pub(crate) fn primary_endpoint_port<'a>(
+    members: impl IntoIterator<Item = (&'a str, Option<i32>)>,
+) -> Option<u16> {
+    members
+        .into_iter()
+        .find(|(role, _)| {
+            super::ClusterRole::from_str(role).ok() == Some(super::ClusterRole::Monitor)
+        })
+        .and_then(|(_, port)| port)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+}
+
+/// The address each kind of node dials to reach a member's published port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MemberDialHosts {
+    /// From the control plane: the worker's data address, or loopback for a
+    /// member on the control plane.
+    control_plane: String,
+    /// From a worker: the worker's data address, or the control plane's
+    /// cross-host member address. `None` when the control plane has none, so
+    /// no worker can reach its members.
+    workers: Option<String>,
+}
+
+fn member_dial_hosts(
+    member: &service_members::Model,
+    data_address_by_node: &HashMap<i32, String>,
+    control_plane_address: Option<&str>,
+) -> Option<MemberDialHosts> {
+    match member.node_id.filter(|id| *id != 0) {
+        Some(node_id) => {
+            let address = data_address_by_node.get(&node_id)?;
+            Some(MemberDialHosts {
+                control_plane: address.clone(),
+                workers: Some(address.clone()),
+            })
+        }
+        None => Some(MemberDialHosts {
+            control_plane: crate::services::LOCAL_CLUSTER_HOST.to_string(),
+            workers: control_plane_address.map(str::to_string),
+        }),
+    }
+}
+
+/// What every node's primary endpoint for this cluster should forward to,
+/// from what the monitor just reported. Pure.
+///
+/// No upstream when no member is writable (a switchover or failover in
+/// progress): the endpoints then close their connections to the old
+/// primary, and new connections wait for the next one.
+fn cluster_primary(
+    listen_port: u16,
+    monitor_nodes: &[MonitorNode],
+    members: &[service_members::Model],
+    data_address_by_node: &HashMap<i32, String>,
+    control_plane_address: Option<&str>,
+) -> ClusterPrimary {
+    let primary = writable_primary(monitor_nodes)
+        .and_then(|node| member_for_monitor_node(node, members, data_address_by_node))
+        .and_then(|member| {
+            let port = member.port.and_then(|p| u16::try_from(p).ok())?;
+            let hosts = member_dial_hosts(member, data_address_by_node, control_plane_address)?;
+            Some((member, port, hosts))
+        });
+    let upstream = |host: String, member: &service_members::Model, port: u16| Upstream {
+        member: member.container_name.clone(),
+        host,
+        port,
+    };
+    match primary {
+        Some((member, port, hosts)) => ClusterPrimary {
+            listen_port,
+            control_plane: Some(upstream(hosts.control_plane, member, port)),
+            workers: hosts.workers.map(|host| upstream(host, member, port)),
+        },
+        None => ClusterPrimary {
+            listen_port,
+            control_plane: None,
+            workers: None,
+        },
+    }
+}
+
+/// Record the cluster's primary for the nodes' endpoints. A database error
+/// keeps the previous record: an endpoint that forwards to the last known
+/// primary is better than one that drops every connection.
+async fn publish_primary_endpoint(
+    db: &DatabaseConnection,
+    endpoints: &PrimaryEndpointTable,
+    service_id: i32,
+    members: &[service_members::Model],
+    monitor_nodes: &[MonitorNode],
+) {
+    let Some(listen_port) =
+        primary_endpoint_port(members.iter().map(|m| (m.role.as_str(), m.port)))
+    else {
+        debug!(
+            service_id,
+            "Cluster monitor has no port; no primary endpoint"
+        );
+        return;
+    };
+    let node_ids: Vec<i32> = members.iter().filter_map(|m| m.node_id).collect();
+    let data_address_by_node: HashMap<i32, String> = if node_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match temps_entities::nodes::Entity::find()
+            .filter(temps_entities::nodes::Column::Id.is_in(node_ids))
+            .all(db)
+            .await
+        {
+            Ok(nodes) => nodes
+                .into_iter()
+                .map(|n| (n.id, n.data_address().to_string()))
+                .collect(),
+            Err(error) => {
+                warn!(service_id, error = %error, "Could not load the cluster's nodes; primary endpoints keep their last target");
+                return;
+            }
+        }
+    };
+    let control_plane_address = if members
+        .iter()
+        .any(|m| m.node_id.filter(|id| *id != 0).is_none())
+    {
+        match crate::services::load_control_plane_member_address(db).await {
+            Ok(Ok(address)) => Some(address.ip.to_string()),
+            Ok(Err(reason)) => {
+                debug!(service_id, reason = %reason, "Workers cannot reach this cluster's control-plane members");
+                None
+            }
+            Err(error) => {
+                warn!(service_id, error = %error, "Could not read the control-plane address; primary endpoints keep their last target");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    endpoints.set(
+        service_id,
+        cluster_primary(
+            listen_port,
+            monitor_nodes,
+            members,
+            &data_address_by_node,
+            control_plane_address.as_deref(),
+        ),
+    );
+}
+
 /// Look up the overlay IP for a monitor-node by either its `nodehost`
 /// (if it was registered under an FQDN) or by container name. Returns
 /// `None` if no service_member matches — that member is then skipped
@@ -317,6 +526,7 @@ pub async fn reconcile_once(
     db: &DatabaseConnection,
     encryption: &temps_core::EncryptionService,
     registry: &DnsRegistry,
+    endpoints: &PrimaryEndpointTable,
     service_id: i32,
     service_name: &str,
 ) -> Result<(), ReconcilerError> {
@@ -416,6 +626,12 @@ pub async fn reconcile_once(
     // is the worker's underlay IP) → `node.private_address`. Same join
     // we already do for the IP map below.
     sync_member_roles(db, service_id, &members, &monitor_nodes).await;
+
+    // ---- 2b. Point every node's stable primary endpoint at the primary ----
+    //
+    // Before the DNS records, which return early when no IP is known: the
+    // endpoints dial host addresses, not overlay IPs.
+    publish_primary_endpoint(db, endpoints, service_id, &members, &monitor_nodes).await;
 
     // ---- 3. Compute desired records + apply ----
     let drafts = drafts_for_snapshot(service_id, service_name, &monitor_nodes, &ip_by_hostname);
@@ -612,12 +828,21 @@ pub async fn run(
     db: Arc<DatabaseConnection>,
     encryption: Arc<temps_core::EncryptionService>,
     registry: Arc<DnsRegistry>,
+    endpoints: Arc<PrimaryEndpointTable>,
     service_id: i32,
     service_name: String,
     shutdown: Arc<ReconcilerShutdown>,
 ) {
     run_loop(&shutdown, service_id, &service_name, || async {
-        if let Err(e) = reconcile_once(&db, &encryption, &registry, service_id, &service_name).await
+        if let Err(e) = reconcile_once(
+            &db,
+            &encryption,
+            &registry,
+            &endpoints,
+            service_id,
+            &service_name,
+        )
+        .await
         {
             // All errors are transient retries. Log at WARN, sleep, try
             // again. The only thing that stops the loop is shutdown.
@@ -630,6 +855,9 @@ pub async fn run(
         }
     })
     .await;
+    // The cluster is gone or this process is stopping it: no node should
+    // keep forwarding to its members.
+    endpoints.remove(service_id);
 }
 
 /// Shutdown-aware tick loop shared by `run()` and its tests. Runs `tick`
@@ -710,6 +938,12 @@ fn already_published(current: &[service_endpoints::Model], drafts: &[EndpointDra
     want.sort();
     have == want
 }
+
+// Two attributes rather than `cfg(all(test, ..))`: clippy only applies
+// `allow-unwrap-in-tests` when it sees a top-level `cfg(test)`.
+#[cfg(test)]
+#[cfg(feature = "docker-tests")]
+mod switchover_docker_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1068,6 +1302,209 @@ mod tests {
             "loop must exit promptly once the in-flight tick completes, \
              not after sleeping a full TICK_INTERVAL first: elapsed={:?}",
             elapsed
+        );
+    }
+
+    fn member_row(
+        ordinal: i32,
+        role: &str,
+        node_id: Option<i32>,
+        hostname: Option<&str>,
+        port: Option<i32>,
+    ) -> service_members::Model {
+        let now = chrono::Utc::now();
+        service_members::Model {
+            id: 100 + ordinal,
+            service_id: 7,
+            node_id,
+            role: role.to_string(),
+            container_id: None,
+            container_name: format!("postgres-orders-node-{ordinal}"),
+            hostname: hostname.map(str::to_string),
+            port,
+            compute_ip: None,
+            status: "running".to_string(),
+            ordinal,
+            config: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// A cluster spanning the control plane (monitor, member 1) and two
+    /// workers (members 2 and 3), each member on its own port.
+    fn spanning_cluster() -> (Vec<service_members::Model>, HashMap<i32, String>) {
+        let members = vec![
+            member_row(0, "monitor", None, Some("10.0.0.1"), Some(6040)),
+            member_row(1, "replica", None, Some("10.0.0.1"), Some(6041)),
+            member_row(2, "replica", Some(2), Some("10.0.0.2"), Some(6042)),
+            member_row(3, "replica", Some(3), Some("10.0.0.3"), Some(6043)),
+        ];
+        let addresses = HashMap::from([(2, "10.0.0.2".to_string()), (3, "10.0.0.3".to_string())]);
+        (members, addresses)
+    }
+
+    fn upstream(member: i32, host: &str, port: u16) -> Option<Upstream> {
+        Some(Upstream {
+            member: format!("postgres-orders-node-{member}"),
+            host: host.to_string(),
+            port,
+        })
+    }
+
+    #[test]
+    fn the_endpoint_port_is_the_monitors_block_base() {
+        let (members, _) = spanning_cluster();
+        assert_eq!(
+            primary_endpoint_port(members.iter().map(|m| (m.role.as_str(), m.port))),
+            Some(6040)
+        );
+        assert_eq!(
+            primary_endpoint_port([("replica", Some(6041)), ("monitor", None)]),
+            None,
+            "a monitor without a port gives no endpoint"
+        );
+        assert_eq!(primary_endpoint_port([("monitor", Some(0))]), None);
+        assert_eq!(primary_endpoint_port([("monitor", Some(70_000))]), None);
+        assert_eq!(primary_endpoint_port([("replica", Some(6041))]), None);
+    }
+
+    /// F-ha-7: after a switchover every node's endpoint points at the new
+    /// primary, each dialing it the way that node can: the control plane on
+    /// the worker's data address, workers too.
+    #[test]
+    fn the_endpoint_follows_a_switchover_to_a_worker_member() {
+        let (members, addresses) = spanning_cluster();
+        let before = [
+            node(1, "10.0.0.1", 6041, "primary"),
+            node(2, "10.0.0.2", 6042, "secondary"),
+            node(3, "10.0.0.3", 6043, "secondary"),
+        ];
+        assert_eq!(
+            cluster_primary(6040, &before, &members, &addresses, Some("10.0.0.1")),
+            ClusterPrimary {
+                listen_port: 6040,
+                control_plane: upstream(1, "127.0.0.1", 6041),
+                workers: upstream(1, "10.0.0.1", 6041),
+            },
+            "a control-plane primary: loopback from the control plane, its \
+             cross-host address from workers"
+        );
+
+        let after = [
+            node(1, "10.0.0.1", 6041, "secondary"),
+            node(2, "10.0.0.2", 6042, "primary"),
+            node(3, "10.0.0.3", 6043, "secondary"),
+        ];
+        assert_eq!(
+            cluster_primary(6040, &after, &members, &addresses, Some("10.0.0.1")),
+            ClusterPrimary {
+                listen_port: 6040,
+                control_plane: upstream(2, "10.0.0.2", 6042),
+                workers: upstream(2, "10.0.0.2", 6042),
+            }
+        );
+    }
+
+    /// Mid-switchover the old primary is draining and the new one not yet
+    /// promoted: no member is writable, so the endpoints drop their
+    /// connections to the old one instead of letting them hit SQLSTATE 25006.
+    #[test]
+    fn no_upstream_while_no_member_is_writable() {
+        let (members, addresses) = spanning_cluster();
+        let mut draining = node(1, "10.0.0.1", 6041, "primary");
+        draining.goal_state = "draining".to_string();
+        let mut promoting = node(2, "10.0.0.2", 6042, "secondary");
+        promoting.goal_state = "prepare_promotion".to_string();
+        let primary = cluster_primary(
+            6040,
+            &[draining, promoting],
+            &members,
+            &addresses,
+            Some("10.0.0.1"),
+        );
+        assert_eq!(primary.control_plane, None);
+        assert_eq!(primary.workers, None);
+        assert_eq!(primary.listen_port, 6040);
+    }
+
+    #[test]
+    fn workers_get_no_upstream_for_a_control_plane_member_they_cannot_reach() {
+        let (members, addresses) = spanning_cluster();
+        let primary = cluster_primary(
+            6040,
+            &[node(1, "10.0.0.1", 6041, "primary")],
+            &members,
+            &addresses,
+            None,
+        );
+        assert_eq!(primary.control_plane, upstream(1, "127.0.0.1", 6041));
+        assert_eq!(primary.workers, None);
+    }
+
+    /// Members that all listen on 5432 (one host, container names): the
+    /// host the member registered under picks the row.
+    #[test]
+    fn members_sharing_a_port_are_told_apart_by_their_registered_host() {
+        let members = vec![
+            member_row(
+                0,
+                "monitor",
+                None,
+                Some("postgres-orders-monitor"),
+                Some(5432),
+            ),
+            member_row(
+                1,
+                "replica",
+                None,
+                Some("postgres-orders-node-1"),
+                Some(5432),
+            ),
+            member_row(
+                2,
+                "replica",
+                None,
+                Some("postgres-orders-node-2"),
+                Some(5432),
+            ),
+        ];
+        let primary = cluster_primary(
+            5432,
+            &[
+                node(1, "postgres-orders-node-1", 5432, "secondary"),
+                node(2, "postgres-orders-node-2", 5432, "primary"),
+            ],
+            &members,
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(primary.control_plane, upstream(2, "127.0.0.1", 5432));
+    }
+
+    #[test]
+    fn a_primary_the_members_table_does_not_hold_gives_no_upstream() {
+        let (members, addresses) = spanning_cluster();
+        let primary = cluster_primary(
+            6040,
+            &[node(9, "10.0.0.9", 6049, "primary")],
+            &members,
+            &addresses,
+            Some("10.0.0.1"),
+        );
+        assert_eq!(primary.control_plane, None);
+        let unknown_worker = cluster_primary(
+            6040,
+            &[node(2, "10.0.0.2", 6042, "primary")],
+            &members,
+            &HashMap::new(),
+            Some("10.0.0.1"),
+        );
+        assert_eq!(
+            unknown_worker.control_plane, None,
+            "a worker whose address is unknown cannot be dialed"
         );
     }
 }

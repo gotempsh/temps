@@ -151,6 +151,7 @@ impl ExternalServiceManager {
 
     pub(super) async fn spawn_role_reconciler(&self, service_id: i32, service_name: String) {
         let registry = self.dns_registry.clone();
+        let primary_endpoints = self.primary_endpoints.clone();
 
         let mut shutdowns = self.reconciler_shutdowns.lock().await;
         if shutdowns.contains_key(&service_id) {
@@ -180,6 +181,7 @@ impl ExternalServiceManager {
                 let task_db = db.clone();
                 let task_encryption = encryption.clone();
                 let task_registry = registry.clone();
+                let task_endpoints = primary_endpoints.clone();
                 let task_name = service_name.clone();
                 let task_shutdown = shutdown.clone();
                 // Wrap the future in AssertUnwindSafe + catch_unwind so
@@ -191,6 +193,7 @@ impl ExternalServiceManager {
                         task_db,
                         task_encryption,
                         task_registry,
+                        task_endpoints,
                         service_id,
                         task_name,
                         task_shutdown,

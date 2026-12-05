@@ -138,10 +138,12 @@ fn protocol(protocol: PortProtocol) -> &'static str {
 /// external URL is given `TEMPS_API_URL` on this name (the internal URL).
 pub const DEPLOYMENT_HOST_GATEWAY: &str = "host.docker.internal:host-gateway";
 
-/// `extra_hosts` for `spec`: the host-gateway name for deployments, which
-/// call the Temps API on it; nothing for sandboxes (they manage their own
-/// egress), databases, or a container sharing another's network namespace
-/// (Docker refuses host entries there).
+/// `extra_hosts` for `spec`: for deployments, the host-gateway name, which
+/// they call the Temps API on, and the node's own entries
+/// ([`NetworkAttachment::hosts`](temps_workload::NetworkAttachment), such as
+/// the PostgreSQL HA primary endpoint); nothing for sandboxes (they manage
+/// their own egress), databases, or a container sharing another's network
+/// namespace (Docker refuses host entries there).
 fn deployment_host_gateway(spec: &InstanceSpec, attach: &Attachments) -> Option<Vec<String>> {
     let shares_namespace = attach
         .network
@@ -149,9 +151,11 @@ fn deployment_host_gateway(spec: &InstanceSpec, attach: &Attachments) -> Option<
         .as_deref()
         .is_some_and(|mode| mode.starts_with("container:"));
     match spec.security {
-        SecurityProfile::Trusted | SecurityProfile::HostPrivileged if !shares_namespace => {
-            Some(vec![DEPLOYMENT_HOST_GATEWAY.to_string()])
-        }
+        SecurityProfile::Trusted | SecurityProfile::HostPrivileged if !shares_namespace => Some(
+            std::iter::once(DEPLOYMENT_HOST_GATEWAY.to_string())
+                .chain(attach.network.hosts.iter().cloned())
+                .collect(),
+        ),
         SecurityProfile::Trusted
         | SecurityProfile::HostPrivileged
         | SecurityProfile::Untrusted
@@ -1059,6 +1063,32 @@ mod tests {
         let mut shared = attach();
         shared.network.primary = Some("container:sidecar".into());
         let body = container_create_body(&spec(), &shared, vec![]);
+        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
+    }
+
+    /// The node's own entries (the PostgreSQL HA primary endpoint) reach a
+    /// deployment's `/etc/hosts` after the host gateway, and never a sandbox
+    /// or a container sharing another's namespace.
+    #[test]
+    fn a_deployment_gets_the_nodes_host_entries() {
+        let mut with_endpoint = attach();
+        with_endpoint.network.hosts = vec!["temps-node.internal:172.18.0.1".to_string()];
+        let body = container_create_body(&spec(), &with_endpoint, vec![]);
+        assert_eq!(
+            body.host_config.expect("host config").extra_hosts,
+            Some(vec![
+                "host.docker.internal:host-gateway".to_string(),
+                "temps-node.internal:172.18.0.1".to_string(),
+            ])
+        );
+
+        let mut sandbox = spec();
+        sandbox.security = SecurityProfile::Untrusted;
+        let body = container_create_body(&sandbox, &with_endpoint, vec![]);
+        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
+        let mut data = spec();
+        data.security = SecurityProfile::Data;
+        let body = container_create_body(&data, &with_endpoint, vec![]);
         assert_eq!(body.host_config.expect("host config").extra_hosts, None);
     }
 
