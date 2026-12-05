@@ -77,16 +77,11 @@ impl ExternalServiceManager {
             admin_database
         };
 
-        // Build multi-host connection string from running data nodes (not monitor)
+        // Running data nodes (not the monitor), in the order drivers try them.
         let data_nodes: Vec<&ServiceMemberInfo> = members
             .iter()
             .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
             .collect();
-
-        let mut env_vars = HashMap::new();
-        env_vars.insert("POSTGRES_USER".to_string(), username.clone());
-        env_vars.insert("POSTGRES_PASSWORD".to_string(), password.clone());
-        env_vars.insert("POSTGRES_DB".to_string(), database.clone());
 
         if data_nodes.is_empty() {
             // No running data nodes — still return credentials but no URL
@@ -94,76 +89,40 @@ impl ExternalServiceManager {
                 "Cluster service {} has no running data nodes, POSTGRES_URL will be empty",
                 service.id
             );
+            let mut env_vars = HashMap::new();
+            env_vars.insert("POSTGRES_USER".to_string(), username);
+            env_vars.insert("POSTGRES_PASSWORD".to_string(), password);
+            env_vars.insert("POSTGRES_DB".to_string(), database);
             return Ok(Some(env_vars));
         }
 
-        // Inline per-host ports (`host1:port1,host2:port2/db`) are the
-        // standard PostgreSQL multi-host URI form (libpq connection-string
-        // docs, "Specifying Multiple Hosts") and are what real libpq,
-        // psycopg2/3, tokio-postgres/sqlx, node-postgres, and Go's
-        // actively-maintained `jackc/pgx` all parse correctly -- verified
-        // live against this exact cluster's real hosts/ports with pgx's
-        // `stdlib` driver (`target_session_attrs=read-write` correctly
-        // landed on the primary). Go's OTHER popular driver, `lib/pq`,
-        // cannot parse this (or any multi-host DSN) at all in its latest
-        // *released* version (v1.10.9) -- multi-host/`target_session_attrs`
-        // support exists only on lib/pq's unreleased `master` branch, and
-        // the project itself has been in maintenance mode since 2022,
-        // pointing new users at `pgx` instead. That's a real gap for any
-        // app still on lib/pq, but it's a limitation of that specific,
-        // now-unmaintained driver, not a malformed connection string --
-        // reformatting the URI to work around lib/pq's parser (e.g. moving
-        // ports into a `?port=` query parameter) does not actually fix
-        // lib/pq (verified live: it fails identically either way) and
-        // would make the string non-standard for every driver that DOES
-        // support this correctly today.
-        let hosts: Vec<String> = data_nodes
-            .iter()
-            .map(|n| {
-                let host = n
-                    .hostname
-                    .clone()
-                    .unwrap_or_else(|| n.container_name.clone());
-                let port = n.port.unwrap_or(5432);
-                format!(
-                    "{}:{}",
-                    crate::externalsvc::postgres_cluster::uri_host(&host),
-                    port
-                )
-            })
-            .collect();
+        // The single-host URL should name the writable member. Only a
+        // deployment (a resource is being provisioned) asks the monitor:
+        // previews and name listings must not wait on it, and the deployment
+        // is what bakes the value in.
+        let primary = if resource_name.is_some() {
+            let health = self.cluster_health(service).await;
+            let primary = healthy_writable_primary_nodename(&health).map(str::to_string);
+            if primary.is_none() {
+                warn!(
+                    service_id = service.id,
+                    monitor_error = health.monitor_error.as_deref().unwrap_or("none"),
+                    "No single healthy writable primary reported for cluster service; \
+                     POSTGRES_PRIMARY_URL falls back to the first running data member"
+                );
+            }
+            primary
+        } else {
+            None
+        };
 
-        let encoded_password = urlencoding::encode(&password);
-
-        let postgres_url = format!(
-            "postgresql://{}:{}@{}/{}?target_session_attrs=read-write",
-            urlencoding::encode(&username),
-            encoded_password,
-            hosts.join(","),
-            database,
-        );
-
-        let host_list = data_nodes
-            .iter()
-            .map(|n| {
-                n.hostname
-                    .clone()
-                    .unwrap_or_else(|| n.container_name.clone())
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-
-        let port = data_nodes
-            .first()
-            .and_then(|n| n.port)
-            .unwrap_or(5432)
-            .to_string();
-
-        env_vars.insert("POSTGRES_URL".to_string(), postgres_url);
-        env_vars.insert("POSTGRES_HOST".to_string(), host_list);
-        env_vars.insert("POSTGRES_PORT".to_string(), port);
-
-        Ok(Some(env_vars))
+        Ok(Some(cluster_app_env_vars(
+            &username,
+            &password,
+            &database,
+            &data_nodes,
+            primary.as_deref(),
+        )))
     }
 
     pub async fn get_service_environment_variables(
@@ -1227,6 +1186,78 @@ impl temps_core::SandboxRuntimeCredentialsProvider for ExternalServiceManager {
     }
 }
 
+/// The variables an app linked to a PostgreSQL HA cluster gets, from its
+/// running data members (non-empty, in the order drivers should try them).
+///
+/// - `POSTGRES_URL`: the multi-host URL libpq-family drivers fail over with
+///   (see [`temps_providers_postgres::app_connection`] for its parameters).
+/// - `POSTGRES_PRIMARY_URL`: a single-host URL for drivers that cannot parse
+///   the multi-host form (node-postgres), naming `primary` (the member the
+///   monitor reports writable) or, when that is unknown, the first member.
+/// - `PGCONNECT_TIMEOUT`: the per-host connect bound, a variable because in
+///   the URL it breaks asyncpg.
+/// - `POSTGRES_HOST` / `POSTGRES_PORT`: the member hosts and the first
+///   member's port, as before.
+fn cluster_app_env_vars(
+    username: &str,
+    password: &str,
+    database: &str,
+    data_nodes: &[&ServiceMemberInfo],
+    primary: Option<&str>,
+) -> HashMap<String, String> {
+    use temps_providers_postgres::app_connection as conn;
+
+    let hosts: Vec<(String, i32)> = data_nodes
+        .iter()
+        .map(|n| {
+            (
+                n.hostname
+                    .clone()
+                    .unwrap_or_else(|| n.container_name.clone()),
+                n.port.unwrap_or(5432),
+            )
+        })
+        .collect();
+    let host_refs: Vec<(&str, i32)> = hosts.iter().map(|(h, p)| (h.as_str(), *p)).collect();
+
+    let mut env_vars = HashMap::new();
+    env_vars.insert("POSTGRES_USER".to_string(), username.to_string());
+    env_vars.insert("POSTGRES_PASSWORD".to_string(), password.to_string());
+    env_vars.insert("POSTGRES_DB".to_string(), database.to_string());
+    env_vars.insert(
+        "POSTGRES_URL".to_string(),
+        conn::ha_app_url(username, password, &host_refs, database),
+    );
+
+    let single = primary
+        .and_then(|name| data_nodes.iter().position(|n| n.container_name == name))
+        .or((!host_refs.is_empty()).then_some(0))
+        .and_then(|index| host_refs.get(index));
+    if let Some((host, port)) = single {
+        env_vars.insert(
+            conn::PRIMARY_URL_ENV.to_string(),
+            conn::single_host_app_url(username, password, host, *port, database),
+        );
+    }
+    env_vars.insert(
+        conn::CONNECT_TIMEOUT_ENV.to_string(),
+        conn::CONNECT_TIMEOUT_SECS.to_string(),
+    );
+    env_vars.insert(
+        "POSTGRES_HOST".to_string(),
+        host_refs
+            .iter()
+            .map(|(h, _)| *h)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    env_vars.insert(
+        "POSTGRES_PORT".to_string(),
+        host_refs.first().map_or(5432, |(_, p)| *p).to_string(),
+    );
+    env_vars
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,6 +1270,132 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use temps_entities::project_services;
+
+    fn data_member(ordinal: i32, hostname: Option<&str>, port: Option<i32>) -> ServiceMemberInfo {
+        ServiceMemberInfo {
+            id: ordinal,
+            role: "replica".to_string(),
+            node_id: Some(ordinal),
+            container_name: format!("postgres-orders-node-{ordinal}"),
+            hostname: hostname.map(str::to_string),
+            port,
+            status: "running".to_string(),
+            ordinal,
+            compute_ip: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            live_state: None,
+        }
+    }
+
+    fn two_members() -> Vec<ServiceMemberInfo> {
+        vec![
+            data_member(1, Some("orders-1.orders.temps.local"), Some(6041)),
+            data_member(2, Some("orders-2.orders.temps.local"), Some(6042)),
+        ]
+    }
+
+    /// The variables a linked app reads keep their names and shapes, and the
+    /// multi-host URL gains the dead-peer bound (F-ha-5).
+    #[test]
+    fn a_cluster_link_keeps_every_existing_variable_and_bounds_the_hang() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None);
+
+        assert_eq!(
+            env["POSTGRES_URL"],
+            "postgresql://app:secret@orders-1.orders.temps.local:6041,\
+             orders-2.orders.temps.local:6042/orders_prod\
+             ?target_session_attrs=read-write&tcp_user_timeout=30000"
+        );
+        assert_eq!(
+            env["POSTGRES_HOST"],
+            "orders-1.orders.temps.local,orders-2.orders.temps.local"
+        );
+        assert_eq!(env["POSTGRES_PORT"], "6041");
+        assert_eq!(env["POSTGRES_USER"], "app");
+        assert_eq!(env["POSTGRES_PASSWORD"], "secret");
+        assert_eq!(env["POSTGRES_DB"], "orders_prod");
+        assert_eq!(env["PGCONNECT_TIMEOUT"], "3");
+    }
+
+    /// node-postgres cannot parse the multi-host URL (F-app-5); it gets a
+    /// single-host one naming the member the monitor reports writable.
+    #[test]
+    fn the_single_host_url_names_the_live_primary() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars(
+            "app",
+            "secret",
+            "orders_prod",
+            &refs,
+            Some("postgres-orders-node-2"),
+        );
+        assert_eq!(
+            env["POSTGRES_PRIMARY_URL"],
+            "postgresql://app:secret@orders-2.orders.temps.local:6042/orders_prod"
+        );
+    }
+
+    /// With the primary unknown (monitor unreachable, or a member the list
+    /// does not hold), the first member stands in: the same host libpq tries
+    /// first.
+    #[test]
+    fn the_single_host_url_falls_back_to_the_first_member() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        for primary in [None, Some("postgres-orders-node-9")] {
+            let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, primary);
+            assert_eq!(
+                env["POSTGRES_PRIMARY_URL"],
+                "postgresql://app:secret@orders-1.orders.temps.local:6041/orders_prod",
+                "primary {primary:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_without_hostname_or_port_is_addressed_by_container_name_and_5432() {
+        let members = [data_member(1, None, None)];
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None);
+        assert_eq!(
+            env["POSTGRES_URL"],
+            "postgresql://app:secret@postgres-orders-node-1:5432/orders_prod\
+             ?target_session_attrs=read-write&tcp_user_timeout=30000"
+        );
+        assert_eq!(
+            env["POSTGRES_PRIMARY_URL"],
+            "postgresql://app:secret@postgres-orders-node-1:5432/orders_prod"
+        );
+        assert_eq!(env["POSTGRES_HOST"], "postgres-orders-node-1");
+        assert_eq!(env["POSTGRES_PORT"], "5432");
+    }
+
+    /// A generated or operator-set password can hold any character; both
+    /// URLs percent-encode it while the plain variable keeps it verbatim.
+    #[test]
+    fn a_password_with_uri_delimiters_is_escaped_in_both_urls() {
+        let password = "p@ss:w/rd?#%";
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", password, "orders_prod", &refs, None);
+        let encoded = "p%40ss%3Aw%2Frd%3F%23%25";
+        assert!(
+            env["POSTGRES_URL"].starts_with(&format!("postgresql://app:{encoded}@orders-1.")),
+            "{}",
+            env["POSTGRES_URL"]
+        );
+        assert!(
+            env["POSTGRES_PRIMARY_URL"]
+                .starts_with(&format!("postgresql://app:{encoded}@orders-1.")),
+            "{}",
+            env["POSTGRES_PRIMARY_URL"]
+        );
+        assert_eq!(env["POSTGRES_PASSWORD"], password);
+    }
 
     /// With no runtime option set nothing else reads the project, and an
     /// administrator's access check passes for one that doesn't exist.

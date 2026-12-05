@@ -1153,10 +1153,35 @@ impl ExternalService for PostgresClusterService {
         vec![
             RuntimeEnvVar {
                 name: "POSTGRES_URL".to_string(),
-                description: "Multi-host PostgreSQL connection string with failover support"
+                description: "Multi-host PostgreSQL connection string with failover support, for \
+                              libpq-family drivers (psycopg, asyncpg, pgx, postgres.js)"
                     .to_string(),
-                example: "postgresql://user:pass@host1:5432,host2:5432/db?target_session_attrs=read-write".to_string(),
+                example: crate::app_connection::ha_app_url(
+                    "user",
+                    "pass",
+                    &[("host1", 5432), ("host2", 5432)],
+                    "db",
+                ),
                 sensitive: true,
+            },
+            RuntimeEnvVar {
+                name: crate::app_connection::PRIMARY_URL_ENV.to_string(),
+                description: "Single-host connection string for drivers that cannot parse a \
+                              multi-host URL (node-postgres). Points at the member that was \
+                              primary when the deployment started; it does not follow a \
+                              failover, so redeploy after one"
+                    .to_string(),
+                example: crate::app_connection::single_host_app_url(
+                    "user", "pass", "host1", 5432, "db",
+                ),
+                sensitive: true,
+            },
+            RuntimeEnvVar {
+                name: crate::app_connection::CONNECT_TIMEOUT_ENV.to_string(),
+                description: "Seconds libpq and pgx wait for one host before trying the next"
+                    .to_string(),
+                example: crate::app_connection::CONNECT_TIMEOUT_SECS.to_string(),
+                sensitive: false,
             },
             RuntimeEnvVar {
                 name: "POSTGRES_HOST".to_string(),
@@ -1311,7 +1336,6 @@ impl ExternalService for PostgresClusterService {
         }
 
         let password = cluster_config.password.unwrap_or_default();
-        let encoded_password = urlencoding::encode(&password);
 
         // ADR-011: when every data node carries an FQDN that resolves via
         // the per-node DNS resolver (`*.temps.local`), collapse the multi-host
@@ -1329,28 +1353,30 @@ impl ExternalService for PostgresClusterService {
             // multi-A round-robin; libpq + target_session_attrs lands
             // writes on the primary.
             //
-            // Port: every data node listens on the same container port, so
-            // we read it off the first member.
-            let port = data_nodes[0].port;
-            format!(
-                "postgresql://{}:{}@{}.temps.local:{}/{}?target_session_attrs=read-write",
-                cluster_config.username, encoded_password, self.name, port, cluster_config.database,
+            // Port: read off the first member. Members listen on their own
+            // ports today, so this only reaches every member once they share
+            // one.
+            let vip = format!("{}.temps.local", self.name);
+            crate::app_connection::ha_app_url(
+                &cluster_config.username,
+                &password,
+                &[(vip.as_str(), data_nodes[0].port)],
+                &cluster_config.database,
             )
         } else {
             // Legacy / single-host fallback: emit the explicit multi-host
             // libpq string. Used when DNS isn't wired (no `temps.local`
             // suffix on member hostnames) — typically integration tests
             // or pre-DNS deployments.
-            let hosts: Vec<String> = data_nodes
+            let hosts: Vec<(&str, i32)> = data_nodes
                 .iter()
-                .map(|n| format!("{}:{}", uri_host(&n.hostname), n.port))
+                .map(|n| (n.hostname.as_str(), n.port))
                 .collect();
-            format!(
-                "postgresql://{}:{}@{}/{}?target_session_attrs=read-write",
-                cluster_config.username,
-                encoded_password,
-                hosts.join(","),
-                cluster_config.database,
+            crate::app_connection::ha_app_url(
+                &cluster_config.username,
+                &password,
+                &hosts,
+                &cluster_config.database,
             )
         };
 
