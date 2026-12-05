@@ -3,6 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -139,6 +140,59 @@ test('retrying a failed placement lookup preserves edits and refreshes the limit
     expect(view.getByText(/Default: 1 cores/)).toBeTruthy()
     expect(attempts).toBe(2)
     expect(field.value).toBe('1536')
+  } finally {
+    api.restore()
+  }
+})
+
+test('a settings refetch keeps an unsaved edit instead of resetting it', async () => {
+  const api = mockApi({
+    'GET /v1/sandboxes/resource-defaults': () =>
+      jsonResponse({
+        host_cpu_cores: 2,
+        host_memory_mb: 2048,
+        agent_cpu: 1,
+        agent_memory_mb: 1024,
+      }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  const stored = {
+    sandbox_backend: 'docker',
+    cpu_limit: 1,
+    memory_limit_mb: 1024,
+    stopped_sandbox_retention_days: 7,
+  }
+  client.setQueryData(['platform-settings'], { agent_sandbox: stored })
+  client.setQueryData(['sandbox-status'], null)
+  try {
+    const view = render(settingsTree(client))
+    const field = view.getByLabelText(
+      'Destroy stopped sandboxes after (days)'
+    ) as HTMLInputElement
+    const pids = view.getByLabelText(
+      'Max processes per sandbox'
+    ) as HTMLInputElement
+    expect(field.value).toBe('7')
+
+    // Settings saved elsewhere replace the cached document (the query
+    // notifies its observers on a timer, hence the wait).
+    const refetch = async (agent_sandbox: Record<string, unknown>) => {
+      await act(async () => {
+        client.setQueryData(['platform-settings'], { agent_sandbox })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+    }
+
+    // With nothing edited, the form takes the new stored values.
+    await refetch({ ...stored, max_pids_limit: 512 })
+    expect(pids.value).toBe('512')
+
+    // An unsaved edit survives the next one instead of being reset to 7.
+    fireEvent.change(field, { target: { value: '0' } })
+    await refetch({ ...stored, max_pids_limit: 1024 })
+    expect(field.value).toBe('0')
   } finally {
     api.restore()
   }

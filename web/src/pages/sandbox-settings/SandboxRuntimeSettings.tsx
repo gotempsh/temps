@@ -214,7 +214,10 @@ export function SandboxRuntimeSettings() {
     retry: false,
   })
 
-  if (settings !== loadedSettings) {
+  // Unsaved edits win over a refetch: settings saved elsewhere, or a
+  // background refetch, must not silently reset what the user typed. Once
+  // the draft is saved the form takes the stored values again.
+  if (settings !== loadedSettings && !isDirty) {
     setLoadedSettings(settings)
     if (settings?.agent_sandbox) {
       const s = settings.agent_sandbox
