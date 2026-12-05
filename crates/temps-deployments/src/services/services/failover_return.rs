@@ -20,6 +20,7 @@
 //!   ([`DeploymentService::redeploy_image_for_failover`]), never by a build.
 
 use super::*;
+use crate::jobs::mark_deployment_complete::environment_lifecycle_lock;
 use crate::services::node_service::{
     CONTAINER_STATUS_FAILED_OVER, CONTAINER_STATUS_FAILED_OVER_RECOVERING,
 };
@@ -40,6 +41,10 @@ pub enum ReturnedReplica {
     Dropped,
     /// It is no longer out of routing (another pass or a cleanup handled it).
     AlreadyHandled,
+    /// Its deployment is paused: it stays out of routing, untouched, so a
+    /// pause never ends up with a replica recorded as running, and a pass
+    /// after the resume brings it back.
+    Postponed,
 }
 
 /// Whether `info`, the container Docker reports for `row` on its node, is
@@ -68,10 +73,24 @@ pub(crate) fn still_serves(
 /// Put the failed-over replica `container_row_id` back into routing. Only a
 /// row still out of routing changes, so a concurrent cleanup's outcome is
 /// never overwritten. Returns whether it changed.
+///
+/// Taking the row out of routing retired its runtime health assignment for
+/// good (the `deployment_containers` trigger), and a retired assignment is
+/// never probed again. So the retired assignment is replaced with a fresh one
+/// under the deployment's health revision, as the deploy that created the
+/// replica did, in the same transaction: a replica back in routing is never
+/// left without health checks and their alarms.
 pub(crate) async fn reinstate_failed_over_row(
     db: &temps_database::DbConnection,
     container_row_id: i32,
 ) -> Result<bool, DeploymentError> {
+    let failed = |step: &str, e: DbErr| DeploymentError::DatabaseError {
+        reason: format!(
+            "Failed to put failed-over replica (container row {container_row_id}) back into \
+             routing ({step}): {e}"
+        ),
+    };
+    let txn = db.begin().await.map_err(|e| failed("begin", e))?;
     let result = deployment_containers::Entity::update_many()
         .col_expr(
             deployment_containers::Column::Status,
@@ -86,15 +105,34 @@ pub(crate) async fn reinstate_failed_over_row(
             CONTAINER_STATUS_FAILED_OVER,
             CONTAINER_STATUS_FAILED_OVER_RECOVERING,
         ]))
-        .exec(db)
+        .exec(&txn)
         .await
-        .map_err(|e| DeploymentError::DatabaseError {
-            reason: format!(
-                "Failed to put failed-over replica (container row {container_row_id}) back into \
-                 routing: {e}"
-            ),
-        })?;
-    Ok(result.rows_affected == 1)
+        .map_err(|e| failed("update the container row", e))?;
+    if result.rows_affected != 1 {
+        return Ok(false);
+    }
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM runtime_health_assignments \
+         WHERE container_record_id = $1 AND retired_at IS NOT NULL",
+        [container_row_id.into()],
+    ))
+    .await
+    .map_err(|e| failed("drop the retired health assignment", e))?;
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO runtime_health_assignments (id, revision_id, container_record_id, node_id) \
+         SELECT $2, r.id, c.id, c.node_id \
+           FROM deployment_containers c \
+           JOIN runtime_health_revisions r ON r.deployment_id = c.deployment_id \
+          WHERE c.id = $1 \
+         ON CONFLICT (container_record_id) DO NOTHING",
+        [container_row_id.into(), uuid::Uuid::new_v4().into()],
+    ))
+    .await
+    .map_err(|e| failed("restore the health assignment", e))?;
+    txn.commit().await.map_err(|e| failed("commit", e))?;
+    Ok(true)
 }
 
 impl DeploymentService {
@@ -103,6 +141,11 @@ impl DeploymentService {
     /// put it back into routing or drop it ([`ReturnedReplica`]). An error
     /// (the node could not be asked, a removal failed) leaves the row as it
     /// is, for the next health check.
+    ///
+    /// Runs under the environment's lifecycle lock, with the deployment's
+    /// state read again once it holds it, like pause and resume: a pause
+    /// only stops the replicas in routing, so one put back into routing
+    /// while the deployment is paused would keep running under it.
     pub async fn bring_back_failed_over_replica(
         &self,
         container_row_id: i32,
@@ -127,6 +170,38 @@ impl DeploymentService {
             // Only a worker's replicas are failed over.
             return Ok(ReturnedReplica::AlreadyHandled);
         };
+        let load_deployment = || async {
+            deployments::Entity::find_by_id(row.deployment_id)
+                .one(self.db.as_ref())
+                .await
+                .map_err(|e| DeploymentError::DatabaseError {
+                    reason: format!(
+                        "Failed to load deployment {} of failed-over replica (container row \
+                         {container_row_id}): {e}",
+                        row.deployment_id
+                    ),
+                })
+        };
+        let Some(deployment) = load_deployment().await? else {
+            return Ok(ReturnedReplica::AlreadyHandled);
+        };
+        let lifecycle_lock = environment_lifecycle_lock(deployment.environment_id);
+        let _lifecycle_guard = lifecycle_lock.lock().await;
+        let Some(deployment) = load_deployment().await? else {
+            return Ok(ReturnedReplica::AlreadyHandled);
+        };
+        if !super::lifecycle::PAUSABLE_DEPLOYMENT_STATES.contains(&deployment.state.as_str()) {
+            debug!(
+                node_id,
+                deployment_id = deployment.id,
+                state = %deployment.state,
+                container_row_id,
+                "Node recovered, but the replica's deployment is not serving; leaving its \
+                 failed-over replica for after a resume"
+            );
+            return Ok(ReturnedReplica::Postponed);
+        }
+
         let location = format!("node {node_id}");
         let deployer = self.deployer_for_node(Some(node_id)).await?;
         let inspected = tokio::time::timeout(
@@ -177,6 +252,36 @@ impl DeploymentService {
             );
         }
 
+        // A replica the workload plane started is retired through the plane,
+        // as every other teardown does: removed only from its node, the
+        // workload would outlive it, and the plane would start it again.
+        let workload = crate::services::plane_deployer::deployment_replica_workload(
+            self.db.as_ref(),
+            row.deployment_id,
+            &row.container_id,
+        )
+        .await
+        .map_err(|e| DeploymentError::ContainerOperation {
+            container_id: row.container_id.clone(),
+            operation: "look up the workload of",
+            location: location.clone(),
+            reason: e.to_string(),
+        })?;
+        if let Some(workload) = workload {
+            crate::services::plane_deployer::retire_replica_workload(
+                self.workload_plane.get().map(Arc::as_ref),
+                row.deployment_id,
+                &row.container_id,
+                workload,
+            )
+            .await
+            .map_err(|e| DeploymentError::ContainerOperation {
+                container_id: row.container_id.clone(),
+                operation: "retire",
+                location: location.clone(),
+                reason: e.to_string(),
+            })?;
+        }
         if info.is_some() {
             crate::services::node_service::remove_owned_container(
                 deployer.as_ref(),
@@ -206,14 +311,31 @@ impl DeploymentService {
     /// deployment's image, without a build: a recovery redeploy (fenced like
     /// every failover recovery) when the deployment runs a recorded image.
     /// Returns `false`, queuing nothing, when the deployment was built from
-    /// source: rebuilding it would replace every replica on every node for
-    /// the sake of the ones that are missing.
+    /// source (or is gone): rebuilding it would replace every replica on
+    /// every node for the sake of the ones that are missing. That is decided
+    /// from the recorded image alone, before any source input is checked, so
+    /// a deployment whose source can no longer be rebuilt is not an error
+    /// retried every pass.
     pub async fn redeploy_image_for_failover(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: i32,
     ) -> Result<bool, DeploymentError> {
+        let recorded_image = deployments::Entity::find_by_id(deployment_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(|e| DeploymentError::DatabaseError {
+                reason: format!(
+                    "Failed to read the recorded image of deployment {deployment_id} to replace \
+                     its failed-over replicas: {e}"
+                ),
+            })?
+            .and_then(|deployment| deployment.metadata)
+            .and_then(|metadata| metadata.external_image_ref);
+        if recorded_image.is_none() {
+            return Ok(false);
+        }
         let source = self
             .plan_redeploys(&[(project_id, environment_id, deployment_id)])
             .await?
@@ -432,6 +554,32 @@ mod tests {
             rows.push(row.id);
         }
 
+        // The deployment has a runtime health revision, and the failover
+        // retired the first replica's assignment.
+        let revision = uuid::Uuid::new_v4();
+        let retired = uuid::Uuid::new_v4();
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO runtime_health_revisions (id, project_id, environment_id, deployment_id, \
+             configuration) VALUES ($1, $2, $3, $4, '{}'::jsonb)",
+            [
+                revision.into(),
+                project.id.into(),
+                environment.id.into(),
+                deployment.id.into(),
+            ],
+        ))
+        .await
+        .expect("revision");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO runtime_health_assignments (id, revision_id, container_record_id, \
+             retired_at) VALUES ($1, $2, $3, clock_timestamp())",
+            [retired.into(), revision.into(), rows[0].into()],
+        ))
+        .await
+        .expect("retired assignment");
+
         assert!(reinstate_failed_over_row(db.as_ref(), rows[0])
             .await
             .unwrap());
@@ -445,6 +593,36 @@ mod tests {
         assert!(!reinstate_failed_over_row(db.as_ref(), rows[0])
             .await
             .unwrap());
+
+        // Each replica back in routing has a live health assignment again,
+        // the first one a fresh one in place of the retired.
+        let assignments = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id, container_record_id, retired_at IS NULL AS live \
+                 FROM runtime_health_assignments ORDER BY container_record_id",
+                [],
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<uuid::Uuid>("", "id").unwrap(),
+                    row.try_get::<i32>("", "container_record_id").unwrap(),
+                    row.try_get::<bool>("", "live").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            assignments
+                .iter()
+                .map(|(_, row, live)| (*row, *live))
+                .collect::<Vec<_>>(),
+            vec![(rows[0], true), (rows[1], true)],
+            "the settled row gets none"
+        );
+        assert_ne!(assignments[0].0, retired);
 
         let stored: Vec<(Option<String>, bool)> = deployment_containers::Entity::find()
             .filter(deployment_containers::Column::Id.is_in(rows.clone()))
@@ -466,6 +644,140 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A paused deployment's failed-over replica is left out of routing,
+    /// untouched and without asking its node; a deployment with no recorded
+    /// image is never redeployed for a missing replica, whatever its source.
+    #[tokio::test]
+    async fn a_paused_or_source_built_deployment_is_left_as_it_is() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{nodes, preset::Preset, upstream_config::UpstreamList};
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping: Docker runtime unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("could not create the test database: {error}"),
+        };
+        let db = database.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("Shop".into()),
+            slug: Set("shop".into()),
+            repo_owner: Set("owner".into()),
+            repo_name: Set("repo".into()),
+            main_branch: Set("main".into()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            is_deleted: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let environment = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".into()),
+            slug: Set("production".into()),
+            host: Set("shop.example.test".into()),
+            subdomain: Set("shop".into()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("environment");
+        // The worker's address answers nothing: the pass must not ask it.
+        let node = nodes::ActiveModel {
+            name: Set("worker-back".into()),
+            token_hash: Set("unused".into()),
+            token_encrypted: Set(None),
+            address: Set("https://127.0.0.1:1".into()),
+            private_address: Set("127.0.0.1".into()),
+            role: Set("worker".into()),
+            status: Set("active".into()),
+            labels: Set(serde_json::json!({})),
+            capacity: Set(serde_json::json!({})),
+            dns_resolver_consecutive_failures: Set(0),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("node");
+        let deployment = |state: &'static str, image: Option<&'static str>| {
+            deployments::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                slug: Set(format!("shop-{state}")),
+                state: Set(state.into()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    external_image_ref: image.map(str::to_string),
+                    ..Default::default()
+                })),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let paused = deployment("paused", Some("registry.example.test/shop:1"))
+            .await
+            .expect("paused deployment");
+        let from_source = deployment("completed", None)
+            .await
+            .expect("source deployment");
+        let row = deployment_containers::ActiveModel {
+            deployment_id: Set(paused.id),
+            node_id: Set(Some(node.id)),
+            container_id: Set("paused-replica".into()),
+            container_name: Set("paused-replica".into()),
+            container_port: Set(Some(3000)),
+            host_port: Set(Some(32000)),
+            status: Set(Some(CONTAINER_STATUS_FAILED_OVER.into())),
+            created_at: Set(now),
+            deployed_at: Set(now),
+            deleted_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("container row");
+
+        let service = super::super::tests::create_deployment_service_for_test(db.clone());
+        assert_eq!(
+            service
+                .bring_back_failed_over_replica(row.id, project.id)
+                .await
+                .expect("a paused deployment is not an error"),
+            ReturnedReplica::Postponed
+        );
+        let stored = deployment_containers::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(
+            (stored.status.as_deref(), stored.deleted_at.is_some()),
+            (Some(CONTAINER_STATUS_FAILED_OVER), true),
+            "still out of routing"
+        );
+
+        assert!(!service
+            .redeploy_image_for_failover(project.id, environment.id, from_source.id)
+            .await
+            .expect("classified from the recorded image alone"));
+        assert!(!service
+            .redeploy_image_for_failover(project.id, environment.id, i32::MAX)
+            .await
+            .expect("a deployment that is gone has nothing to replace"));
     }
 
     #[test]

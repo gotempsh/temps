@@ -140,21 +140,6 @@ pub(super) fn start_node_control(
                     }
                 }
 
-                // Restore the replicas a failover took out of routing on nodes
-                // that are sending heartbeats again.
-                if let Some(ref deployment_service) = deployment_service_for_failover {
-                    let restored =
-                        restore_recovered_replicas(&health_node_service, deployment_service).await;
-                    if restored != Default::default() {
-                        tracing::info!(
-                            reinstated = restored.reinstated,
-                            dropped = restored.dropped,
-                            redeployed = restored.redeployed,
-                            "Node health check: reconciled the failed-over replicas of recovered                              node(s)"
-                        );
-                    }
-                }
-
                 // Alert on node resource pressure (CPU/mem/disk) against the
                 // operator-configurable thresholds in settings.multi_node.
                 if let (Some(ref alarm_service), Some(ref config_service)) =
@@ -203,6 +188,36 @@ pub(super) fn start_node_control(
             std::time::Duration::from_secs(60),
         );
         debug!("Node alarm recovery started (every 60s)");
+    }
+
+    // Restore the replicas a failover took out of routing on nodes that are
+    // sending heartbeats again. Each replica is inspected on its node, so a
+    // pass can take a while: its own task, like the superseded-container
+    // cleanup below, so it never delays offline detection and failover, and
+    // one loop awaiting each pass, so passes never overlap and none is
+    // cancelled half way through a replica.
+    if let Some(deployment_service) =
+        service_context.get_service::<temps_deployments::DeploymentService>()
+    {
+        let return_node_service = node_service.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let restored =
+                    restore_recovered_replicas(&return_node_service, &deployment_service).await;
+                if restored != Default::default() {
+                    tracing::info!(
+                        reinstated = restored.reinstated,
+                        dropped = restored.dropped,
+                        redeployed = restored.redeployed,
+                        "Reconciled the failed-over replicas of recovered node(s)"
+                    );
+                }
+            }
+        });
+        debug!("Failed-over replica return started (every 60s)");
     }
 
     // Remove containers of superseded deployments that their deploy could

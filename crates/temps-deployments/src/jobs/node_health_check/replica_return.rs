@@ -51,6 +51,7 @@ pub(super) trait ReturnTargets: Send + Sync {
     ) -> Result<bool, DeploymentError>;
     async fn mark_recovery_queued(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn settle(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
+    async fn defer(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
 }
 
 struct LiveReturnTargets<'a> {
@@ -114,6 +115,12 @@ impl ReturnTargets for LiveReturnTargets<'_> {
             .settle_failed_over_replicas(container_row_ids)
             .await
     }
+
+    async fn defer(&self, container_row_ids: &[i32]) -> Result<u64, NodeError> {
+        self.node_service
+            .defer_failed_over_replicas(container_row_ids)
+            .await
+    }
 }
 
 /// Restore the replica count of deployments whose replicas a failover took
@@ -168,6 +175,9 @@ pub(super) async fn restore_with(
     };
 
     let mut unanswered_nodes: HashSet<i32> = HashSet::new();
+    // Rows not checked because their node did not answer: moved behind the
+    // rest at the end of the pass, so they cannot hold every later pass.
+    let mut deferred: Vec<i32> = Vec::new();
     for (deployment, group) in group_by_deployment(&replicas) {
         let rows: Vec<i32> = group.iter().map(|r| r.container_row_id).collect();
         if !deployment.is_current() {
@@ -188,6 +198,7 @@ pub(super) async fn restore_with(
         let mut dropped = Vec::new();
         for replica in &group {
             if unanswered_nodes.contains(&replica.node_id) {
+                deferred.push(replica.container_row_id);
                 continue;
             }
             match targets
@@ -197,8 +208,12 @@ pub(super) async fn restore_with(
                 Ok(ReturnedReplica::Reinstated) => reinstated += 1,
                 Ok(ReturnedReplica::Dropped) => dropped.push(replica.container_row_id),
                 Ok(ReturnedReplica::AlreadyHandled) => {}
+                // Paused: left out of routing as it is, for a pass after the
+                // resume, and behind the rows that can be handled now.
+                Ok(ReturnedReplica::Postponed) => deferred.push(replica.container_row_id),
                 Err(e) => {
                     unanswered_nodes.insert(replica.node_id);
+                    deferred.push(replica.container_row_id);
                     tracing::warn!(
                         node_id = replica.node_id,
                         project_id = replica.project_id,
@@ -224,7 +239,7 @@ pub(super) async fn restore_with(
                     environment_id = deployment.environment_id,
                     deployment_id = deployment.deployment_id,
                     "Replicas are back in routing, but the immediate route reload could not be \
-                     requested; the next periodic reload serves them: {}",
+                     requested; the route table's periodic reconcile serves them within a minute: {}",
                     e
                 );
             }
@@ -283,16 +298,27 @@ pub(super) async fn restore_with(
                     );
                 }
             }
-            Err(e) => tracing::error!(
-                project_id = deployment.project_id,
-                environment_id = deployment.environment_id,
-                deployment_id = deployment.deployment_id,
-                node_id = deployment.node_id,
-                "Node recovered without some of its replicas, and replacing them could not be \
-                 queued; retrying next health check: {}",
-                e
-            ),
+            Err(e) => {
+                tracing::error!(
+                    project_id = deployment.project_id,
+                    environment_id = deployment.environment_id,
+                    deployment_id = deployment.deployment_id,
+                    node_id = deployment.node_id,
+                    "Node recovered without some of its replicas, and replacing them could not \
+                     be queued; retrying next health check: {}",
+                    e
+                );
+                deferred.extend_from_slice(&dropped);
+            }
         }
+    }
+    if let Err(e) = targets.defer(&deferred).await {
+        tracing::error!(
+            rows = deferred.len(),
+            "Failed to move unchecked failed-over replicas behind the others; they are retried \
+             first on the next health check: {}",
+            e
+        );
     }
     summary
 }
@@ -320,6 +346,7 @@ mod tests {
         redeploys: Vec<i32>,
         queued: Vec<Vec<i32>>,
         settled: Vec<Vec<i32>>,
+        deferred: Vec<i32>,
     }
 
     struct FakeTargets {
@@ -396,6 +423,11 @@ mod tests {
 
         async fn settle(&self, rows: &[i32]) -> Result<u64, NodeError> {
             self.recorded().settled.push(rows.to_vec());
+            Ok(rows.len() as u64)
+        }
+
+        async fn defer(&self, rows: &[i32]) -> Result<u64, NodeError> {
+            self.recorded().deferred.extend_from_slice(rows);
             Ok(rows.len() as u64)
         }
     }
@@ -525,5 +557,41 @@ mod tests {
             "node 3 was skipped after its timeout"
         );
         assert!(recorded.redeploys.is_empty() && recorded.settled.is_empty());
+        assert_eq!(
+            recorded.deferred,
+            vec![1, 2],
+            "the rows node 3 did not answer for go behind the others, so later passes reach \
+             other recovered nodes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_deployments_replicas_wait_behind_the_others_untouched() {
+        let targets = FakeTargets::new(
+            vec![replica(1, 3, 12, 12), replica(2, 4, 13, 13)],
+            |row| {
+                Ok(if row == 1 {
+                    ReturnedReplica::Postponed
+                } else {
+                    ReturnedReplica::Reinstated
+                })
+            },
+            true,
+        );
+        let summary = restore_with(&targets, chrono::Utc::now()).await;
+        assert_eq!(summary.reinstated, 1);
+        let recorded = targets.recorded();
+        assert_eq!(recorded.bring_back, vec![1, 2]);
+        assert_eq!(
+            recorded.reloads,
+            vec![(9, 13)],
+            "no reload for the paused one"
+        );
+        assert!(recorded.redeploys.is_empty() && recorded.settled.is_empty());
+        assert_eq!(
+            recorded.deferred,
+            vec![1],
+            "kept for a pass after the resume"
+        );
     }
 }
