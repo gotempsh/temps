@@ -40,7 +40,9 @@ describe('clusterDnsWarning', () => {
     expect(warning?.remedy).toContain('Recreate the container')
     expect(warning?.remedy).toContain('restarting keeps the old resolver')
     expect(warning?.remedy).toContain('existing data volume')
-    expect(warning?.remedy).toContain('deleting the service deletes it')
+    // The same action covers an imported container, which deleting the
+    // service only forgets: what deleting does is the server's reason to say.
+    expect(warning?.remedy).not.toContain('deleting the service')
   })
 
   test('a control-plane container is fixed by stopping and starting the service', () => {

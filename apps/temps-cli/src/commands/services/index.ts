@@ -1146,7 +1146,7 @@ function clusterDnsFix(status: ServiceClusterDnsStatus): string[] {
       ]
     case 'recreate_container':
       return [
-        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data; deleting the service deletes it.',
+        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data.',
       ]
     case null:
     case undefined:

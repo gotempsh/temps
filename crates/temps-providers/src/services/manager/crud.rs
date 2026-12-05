@@ -29,7 +29,7 @@ fn generated_schedule_loses_last_target(
 
 /// The operator's container behind an imported service, as import stamped it
 /// into the stored parameters. Managed services have no such parameter.
-fn imported_container_name(
+pub(super) fn imported_container_name(
     parameters: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Option<&str> {
     parameters

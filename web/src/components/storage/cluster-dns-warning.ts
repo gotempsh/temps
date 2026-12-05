@@ -18,7 +18,7 @@ function remedyFor(action: ServiceClusterDnsStatus['action']): string | null {
     case 'stop_and_start_service':
       return 'Stop and Start the service to recreate the container (data is kept).'
     case 'recreate_container':
-      return 'Recreate the container to fix it; restarting keeps the old resolver. Mount the existing data volume in the new container to keep the data: deleting the service deletes it.'
+      return 'Recreate the container to fix it; restarting keeps the old resolver. Mount the existing data volume in the new container to keep the data.'
     case null:
     case undefined:
       return null

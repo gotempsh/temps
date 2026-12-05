@@ -398,7 +398,10 @@ describe('services show: cluster DNS', () => {
     expect(lines[0]).toBe(reason)
     expect(lines[1]).toContain('recreate the container')
     expect(lines[1]).toContain('keeps the old resolver')
-    expect(lines[1]).toContain('deleting the service deletes it')
+    expect(lines[1]).toContain('existing data volume')
+    // Also the fix for an imported container, which deleting the service
+    // only forgets: what deleting does is the server's reason to say.
+    expect(lines[1]).not.toContain('deleting the service')
   })
 
   test('a control-plane container prints the reason and the stop and start that fixes it', () => {

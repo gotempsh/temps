@@ -12,8 +12,9 @@
 //!
 //! On the control plane, Starting a PostgreSQL service recreates a container
 //! that lacks the resolver, keeping its data volume (the config-drift check
-//! in `temps_providers_postgres`), so the fix there is Stop then Start. A
-//! worker's agent does not, so a worker's container needs recreating by hand.
+//! in `temps_providers_postgres`), so the fix there is Stop then Start. That
+//! check skips an imported service, whose container is the operator's, and a
+//! worker's agent does not run it: those containers need recreating by hand.
 //!
 //! This is read from `docker inspect`, never by running anything in the
 //! container, and it changes nothing: the operator decides when to recreate
@@ -63,14 +64,15 @@ pub enum ClusterDnsReadiness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterDnsAction {
-    /// Recreate the service's container on its worker. A restart is not
-    /// enough: Docker keeps a container's resolver settings across restarts.
-    /// Temps has no operation for this on a worker yet; a container that
-    /// mounts the service's existing data volume keeps its data.
+    /// Recreate the service's container by hand: one on a worker, or an
+    /// imported one, which Temps does not replace. A restart is not enough:
+    /// Docker keeps a container's resolver settings across restarts. A
+    /// container that mounts the service's existing data volume keeps its
+    /// data.
     RecreateContainer,
     /// Stop the service, then Start it: on the control plane, Start
-    /// recreates a container that lacks the cluster resolver, with the same
-    /// data volume, so the data is kept.
+    /// recreates a container Temps created that lacks the cluster resolver,
+    /// with the same data volume, so the data is kept.
     StopAndStartService,
 }
 
@@ -147,6 +149,8 @@ pub(crate) struct ClusterDnsFacts {
     pub service_id: i32,
     pub service_name: String,
     pub is_cluster: bool,
+    /// Imported from a container the operator runs: Temps never recreates it.
+    pub imported: bool,
     /// Whether this service's backups run in its container (WAL-G).
     pub backs_up_from_container: bool,
     pub host: ServiceHost,
@@ -179,6 +183,21 @@ pub(crate) fn control_plane_reason(service_name: &str) -> String {
          container that lacks the resolver, with the same data volume. Restarting the container \
          alone does not, because Docker keeps a container's resolver until the container is \
          replaced"
+    )
+}
+
+/// The reason given for an imported container on the control plane without
+/// the resolver: Start only restarts it, so the operator recreates it.
+pub(crate) fn imported_reason(service_name: &str, container: Option<&str>) -> String {
+    let container = container.map_or_else(String::new, |name| format!(" '{name}'"));
+    format!(
+        "Service {service_name} on the control plane was imported from a container{container} \
+         that has no cluster resolver, so it cannot resolve overlay addresses (*.temps.local) and \
+         its backups cannot reach an object store on another node. Temps does not recreate an \
+         imported container, and stopping and starting the service only restarts it, which keeps \
+         its resolver. Recreate the container yourself with the control plane's cluster resolver \
+         as its DNS server and temps.local as its search domain, mounting its existing data \
+         volume to keep the data"
     )
 }
 
@@ -223,6 +242,14 @@ pub(crate) fn assess_cluster_dns(
                 (ClusterDnsReadiness::Ready, None, None)
             }
             ContainerDnsReading::Reported(_) => match facts.host {
+                ServiceHost::ControlPlane if facts.imported => (
+                    ClusterDnsReadiness::CreatedBeforeClusterDns,
+                    Some(imported_reason(
+                        &facts.service_name,
+                        facts.container_name.as_deref(),
+                    )),
+                    Some(ClusterDnsAction::RecreateContainer),
+                ),
                 ServiceHost::ControlPlane => (
                     ClusterDnsReadiness::CreatedBeforeClusterDns,
                     Some(control_plane_reason(&facts.service_name)),
@@ -396,28 +423,38 @@ impl ExternalServiceManager {
         let is_cluster = service.topology == "cluster";
         let backs_up_from_container =
             BACKUP_IN_CONTAINER_TYPES.contains(&service.service_type.as_str());
-        let (container_name, reading) =
-            if cluster_dns_enabled && backs_up_from_container && !is_cluster {
-                match self
-                    .resolve_member_containers(&service)
-                    .await?
-                    .into_iter()
-                    .next()
-                {
-                    Some(member) => {
-                        let reading = self.read_container_dns(&member).await;
-                        (Some(member.container_name), reading)
-                    }
-                    None => (None, ContainerDnsReading::Missing),
+        let inspects = cluster_dns_enabled && backs_up_from_container && !is_cluster;
+        // Only a control-plane service can be imported (`crud` reads it the
+        // same way); its container is the operator's. Read only when the
+        // answer can change the advice.
+        let imported = inspects
+            && host == ServiceHost::ControlPlane
+            && super::crud::imported_container_name(
+                &self.get_service_parameters(service_id).await?,
+            )
+            .is_some();
+        let (container_name, reading) = if inspects {
+            match self
+                .resolve_member_containers(&service)
+                .await?
+                .into_iter()
+                .next()
+            {
+                Some(member) => {
+                    let reading = self.read_container_dns(&member).await;
+                    (Some(member.container_name), reading)
                 }
-            } else {
-                (None, ContainerDnsReading::Missing)
-            };
+                None => (None, ContainerDnsReading::Missing),
+            }
+        } else {
+            (None, ContainerDnsReading::Missing)
+        };
         Ok(assess_cluster_dns(
             ClusterDnsFacts {
                 service_id,
                 service_name: service.name,
                 is_cluster,
+                imported,
                 backs_up_from_container,
                 host,
                 cluster_dns_enabled,
@@ -497,6 +534,7 @@ mod tests {
             service_id: 12,
             service_name: "orders-db".to_string(),
             is_cluster: false,
+            imported: false,
             backs_up_from_container: true,
             host,
             cluster_dns_enabled: true,
@@ -596,6 +634,46 @@ mod tests {
         let json = serde_json::to_value(&status).expect("serializes");
         assert_eq!(json["state"], "created_before_cluster_dns");
         assert_eq!(json["action"], "stop_and_start_service");
+    }
+
+    /// An imported container is the operator's: Start skips the recreate
+    /// that fixes a Temps-created one, so Stop and Start would interrupt the
+    /// database without fixing DNS. The operator is told to recreate it.
+    #[test]
+    fn an_imported_control_plane_container_is_recreated_by_the_operator() {
+        let mut imported = facts(
+            ServiceHost::ControlPlane,
+            ContainerDnsReading::Reported(ContainerDnsConfig::default()),
+        );
+        imported.imported = true;
+        imported.container_name = Some("operator-db".to_string());
+        let status = assess_cluster_dns(imported, at());
+        assert_eq!(status.state, ClusterDnsReadiness::CreatedBeforeClusterDns);
+        assert_eq!(status.action, Some(ClusterDnsAction::RecreateContainer));
+        let reason = status.reason.clone().expect("a reason is given");
+        assert!(
+            reason.starts_with(
+                "Service orders-db on the control plane was imported from a container \
+                 'operator-db'"
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("stopping and starting the service only restarts it"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Recreate the container yourself"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("Stop and Start the service to"),
+            "{reason}"
+        );
+        assert!(
+            overlay_blocker(&status, "http://archive.temps.local:9000").is_some(),
+            "its backups are still refused, with this reason"
+        );
     }
 
     #[test]
