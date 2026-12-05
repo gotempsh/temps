@@ -152,15 +152,22 @@ targets="$roots"
 recorded="$roots"
 
 # Stop every process in $targets and every process related to one, adding
-# each to $targets, until a pass finds none. A process is searched for
-# children only in a snapshot that shows it stopped: kill returns when the
-# stop is queued, and a process that has not stopped yet can still start a
-# child after the search.
+# each to $targets, until two passes in a row find none. A process is
+# searched for children only in a snapshot that shows it stopped (or gone):
+# kill returns when the stop is queued, and a process that has not stopped
+# yet can still start a child after the search.
+#
+# A snapshot is not taken at one instant: ps lists the process ids first and
+# reads each process's state after. One snapshot can show a process that has
+# just exited and miss the child it started before exiting, so "nothing
+# more" is believed only when the next snapshot, begun after that one ended,
+# agrees.
 freeze() {
   kill -STOP $targets 2>/dev/null || true
   frontier="$targets"
+  settled=0
   deadline=$(( $(now) + FREEZE_SECONDS + 1 ))
-  while [ -n "$frontier" ]; do
+  while :; do
     snapshot
     unstopped "$frontier"
     while [ -n "$result" ]; do
@@ -172,9 +179,14 @@ freeze() {
       snapshot
       unstopped "$frontier"
     done
-    related "$frontier"
+    related "$targets"
     frontier="$result"
-    [ -n "$frontier" ] || break
+    if [ -z "$frontier" ]; then
+      [ "$settled" -eq 0 ] || break
+      settled=1
+      continue
+    fi
+    settled=0
     kill -STOP $frontier 2>/dev/null || true
     targets="$targets $frontier"
     recorded="$recorded $frontier"
@@ -189,7 +201,11 @@ freeze
 # may finish within the grace.
 kill -TERM $targets 2>/dev/null || true
 kill -CONT $targets 2>/dev/null || true
+# As in freeze, "nothing runs" is believed only when two snapshots in a row
+# say so: a handler that starts a child and exits can be read as gone by a
+# snapshot that listed the process ids before the child existed.
 grace_end=$(( $(now) + GRACE_SECONDS + 1 ))
+settled=0
 while :; do
   snapshot
   related "$recorded"
@@ -198,7 +214,12 @@ while :; do
     recorded="$recorded $result"
   fi
   running "$targets"
-  [ -n "$result" ] || exit 0
+  if [ -z "$result" ]; then
+    [ "$settled" -eq 0 ] || exit 0
+    settled=1
+    continue
+  fi
+  settled=0
   [ "$(now)" -lt "$grace_end" ] || break
   sleep 0.1
 done
@@ -686,8 +707,8 @@ mod tests {
 
     /// A process is not gone when SIGKILL is sent: it still has to run its exit,
     /// which for a process with a large heap takes most of a second. Here `ps`
-    /// keeps reporting the killed root as running for a few more calls; the fence
-    /// must wait for it to be gone, not give up after a fixed pause.
+    /// keeps reporting the killed root as running for a second or two more; the
+    /// fence must wait for it to be gone, not give up after a fixed pause.
     #[tokio::test]
     async fn the_fence_waits_for_a_killed_process_to_finish_exiting() {
         let marker = format!("temps-fence-slow-{}-root", std::process::id());
@@ -703,8 +724,11 @@ mod tests {
         let tools = tempfile::tempdir().expect("stand-in directory");
         let lies = tools.path().join("lies");
         // ps, except that once the root has exited (or is a zombie) it is
-        // reported running for FENCE_TEST_POLLS more calls that ask for states.
-        // The state is the last column; a faked row is `pid ppid pgid state`.
+        // reported running for FENCE_TEST_LIE_SECONDS more, counted from the
+        // first such report: a slow exit measured in time, as a real one is, so
+        // the test does not depend on how fast a loaded machine runs ps. The
+        // first line of the log is when the lies began. The state is the last
+        // column; a faked row is `pid ppid pgid state`.
         stand_in(
             tools.path(),
             "ps",
@@ -713,25 +737,16 @@ mod tests {
       *stat*) ;;
       *) printf '%s\n' "$out"; exit $status ;;
     esac
-    case "$*" in
-      *-p*)
-        case " $* " in
-          *" $FENCE_TEST_PID "*) state=$(printf '%s' "$out" | tr -d ' ') ;;
-          *) printf '%s\n' "$out"; exit $status ;;
-        esac ;;
-      *) state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }') ;;
-    esac
-    told=0
-    [ -f "$FENCE_TEST_LIES" ] && told=$(( $(wc -l < "$FENCE_TEST_LIES") ))
+    state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }')
     case "$state" in
       ""|Z*)
-        if [ "$told" -lt "$FENCE_TEST_POLLS" ]; then
+        now=$(date +%s)
+        [ -f "$FENCE_TEST_LIES" ] || echo "$now" > "$FENCE_TEST_LIES"
+        began=$(head -n 1 "$FENCE_TEST_LIES")
+        if [ "$now" -lt $(( began + FENCE_TEST_LIE_SECONDS )) ]; then
           echo lie >> "$FENCE_TEST_LIES"
-          case "$*" in
-            *-p*) echo R ;;
-            *) printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 != pid'
-               echo "$FENCE_TEST_PID 1 $FENCE_TEST_PID R" ;;
-          esac
+          printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 != pid'
+          echo "$FENCE_TEST_PID 1 $FENCE_TEST_PID R"
           exit 0
         fi ;;
     esac
@@ -750,7 +765,7 @@ mod tests {
                 ("FENCE_TEST_PATH", real_path.as_str()),
                 ("FENCE_TEST_PID", root_pid_text.as_str()),
                 ("FENCE_TEST_LIES", lies_text.as_str()),
-                ("FENCE_TEST_POLLS", "5"),
+                ("FENCE_TEST_LIE_SECONDS", "2"),
             ],
         )
         .await;
@@ -765,8 +780,12 @@ mod tests {
         let told = std::fs::read_to_string(&lies)
             .unwrap_or_default()
             .lines()
+            .filter(|line| *line == "lie")
             .count();
-        assert_eq!(told, 5, "ps reported the killed root running {told} times");
+        assert!(
+            told > 0,
+            "ps was never asked about the killed root while it was exiting"
+        );
         assert!(!root_running, "the root survived the fence");
     }
 
@@ -824,6 +843,212 @@ mod tests {
         assert!(
             !orphan_running,
             "child {orphan_pid}, left behind by its exiting parent, survived the fence"
+        );
+    }
+
+    /// `ps` lists the process ids first and reads each process's state after,
+    /// so one snapshot can show a parent that has just exited without the child
+    /// it started before exiting. Here the first snapshot that shows the root
+    /// gone hides its child, as such a snapshot would; the fence must not take
+    /// it as "nothing runs" and leave the child alive.
+    #[tokio::test]
+    async fn a_snapshot_that_misses_an_exiting_parents_child_is_not_believed() {
+        let root_marker = format!("temps-fence-torn-{}-root", std::process::id());
+        let script = r#"trap 'sh -c "trap \"\" TERM; exec sleep 300" temps-fence-torn-child & echo "$!"; exit 0' TERM
+    echo ready
+    while :; do sleep 0.1; done"#;
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg(&root_marker)
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn root");
+        let root_pid = root.id().expect("root process id");
+        let mut lines = BufReader::new(root.stdout.take().expect("root stdout")).lines();
+        assert_eq!(
+            lines
+                .next_line()
+                .await
+                .expect("read root output")
+                .as_deref(),
+            Some("ready")
+        );
+
+        let tools = tempfile::tempdir().expect("stand-in directory");
+        let hidden = tools.path().join("hidden");
+        // ps, except that the first table showing the root exited (or a
+        // zombie) leaves out its children and its group, whose ids it writes
+        // to FENCE_TEST_HIDDEN. Rows are `pid ppid pgid state`.
+        stand_in(
+            tools.path(),
+            "ps",
+            r#"out=$(PATH="$FENCE_TEST_PATH" ps "$@"); status=$?
+    state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }')
+    case "$state" in
+      ""|Z*)
+        if [ ! -f "$FENCE_TEST_HIDDEN" ]; then
+          printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" \
+            '$1 != pid && ($2 == pid || $3 == pid) { print $1 }' > "$FENCE_TEST_HIDDEN"
+          printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" \
+            '$1 == pid || ($2 != pid && $3 != pid)'
+          exit $status
+        fi ;;
+    esac
+    printf '%s\n' "$out"
+    exit $status
+    "#,
+        );
+        let real_path = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}:{real_path}", tools.path().display());
+        let root_pid_text = root_pid.to_string();
+        let hidden_text = hidden.to_string_lossy().into_owned();
+        let (code, output) = run_script(
+            &[&format!("{root_marker}$")],
+            &path,
+            &[
+                ("FENCE_TEST_PATH", real_path.as_str()),
+                ("FENCE_TEST_PID", root_pid_text.as_str()),
+                ("FENCE_TEST_HIDDEN", hidden_text.as_str()),
+            ],
+        )
+        .await;
+
+        let child_pid = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .ok()
+            .and_then(|line| line.ok().flatten())
+            .and_then(|line| line.trim().parse::<u32>().ok());
+        let child_running = match child_pid {
+            Some(pid) => is_running(pid).await,
+            None => false,
+        };
+        kill_if_running(&[root_pid, child_pid.unwrap_or(0)]).await;
+        let _ = root.wait().await;
+
+        assert_eq!(code, 0, "the fence failed: {output}");
+        let child_pid = child_pid.expect("the root handled SIGTERM and started a child");
+        let hid = std::fs::read_to_string(&hidden).unwrap_or_default();
+        assert!(
+            hid.split_whitespace()
+                .any(|pid| pid == child_pid.to_string()),
+            "the stand-in never hid child {child_pid} (hid: {hid:?})"
+        );
+        assert!(
+            !child_running,
+            "child {child_pid}, missing from one snapshot as its parent exited, survived the fence"
+        );
+    }
+
+    /// The same torn snapshot, at the freeze after the grace: a survivor that
+    /// starts a child and exits just as the grace ends is gone when the fence
+    /// stops the survivors, and the first table that shows it gone can miss
+    /// the child. Here `ps` reports the exited root still running, its child
+    /// hidden, until the grace is over, then shows the root gone with the
+    /// child still hidden once.
+    #[tokio::test]
+    async fn a_survivor_that_exits_as_the_grace_ends_does_not_hide_its_child() {
+        let root_marker = format!("temps-fence-late-exit-{}-root", std::process::id());
+        let script = r#"trap 'sh -c "trap \"\" TERM; exec sleep 300" temps-fence-late-exit-child & echo "$!"; exit 0' TERM
+    echo ready
+    while :; do sleep 0.1; done"#;
+        let mut root = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg(&root_marker)
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn root");
+        let root_pid = root.id().expect("root process id");
+        let mut lines = BufReader::new(root.stdout.take().expect("root stdout")).lines();
+        assert_eq!(
+            lines
+                .next_line()
+                .await
+                .expect("read root output")
+                .as_deref(),
+            Some("ready")
+        );
+
+        let tools = tempfile::tempdir().expect("stand-in directory");
+        let log = tools.path().join("log");
+        // ps, except that once the root has exited it is reported running,
+        // with its children and group left out, for FENCE_TEST_LIE_SECONDS
+        // (longer than the grace) counted from the first such table; the next
+        // table shows the root gone and still leaves them out. The first line
+        // of the log is when the lies began. Rows are `pid ppid pgid state`.
+        stand_in(
+            tools.path(),
+            "ps",
+            r#"out=$(PATH="$FENCE_TEST_PATH" ps "$@"); status=$?
+    hide() { printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid || ($2 != pid && $3 != pid)'; }
+    state=$(printf '%s\n' "$out" | awk -v pid="$FENCE_TEST_PID" '$1 == pid { print $NF }')
+    case "$state" in
+      ""|Z*)
+        now=$(date +%s)
+        [ -f "$FENCE_TEST_LOG" ] || echo "$now" > "$FENCE_TEST_LOG"
+        began=$(head -n 1 "$FENCE_TEST_LOG")
+        if [ "$now" -lt $(( began + FENCE_TEST_LIE_SECONDS )) ]; then
+          echo lie >> "$FENCE_TEST_LOG"
+          hide | awk -v pid="$FENCE_TEST_PID" '$1 != pid'
+          echo "$FENCE_TEST_PID 1 $FENCE_TEST_PID S"
+          exit 0
+        fi
+        if ! grep -q '^torn$' "$FENCE_TEST_LOG"; then
+          echo torn >> "$FENCE_TEST_LOG"
+          hide
+          exit $status
+        fi ;;
+    esac
+    printf '%s\n' "$out"
+    exit $status
+    "#,
+        );
+        let real_path = std::env::var("PATH").unwrap_or_default();
+        let path = format!("{}:{real_path}", tools.path().display());
+        let root_pid_text = root_pid.to_string();
+        let log_text = log.to_string_lossy().into_owned();
+        let lie_seconds = (GRACE_SECONDS + 2).to_string();
+        let (code, output) = run_script(
+            &[&format!("{root_marker}$")],
+            &path,
+            &[
+                ("FENCE_TEST_PATH", real_path.as_str()),
+                ("FENCE_TEST_PID", root_pid_text.as_str()),
+                ("FENCE_TEST_LOG", log_text.as_str()),
+                ("FENCE_TEST_LIE_SECONDS", lie_seconds.as_str()),
+            ],
+        )
+        .await;
+
+        let child_pid = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .ok()
+            .and_then(|line| line.ok().flatten())
+            .and_then(|line| line.trim().parse::<u32>().ok());
+        let child_running = match child_pid {
+            Some(pid) => is_running(pid).await,
+            None => false,
+        };
+        kill_if_running(&[root_pid, child_pid.unwrap_or(0)]).await;
+        let _ = root.wait().await;
+
+        assert_eq!(code, 0, "the fence failed: {output}");
+        let child_pid = child_pid.expect("the root handled SIGTERM and started a child");
+        let told = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            told.lines().any(|line| line == "torn"),
+            "the stand-in never showed the root gone with its child hidden: {told:?}"
+        );
+        assert!(
+            !child_running,
+            "child {child_pid}, left by a survivor that exited as the grace ended, survived the fence"
         );
     }
 
