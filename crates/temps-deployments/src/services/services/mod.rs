@@ -6,6 +6,8 @@
 //! The service is defined here; its behaviour is split by concern:
 //!
 //! - `error`: [`DeploymentError`]
+//! - `failover_recovery`: where a node failover's recovery redeploy of an
+//!   environment could run (its resolved node pin and label selector)
 //! - `domains`: deployment and environment URLs, environment links, custom
 //!   domains
 //! - `queries`: deployment reads, captured container logs, jobs, activity and
@@ -72,6 +74,7 @@ mod containers;
 mod domains;
 mod drain_plan;
 mod error;
+mod failover_recovery;
 mod guards;
 mod images;
 mod lifecycle;
@@ -91,6 +94,7 @@ pub use containers::{
 };
 pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
+pub use failover_recovery::RecoveryPlacement;
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
 pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;

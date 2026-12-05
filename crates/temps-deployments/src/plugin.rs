@@ -1033,6 +1033,13 @@ impl TempsPlugin for DeploymentsPlugin {
             runtime_health
                 .set_alarm_service(context.require_service::<temps_monitoring::AlarmService>());
             runtime_health.start();
+            // A failover recovery redeploy that fails raises an alarm instead
+            // of leaving the environment down without a word.
+            std::sync::Arc::new(crate::services::FailoverRecoveryAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
