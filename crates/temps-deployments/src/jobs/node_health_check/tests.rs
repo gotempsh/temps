@@ -531,6 +531,7 @@ fn sole_replica(environment_id: i32, deployment_id: i32) -> AffectedDeployment {
         containers_on_node: 1,
         total_active_containers: 1,
         drain_decision: None,
+        image_platforms_unknown: None,
     }
 }
 

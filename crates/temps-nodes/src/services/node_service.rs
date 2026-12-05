@@ -3861,6 +3861,7 @@ impl NodeService {
                 containers_on_node: on_node,
                 total_active_containers: total,
                 drain_decision: None,
+                image_platforms_unknown: None,
             });
         }
 
@@ -4248,6 +4249,11 @@ pub struct AffectedDeployment {
     pub total_active_containers: usize,
     /// Set by `DeploymentService::plan_node_drain` for a current deployment.
     pub drain_decision: Option<DrainDecision>,
+    /// Set by `DeploymentService::plan_node_drain` when it decided to redeploy
+    /// this deployment without knowing the platforms (os/arch) of its image,
+    /// so it could not check that another node runs them: the
+    /// `<project>/<environment>` the warning names.
+    pub image_platforms_unknown: Option<String>,
 }
 
 /// What draining a node does with a deployment the environment still serves.
@@ -4256,8 +4262,9 @@ pub enum DrainDecision {
     /// Start a replacement on another node. This node's containers go when it's
     /// live, so nothing is retired on the hope something else is serving.
     Redeploy {
-        /// Every other eligible node already runs one of its replicas, so the
-        /// replacement shares a node with one. Anti-affinity is a preference:
+        /// The configured replicas cannot all run on separate eligible nodes,
+        /// so the replacement shares a node with another replica (two moving
+        /// replicas onto one empty node count too). Anti-affinity is a preference:
         /// the deployment keeps its replica count, and the drain says so.
         shares_node: bool,
     },
@@ -4281,22 +4288,36 @@ impl AffectedDeployment {
         }
     }
 
-    /// What the operator should know about how this deployment moves, when the
-    /// drain cannot keep its replicas on separate nodes.
-    pub fn drain_warning(&self) -> Option<String> {
-        matches!(
+    /// What the operator should know about how this deployment moves: the
+    /// drain cannot keep its replicas on separate nodes, or could not check
+    /// that the redeploy has a node of its image's platform.
+    pub fn drain_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if matches!(
             self.drain_decision,
             Some(DrainDecision::Redeploy { shares_node: true })
-        )
-        .then(|| {
-            format!(
-                "deployment {} of project {} (environment {}): every other eligible node already \
-                 runs one of its replicas, so the replacement shares a node with one \
-                 (anti-affinity is a preference). Add an eligible node, or undrain this one, \
-                 and redeploy to spread them again",
+        ) {
+            warnings.push(format!(
+                "deployment {} of project {} (environment {}): its configured replicas cannot \
+                 all run on separate eligible nodes, so the replacement shares a node with \
+                 another replica (anti-affinity is a preference). Add an eligible node, or \
+                 undrain this one, and redeploy to spread them again",
                 self.deployment_id, self.project_id, self.environment_id
-            )
-        })
+            ));
+        }
+        if let (Some(DrainDecision::Redeploy { .. }), Some(name)) =
+            (&self.drain_decision, &self.image_platforms_unknown)
+        {
+            warnings.push(format!(
+                "Could not verify image platforms for {name} (deployment {}); the redeploy may \
+                 be refused. The drain checked placement without the image's os/arch, which no \
+                 build recorded and the control plane could not inspect. If no other node runs \
+                 its platform, the redeploy fails before anything moves: its replica on this \
+                 node keeps serving and the node stays draining",
+                self.deployment_id
+            ));
+        }
+        warnings
     }
 
     pub fn retire_reason(&self) -> RetireReason {
@@ -4345,28 +4366,72 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::Drain);
 
         dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: false });
         assert!(dep.moves_on_drain());
-        assert_eq!(dep.drain_warning(), None);
+        assert!(dep.drain_warnings().is_empty());
 
         dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
         assert!(dep.moves_on_drain());
-        let warning = dep.drain_warning().expect("a shared node is reported");
+        let [warning] = dep
+            .drain_warnings()
+            .try_into()
+            .expect("a shared node is reported");
         assert!(warning.contains("deployment 3 of project 1"), "{warning}");
         assert!(
             warning.contains("anti-affinity is a preference"),
             "{warning}"
         );
+        // Sharing can come from the whole placement (two replicas onto one
+        // empty node), so the warning must not claim every node runs one.
+        assert!(
+            warning.contains("cannot all run on separate eligible nodes"),
+            "{warning}"
+        );
+        assert!(!warning.contains("already runs"), "{warning}");
 
         dep.drain_decision = Some(DrainDecision::Retire {
             restore_after_undrain: true,
         });
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::DrainShortfall);
+    }
+
+    /// A redeploy planned without the image's platforms says so, naming the
+    /// project and environment; a retire doesn't, since no redeploy runs.
+    #[test]
+    fn a_redeploy_with_unknown_image_platforms_is_reported() {
+        use super::{AffectedDeployment, DrainDecision};
+        let mut dep = AffectedDeployment {
+            project_id: 1,
+            environment_id: 2,
+            deployment_id: 3,
+            is_current: true,
+            containers_on_node: 1,
+            total_active_containers: 1,
+            drain_decision: Some(DrainDecision::Redeploy { shares_node: false }),
+            image_platforms_unknown: Some("shop/production".to_string()),
+        };
+        let [warning] = dep.drain_warnings().try_into().expect("one warning");
+        assert!(
+            warning.starts_with(
+                "Could not verify image platforms for shop/production (deployment 3); the \
+                 redeploy may be refused"
+            ),
+            "{warning}"
+        );
+
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
+        assert_eq!(dep.drain_warnings().len(), 2);
+
+        dep.drain_decision = Some(DrainDecision::Retire {
+            restore_after_undrain: true,
+        });
+        assert!(dep.drain_warnings().is_empty());
     }
 
     #[test]
@@ -7248,6 +7313,7 @@ mod tests {
             containers_on_node: 3,
             total_active_containers: 3,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7262,6 +7328,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 4,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.needs_redeploy());
     }
@@ -7276,6 +7343,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 1,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7292,6 +7360,7 @@ mod tests {
             containers_on_node: 2,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
 
         // Act + Assert

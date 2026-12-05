@@ -81,6 +81,20 @@ const BUCKET_STATUS: Record<MemberHealthBucket, MemberBadge> = {
   },
 }
 
+/**
+ * The member's container should run and does not: it exited, died or is
+ * missing. Temps starts it again on its own while the cluster is running.
+ */
+export const EXITED_MEMBER_STATUS = 'exited'
+
+const EXITED_BADGE: MemberBadge = {
+  label: 'Exited',
+  variant: 'destructive',
+  title:
+    'The container is not running. While the cluster runs, Temps starts it ' +
+    'again with a backoff; the health history shows each attempt.',
+}
+
 function containerStatus(status: string): MemberBadge {
   if (status === 'unreachable') {
     return {
@@ -91,6 +105,7 @@ function containerStatus(status: string): MemberBadge {
         'Remove the member once another node is the primary.',
     }
   }
+  if (status === EXITED_MEMBER_STATUS) return EXITED_BADGE
   return {
     label: status,
     variant:
@@ -276,4 +291,21 @@ export function describeClusterMember(
     isPrimary: false,
     confirmedNotPrimary: false,
   }
+}
+
+/**
+ * Why a cluster whose record says `running` is not fully up: the names of
+ * its members whose container is not running, or `undefined` when there is
+ * nothing to say. The record's `status` is what the operator asked for
+ * (Start/Stop act on it); this is what its containers are doing.
+ */
+export function clusterDownMembers(
+  serviceStatus: string,
+  members: ReadonlyArray<Pick<ServiceMemberInfo, 'status' | 'container_name'>>
+): string[] | undefined {
+  if (serviceStatus !== 'running') return undefined
+  const down = members
+    .filter((member) => member.status === EXITED_MEMBER_STATUS)
+    .map((member) => member.container_name)
+  return down.length > 0 ? down : undefined
 }

@@ -133,6 +133,15 @@ impl BackupEngine for PostgresWalgEngine {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
+        // A container created before cluster DNS was enabled cannot resolve
+        // the overlay address of a managed store on another node: refuse now
+        // with what to do, instead of failing the connection check later
+        // with only the endpoint named.
+        deps.manager
+            .require_cluster_dns_for_backup(&s3_source, &service)
+            .await
+            .map_err(cluster_dns_refusal)?;
+
         let outcome = match super::workload_job::worker_node(&service) {
             Some(node_id) => {
                 backup_on_worker(
@@ -228,6 +237,27 @@ impl BackupEngine for PostgresWalgEngine {
             size_bytes,
             compression: "lz4".to_string(),
         })
+    }
+}
+
+/// What the cluster DNS check before a backup failed with. A container
+/// without the cluster resolver keeps it until it is recreated, so that
+/// refusal is final: a retry would refuse again. Anything else is a failure
+/// to run the check itself (a database read, a node that did not answer),
+/// which can pass, so the backup is retried.
+fn cluster_dns_refusal(error: temps_providers::ExternalServiceError) -> BackupError {
+    match error {
+        refusal @ temps_providers::ExternalServiceError::ClusterDnsUnavailable { .. } => {
+            BackupError::PermanentFailure {
+                reason: refusal.to_string(),
+            }
+        }
+        other => BackupError::Failed {
+            reason: format!(
+                "Could not check whether the service's container resolves the S3 source's \
+                 overlay address before the backup: {other}"
+            ),
+        },
     }
 }
 
@@ -604,6 +634,43 @@ pub(crate) async fn run_walg_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_without_the_cluster_resolver_fails_the_backup_for_good() {
+        let refusal = cluster_dns_refusal(
+            temps_providers::ExternalServiceError::ClusterDnsUnavailable {
+                service_id: 12,
+                name: "orders-db".to_string(),
+                endpoint: "http://archive.temps.local:9000".to_string(),
+                reason: "Service orders-db on node worker-b was created before cluster DNS was \
+                         enabled there. Recreating the container fixes it"
+                    .to_string(),
+            },
+        );
+        assert!(refusal.is_permanent(), "a retry would refuse again");
+        let message = refusal.to_string();
+        assert!(message.contains("Service 12 ('orders-db')"), "{message}");
+        assert!(message.contains("on node worker-b"), "{message}");
+        assert!(
+            message.contains("Recreating the container fixes it"),
+            "{message}"
+        );
+    }
+
+    /// Only the refusal is final. A check that could not run, such as a
+    /// database read that failed while resolving the S3 source's endpoint,
+    /// is retried like any transient failure, so a brief outage does not
+    /// lose a scheduled backup.
+    #[test]
+    fn a_check_that_could_not_run_is_retried() {
+        let failed = cluster_dns_refusal(temps_providers::ExternalServiceError::DatabaseError {
+            reason: "connection reset".to_string(),
+        });
+        assert!(!failed.is_permanent(), "{failed}");
+        let message = failed.to_string();
+        assert!(message.contains("Could not check"), "{message}");
+        assert!(message.contains("connection reset"), "{message}");
+    }
 
     /// A running container to exec in, or `None` if no Docker daemon answers.
     /// The caller removes it with [`remove_exec_container`].

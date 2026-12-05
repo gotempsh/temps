@@ -8,6 +8,7 @@ mod archive_target;
 mod backup_support;
 mod cluster_auth;
 mod cluster_backup;
+mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
@@ -24,6 +25,7 @@ mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
 mod member_addresses;
+mod member_watch;
 mod networking;
 mod node_loss;
 mod persistence;
@@ -38,11 +40,19 @@ mod stats_poll;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
+pub use member_watch::{
+    abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
+    ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
+    MemberRestartOutcome, MemberWatchDecision, RestartGate, MEMBER_EXITED_STATUS,
+    MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
+    MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
+};
 pub use node_loss::{
     ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,

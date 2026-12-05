@@ -2614,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_client_rejects_an_unparseable_admin_port() {
+    fn admin_client_rejects_an_unparsable_admin_port() {
         let mut cfg = config();
         cfg.admin_port = "nope".to_string();
         let error = GarageAdmin::new("media", &cfg)

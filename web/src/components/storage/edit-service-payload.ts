@@ -28,6 +28,25 @@ export function formatParameterValue(value: unknown): string {
   return String(value)
 }
 
+/**
+ * The parameter inputs after the service was refetched: each field the
+ * user has not edited shows its newly `loaded` value, and each one they
+ * have edited keeps what they typed. A change saved elsewhere (another
+ * session, the API) must not erase an edit in progress on another field.
+ */
+export function refreshParameterInputs(
+  loaded: Record<string, string>,
+  current: Record<string, string | undefined>,
+  isEdited: (name: string) => boolean
+): Record<string, string> {
+  const next: Record<string, string> = {}
+  for (const [name, value] of Object.entries(loaded)) {
+    const typed = current[name]
+    next[name] = isEdited(name) && typed !== undefined ? typed : value
+  }
+  return next
+}
+
 /** Why a service's environment overrides cannot be edited, if they cannot. */
 export function envOverridesUnavailableReason(service: {
   topology?: string | null

@@ -614,9 +614,43 @@ down together.
 - The service page lists every member with the role and health the monitor
   reports. A member the monitor has never heard of shows **Not registered**
   instead of a role.
-- The connection URL names every data node, or a single `*.temps.local` name
-  when all members use cluster DNS, with `target_session_attrs=read-write`, so
-  clients connect to whichever member is primary.
+- A project linked to a cluster gets these variables:
+
+  | Variable | Value | For |
+  |---|---|---|
+  | `POSTGRES_URL` | `postgresql://user:pass@host1:port1,host2:port2/db?target_session_attrs=read-write&tcp_user_timeout=30000` | Drivers that understand multi-host URLs: psycopg, asyncpg, pgx, postgres.js, tokio-postgres. They connect to whichever member is primary and fail over without a redeploy. |
+  | `POSTGRES_PRIMARY_URL` | `postgresql://user:pass@host:port/db`, the member that was primary when the deployment started | Drivers that cannot parse a multi-host URL, such as node-postgres (`pg`), which throws `TypeError: Invalid URL` on `POSTGRES_URL`. Read it in the app, or alias `DATABASE_URL` to it on the service link. |
+  | `PGCONNECT_TIMEOUT` | `3` | libpq and pgx: how many seconds to wait for one member before trying the next. |
+  | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The member hosts, the first member's port and the credentials | Building a connection yourself. |
+
+  `DATABASE_URL` is a variable alias on the service link, not a variable the
+  cluster injects. Temps adds `{"DATABASE_URL": "POSTGRES_URL"}` when the
+  repository reads `DATABASE_URL`; without that alias the app gets no
+  `DATABASE_URL`.
+
+  `tcp_user_timeout=30000` makes libpq drop a connection whose member stopped
+  answering after 30 seconds, instead of the kernel's 15 minutes, so writes
+  resume about when the failover completes. TCP keepalive parameters are not in
+  the URL because asyncpg, pgx and postgres.js pass them to the server, which
+  refuses the connection; a libpq app that wants them can add
+  `keepalives_idle`, `keepalives_interval` and `keepalives_count` itself.
+
+<Warning>
+  `POSTGRES_PRIMARY_URL` is best effort. It names the member the monitor
+  reported as primary when the deployment started. If the monitor could not
+  tell, it names the first member, which can be a read-only standby, so writes
+  fail until a redeploy finds the primary. It never follows a failover:
+  redeploy a node-postgres app after one, or use a driver that reads
+  `POSTGRES_URL`, such as [postgres.js](https://github.com/porsager/postgres),
+  to fail over on its own.
+
+  The variables are fixed when a project deploys. Adding, removing or moving a
+  cluster member reaches a running app only on its next deploy, and a pooled
+  connection left open to a demoted member keeps failing writes with SQLSTATE
+  `25006` until the app reconnects. Redeploy linked projects after changing a
+  cluster's members.
+</Warning>
+
 - Environment overrides are not available for clusters yet: the console shows
   the field read-only, and the API rejects `env` for a cluster.
 

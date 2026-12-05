@@ -206,6 +206,19 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The service's container has no cluster resolver, so it cannot
+    /// resolve the overlay address (`*.temps.local`) its backup would use.
+    /// Docker fixes a container's resolver at creation; `reason` names the
+    /// service and the node, and says whether recreating the container
+    /// fixes it. Nothing was run.
+    #[error("Service {service_id} ('{name}') cannot reach {endpoint}: {reason}")]
+    ClusterDnsUnavailable {
+        service_id: i32,
+        name: String,
+        endpoint: String,
+        reason: String,
+    },
+
     #[error("Failed to start service {id}: {reason}")]
     StartFailed { id: i32, reason: String },
 
@@ -242,8 +255,8 @@ pub enum ExternalServiceError {
     },
 
     #[error(
-        "Cannot {action} cluster service {service_id}: another Stop or Start is already in \
-         progress on it. Try again once it finishes"
+        "Cannot {action} cluster service {service_id}: another Stop, Start or member restart \
+         is already in progress on it. Try again once it finishes"
     )]
     ClusterBusy {
         service_id: i32,
@@ -601,6 +614,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
