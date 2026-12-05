@@ -224,6 +224,26 @@ class RuleTests(unittest.TestCase):
         )
         self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 2)
 
+    def test_reqwest_builder_and_imported_client_forms_are_counted(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "use reqwest::{Client, StatusCode};\n"
+                    "fn own() {\n    let _ = reqwest::ClientBuilder::new();\n"
+                    "    let _ = Client::builder();\n    let _ = Client::new();\n}\n"
+                ),
+                "src/aliased.rs": (
+                    "use reqwest::Client as Http;\nuse reqwest::ClientBuilder;\n"
+                    "fn own() {\n    let _ = Http::new();\n    let _ = ClientBuilder::new();\n}\n"
+                ),
+                # Another library's `Client` is not reqwest's.
+                "src/other.rs": "use aws_sdk_s3::Client;\nfn other() { let _ = Client::new(); }\n",
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 5)
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))
