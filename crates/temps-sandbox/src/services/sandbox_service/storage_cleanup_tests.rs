@@ -1460,8 +1460,15 @@ async fn a_stale_verdict_is_pinned_to_the_activity_timestamp_it_was_read_at() {
     .await;
 
     // The statement log is the Debug form of the transaction, so the
-    // quotes around identifiers are escaped.
-    assert!(sql.contains(r#"last_activity_at\" = $4"#), "{sql}");
+    // quotes around identifiers are escaped. The update also sets
+    // `last_activity_at` (the stop time), so the pin is looked for in the
+    // condition, not by parameter position.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let condition = &update[update.find("WHERE").expect("a conditional UPDATE")..];
+    assert!(
+        condition.contains(r#"last_activity_at\" = $"#),
+        "the update must be pinned to the activity timestamp it read: {condition}"
+    );
     assert!(sql.contains("ChronoDateTimeUtc"), "{sql}");
     assert!(sql.contains(r#"String(Some("running"))"#), "{sql}");
 }
