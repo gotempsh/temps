@@ -16,6 +16,7 @@ use crate::database_url_source::{
 use crate::server_secrets::SecretsEnvironment;
 use crate::service_definition::{self, ServiceDefinition, ServiceLocations, ServiceProbe};
 
+mod agent_service;
 mod firecracker;
 mod mesh;
 pub use mesh::MeshDoctorArgs;
@@ -229,6 +230,18 @@ impl DoctorCommand {
         check_installed_service(service.as_ref(), &probes, &mut report);
         report.print();
         report.checks.clear();
+
+        // -- Worker agent service (only where it is installed) --
+        if let Some(unit) = agent_service::installed_unit() {
+            println!();
+            println!("{}", "  Worker agent service".bright_yellow().bold());
+            let host = super::agent_service_start::SystemHost;
+            for (label, result) in agent_service::assess(&agent_service::gather(&unit, &host)) {
+                report.add(label, result);
+            }
+            report.print();
+            report.checks.clear();
+        }
 
         // -- Data Directory --
         println!();

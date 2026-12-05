@@ -638,6 +638,21 @@ bin_env=\$$install_env/bin
 
 install_dir=${!install_env:-$HOME/.temps}
 bin_dir=$install_dir/bin
+
+# Root on Linux installs to a system path (unless TEMPS_INSTALL says
+# otherwise). The binary in ~/.temps/bin would land under /root, which
+# SELinux (Rocky, Alma, RHEL, Fedora) labels admin_home_t: systemd may not
+# execute it, so `temps agent service install` would point a unit at a binary
+# that fails with status=203/EXEC. Files created in /usr/local/bin are bin_t,
+# and `temps upgrade` replaces the binary in the same directory, keeping it.
+# ~/.temps/bin/temps is left as a link to it, so commands and earlier
+# instructions naming /root/.temps/bin/temps keep working, and run the same
+# binary. TEMPS_SYSTEM_BIN_DIR overrides the directory (packaging and tests).
+system_install=false
+if [[ -z ${!install_env:-} && $platform = Linux* && $(id -u) = 0 ]]; then
+    system_install=true
+    bin_dir=${TEMPS_SYSTEM_BIN_DIR:-/usr/local/bin}
+fi
 exe=$bin_dir/temps
 
 if [[ ! -d $bin_dir ]]; then
@@ -647,7 +662,16 @@ fi
 
 info "Downloading temps from $temps_uri..."
 
-tarball="$install_dir/temps-$target.tar.gz"
+if [[ $system_install = true ]]; then
+    # Scratch space outside the install directory, so a download never
+    # leaves a tarball in /usr/local/bin.
+    download_dir=$(mktemp -d) ||
+        error "Failed to create a temporary download directory"
+    trap 'rm -rf "$download_dir"' EXIT
+else
+    download_dir=$install_dir
+fi
+tarball="$download_dir/temps-$target.tar.gz"
 
 curl --connect-timeout 15 --max-time 600 --fail --location --progress-bar --output "$tarball" "$temps_uri" ||
     error "Failed to download temps from \"$temps_uri\""
@@ -698,6 +722,28 @@ rm "$tarball" ||
 chmod +x "$exe" ||
     error 'Failed to set permissions on temps executable'
 
+# The file inherits the directory's label already; restorecon (present on a
+# stock RHEL-family host) also fixes a directory relabelled by hand.
+if [[ $system_install = true && -r /sys/fs/selinux/enforce ]] && command -v restorecon >/dev/null; then
+    restorecon "$exe" 2>/dev/null ||
+        warning "restorecon \"$exe\" failed; check its SELinux label with \`ls -Z $exe\`"
+fi
+
+# The home path older instructions and generated join commands use, and
+# where an earlier install put the binary: a link to the system one, so it
+# can neither break nor shadow it on PATH with a stale copy.
+if [[ $system_install = true ]]; then
+    home_exe=$install_dir/bin/temps
+    if mkdir -p "$install_dir/bin" &&
+        ln -s "$exe" "$home_exe.link.$$" &&
+        mv -f "$home_exe.link.$$" "$home_exe"; then
+        info "Linked $home_exe to $exe"
+    else
+        rm -f "$home_exe.link.$$"
+        warning "Could not link \"$home_exe\" to $exe; an older copy there may shadow it on PATH."
+    fi
+fi
+
 tildify() {
     if [[ $1 = $HOME/* ]]; then
         local replacement=\~/
@@ -711,6 +757,21 @@ tildify() {
 success "temps was installed successfully to $Bold_Green$(tildify "$exe")"
 
 capabilities_url=https://temps.sh/docs/capabilities
+
+if [[ $system_install = true ]]; then
+    # An earlier install's ~/.temps/bin/temps, earlier on PATH, would shadow
+    # this one.
+    on_path=$(command -v temps || true)
+    if [[ -n $on_path && $(readlink -f "$on_path" 2>/dev/null || echo "$on_path") != $(readlink -f "$exe" 2>/dev/null || echo "$exe") ]]; then
+        warning "\"$on_path\" comes first on PATH, so \`temps\` runs that copy, not $exe.
+Remove it (or replace it with a link: ln -sf $exe \"$on_path\")."
+    elif [[ -z $on_path ]]; then
+        warning "$bin_dir is not on PATH; run $exe, or add $bin_dir to PATH."
+    fi
+    echo "Run 'temps --help' to get started"
+    info "What Temps supports (platforms, worker and builder nodes, upgrades, backups): $capabilities_url"
+    exit
+fi
 
 if command -v temps >/dev/null; then
     echo "Run 'temps --help' to get started"

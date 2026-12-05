@@ -439,11 +439,14 @@ exec "$REAL_TAR" "$@"
 
 
 def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=None,
-                temps_already_on_path=False, fake_timeout=False, fake_tar=False):
+                temps_already_on_path=False, fake_timeout=False, fake_tar=False,
+                as_root=False):
     """Run the installer to the end against a local archive.
 
     `tools` names fake verifiers to put on PATH (`cosign`, `gh`); `bundle` is
     the body served for `<tarball>.sigstore.json`, or None for a 404.
+    `as_root` fakes `id -u` as 0 with no TEMPS_INSTALL, and points the system
+    install at a temporary directory instead of /usr/local/bin.
     """
     with tempfile.TemporaryDirectory(prefix="temps-install-complete-") as temporary:
         root = Path(temporary)
@@ -464,6 +467,9 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
         if fake_tar:
             (bin_dir / "tar").write_text(FAKE_TAR)
             names.append("tar")
+        if as_root:
+            (bin_dir / "id").write_text('#!/bin/sh\necho 0\n')
+            names.append("id")
         for name in names:
             (bin_dir / name).chmod(0o755)
 
@@ -498,6 +504,10 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
         if fake_tar:
             environment["REAL_TAR"] = shutil.which("tar")
             environment["FAKE_TAR_CALLS"] = str(root / "tar-calls")
+        system_bin = root / "usr-local-bin"
+        if as_root:
+            del environment["TEMPS_INSTALL"]
+            environment["TEMPS_SYSTEM_BIN_DIR"] = str(system_bin)
         environment.update(environment_extra or {})
         result = subprocess.run(
             ["bash", str(INSTALLER), *arguments],
@@ -506,10 +516,19 @@ def run_install(arguments=("v0.1.0",), tools=(), bundle="{}", environment_extra=
             text=True,
             timeout=30,
         )
+        installed_at = system_bin if as_root else root / "install" / "bin"
+        installed = (installed_at / "temps").is_file()
+        if as_root:
+            # The home path is only a link to the system binary, and no
+            # tarball is left in the system directory.
+            home_exe = home / ".temps" / "bin" / "temps"
+            installed = installed and home_exe.is_symlink() and \
+                home_exe.resolve() == (system_bin / "temps").resolve() and \
+                [entry.name for entry in system_bin.iterdir()] == ["temps"]
         return InstallResult(
             result.returncode,
             result.stdout + result.stderr,
-            (root / "install" / "bin" / "temps").is_file(),
+            installed,
             [line.split("\t") for line in tool_calls.read_text().splitlines()],
         )
 
@@ -544,6 +563,18 @@ class CompletedInstallTests(unittest.TestCase):
             self.assertTrue(extractions, calls.read_text())
             for line in extractions:
                 self.assertIn("--no-same-owner", line)
+
+    def test_root_on_linux_installs_to_a_system_path(self):
+        # Under /root the binary would be admin_home_t on SELinux hosts, which
+        # systemd may not execute (the agent unit fails with 203/EXEC).
+        result = run_install(as_root=True)
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertTrue(result.installed, result.output)
+        self.assertIn("usr-local-bin/temps", result.output)
+        # Generated join commands still name /root/.temps/bin/temps.
+        self.assertIn(".temps/bin/temps to ", result.output)
+        self.assertIn("is not on PATH", result.output)
+        self.assertNotIn("TEMPS_INSTALL", result.output)
 
     def test_reinstall_with_temps_on_path_links_to_capabilities_page(self):
         output = self.install(temps_already_on_path=True)

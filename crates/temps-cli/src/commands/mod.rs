@@ -7,6 +7,8 @@ pub mod agent_ingress;
 pub mod agent_labels;
 pub mod agent_launchd;
 pub mod agent_service;
+mod agent_service_binary;
+mod agent_service_start;
 pub mod api_key;
 mod api_url;
 pub mod backfill;
