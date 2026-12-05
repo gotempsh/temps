@@ -237,25 +237,28 @@ async fn start_resolver(
         // What the zone was last built from: the registry generation and
         // the gateway the proxy served. Either changing rebuilds it.
         let mut applied: Option<(i64, Option<IpAddr>)> = None;
+        // The last zone read, so a change of serving gateway is applied
+        // while the database is unreachable too.
+        let mut last_read: Option<(i64, Vec<service_endpoints::Model>)> = None;
         loop {
             let serving = serving_now(serving_gateway.as_ref());
             match registry.get_full_zone().await {
-                Ok(snapshot) => {
-                    let built_from = (snapshot.generation, serving);
-                    if applied != Some(built_from) {
-                        // The control plane's containers get its own
-                        // internal proxy for environment names while it
-                        // serves (ADR-104 D9, D10).
-                        let records = control_plane_view(snapshot.records, serving);
-                        zone.replace(snapshot.generation, records);
-                        applied = Some(built_from);
-                    }
-                }
+                Ok(snapshot) => last_read = Some((snapshot.generation, snapshot.records)),
                 Err(e) => {
                     warn!(
                         error = %e,
-                        "control-plane DNS zone refresh failed; serving last good zone"
+                        "control-plane DNS zone refresh failed; serving the last zone read"
                     );
+                }
+            }
+            if let Some((generation, records)) = &last_read {
+                let built_from = (*generation, serving);
+                if applied != Some(built_from) {
+                    // The control plane's containers get its own internal
+                    // proxy for environment names while it serves (ADR-104
+                    // D9, D10).
+                    zone.replace(*generation, control_plane_view(records.clone(), serving));
+                    applied = Some(built_from);
                 }
             }
             tokio::time::sleep(FEED_INTERVAL).await;
@@ -319,6 +322,122 @@ mod tests {
         );
     }
 
+    /// A control-plane resolver on an ephemeral loopback port, scoped by
+    /// `serving`.
+    async fn start_test_resolver(
+        db: Arc<DatabaseConnection>,
+        serving: OverlayDnsSlot,
+    ) -> (ControlPlaneResolver, SocketAddr) {
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve test port");
+        let address = reservation.local_addr().expect("test address");
+        drop(reservation);
+        let mut config = ResolverConfig::new_local_feed(
+            0,
+            address.ip(),
+            std::env::temp_dir().join(format!("temps-cp-dns-serving-{}", uuid::Uuid::new_v4())),
+        );
+        config.listen_addrs = vec![address];
+        config.upstream_resolvers.clear();
+        let resolver = start_resolver(db, config, None, None, Some(serving))
+            .await
+            .expect("resolver starts");
+        (resolver, address)
+    }
+
+    /// Ask the resolver at `address` for `fqdn` until it answers exactly
+    /// `expected` (sorted), across several feeder passes.
+    async fn answer_becomes(address: SocketAddr, fqdn: &str, expected: Vec<&'static str>) {
+        use hickory_resolver::config::{
+            NameServerConfig, ResolveHosts, ResolverConfig as ClientConfig, ResolverOpts,
+        };
+        use hickory_resolver::net::runtime::TokioRuntimeProvider;
+
+        let mut client_config = ClientConfig::default();
+        let mut name_server = NameServerConfig::udp(address.ip());
+        if let Some(connection) = name_server.connections.first_mut() {
+            connection.port = address.port();
+        }
+        client_config.add_name_server(name_server);
+        let mut options = ResolverOpts::default();
+        options.use_hosts_file = ResolveHosts::Never;
+        options.attempts = 1;
+        options.timeout = Duration::from_secs(2);
+        options.cache_size = 0;
+        let client = hickory_resolver::TokioResolver::builder_with_config(
+            client_config,
+            TokioRuntimeProvider::default(),
+        )
+        .with_options(options)
+        .build()
+        .expect("test DNS client");
+        let mut last = Vec::new();
+        // The feeder passes every FEED_INTERVAL (1 s): allow several.
+        for _ in 0..50 {
+            if let Ok(answer) = client.lookup_ip(format!("{fqdn}.")).await {
+                let mut ips: Vec<String> = answer.iter().map(|ip| ip.to_string()).collect();
+                ips.sort();
+                if ips == expected {
+                    return;
+                }
+                last = ips;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("the resolver kept answering {last:?}, expected {expected:?}");
+    }
+
+    /// The control plane's own record at a gateway no worker shares: while
+    /// its proxy serves, only it is answered; once it stops, the workers
+    /// are, not the stopped gateway.
+    #[test]
+    fn a_stopped_control_plane_gateway_of_its_own_is_not_answered() {
+        let gateway: IpAddr = "172.30.0.1".parse().unwrap();
+        let zone = || {
+            vec![
+                record(1, "production.shop.temps.local", "172.30.0.1", None),
+                record(2, "production.shop.temps.local", "10.206.0.1", Some(3)),
+                record(3, "production.shop.temps.local", "10.206.1.1", Some(4)),
+            ]
+        };
+        assert_eq!(
+            addresses(&control_plane_view(zone(), Some(gateway))),
+            ["172.30.0.1"]
+        );
+        assert_eq!(
+            addresses(&control_plane_view(zone(), None)),
+            ["10.206.0.1", "10.206.1.1"]
+        );
+    }
+
+    /// The database goes away after the first read and the proxy then
+    /// stops: the resolver re-scopes the zone it last read, instead of
+    /// answering the stopped gateway for the whole outage.
+    #[tokio::test]
+    async fn the_serving_gateway_is_followed_while_the_database_is_down() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase, Value};
+        use std::collections::BTreeMap;
+
+        let fqdn = "production.shop.temps.local";
+        let gateway: IpAddr = "172.30.0.1".parse().unwrap();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "current".to_string(),
+                Value::BigInt(Some(4)),
+            )])]])
+            .append_query_results([vec![
+                record(1, fqdn, "172.30.0.1", None),
+                record(2, fqdn, "10.206.0.1", Some(3)),
+            ]])
+            .append_query_errors((0..200).map(|_| DbErr::Custom("connection refused".into())))
+            .into_connection();
+        let serving: OverlayDnsSlot = Arc::new(std::sync::RwLock::new(Some(gateway)));
+        let (resolver, address) = start_test_resolver(Arc::new(db), serving.clone()).await;
+        answer_becomes(address, fqdn, vec!["172.30.0.1"]).await;
+        *serving.write().unwrap() = None;
+        answer_becomes(address, fqdn, vec!["10.206.0.1"]).await;
+        resolver.shutdown().await;
+    }
+
     #[test]
     fn the_serving_gateway_is_read_from_the_slot_on_every_call() {
         let gateway: IpAddr = "172.20.0.1".parse().unwrap();
@@ -336,10 +455,6 @@ mod tests {
     #[tokio::test]
     async fn the_running_feeder_rescopes_when_the_proxy_stops_serving() {
         use crate::services::{EndpointDraft, OwnerKind, RecordType};
-        use hickory_resolver::config::{
-            NameServerConfig, ResolveHosts, ResolverConfig as ClientConfig, ResolverOpts,
-        };
-        use hickory_resolver::net::runtime::TokioRuntimeProvider;
         use sea_orm::{ActiveModelTrait, Set};
         use temps_entities::nodes;
 
@@ -398,58 +513,9 @@ mod tests {
             .await
             .unwrap();
 
-        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve test port");
-        let address = reservation.local_addr().expect("test address");
-        drop(reservation);
-        let mut config = ResolverConfig::new_local_feed(
-            0,
-            address.ip(),
-            std::env::temp_dir().join(format!("temps-cp-dns-serving-{}", uuid::Uuid::new_v4())),
-        );
-        config.listen_addrs = vec![address];
-        config.upstream_resolvers.clear();
         let serving: OverlayDnsSlot = Arc::new(std::sync::RwLock::new(Some(gateway)));
-        let resolver = start_resolver(db, config, None, None, Some(serving.clone()))
-            .await
-            .expect("resolver starts");
-
-        let mut client_config = ClientConfig::default();
-        let mut name_server = NameServerConfig::udp(address.ip());
-        if let Some(connection) = name_server.connections.first_mut() {
-            connection.port = address.port();
-        }
-        client_config.add_name_server(name_server);
-        let mut options = ResolverOpts::default();
-        options.use_hosts_file = ResolveHosts::Never;
-        options.attempts = 1;
-        options.timeout = Duration::from_secs(2);
-        options.cache_size = 0;
-        let client = hickory_resolver::TokioResolver::builder_with_config(
-            client_config,
-            TokioRuntimeProvider::default(),
-        )
-        .with_options(options)
-        .build()
-        .expect("test DNS client");
-        let answer_becomes = |expected: Vec<&'static str>| {
-            let client = client.clone();
-            async move {
-                let mut last = Vec::new();
-                // The feeder passes every FEED_INTERVAL (1 s): allow several.
-                for _ in 0..50 {
-                    if let Ok(answer) = client.lookup_ip(format!("{fqdn}.")).await {
-                        let mut ips: Vec<String> = answer.iter().map(|ip| ip.to_string()).collect();
-                        ips.sort();
-                        if ips == expected {
-                            return;
-                        }
-                        last = ips;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                panic!("the resolver kept answering {last:?}, expected {expected:?}");
-            }
-        };
+        let (resolver, address) = start_test_resolver(db, serving.clone()).await;
+        let answer_becomes = |expected: Vec<&'static str>| answer_becomes(address, fqdn, expected);
 
         answer_becomes(vec!["172.20.0.1"]).await;
         *serving.write().unwrap() = None;
