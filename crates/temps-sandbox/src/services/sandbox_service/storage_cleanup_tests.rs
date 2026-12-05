@@ -4264,6 +4264,69 @@ async fn a_create_in_progress_reads_as_starting_until_it_ends() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// The placement overview counts a sandbox whose create is still running
+/// (row inserted as `running`, image still pulling) as starting, and as
+/// running once the create has finished.
+#[tokio::test]
+async fn placement_counts_a_create_in_progress_as_starting() {
+    let db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if !temps_test_utils::docker_available().await => {
+            eprintln!("Docker unavailable, skipping placement starting test: {error}");
+            return;
+        }
+        Err(error) => panic!("the test database could not be prepared: {error}"),
+    };
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users (id, name, email) VALUES (1, 'Owner', 'owner@example.com')",
+        )
+        .await
+        .expect("seed the owner");
+    let data_root = unique_data_root("placement-starting");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    let mut provider = FakeProvider::new();
+    provider.create_delay = Some(Duration::from_secs(2));
+    let (service, _) = build_service_shared(db.connection_arc(), provider, data_root.clone());
+
+    let (held, hold) = tokio::sync::oneshot::channel::<()>();
+    let create = service.spawn_create(1, CreateSandboxRequest::default(), held);
+    let mut marked = false;
+    for _ in 0..500 {
+        if !service.creates_in_progress.snapshot().is_empty() {
+            marked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(marked, "the create should be marked in progress");
+
+    let control_plane = |overview: placement::PlacementOverview| {
+        overview
+            .nodes
+            .into_iter()
+            .find(|n| n.is_control_plane)
+            .expect("the control plane is always listed")
+    };
+    let during = control_plane(service.placement_overview().await.expect("overview"));
+    assert_eq!(during.starting_sandboxes, 1, "{during:?}");
+    assert_eq!(during.running_sandboxes, 0, "{during:?}");
+    assert_eq!(during.hosted_sandboxes, 1, "{during:?}");
+
+    tokio::time::timeout(Duration::from_secs(10), hold)
+        .await
+        .expect("the create must finish")
+        .expect_err("the held value is dropped, never sent");
+    create
+        .await
+        .expect("the create task must not panic")
+        .expect("the create must succeed");
+    let after = control_plane(service.placement_overview().await.expect("overview"));
+    assert_eq!(after.starting_sandboxes, 0, "{after:?}");
+    assert_eq!(after.running_sandboxes, 1, "{after:?}");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// Exec and filesystem calls on a sandbox still being created get a
 /// clear 409 instead of a wake attempt on a container that does not exist.
 #[tokio::test]

@@ -778,6 +778,7 @@ mod tests {
             eligible: true,
             reason: None,
             running_sandboxes: 1,
+            starting_sandboxes: 0,
             stopped_sandboxes: 0,
             hosted_sandboxes: 1,
             live_sandboxes: 1,

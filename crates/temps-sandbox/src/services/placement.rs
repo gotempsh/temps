@@ -124,11 +124,16 @@ pub struct PlacementNode {
     pub reason: Option<String>,
     /// Sandboxes on the node whose compute is running.
     pub running_sandboxes: u64,
+    /// Sandboxes on the node still being created: the image is being pulled
+    /// or the container started. Their rows already say `running`, so they
+    /// are counted here instead of in `running_sandboxes`.
+    #[serde(default)]
+    pub starting_sandboxes: u64,
     /// Sandboxes on the node that are stopped: they keep their files and
     /// placement and can be resumed, but use no CPU or memory.
     pub stopped_sandboxes: u64,
     /// Every sandbox the node holds that is not destroyed: running, stopped
-    /// and still being created.
+    /// and starting.
     pub hosted_sandboxes: u64,
     /// Deprecated: the same number as `hosted_sandboxes`. It counts stopped
     /// sandboxes too, which the name did not say; read `running_sandboxes`
@@ -614,6 +619,7 @@ pub fn describe(
         eligible: cp_allowed,
         reason: cp_reason,
         running_sandboxes: control_plane_counts.running,
+        starting_sandboxes: control_plane_counts.starting,
         stopped_sandboxes: control_plane_counts.stopped,
         hosted_sandboxes: control_plane_counts.hosted(),
         live_sandboxes: control_plane_counts.hosted(),
@@ -641,6 +647,7 @@ pub fn describe(
             eligible: allowed && active,
             reason,
             running_sandboxes: counts_of(w.id).running,
+            starting_sandboxes: counts_of(w.id).starting,
             stopped_sandboxes: counts_of(w.id).stopped,
             hosted_sandboxes: counts_of(w.id).hosted(),
             live_sandboxes: counts_of(w.id).hosted(),
@@ -711,23 +718,33 @@ pub struct NodeSandboxCounts {
     pub running: u64,
     /// Stopped: files and placement kept, no compute.
     pub stopped: u64,
-    /// Still being created.
-    pub creating: u64,
+    /// Still being created: the row says `running` (or a state this release
+    /// does not know) but no container is up yet.
+    pub starting: u64,
 }
 
 impl NodeSandboxCounts {
     /// Every sandbox the node holds that is not destroyed.
     pub fn hosted(&self) -> u64 {
-        self.running + self.stopped + self.creating
+        self.running + self.stopped + self.starting
+    }
+
+    /// Move `count` sandboxes this process is still creating from `running`
+    /// to `starting`: the create inserts the row as `running` before the
+    /// image pull, so the stored status alone cannot tell them apart.
+    fn mark_starting(&mut self, count: u64) {
+        let moved = count.min(self.running);
+        self.running -= moved;
+        self.starting += moved;
     }
 
     fn add(&mut self, status: &str, count: u64) {
         match status {
             "running" => self.running += count,
             "stopped" => self.stopped += count,
-            // `creating`, and any state a later release adds: held by the
-            // node, neither running nor stopped yet.
-            _ => self.creating += count,
+            // Any state a later release adds: held by the node, neither
+            // running nor stopped yet.
+            _ => self.starting += count,
         }
     }
 }
@@ -754,9 +771,31 @@ fn fold_counts(
     counts
 }
 
+/// Move the creates still in progress, `(node, count)` with the control
+/// plane as `None`, from `running` to `starting` in `counts`.
+fn apply_starting(
+    counts: &mut HashMap<i32, NodeSandboxCounts>,
+    starting: impl IntoIterator<Item = (Option<i32>, i64)>,
+) {
+    for (node_id, count) in starting {
+        if let Some(node) = counts.get_mut(&node_id.unwrap_or(CONTROL_PLANE_NODE_ID)) {
+            node.mark_starting(u64::try_from(count).unwrap_or(0));
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct NodeCount {
+    node_id: Option<i32>,
+    count: i64,
+}
+
 /// Sandboxes per node and state (not destroyed); the control plane is id 0.
+/// `creating` are the public ids of the sandboxes this process is still
+/// creating, counted as starting rather than running.
 pub async fn sandbox_counts(
     db: &DatabaseConnection,
+    creating: &[String],
 ) -> Result<HashMap<i32, NodeSandboxCounts>, SandboxError> {
     let rows = sandboxes::Entity::find()
         .select_only()
@@ -772,9 +811,28 @@ pub async fn sandbox_counts(
         .into_model::<NodeStatusCount>()
         .all(db)
         .await?;
-    Ok(fold_counts(
-        rows.into_iter().map(|r| (r.node_id, r.status, r.count)),
-    ))
+    let mut counts = fold_counts(rows.into_iter().map(|r| (r.node_id, r.status, r.count)));
+    if creating.is_empty() {
+        return Ok(counts);
+    }
+    let starting = sandboxes::Entity::find()
+        .select_only()
+        .column(sandboxes::Column::NodeId)
+        .column_as(
+            sea_orm::sea_query::Expr::col(sandboxes::Column::Id).count(),
+            "count",
+        )
+        .filter(sandboxes::Column::Status.eq("running"))
+        .filter(sandboxes::Column::PublicId.is_in(creating.iter().map(String::as_str)))
+        .group_by(sandboxes::Column::NodeId)
+        .into_model::<NodeCount>()
+        .all(db)
+        .await?;
+    apply_starting(
+        &mut counts,
+        starting.into_iter().map(|r| (r.node_id, r.count)),
+    );
+    Ok(counts)
 }
 
 /// Sandboxes held per node (not destroyed, whatever their state): what
@@ -787,9 +845,10 @@ pub fn hosted_counts(counts: &HashMap<i32, NodeSandboxCounts>) -> HashMap<i32, u
         .collect()
 }
 
-/// [`hosted_counts`] read from the database.
+/// [`hosted_counts`] read from the database. Whether a sandbox is still
+/// starting does not change what a node holds.
 pub async fn live_counts(db: &DatabaseConnection) -> Result<HashMap<i32, u64>, SandboxError> {
-    Ok(hosted_counts(&sandbox_counts(db).await?))
+    Ok(hosted_counts(&sandbox_counts(db, &[]).await?))
 }
 
 /// Whether a sandbox created without a node could be placed right now, and
@@ -1335,7 +1394,7 @@ pub(crate) mod tests {
             NodeSandboxCounts {
                 running: 2,
                 stopped: 13,
-                creating: 1,
+                starting: 1,
             },
         )]);
         let rows = describe(&only(&[0, 3, 5]), &workers(), &counts);
@@ -1344,6 +1403,7 @@ pub(crate) mod tests {
         assert!(rows[1].eligible);
         assert_eq!(rows[1].running_sandboxes, 2);
         assert_eq!(rows[1].stopped_sandboxes, 13);
+        assert_eq!(rows[1].starting_sandboxes, 1);
         assert_eq!(rows[1].hosted_sandboxes, 16);
         assert_eq!(rows[1].live_sandboxes, 16, "kept for older clients");
         assert_eq!(rows[0].hosted_sandboxes, 0);
@@ -1797,7 +1857,7 @@ pub(crate) mod tests {
             (None, "running".to_string(), 1),
             (Some(3), "running".to_string(), 2),
             (Some(3), "stopped".to_string(), 13),
-            (Some(3), "creating".to_string(), 1),
+            (Some(3), "pending".to_string(), 1),
             (Some(4), "stopped".to_string(), 5),
         ]);
         assert_eq!(
@@ -1805,7 +1865,7 @@ pub(crate) mod tests {
             NodeSandboxCounts {
                 running: 2,
                 stopped: 13,
-                creating: 1
+                starting: 1
             }
         );
         assert_eq!(counts[&3].hosted(), 16);
@@ -1814,5 +1874,36 @@ pub(crate) mod tests {
         // Placement still balances on every sandbox a node holds: a stopped
         // one keeps its files there and is resumed there.
         assert_eq!(hosted_counts(&counts)[&4], 5);
+    }
+
+    /// A create inserts its row as `running` before the image pull; while
+    /// it is in progress the node reports it as starting, and what the node
+    /// holds is unchanged.
+    #[test]
+    fn creates_in_progress_count_as_starting_not_running() {
+        let mut counts = fold_counts([
+            (None, "running".to_string(), 3),
+            (Some(4), "running".to_string(), 1),
+            (Some(4), "stopped".to_string(), 2),
+        ]);
+        apply_starting(&mut counts, [(None, 2), (Some(4), 1), (Some(9), 1)]);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].running, 1);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].starting, 2);
+        assert_eq!(counts[&CONTROL_PLANE_NODE_ID].hosted(), 3);
+        assert_eq!(
+            counts[&4],
+            NodeSandboxCounts {
+                running: 0,
+                stopped: 2,
+                starting: 1
+            }
+        );
+        assert!(
+            !counts.contains_key(&9),
+            "a node with no sandbox rows is not invented"
+        );
+        // Never more starting than running rows.
+        apply_starting(&mut counts, [(Some(4), 5)]);
+        assert_eq!(counts[&4].starting, 1);
     }
 }

@@ -364,7 +364,8 @@ impl SandboxService {
     pub async fn placement_overview(&self) -> Result<placement::PlacementOverview, SandboxError> {
         let policy = self.placement_policy().await?;
         let workers = self.placement_workers().await?;
-        let counts = placement::sandbox_counts(self.db.as_ref()).await?;
+        let creating = self.creates_in_progress.snapshot();
+        let counts = placement::sandbox_counts(self.db.as_ref(), &creating).await?;
         let mut nodes = placement::describe(&policy, &workers, &counts);
         if let Some(control_plane) = nodes.iter_mut().find(|n| n.is_control_plane) {
             control_plane.backends = self.control_plane_backends();
