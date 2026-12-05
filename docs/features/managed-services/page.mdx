@@ -643,6 +643,12 @@ down together.
   redeploy a node-postgres app after one, or use a driver that reads
   `POSTGRES_URL`, such as [postgres.js](https://github.com/porsager/postgres),
   to fail over on its own.
+
+  The variables are fixed when a project deploys. Adding, removing or moving a
+  cluster member reaches a running app only on its next deploy, and a pooled
+  connection left open to a demoted member keeps failing writes with SQLSTATE
+  `25006` until the app reconnects. Redeploy linked projects after changing a
+  cluster's members.
 </Warning>
 
 - Environment overrides are not available for clusters yet: the console shows
