@@ -208,12 +208,13 @@ pub(crate) struct GateSubject<'a> {
 /// Wait until the managed superuser logs in on the primary, re-applying the
 /// password (at most every `repair_interval`) while the primary refuses it.
 /// Fails after `deadline` with an error that names the service, the member
-/// and the last reason.
+/// and the last reason. The error is boxed: it carries the whole story
+/// (service, member, reason, repairs) and is returned once per gate.
 pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     credentials: &C,
     subject: GateSubject<'_>,
     policy: SuperuserGatePolicy,
-) -> Result<(), ClusterSuperuserError> {
+) -> Result<(), Box<ClusterSuperuserError>> {
     let started = Instant::now();
     let mut last_repair_at: Option<Instant> = None;
     let mut repairs = 0u32;
@@ -276,7 +277,7 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
         let waited = started.elapsed();
         if waited >= policy.deadline {
             let waited_secs = waited.as_secs();
-            return Err(match last_rejection {
+            return Err(Box::new(match last_rejection {
                 Some((member, reason)) => ClusterSuperuserError::StillRejected {
                     service_id: subject.service_id,
                     service_name: subject.service_name.to_string(),
@@ -296,7 +297,7 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
                     waited_secs,
                     reason: last_reason,
                 },
-            });
+            }));
         }
         tokio::time::sleep(policy.poll_interval).await;
     }
@@ -837,7 +838,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             matches!(
-                error,
+                *error,
                 ClusterSuperuserError::NoLogin {
                     waited_secs: 120,
                     ..
