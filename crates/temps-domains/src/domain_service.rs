@@ -1827,6 +1827,7 @@ impl DomainService {
                     transition = "on_demand_issuing->on_demand_failed",
                     outcome = "failed",
                     error_category = %category,
+                    failure_cause = %crate::failure_cause::failure_cause_label(&error_chain),
                     error_chain = %error_chain,
                     backoff_until = ?backoff_until,
                     duration_ms,
@@ -2187,9 +2188,7 @@ impl DomainService {
         active.last_error = Set(Some(error_chain.to_string()));
         active.last_error_type = Set(Some(category.to_string()));
         active.failure_cause = Set(Some(
-            crate::failure_cause::classify(error_chain)
-                .as_str()
-                .to_string(),
+            crate::failure_cause::failure_cause_label(error_chain).to_string(),
         ));
         active.on_demand_backoff_until = Set(Some(backoff_until));
         active.on_demand_failure_streak = Set(previous.saturating_add(1));

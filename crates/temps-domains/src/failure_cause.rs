@@ -256,6 +256,15 @@ pub fn classify(text: &str) -> CertFailureCause {
     CertFailureCause::Unknown
 }
 
+/// The stored and logged name of the cause of a failed attempt: the
+/// `failure_cause` column and the `failure_cause` field of the on-demand
+/// failure log line, which must agree. Install scripts read the log line, and
+/// the legacy `error_category` beside it cannot tell "port 80 is closed" from
+/// "something else answered" (both are `challenge_mismatch`).
+pub fn failure_cause_label(text: &str) -> &'static str {
+    classify(text).as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +282,22 @@ mod tests {
         assert_eq!(classify(PORT_80_REFUSED), CertFailureCause::Unreachable);
         assert_eq!(classify(CDN_ERROR_PAGE), CertFailureCause::UpstreamAnswered);
         assert_eq!(classify(NXDOMAIN), CertFailureCause::DnsLookup);
+    }
+
+    /// A closed port 80 reads as `unreachable`, where the legacy category
+    /// says `challenge_mismatch`, so the log line carries both.
+    #[test]
+    fn the_logged_cause_tells_a_closed_port_from_a_wrong_answer() {
+        assert_eq!(failure_cause_label(PORT_80_TIMEOUT), "unreachable");
+        assert_eq!(failure_cause_label(PORT_80_REFUSED), "unreachable");
+        assert_eq!(
+            CertFailureCause::Unreachable.legacy_category(),
+            CertFailureCause::UpstreamAnswered.legacy_category()
+        );
+        assert_ne!(
+            failure_cause_label(PORT_80_TIMEOUT),
+            failure_cause_label(CDN_ERROR_PAGE)
+        );
     }
 
     #[test]
