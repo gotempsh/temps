@@ -60,6 +60,7 @@ fn agent_state(docker: Docker) -> Arc<AgentState> {
         .expect("build an unused remote deployer"),
     );
     Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer: remote.clone(),
         service_runtime: Arc::new(temps_providers::node_runtime::ProvidersNodeRuntime),
         plugin_builder: Arc::new(NoPluginBuilds),
@@ -551,17 +552,25 @@ async fn every_engine_on_a_worker_is_created_probed_provisioned_and_controlled_b
 
         // 7. Stop, start and remove through the agent.
         let (status, body) = envelope(
-            stop_service(State(agent.clone()), Path(container.clone()))
-                .await
-                .into_response(),
+            stop_service(
+                State(agent.clone()),
+                Path(container.clone()),
+                Query(Default::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200, "{}: stop: {body}", engine.label);
         assert!(!is_running(&docker, &container).await, "{}", engine.label);
         let (status, body) = envelope(
-            start_service(State(agent.clone()), Path(container.clone()))
-                .await
-                .into_response(),
+            start_service(
+                State(agent.clone()),
+                Path(container.clone()),
+                Query(Default::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200, "{}: start: {body}", engine.label);

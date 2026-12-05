@@ -61,6 +61,7 @@ fn agent_state(docker: Docker, host_ip: &str) -> Arc<AgentState> {
         .expect("build an unused remote deployer"),
     );
     Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer: remote.clone(),
         service_runtime: Arc::new(temps_providers::node_runtime::ProvidersNodeRuntime),
         plugin_builder: Arc::new(NoPluginBuilds),

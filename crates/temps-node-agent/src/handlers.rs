@@ -298,6 +298,9 @@ pub struct AgentState {
     /// on the WireGuard mesh; never `"0.0.0.0"` — see
     /// `crate::network_sync::initial_bind_address`.
     pub host_bind_address: crate::network_sync::SharedBindAddress,
+    /// Orders each service container's starts and stops by when the
+    /// control plane issued them (see [`crate::lifecycle_fence`]).
+    pub lifecycle_fence: Arc<crate::lifecycle_fence::LifecycleFence>,
 }
 
 impl AgentState {
@@ -939,6 +942,7 @@ mod container_error_tests {
             .expect("create deployer"),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: runtime.clone(),
@@ -1013,6 +1017,7 @@ mod container_error_tests {
             .expect("create deployer"),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: runtime.clone(),

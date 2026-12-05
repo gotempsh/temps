@@ -505,6 +505,7 @@ pub(crate) fn agent_state_with_docker(
         .expect("build an unused remote deployer"),
     );
     Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         service_runtime,
         plugin_builder,
         container_deployer: remote.clone(),
