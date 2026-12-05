@@ -18,8 +18,8 @@ use crate::externalsvc::mariadb::{BinlogArchiveInterval, MariaDbConfig, MariaDbS
 use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
-    record_wal_outcome, ContainerStatsBaseline, ExternalServiceManager, PolledContainerStats,
-    WalProbeOutcome,
+    record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline, ExternalServiceManager,
+    MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -198,6 +198,10 @@ pub struct ExternalServiceHealthMonitor {
     /// that are sampled (`samples_container_metrics`), and per service only
     /// for its current containers.
     stats_baselines: Arc<StatsBaselines>,
+    /// Restart backoff of cluster members found not running, shared by the
+    /// services checked concurrently in a cycle (see
+    /// `ExternalServiceManager::watch_cluster_members`).
+    member_restarts: Arc<MemberRestartBackoff>,
 }
 
 /// Idle polls are not backup operations; one event per completed shipping batch.
@@ -266,6 +270,7 @@ impl ExternalServiceHealthMonitor {
             binlog_archive_credentials: Arc::new(Mutex::new(HashMap::new())),
             metrics_store: None,
             stats_baselines: Arc::new(StatsBaselines::default()),
+            member_restarts: Arc::new(MemberRestartBackoff::default()),
         }
     }
 
@@ -343,6 +348,7 @@ impl ExternalServiceHealthMonitor {
             .await;
 
         self.stats_baselines.retain(&sampled_ids).await;
+        self.member_restarts.prune(Instant::now());
 
         Ok(())
     }
@@ -365,6 +371,19 @@ impl ExternalServiceHealthMonitor {
         &self,
         service: &external_services::Model,
     ) -> Result<(), HealthMonitorError> {
+        // A running cluster's members are checked against their containers
+        // first: one that is not running is recorded `exited` and started
+        // again (with backoff), and the verdict below says so.
+        let member_watch = if lifecycle_probe(&service.status) == LifecycleProbe::Probe
+            && service.topology == "cluster"
+        {
+            self.manager
+                .watch_cluster_members(service, &self.member_restarts)
+                .await
+        } else {
+            ClusterMemberWatchReport::default()
+        };
+
         let (mut status, response_time_ms, mut error_message) =
             match lifecycle_probe(&service.status) {
                 LifecycleProbe::Probe => self.probe_service(service).await,
@@ -396,6 +415,8 @@ impl ExternalServiceHealthMonitor {
                     )),
                 ),
             };
+
+        (status, error_message) = with_member_watch(status, error_message, &member_watch);
 
         // Postgres standalone services get an additional WAL/archive probe.
         // The result is persisted under `health_metadata.postgres_wal` so the
@@ -1503,6 +1524,29 @@ fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> 
             })
         })
         .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// Fold what the member watch found into a cluster's probe verdict: a
+/// member that was not running makes an otherwise operational cluster
+/// `degraded` (never better than the probe said), and its message, which
+/// says what Temps did about it, leads the health error.
+fn with_member_watch(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    watch: &ClusterMemberWatchReport,
+) -> (HealthProbeStatus, Option<String>) {
+    let Some(summary) = watch.summary() else {
+        return (status, error_message);
+    };
+    let status = match status {
+        HealthProbeStatus::Operational => HealthProbeStatus::Degraded,
+        other => other,
+    };
+    let message = match error_message {
+        Some(probe) => format!("{summary}; {probe}"),
+        None => summary,
+    };
+    (status, Some(message))
 }
 
 fn lifecycle_probe(status: &str) -> LifecycleProbe {

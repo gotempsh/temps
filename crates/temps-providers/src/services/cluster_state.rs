@@ -541,9 +541,14 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 
 /// Member states Stop/Start can act on. Anything else (`pending`,
 /// `creating`) is still being provisioned by a background task that would
-/// race the action.
+/// race the action. An `exited` member (its container stopped on its own,
+/// see `MEMBER_EXITED_STATUS`) is settled: Stop records it stopped, Start
+/// starts it.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
-    matches!(status, "running" | "stopped" | "failed")
+    matches!(
+        status,
+        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS
+    )
 }
 
 /// What a remote member's observed container state already decides for
@@ -1046,6 +1051,28 @@ mod tests {
     /// A cluster whose provisioning failed can still be stopped: members it
     /// left `pending`/`creating` are failed, not being provisioned, and keep
     /// that status.
+    /// A member whose container exited on its own must not block the
+    /// cluster's Stop or Start as if it were still being provisioned: Start
+    /// is how an operator brings it back.
+    #[test]
+    fn an_exited_member_is_settled_and_started_by_a_start() {
+        assert!(cluster_member_is_settled(MEMBER_EXITED_STATUS));
+        let members = vec![
+            cluster_member(0, "monitor", MEMBER_EXITED_STATUS),
+            cluster_member(1, "replica", "running"),
+        ];
+        let order = cluster_lifecycle_order(&members, None, ClusterLifecycleAction::Start);
+        assert_eq!(order[0].status, MEMBER_EXITED_STATUS);
+        assert_eq!(
+            recorded_member_status(&members[0], ClusterLifecycleAction::Start),
+            Some("running")
+        );
+        assert_eq!(
+            recorded_member_status(&members[0], ClusterLifecycleAction::Stop),
+            Some("stopped")
+        );
+    }
+
     #[test]
     fn members_of_a_failed_cluster_are_settled_as_failed() {
         let mut members = vec![

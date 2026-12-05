@@ -316,6 +316,13 @@ impl ExternalServiceManager {
             return Ok(members);
         }
 
+        // A row says `running` until the health monitor next sees otherwise;
+        // a control-plane member's container is cheap to read here, so the
+        // list never shows one as running while it is not (a member whose
+        // container could not start at boot used to read `running` until
+        // someone started it by hand).
+        self.overlay_local_member_states(&mut members).await;
+
         // Monitor probe — best-effort. `cluster_health` already swallows
         // monitor errors and returns an empty `members` list, so we just
         // skip enrichment when that happens.

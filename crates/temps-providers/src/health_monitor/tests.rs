@@ -422,6 +422,68 @@ fn provisioning_and_stopped_services_are_not_checks() {
     }
 }
 
+fn member_watch_with(down: bool) -> ClusterMemberWatchReport {
+    use crate::services::{DownMember, MemberRestartOutcome};
+    ClusterMemberWatchReport {
+        down: down
+            .then(|| DownMember {
+                member_id: 1,
+                container_name: "postgres-orders-monitor".to_string(),
+                role: "monitor".to_string(),
+                node_id: None,
+                state: "exited (exit code 255)".to_string(),
+                outcome: MemberRestartOutcome::Started { attempt: 1 },
+            })
+            .into_iter()
+            .collect(),
+        recovered: Vec::new(),
+    }
+}
+
+/// Regression: a cluster whose monitor container had exited kept an
+/// operational-looking record. A member found down makes the verdict at
+/// least degraded, and the health history says which member and what Temps
+/// did about it.
+#[test]
+fn a_member_found_down_degrades_the_cluster_verdict() {
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Operational,
+        None,
+        &member_watch_with(true),
+    );
+    assert_eq!(status, HealthProbeStatus::Degraded);
+    let message = message.expect("a message");
+    assert!(
+        message.starts_with("cluster member 'postgres-orders-monitor' (monitor) was not running"),
+        "{message}"
+    );
+    assert!(message.contains("Temps started it again"), "{message}");
+
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Down,
+        Some("monitor connection refused".to_string()),
+        &member_watch_with(true),
+    );
+    assert_eq!(status, HealthProbeStatus::Down);
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|m| m.ends_with("; monitor connection refused")),
+        "{message:?}"
+    );
+}
+
+#[test]
+fn a_watch_that_found_nothing_leaves_the_verdict_alone() {
+    let (status, message) = with_member_watch(
+        HealthProbeStatus::Operational,
+        None,
+        &member_watch_with(false),
+    );
+    assert_eq!(status, HealthProbeStatus::Operational);
+    assert_eq!(message, None);
+}
+
 #[test]
 fn failed_and_unknown_services_are_down() {
     assert_eq!(lifecycle_probe("failed"), LifecycleProbe::Down);

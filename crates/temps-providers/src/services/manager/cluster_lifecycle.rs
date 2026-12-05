@@ -652,7 +652,7 @@ impl ExternalServiceManager {
 
     /// End this action's claim with the cluster's resulting status. Only a
     /// claim this action still holds is replaced.
-    async fn release_cluster_claim(
+    pub(super) async fn release_cluster_claim(
         &self,
         service_id: i32,
         action: ClusterLifecycleAction,
@@ -813,7 +813,7 @@ impl ExternalServiceManager {
     /// its node's agent. A container already in the wanted state is
     /// success; so is a missing container of a member whose provisioning
     /// failed, which has nothing to stop.
-    async fn set_cluster_member_running(
+    pub(super) async fn set_cluster_member_running(
         &self,
         member: &service_members::Model,
         action: ClusterLifecycleAction,

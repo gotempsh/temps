@@ -23,6 +23,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
+mod member_watch;
 mod networking;
 mod persistence;
 mod project_links;
@@ -38,6 +39,12 @@ pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
+};
+pub use member_watch::{
+    member_restart_delay, member_watch_decision, ClusterMemberWatchReport, DownMember,
+    MemberContainerState, MemberRestartBackoff, MemberRestartOutcome, MemberWatchDecision,
+    RestartGate, MEMBER_EXITED_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_MAX_DELAY,
+    MEMBER_RESTART_STABLE_AFTER,
 };
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
