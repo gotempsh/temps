@@ -8,6 +8,7 @@ mod archive_target;
 mod backup_support;
 mod cluster_auth;
 mod cluster_backup;
+mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
@@ -36,6 +37,7 @@ mod stats_poll;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,

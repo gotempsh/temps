@@ -178,6 +178,8 @@ temps backups test-s3-source-connection 1 --service-id 12
 
 The check opens a TCP connection to the endpoint from inside service 12's container and reports `checked_from: service_container`. Without `--service-id` it only shows that the control plane reaches the bucket. Other engines (MongoDB, Redis, MariaDB) upload from the control plane, so only the check without `--service-id` applies to them. When the source has an endpoint, a PostgreSQL backup whose container cannot connect to it fails within about 10 seconds, naming the endpoint and the node, and is not retried.
 
+A container gets the cluster resolver only when it is created, and a restart keeps the resolver it was created with. A PostgreSQL service on a worker whose container was created before cluster DNS was enabled on that node cannot resolve the store's overlay name, so its backup fails at once, without retries, with an error naming the service and the node and saying what to do; `test-s3-source-connection --service-id` answers `409` with the same message. The service page, the backup dialog and `temps services show --id 12` show the same warning; recreating the container fixes it, restarting does not. Temps cannot recreate it for you yet: a new container that mounts the service's existing data volume keeps its data, while deleting the service deletes it. Standalone PostgreSQL services on the control plane are not given the cluster resolver at all, so back them up to a source they reach without an overlay name (an object store on the control plane, or an external one). `GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`).
+
 ## Restore from Backup
 
 ### Restore from the console

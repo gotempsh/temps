@@ -12,6 +12,7 @@ import {
   createService,
   getService,
   getServiceBySlug,
+  getServiceClusterDns,
   deleteService,
   startService,
   stopService,
@@ -41,6 +42,7 @@ import {
 import type {
   CreatableServiceTypeRoute,
   ExternalServiceInfo,
+  ServiceClusterDnsStatus,
   ServiceTypeRoute,
   ServiceAlertRuleResponse,
   MetricDataPoint,
@@ -1003,6 +1005,11 @@ async function showService(options: ShowOptions): Promise<void> {
   if (service.connection_info) {
     keyValue('Connection', colors.muted(service.connection_info))
   }
+  const dnsWarning = clusterDnsHint(await readClusterDns(id))
+  if (dnsWarning.length > 0) {
+    warning(dnsWarning[0])
+    for (const line of dnsWarning.slice(1)) info(line)
+  }
   keyValue('Created', new Date(service.created_at).toLocaleString())
   keyValue('Updated', new Date(service.updated_at).toLocaleString())
   if (service.continuous_archive_s3_source_id != null) {
@@ -1101,6 +1108,40 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
  * retry it. The status itself is shown as the server reports it: `creating`
  * and `failed` used to both read as "pending".
  */
+/**
+ * Whether the service's container resolves overlay addresses, or `undefined`
+ * when that cannot be read: `show` still prints the rest.
+ */
+async function readClusterDns(id: number): Promise<ServiceClusterDnsStatus | undefined> {
+  const { data, error } = await getServiceClusterDns({ client, path: { id } })
+  if (error || !data) return undefined
+  return data
+}
+
+/**
+ * The warning `show` prints for a container that cannot resolve overlay
+ * addresses: the server's reason (naming the service and the node), then
+ * what fixes it. Empty when there is nothing to fix.
+ */
+export function clusterDnsHint(status: ServiceClusterDnsStatus | undefined): string[] {
+  if (!status) return []
+  const reason = sanitizeTerminalText(status.reason ?? '')
+  switch (status.state) {
+    case 'created_before_cluster_dns':
+      return [
+        reason,
+        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data; deleting the service deletes it.',
+      ]
+    case 'not_provided_on_control_plane':
+      return [reason]
+    case 'ready':
+    case 'disabled':
+    case 'not_needed':
+    case 'unknown':
+      return []
+  }
+}
+
 export function failureHint(service: Pick<ExternalServiceInfo, 'id' | 'status' | 'error_message' | 'topology'>): string[] {
   if (service.status !== 'failed') return []
   const lines: string[] = []

@@ -101,6 +101,7 @@ import { ServiceLogo } from '@/components/ui/service-logo'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
 import { isServiceSettling } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
@@ -1095,6 +1096,13 @@ export function ServiceDetail() {
               onTryAnotherImage={() => setIsUpgradeDialogOpen(true)}
               onRecreate={() => setIsDeleteDialogOpen(true)}
             />
+
+            {/*
+              A container that cannot resolve overlay addresses, so its
+              backups cannot reach an object store on another node.
+              Renders nothing otherwise.
+            */}
+            <ServiceClusterDnsWarning serviceId={service.service.id} />
 
             {/*
               Health is the highest-signal block on this page, so it sits

@@ -19,10 +19,9 @@ use crate::externalsvc::tcp_probe::{
 };
 use crate::remote_service_client::RemoteExecParams;
 use crate::services::*;
-use sea_orm::EntityTrait;
 use std::collections::HashMap;
 use std::time::Duration;
-use temps_entities::{external_services, s3_sources, settings};
+use temps_entities::{external_services, s3_sources};
 use tracing::{info, warn};
 
 /// Service types that can back an S3 source.
@@ -205,15 +204,7 @@ impl ExternalServiceManager {
         let link = self.get_service_cross_node_link(backing_id).await?;
         let (_container, _internal_port, published_port) =
             self.get_service_effective_address(backing_id).await?;
-        let cluster_dns_enabled = settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?
-            .map(|row| {
-                temps_config::AppSettings::from_json(row.data)
-                    .cluster_dns
-                    .enabled
-            })
-            .unwrap_or(false);
+        let cluster_dns_enabled = self.cluster_dns_enabled().await?;
         let decision = select_container_s3_endpoint(
             source.endpoint.as_deref(),
             &published_port,

@@ -20,6 +20,7 @@ import {
   serviceEnvironmentEntries,
   linkEnvAliases,
   registerServicesCommands,
+  clusterDnsHint,
 } from './index.js'
 
 describe('services link --env-alias', () => {
@@ -369,5 +370,47 @@ describe('services metrics range', () => {
     const flags = range!.options.map((o) => o.long)
     expect(flags).toContain('--metric')
     expect(flags).not.toContain('--percentile')
+  })
+})
+
+describe('services show: cluster DNS', () => {
+  const base = {
+    service_id: 12,
+    service_name: 'orders-db',
+    node_id: 3,
+    node_name: 'worker-b',
+    container_name: 'postgres-orders-db',
+    cluster_dns_enabled: true,
+    cluster_dns_ready: false,
+    reason: null,
+    action: null,
+    checked_at: '2026-12-05T10:00:00Z',
+  } as const
+
+  test('a container created before cluster DNS prints the reason and how to fix it', () => {
+    const reason = 'Service orders-db on node worker-b was created before cluster DNS was enabled there'
+    const lines = clusterDnsHint({
+      ...base,
+      state: 'created_before_cluster_dns',
+      reason,
+      action: 'recreate_container',
+    })
+    expect(lines[0]).toBe(reason)
+    expect(lines[1]).toContain('recreate the container')
+    expect(lines[1]).toContain('keeps the old resolver')
+    expect(lines[1]).toContain('deleting the service deletes it')
+  })
+
+  test('a control-plane service prints only the reason', () => {
+    expect(
+      clusterDnsHint({ ...base, node_id: null, state: 'not_provided_on_control_plane', reason: 'on the control plane' }),
+    ).toEqual(['on the control plane'])
+  })
+
+  test('nothing is printed when there is nothing to fix', () => {
+    expect(clusterDnsHint(undefined)).toEqual([])
+    for (const state of ['ready', 'disabled', 'not_needed', 'unknown'] as const) {
+      expect(clusterDnsHint({ ...base, state })).toEqual([])
+    }
   })
 })
