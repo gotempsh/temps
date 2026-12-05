@@ -316,7 +316,7 @@ impl ExternalServiceManager {
         let service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
-            version: service.version,
+            version: service.version.clone(),
             parameters: serde_json::to_value(&parameters).map_err(|e| {
                 ExternalServiceError::InternalError {
                     reason: format!("Failed to serialize parameters: {}", e),
@@ -329,6 +329,10 @@ impl ExternalServiceManager {
                 service_id = service_id_val,
                 node_id, "Dispatching external-service runtime provisioning to owning node"
             );
+            // A node that stopped sending heartbeats would only make the
+            // deploy wait for its agent to time out; fail now, naming the
+            // service and node and what to do.
+            self.ensure_service_node_reachable(&service).await?;
             let client = self.get_remote_client(node_id).await?;
             return client
                 .get_runtime_env_vars(crate::remote_service_client::RemoteRuntimeEnvRequest {

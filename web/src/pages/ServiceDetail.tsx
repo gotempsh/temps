@@ -735,6 +735,8 @@ export function ServiceDetail() {
     creating: { tone: 'running', label: 'Creating' },
     starting: { tone: 'running', label: 'Starting' },
     failed: { tone: 'error', label: 'Failed' },
+    // Its node stopped sending heartbeats and was failed over.
+    unavailable: { tone: 'error', label: 'Node lost' },
   }
   const verdict = SERVICE_STATUS_VERDICT[service.service.status] ?? {
     tone: 'idle' as StatusTone,
@@ -1139,6 +1141,19 @@ export function ServiceDetail() {
               />
             )}
 
+            {service.service.status === 'unavailable' && (
+              <Callout
+                tone="error"
+                title="The node this service runs on is lost"
+              >
+                {service.service.error_message ??
+                  `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
+                Deploys of linked projects fail until it is back. If it is gone
+                for good, restore a backup onto another node, link the projects
+                to it, then delete this service.
+              </Callout>
+            )}
+
             {/* Cluster Creation Progress */}
             {service.service.topology === 'cluster' &&
               service.service.status === 'creating' && (
@@ -1242,8 +1257,13 @@ export function ServiceDetail() {
                         const dataMembers = (
                           service.service.members ?? []
                         ).filter((m) => m.role !== 'monitor')
+                        // A member whose node is lost protects nothing, so
+                        // removing it only needs one data member left.
                         const wouldBreakQuorum =
-                          member.role !== 'monitor' && dataMembers.length <= 2
+                          member.role !== 'monitor' &&
+                          (member.status === 'unreachable'
+                            ? dataMembers.length < 2
+                            : dataMembers.length <= 2)
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).

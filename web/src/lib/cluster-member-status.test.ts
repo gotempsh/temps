@@ -229,3 +229,44 @@ test('only a member a current answer says is not the primary can be removed', ()
       .confirmedNotPrimary
   ).toBe(false)
 })
+
+// A worker with the primary was lost: the monitor promoted the standby, but
+// keeps the dead node's last `primary` report. Only one member is the
+// primary, and the former one can be removed.
+test('a former primary the monitor replaced is not shown as primary and is removable', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        goal_state: 'demoted',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
+    ]),
+  }
+  const former = describeClusterMember(dataNode(1, 'unreachable'), health)
+  expect(former.role.label).toBe('former primary')
+  expect(former.role.title).toContain('postgres-orders-2')
+  expect(former.isPrimary).toBe(false)
+  expect(former.confirmedNotPrimary).toBe(true)
+  expect(former.status.label).toBe('Node lost')
+  expect(former.status.variant).toBe('destructive')
+})
+
+test('a stale primary with no replacement stays the primary', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+    ]),
+  }
+  const view = describeClusterMember(dataNode(1), health)
+  expect(view.role.label).toBe('primary')
+  expect(view.isPrimary).toBe(true)
+  expect(view.confirmedNotPrimary).toBe(false)
+})

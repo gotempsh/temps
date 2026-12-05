@@ -68,6 +68,8 @@ pub(super) fn start_node_control(
             service_context.get_service::<temps_deployments::DeploymentService>();
         let health_alarm_service = service_context.get_service::<AlarmService>();
         let health_config_service = service_context.get_service::<temps_config::ConfigService>();
+        let health_external_services =
+            service_context.get_service::<temps_providers::ExternalServiceManager>();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             // Node silence only counts from when this process started watching
@@ -129,6 +131,7 @@ pub(super) fn start_node_control(
                         watching_since,
                         &health_node_service,
                         deployment_service,
+                        health_external_services.as_deref(),
                         health_alarm_service.as_ref(),
                     )
                     .await;
@@ -148,6 +151,23 @@ pub(super) fn start_node_control(
                     if restored > 0 {
                         tracing::info!(
                             "Node health check: queued {} recovery redeploy(s) for recovered node(s)",
+                            restored
+                        );
+                    }
+                }
+
+                // Put the managed services a failover marked lost back to
+                // running once their node sends heartbeats again.
+                if let Some(ref external_services) = health_external_services {
+                    let restored = restore_services_on_recovered_nodes(
+                        external_services,
+                        health_alarm_service.as_ref(),
+                    )
+                    .await;
+                    if restored > 0 {
+                        tracing::info!(
+                            "Node health check: restored {} managed service(s) or cluster \
+                             member(s) of recovered node(s)",
                             restored
                         );
                     }

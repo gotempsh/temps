@@ -24,6 +24,7 @@ mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
 mod networking;
+mod node_loss;
 mod persistence;
 mod project_links;
 mod readiness;
@@ -39,6 +40,10 @@ pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
+};
+pub use node_loss::{
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, ServiceDeletion, ServiceOnLostNode,
+    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

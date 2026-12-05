@@ -285,12 +285,19 @@ impl ExternalServiceManager {
     /// a 2-node cluster settles into after failover) pass this check as
     /// "not the primary", which would have let `remove_cluster_member`
     /// delete the cluster's only writable node.
+    ///
+    /// A former primary the monitor has replaced is not the primary, even
+    /// though its row keeps its last `primary` report: once its row is stale
+    /// and another node is the sole healthy writer ([`primary_superseded`]),
+    /// it can be removed. A node whose row is fresh, or with no other
+    /// trustworthy primary, stays protected.
     fn primary_member_from_health(health: &ClusterHealthReport, container_name: &str) -> bool {
         health
             .members
             .iter()
             .find(|h| h.nodename == container_name)
             .is_some_and(|h| live_state_is_writable_primary(Some(&h.reported_state)))
+            && !primary_superseded(health, container_name)
     }
 
     /// Same shape as `get_service_members`, but for cluster topologies
@@ -325,11 +332,13 @@ impl ExternalServiceManager {
         }
 
         // Index live state by container name (== `nodename` in the monitor
-        // since the rename in postgres_cluster.rs::container_params).
+        // since the rename in postgres_cluster.rs::container_params). A
+        // former primary the monitor replaced shows its demotion, not its
+        // last `primary` report, so only one member reads as the primary.
         let live: HashMap<String, String> = health
             .members
-            .into_iter()
-            .map(|m| (m.nodename, m.reported_state))
+            .iter()
+            .map(|m| (m.nodename.clone(), effective_member_state(&health, m)))
             .collect();
 
         for member in members.iter_mut() {
@@ -1475,7 +1484,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         member_id: i32,
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
         info!(service_id, member_id, "Removing cluster member");
 
         let service = self.get_service(service_id).await?;
@@ -1533,9 +1542,10 @@ impl ExternalServiceManager {
         // Block removal of whichever node pg_auto_failover *currently*
         // calls primary, regardless of what `service_members.role` says
         // (which is now always `replica` for data members — see the
-        // initialize_cluster comment). If the monitor is unreachable we
-        // allow the delete, since the operator likely needs an escape
-        // hatch in that exact scenario.
+        // initialize_cluster comment). A former primary on a lost node that
+        // the monitor has replaced is not blocked (see
+        // `primary_member_from_health`). If the monitor is unreachable the
+        // stored role decides.
         if self.member_is_live_primary(&service, &member).await? {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
@@ -1547,9 +1557,20 @@ impl ExternalServiceManager {
             });
         }
 
+        // The member's node, when it is offline: nothing on it can be
+        // reached, so its container is recorded as orphaned instead.
+        let lost_node = match member.node_id {
+            Some(node_id) => self.lost_node(node_id).await?,
+            None => None,
+        };
+        // Judged by the node now, not by the member's `unreachable` mark,
+        // which lags a returning node by up to one health tick.
+        let member_lost = lost_node.is_some();
+
         // Quorum check: pg_auto_failover needs at least 2 data members
         // (one primary + one replica) to keep HA. Removing this member
-        // must not leave fewer than 2.
+        // must not leave fewer than 2 — unless it is on a lost node, where
+        // it already protects nothing.
         let all_members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
@@ -1558,7 +1579,7 @@ impl ExternalServiceManager {
             .iter()
             .filter(|m| !is_role_monitor(&m.role))
             .count();
-        if data_member_count <= 2 {
+        if member_removal_breaks_quorum(data_member_count, member_lost) {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
@@ -1611,7 +1632,23 @@ impl ExternalServiceManager {
         }
 
         // 2. Stop and remove the container.
-        if let Some(node_id) = member.node_id {
+        let mut removal = ClusterMemberRemoval::default();
+        if let Some(lost) = lost_node {
+            warn!(
+                service_id,
+                member_id,
+                node_id = lost.node_id,
+                node_name = %lost.node_name,
+                container = %member.container_name,
+                "Node is offline; removing the member without removing its container, recording \
+                 it as orphaned"
+            );
+            removal.orphaned_container = Some(OrphanedServiceContainer {
+                node_id: lost.node_id,
+                node_name: lost.node_name,
+                container_name: member.container_name.clone(),
+            });
+        } else if let Some(node_id) = member.node_id {
             // Remote: dispatch to the worker's agent.
             match self.get_remote_client(node_id).await {
                 Ok(client) => {
@@ -1720,7 +1757,7 @@ impl ExternalServiceManager {
             "Cluster member removed; reconciler will refresh role records on next tick"
         );
 
-        Ok(())
+        Ok(removal)
     }
 
     /// Promote a replica to primary by running `pg_autoctl perform
@@ -1923,6 +1960,15 @@ impl ExternalServiceManager {
         ];
 
         let (exit_code, stdout, stderr) = if let Some(node_id) = monitor.node_id {
+            if let Some(lost) = self.lost_node(node_id).await? {
+                return Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Cannot drop node {} from the pg_auto_failover monitor of service {}: \
+                         the monitor runs on node '{}' (id {}), which is offline",
+                        node_name, service_id, lost.node_name, node_id
+                    ),
+                });
+            }
             let client = self.get_remote_client(node_id).await?;
             let result = client
                 .exec_in_service(crate::remote_service_client::RemoteExecParams {

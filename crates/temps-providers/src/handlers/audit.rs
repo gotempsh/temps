@@ -130,6 +130,11 @@ pub struct ExternalServiceDeletedAudit {
     pub service_id: i32,
     pub name: String,
     pub service_type: String,
+    /// Containers left on nodes that were offline when the service was
+    /// deleted (`'name' on node 'worker' (id N)`); remove them on that host
+    /// if it still exists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_containers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,6 +305,10 @@ pub struct ExternalServiceClusterMemberRemovedAudit {
     pub service_id: i32,
     pub service_name: String,
     pub member_id: i32,
+    /// The member's container, left on its node because the node was
+    /// offline (`'name' on node 'worker' (id N)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orphaned_container: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -200,6 +200,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
@@ -267,6 +268,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }
@@ -311,6 +313,8 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         // A worker node at its limit of backups and restores: retry once
         // one finishes.
         E::NodeBusy { .. } => "Node Busy",
+        // The node a service runs on is offline: nothing is sent to it.
+        E::ServiceNodeLost { .. } => "Service Node Offline",
         // The request itself is invalid, not in conflict with any state.
         E::ClusterMemberLimitExceeded { .. } => {
             return Some(
@@ -1180,7 +1184,7 @@ async fn rollback_unlinked_service(
         .delete_service(service_id)
         .await
     {
-        Ok(()) => internal_server_error()
+        Ok(_) => internal_server_error()
             .detail(format!(
                 "Service creation was rolled back because {reason}"
             ))
@@ -1798,8 +1802,8 @@ async fn delete_and_reconcile(
     } else {
         app_state.external_service_manager.delete_service(id).await
     };
-    match deleted {
-        Ok(()) => {}
+    let deletion = match deleted {
+        Ok(deletion) => deletion,
         Err(e @ crate::services::ExternalServiceError::ServiceHasLinkedProjects { .. }) => {
             let hint = if unlink {
                 ""
@@ -1814,6 +1818,19 @@ async fn delete_and_reconcile(
                 format!("Failed to delete service: {}", e),
             ))
         }
+    };
+    let orphaned_containers: Vec<String> = deletion
+        .orphaned_containers
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if !orphaned_containers.is_empty() {
+        warn!(
+            service_id = id,
+            orphaned = %orphaned_containers.join("; "),
+            "Service deleted; containers on offline nodes were left in place and recorded as \
+             orphaned. If those hosts still exist, remove them there with `docker rm -f`"
+        );
     }
 
     let context = AuditContext {
@@ -1837,6 +1854,7 @@ async fn delete_and_reconcile(
         service_id: id,
         name: service.name,
         service_type: service.service_type.to_string(),
+        orphaned_containers,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
@@ -2749,7 +2767,7 @@ async fn remove_cluster_member(
         .remove_cluster_member(id, member_id)
         .await
     {
-        Ok(()) => {
+        Ok(removal) => {
             let service_name = match app_state.external_service_manager.get_service(id).await {
                 Ok(s) => s.name,
                 Err(_) => String::new(),
@@ -2764,6 +2782,7 @@ async fn remove_cluster_member(
                 service_id: id,
                 service_name,
                 member_id,
+                orphaned_container: removal.orphaned_container.map(|c| c.to_string()),
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);

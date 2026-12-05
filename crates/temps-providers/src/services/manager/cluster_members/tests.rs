@@ -358,6 +358,54 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     ));
 }
 
+/// F-ha-6: after a node with the primary was lost, the monitor promoted the
+/// standby, but the dead node's row still reads `primary`. The removal gate
+/// follows the monitor: the dead former primary is removable, the promoted
+/// node is not. Removing it also frees its node for removal.
+#[test]
+fn primary_member_from_health_allows_removing_a_failed_over_former_primary() {
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    dead.goal_state = "demoted".to_string();
+    let report = health_report(vec![
+        dead,
+        cluster_member_health("orders-2", "wait_primary"),
+    ]);
+
+    assert!(
+        !ExternalServiceManager::primary_member_from_health(&report, "orders-1"),
+        "a former primary the monitor replaced must be removable"
+    );
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&report, "orders-2"),
+        "the promoted node is the primary"
+    );
+}
+
+/// The safety side: while the monitor reports a member as primary and its
+/// node is reachable (a fresh row), or no other node is a trustworthy
+/// primary, the member stays protected.
+#[test]
+fn primary_member_from_health_keeps_a_reachable_or_sole_primary_protected() {
+    let reachable = health_report(vec![
+        cluster_member_health("orders-1", "primary"),
+        cluster_member_health("orders-2", "secondary"),
+    ]);
+    assert!(ExternalServiceManager::primary_member_from_health(
+        &reachable, "orders-1"
+    ));
+
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    let outage = health_report(vec![dead, cluster_member_health("orders-2", "secondary")]);
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&outage, "orders-1"),
+        "with no promoted replacement the last primary must not be removable"
+    );
+}
+
 #[tokio::test]
 async fn stored_member_endpoint_resolves_local_and_remote_members() {
     let remote_node = nodes::Model {

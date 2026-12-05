@@ -325,6 +325,24 @@ pub enum ExternalServiceError {
         detail: String,
     },
 
+    /// The node a service (or one of its cluster members) runs on stopped
+    /// sending heartbeats, so its data cannot be reached and nothing is sent
+    /// to its agent. Raised instead of waiting for the agent to time out, so
+    /// a deploy fails at once with the service and node named, and what to
+    /// do about it.
+    #[error(
+        "Service '{service_name}' (id {service_id}) runs on node '{node_name}' (id {node_id}), \
+         which is offline (no heartbeat), so its data cannot be reached. Bring the node back, \
+         or unlink the service from the project (and restore it from a backup onto another \
+         node if you still need the data), then deploy again"
+    )]
+    ServiceNodeLost {
+        service_id: i32,
+        service_name: String,
+        node_id: i32,
+        node_name: String,
+    },
+
     /// The node's agent never answered `route`: the request timed out, or
     /// its connection dropped or could not be made. Unlike an error the
     /// agent returned, the operation may have started and may still be
@@ -597,6 +615,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
         | E::ClusterPortsUnavailable { .. }

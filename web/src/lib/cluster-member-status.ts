@@ -3,6 +3,7 @@
 
 import type {
   ClusterHealthReportResponse,
+  ClusterMemberHealthResponse,
   ServiceMemberInfo,
 } from '@/api/client'
 
@@ -81,6 +82,15 @@ const BUCKET_STATUS: Record<MemberHealthBucket, MemberBadge> = {
 }
 
 function containerStatus(status: string): MemberBadge {
+  if (status === 'unreachable') {
+    return {
+      label: 'Node lost',
+      variant: 'destructive',
+      title:
+        'The node this member runs on is offline and was failed over. ' +
+        'Remove the member once another node is the primary.',
+    }
+  }
   return {
     label: status,
     variant:
@@ -96,6 +106,40 @@ function containerStatus(status: string): MemberBadge {
 
 function isPrimaryState(state: string | null | undefined): boolean {
   return state === 'primary' || state === 'single'
+}
+
+const STALE_REPORT_SECONDS = 30
+
+/** The monitor heard from this node recently and its check passes. */
+function isFreshRow(entry: ClusterMemberHealthResponse): boolean {
+  return (
+    (entry.health ?? 1) === 1 &&
+    (entry.seconds_since_report ?? 0) < STALE_REPORT_SECONDS
+  )
+}
+
+/**
+ * The node the monitor now treats as the primary in place of `entry`: a
+ * stale row still claiming `primary` (pg_auto_failover keeps a lost node's
+ * last report) while exactly one other, fresh row is a writer. Mirrors the
+ * server's removal gate, so a former primary is removable exactly when the
+ * server allows it.
+ */
+function replacingPrimary(
+  entry: ClusterMemberHealthResponse,
+  report: ClusterHealthReportResponse
+): string | undefined {
+  if (!isPrimaryState(entry.reported_state) || isFreshRow(entry)) {
+    return undefined
+  }
+  const writers = report.members.filter(
+    (candidate) =>
+      candidate.nodename !== entry.nodename &&
+      isFreshRow(candidate) &&
+      (isPrimaryState(candidate.reported_state) ||
+        candidate.reported_state === 'wait_primary')
+  )
+  return writers.length === 1 ? writers[0].nodename : undefined
 }
 
 function roleFromState(state: string): MemberBadge {
@@ -162,6 +206,24 @@ export function describeClusterMember(
   const entry = report?.members.find((candidate) =>
     isMemberNode(candidate.nodename, member)
   )
+
+  const replacedBy =
+    entry && report ? replacingPrimary(entry, report) : undefined
+  if (entry && replacedBy) {
+    return {
+      role: {
+        label: 'former primary',
+        variant: 'outline',
+        title: `The monitor promoted ${replacedBy}; this node has not reported since`,
+      },
+      status: containerRunning
+        ? BUCKET_STATUS[bucketMemberHealth(entry)]
+        : containerStatus(member.status),
+      registered: true,
+      isPrimary: false,
+      confirmedNotPrimary: true,
+    }
+  }
 
   if (entry) {
     return {

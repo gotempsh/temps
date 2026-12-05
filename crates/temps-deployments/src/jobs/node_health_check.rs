@@ -22,7 +22,10 @@ use temps_entities::nodes;
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 
 use crate::services::node_service::{FailedOverReplica, NodeService, RetireReason};
+
+mod lost_node_services;
 use crate::DeploymentService;
+pub use lost_node_services::restore_services_on_recovered_nodes;
 pub use temps_nodes::services::node_health::{
     latest_control_plane_metrics, notify_node_recovered, refresh_control_plane_metrics,
     spawn_node_alarm_recovery,
@@ -707,12 +710,18 @@ fn effective_failover_after_secs(configured: u64) -> i64 {
 /// idempotent (see [`failover_node`]); stamping first would instead strand the
 /// workloads for the rest of the outage, since only a heartbeat clears the stamp.
 ///
+/// The node's managed services are marked lost too (standalone services
+/// `unavailable`, cluster members `unreachable`), with an alarm naming each;
+/// see [`lost_node_services`]. `external_services` is `None` only where no
+/// service manager is registered.
+///
 /// Returns the node IDs whose failover completed this tick.
 pub async fn failover_due_nodes(
     failover_after_secs: u64,
     watching_since: chrono::DateTime<chrono::Utc>,
     node_service: &NodeService,
     deployment_service: &DeploymentService,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
     alarm_service: Option<&std::sync::Arc<AlarmService>>,
 ) -> Vec<i32> {
     let after_secs = effective_failover_after_secs(failover_after_secs);
@@ -740,13 +749,23 @@ pub async fn failover_due_nodes(
             "Node stayed offline past the failover grace period, failing over its workloads"
         );
 
-        let complete = failover_node(
+        let mut complete = failover_node(
             node.id,
             node_service,
             deployment_service,
             &mut redeployed_environments,
         )
         .await;
+        if let Some(services) = external_services {
+            let marked = lost_node_services::mark_lost_node_services(
+                node.id,
+                &node.name,
+                services,
+                alarm_service,
+            )
+            .await;
+            complete = complete && marked;
+        }
 
         if record_failover_outcome(node, complete, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);

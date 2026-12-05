@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -1161,7 +1162,14 @@ impl ExternalServiceManager {
     /// containers and volumes, through the node's agent for a service on a
     /// worker. An imported service is only forgotten; its container is the
     /// operator's.
-    pub async fn delete_service(&self, service_id: i32) -> Result<(), ExternalServiceError> {
+    ///
+    /// A container on a node that is offline is not waited for: the service
+    /// is deleted all the same and the container is returned as orphaned
+    /// (it is still on that host if the host exists).
+    pub async fn delete_service(
+        &self,
+        service_id: i32,
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
         self.delete_service_inner(service_id, None).await
     }
 
@@ -1193,7 +1201,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         authorized_project_ids: &[i32],
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
         self.delete_service_inner(service_id, Some(authorized_project_ids.to_vec()))
             .await
     }
@@ -1223,7 +1231,8 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         authorized_project_ids: Option<Vec<i32>>,
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
+        let mut deletion = ServiceDeletion::default();
         // Get service to check if it exists
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
@@ -1453,6 +1462,25 @@ impl ExternalServiceManager {
 
             for member in &members {
                 if let Some(node_id) = member.node_id {
+                    // An offline node's agent would only time out: record
+                    // the member's container as left on it instead.
+                    if let Some(lost) = self.lost_node(node_id).await? {
+                        warn!(
+                            service_id,
+                            member_id = member.id,
+                            node_id,
+                            node_name = %lost.node_name,
+                            container = %member.container_name,
+                            "Node is offline; not removing the cluster member's container, \
+                             recording it as orphaned"
+                        );
+                        deletion.orphaned_containers.push(OrphanedServiceContainer {
+                            node_id,
+                            node_name: lost.node_name,
+                            container_name: member.container_name.clone(),
+                        });
+                        continue;
+                    }
                     match self.get_remote_client(node_id).await {
                         Ok(client) => {
                             if let Err(e) = client.remove_service(&member.container_name).await {
@@ -1538,6 +1566,31 @@ impl ExternalServiceManager {
                     container,
                     "Deregistered imported service; its container and volumes belong to the operator and were left in place"
                 );
+            } else if let Some(lost) = match service.node_id {
+                Some(node_id) => self.lost_node(node_id).await?,
+                None => None,
+            } {
+                // The node is offline: its agent would only time out after
+                // the record is already gone. Record what is left there.
+                let container_name = expected_remote_container_name(
+                    service_id,
+                    &service.name,
+                    service_type_enum,
+                    &parameters,
+                )?;
+                warn!(
+                    service_id,
+                    node_id = lost.node_id,
+                    node_name = %lost.node_name,
+                    container = %container_name,
+                    "Node is offline; deleted the service without removing its container, \
+                     recording it as orphaned"
+                );
+                deletion.orphaned_containers.push(OrphanedServiceContainer {
+                    node_id: lost.node_id,
+                    node_name: lost.node_name,
+                    container_name,
+                });
             } else if let Some(node_id) = service.node_id {
                 let client = self.get_remote_client(node_id).await?;
                 let container_name = self
@@ -1621,7 +1674,7 @@ impl ExternalServiceManager {
             }
         }
 
-        Ok(())
+        Ok(deletion)
     }
 
     pub(super) async fn get_service_info(
