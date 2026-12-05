@@ -25,6 +25,7 @@ use chrono::Utc;
 use futures::{stream, StreamExt};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1197,9 +1198,13 @@ impl ExternalServiceHealthMonitor {
     /// Resolve the project a service belongs to, for scoping its alarm.
     /// External services have no `project_id` column of their own — it's
     /// only known via the `project_services` join table.
+    /// The project a service's health alarms are scoped to: its first linked
+    /// project. Ordered, so firing and resolving always pick the same one,
+    /// here and for the alarm a lost node raises.
     async fn resolve_project_id(&self, service_id: i32) -> Option<i32> {
         project_services::Entity::find()
             .filter(project_services::Column::ServiceId.eq(service_id))
+            .order_by_asc(project_services::Column::ProjectId)
             .one(self.db.as_ref())
             .await
             .ok()

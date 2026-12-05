@@ -159,11 +159,7 @@ pub(super) fn start_node_control(
                 // Put the managed services a failover marked lost back to
                 // running once their node sends heartbeats again.
                 if let Some(ref external_services) = health_external_services {
-                    let restored = restore_services_on_recovered_nodes(
-                        external_services,
-                        health_alarm_service.as_ref(),
-                    )
-                    .await;
+                    let restored = restore_services_on_recovered_nodes(external_services).await;
                     if restored > 0 {
                         tracing::info!(
                             "Node health check: restored {} managed service(s) or cluster \

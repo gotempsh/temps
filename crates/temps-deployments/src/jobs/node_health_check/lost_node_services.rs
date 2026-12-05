@@ -7,7 +7,8 @@
 //! `unavailable` and its cluster members `unreachable`
 //! ([`ExternalServiceManager::mark_services_on_lost_node`]), and an alarm
 //! names each one and the node. Once the node sends heartbeats again they are
-//! put back to `running` and the service alarms close.
+//! put back to `running`; a standalone service's alarm closes on its first
+//! healthy probe after that, and stays open if it did not come back.
 //!
 //! - A standalone service raises `external_service_down` scoped to the
 //!   service (and its first linked project, as the health monitor does), so
@@ -140,46 +141,22 @@ pub(super) async fn mark_lost_node_services(
 }
 
 /// Put the services and members a failover marked lost back to `running`
-/// once their node sends heartbeats again, and close the standalone
-/// services' alarms (a member's closes with its node's outage). Returns how
-/// many were restored.
-pub async fn restore_services_on_recovered_nodes(
-    services: &ExternalServiceManager,
-    alarm_service: Option<&Arc<AlarmService>>,
-) -> usize {
-    let restored = match services.restore_services_on_recovered_nodes().await {
-        Ok(restored) => restored,
+/// once their node sends heartbeats again. Their alarms are left to the
+/// health monitor's next probe (see
+/// [`ExternalServiceManager::restore_services_on_recovered_nodes`]); a
+/// member's closes with its node's outage. Returns how many were restored.
+pub async fn restore_services_on_recovered_nodes(services: &ExternalServiceManager) -> u64 {
+    match services.restore_services_on_recovered_nodes().await {
+        Ok(restored) => restored.total(),
         Err(e) => {
             tracing::error!(
                 "Failed to restore the managed services of recovered nodes; retrying next health \
                  check: {}",
                 e
             );
-            return 0;
-        }
-    };
-    if let Some(alarm_service) = alarm_service {
-        for service in restored.iter().filter(|s| s.member_container.is_none()) {
-            if let Err(e) = alarm_service
-                .resolve_alarms_by_scope(
-                    service.project_id,
-                    None,
-                    None,
-                    None,
-                    Some(service.service_id),
-                    AlarmType::ExternalServiceDown,
-                )
-                .await
-            {
-                tracing::error!(
-                    service_id = service.service_id,
-                    "Failed to close the lost-node alarm of a restored service: {}",
-                    e
-                );
-            }
+            0
         }
     }
-    restored.len()
 }
 
 #[cfg(test)]

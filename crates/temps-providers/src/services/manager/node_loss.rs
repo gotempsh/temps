@@ -17,7 +17,9 @@
 
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::{sea_query::Expr, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    sea_query::Expr, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+};
 use std::collections::HashMap;
 use temps_entities::{external_services, nodes, project_services, service_members};
 use tracing::{info, warn};
@@ -49,6 +51,19 @@ pub struct ServiceOnLostNode {
     /// The project the service's health alarms are scoped to: its first
     /// linked project (lowest id), `None` when it is linked to none.
     pub project_id: Option<i32>,
+}
+
+/// How many services and cluster members a recovered node got back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoredLostServices {
+    pub services: u64,
+    pub members: u64,
+}
+
+impl RestoredLostServices {
+    pub fn total(&self) -> u64 {
+        self.services + self.members
+    }
 }
 
 /// A node a service, or a member, runs on that is offline.
@@ -261,89 +276,63 @@ impl ExternalServiceManager {
     }
 
     /// Put services and members marked lost back to `running` once their
-    /// node sends heartbeats again. The health monitor probes them from its
-    /// next pass and alarms if they did not come back with the node.
+    /// node sends heartbeats again, in one transaction.
     ///
-    /// O(changes): only rows still marked lost are read.
+    /// Alarms are not touched here: the service's failure counter is raised
+    /// to at least the alert threshold, so the health monitor's next probe
+    /// decides. A healthy probe is a recovery and closes the service's down
+    /// alarm (the lost-node one included); a failing one keeps it open. A
+    /// restore can therefore never close the alarm of a service that did not
+    /// come back, and nothing is left half done if a later step fails.
+    ///
+    /// Only rows still marked lost on nodes no longer offline change.
     pub async fn restore_services_on_recovered_nodes(
         &self,
-    ) -> Result<Vec<ServiceOnLostNode>, ExternalServiceError> {
+    ) -> Result<RestoredLostServices, ExternalServiceError> {
         let online_nodes = sea_orm::sea_query::Query::select()
             .column(nodes::Column::Id)
             .from(nodes::Entity)
             .and_where(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
             .to_owned();
-        let services = external_services::Entity::find()
+        let now = Utc::now();
+        let txn = self.db.begin().await?;
+        let services = external_services::Entity::update_many()
+            .col_expr(external_services::Column::Status, Expr::value("running"))
+            .col_expr(
+                external_services::Column::ErrorMessage,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                external_services::Column::ConsecutiveHealthFailures,
+                Expr::cust_with_values(
+                    "GREATEST(\"consecutive_health_failures\", $1)",
+                    [crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT],
+                ),
+            )
+            .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
             .filter(external_services::Column::Status.eq(SERVICE_STATUS_UNAVAILABLE))
             .filter(external_services::Column::NodeId.in_subquery(online_nodes.clone()))
-            .order_by_asc(external_services::Column::Id)
-            .all(self.db.as_ref())
-            .await?;
-        let members = service_members::Entity::find()
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        let members = service_members::Entity::update_many()
+            .col_expr(service_members::Column::Status, Expr::value("running"))
+            .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
             .filter(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
             .filter(service_members::Column::NodeId.in_subquery(online_nodes))
-            .order_by_asc(service_members::Column::Id)
-            .all(self.db.as_ref())
-            .await?;
-        if services.is_empty() && members.is_empty() {
-            return Ok(Vec::new());
-        }
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        txn.commit().await?;
 
-        let now = Utc::now();
-        if !services.is_empty() {
-            external_services::Entity::update_many()
-                .col_expr(external_services::Column::Status, Expr::value("running"))
-                .col_expr(
-                    external_services::Column::ErrorMessage,
-                    Expr::value(Option::<String>::None),
-                )
-                // The health monitor counted every tick the service was
-                // unavailable as a failure, and alarms only when the count
-                // reaches its threshold: start over, so a service that did
-                // not come back with its node raises a fresh alarm.
-                .col_expr(
-                    external_services::Column::ConsecutiveHealthFailures,
-                    Expr::value(0),
-                )
-                .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
-                .filter(external_services::Column::Id.is_in(services.iter().map(|s| s.id)))
-                .filter(external_services::Column::Status.eq(SERVICE_STATUS_UNAVAILABLE))
-                .exec(self.db.as_ref())
-                .await?;
+        let restored = RestoredLostServices { services, members };
+        if restored.total() > 0 {
+            info!(
+                services,
+                cluster_members = members,
+                "Node back: restored the services and cluster members marked lost to running"
+            );
         }
-        if !members.is_empty() {
-            service_members::Entity::update_many()
-                .col_expr(service_members::Column::Status, Expr::value("running"))
-                .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
-                .filter(service_members::Column::Id.is_in(members.iter().map(|m| m.id)))
-                .filter(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
-                .exec(self.db.as_ref())
-                .await?;
-        }
-
-        let mut restored: Vec<ServiceOnLostNode> = services
-            .iter()
-            .map(|s| ServiceOnLostNode {
-                service_id: s.id,
-                service_name: s.name.clone(),
-                service_type: s.service_type.clone(),
-                member_container: None,
-                project_id: None,
-            })
-            .collect();
-        restored.extend(members.iter().map(|m| ServiceOnLostNode {
-            service_id: m.service_id,
-            service_name: String::new(),
-            service_type: String::new(),
-            member_container: Some(m.container_name.clone()),
-            project_id: None,
-        }));
-        self.fill_alarm_projects(&mut restored).await?;
-        info!(
-            services = services.len(),
-            cluster_members = members.len(),
-            "Node back: restored the services and cluster members marked lost to running"
-        );
         Ok(restored)
     }
 
@@ -523,17 +512,15 @@ mod tests {
         assert_eq!(log.len(), 2, "only the two lookups run");
     }
 
+    /// Both updates run in one transaction, only for rows on nodes back
+    /// online, and the failure counter is raised to the alert threshold (not
+    /// reset) so the health monitor's next probe closes the alarm only if
+    /// the service is really back.
     #[tokio::test]
     async fn a_recovered_node_puts_its_services_and_members_back_to_running() {
-        let service = worker_service(11, 4, SERVICE_STATUS_UNAVAILABLE);
-        let mut member = cluster_member(2, "replica", MEMBER_STATUS_UNREACHABLE);
-        member.node_id = Some(4);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![service]])
-                .append_query_results([vec![member]])
-                .append_exec_results([exec(1), exec(1)])
-                .append_query_results([vec![link(11, 3)]])
+                .append_exec_results([exec(1), exec(2)])
                 .into_connection(),
         );
         let Some(manager) = mock_manager(db.clone()) else {
@@ -544,36 +531,40 @@ mod tests {
             .restore_services_on_recovered_nodes()
             .await
             .expect("restoring succeeds");
-        assert_eq!(restored.len(), 2);
-        assert_eq!(restored[0].project_id, Some(3));
+        assert_eq!(
+            restored,
+            RestoredLostServices {
+                services: 1,
+                members: 2
+            }
+        );
         drop(manager);
         let log = Arc::try_unwrap(db)
             .expect("manager released the database")
             .into_transaction_log();
-        let sql: Vec<String> = log
+        assert_eq!(log.len(), 1, "one transaction: {log:?}");
+        let statements: Vec<String> = log[0]
+            .statements()
             .iter()
-            .map(|t| {
-                t.statements()
-                    .iter()
-                    .map(|stmt| format!("{} {:?}", stmt.sql, stmt.values))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
+            .map(|stmt| format!("{} {:?}", stmt.sql, stmt.values))
             .collect();
+        let updates: Vec<&String> = statements
+            .iter()
+            .filter(|sql| sql.starts_with("UPDATE"))
+            .collect();
+        assert_eq!(updates.len(), 2, "{statements:?}");
         assert!(
-            sql[0].contains("\"status\" <>") && sql[0].contains("offline"),
-            "only services on nodes back online: {}",
-            sql[0]
+            updates[0].contains("UPDATE \"external_services\"")
+                && updates[0].contains("GREATEST(\"consecutive_health_failures\"")
+                && updates[0].contains("\"status\" <>")
+                && updates[0].contains("offline"),
+            "{}",
+            updates[0]
         );
         assert!(
-            sql[2].contains("UPDATE \"external_services\"") && sql[2].contains("running"),
+            updates[1].contains("UPDATE \"service_members\"") && updates[1].contains("offline"),
             "{}",
-            sql[2]
-        );
-        assert!(
-            sql[3].contains("UPDATE \"service_members\"") && sql[3].contains("running"),
-            "{}",
-            sql[3]
+            updates[1]
         );
     }
 
@@ -802,11 +793,14 @@ mod tests {
         assert!(refused.to_string().contains("lost-worker"), "{refused}");
 
         // Still offline: nothing is restored.
-        assert!(manager
-            .restore_services_on_recovered_nodes()
-            .await
-            .expect("restore")
-            .is_empty());
+        assert_eq!(
+            manager
+                .restore_services_on_recovered_nodes()
+                .await
+                .expect("restore")
+                .total(),
+            0
+        );
 
         let mut back: nodes::ActiveModel = node.into();
         back.status = Set("active".to_string());
@@ -815,7 +809,13 @@ mod tests {
             .restore_services_on_recovered_nodes()
             .await
             .expect("restore");
-        assert_eq!(restored.len(), 2, "{restored:?}");
+        assert_eq!(
+            restored,
+            RestoredLostServices {
+                services: 1,
+                members: 1
+            }
+        );
         let reloaded = external_services::Entity::find_by_id(standalone.id)
             .one(db.as_ref())
             .await
@@ -823,7 +823,11 @@ mod tests {
             .expect("service");
         assert_eq!(reloaded.status, "running");
         assert_eq!(reloaded.error_message, None);
-        assert_eq!(reloaded.consecutive_health_failures, 0);
+        assert!(
+            reloaded.consecutive_health_failures
+                >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT,
+            "the next healthy probe is a recovery that closes the alarm"
+        );
         let member_row = service_members::Entity::find_by_id(member.id)
             .one(db.as_ref())
             .await

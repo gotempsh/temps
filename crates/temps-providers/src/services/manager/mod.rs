@@ -44,8 +44,8 @@ pub use healthcheck::{
 };
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use node_loss::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, ServiceDeletion, ServiceOnLostNode,
-    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

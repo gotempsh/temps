@@ -48,8 +48,8 @@ pub use manager::{
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use manager::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, ServiceDeletion, ServiceOnLostNode,
-    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use manager::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub use manager::{
