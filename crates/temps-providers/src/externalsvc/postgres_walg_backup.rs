@@ -180,7 +180,10 @@ impl WalgBaseBackupError {
             Self::RestartNotConfirmed { .. } | Self::Target { .. } => true,
             Self::Archiving { source, .. } => match source.as_ref() {
                 EngineError::RecreateGuard(guard) => guard.is_refusal(),
-                EngineError::RestartNotConfirmed(_) => true,
+                // The container cannot connect to the archive target: a
+                // retry only waits on it again (minutes of backoff for a
+                // check bounded in seconds).
+                EngineError::RestartNotConfirmed(_) | EngineError::TargetUnreachable { .. } => true,
                 _ => false,
             },
             Self::RestartProbe { .. }
@@ -955,6 +958,24 @@ mod tests {
             )),
         };
         assert!(not_confirmed.is_refusal());
+        let unreachable = WalgBaseBackupError::Archiving {
+            service_id: 1,
+            service: "orders".to_string(),
+            source: Box::new(EngineError::TargetUnreachable {
+                service: "orders".to_string(),
+                reason: "no TCP connection to 10.0.0.5:9000 within 10 seconds".to_string(),
+            }),
+        };
+        assert!(
+            unreachable.is_refusal(),
+            "an unreachable target is not retried"
+        );
+        let refused_write = WalgBaseBackupError::Archiving {
+            service_id: 1,
+            service: "orders".to_string(),
+            source: Box::new(EngineError::failed("orders", "AccessDenied")),
+        };
+        assert!(!refused_write.is_refusal());
         let push = WalgBaseBackupError::BackupPush {
             service_id: 1,
             container: "postgres-orders".to_string(),

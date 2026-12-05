@@ -1096,6 +1096,7 @@ impl OnDemandManager {
             .send(Job::ForceRouteReload(ForceRouteReloadJob {
                 environment_id: Some(environment_id),
                 deployment_id: Some(deployment_id),
+                request_id: None,
             }))
             .await
         {

@@ -81,6 +81,7 @@ async fn reload_and_publish(
         environment_id,
         deployment_id,
         route_count,
+        request_id: None,
     });
     match queue.send(event).await {
         Ok(()) => {

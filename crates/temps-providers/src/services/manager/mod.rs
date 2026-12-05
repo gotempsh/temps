@@ -30,6 +30,7 @@ mod readiness;
 mod remote;
 mod restored_databases;
 mod runtime_limits;
+mod s3_reach;
 mod server_tls;
 mod stats_poll;
 mod wal_health;
@@ -43,6 +44,7 @@ pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use s3_reach::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

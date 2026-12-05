@@ -127,14 +127,11 @@ impl BackupService {
                 "S3 source name cannot be empty".into(),
             ));
         }
+        let mut request = request;
+        self.fill_from_backing_service(&mut request).await?;
         // Store, verify and hand out one string: the endpoint with its
         // scheme spelled out, so no client has to guess it.
-        let mut request = request;
-        request.endpoint = normalize_request_endpoint(
-            &request.name,
-            request.endpoint.as_deref(),
-            request.use_tls,
-        )?;
+        normalize_filled_endpoint(&mut request)?;
 
         if let Some(service_id) = request.backing_service_id {
             let backing_service = temps_entities::external_services::Entity::find_by_id(service_id)
@@ -300,24 +297,98 @@ impl BackupService {
         &self,
         request: &CreateS3SourceRequest,
     ) -> Result<(), BackupError> {
-        if request.access_key_id.is_empty() || request.secret_key.is_empty() {
-            return Err(BackupError::Validation(
-                "Access key and secret key are required to test connection".into(),
-            ));
-        }
         // Test exactly what saving would store.
         let mut normalized = request.clone();
-        normalized.endpoint = normalize_request_endpoint(
-            &request.name,
-            request.endpoint.as_deref(),
-            request.use_tls,
-        )?;
+        self.fill_from_backing_service(&mut normalized).await?;
+        normalize_filled_endpoint(&mut normalized)?;
         let request = &normalized;
 
         // A missing bucket is not a failure: the credentials work, and
         // creating the source creates the bucket.
         self.verify_s3_destination(request, crate::services::s3_probe::MissingBucket::Accept)
             .await
+    }
+
+    /// Complete a source request from its managed backing service: the
+    /// endpoint the control plane reaches it at, its own key pair and the
+    /// region, for whichever of these the request left out. Without a
+    /// backing service, the key pair and region are required.
+    pub(crate) async fn fill_from_backing_service(
+        &self,
+        request: &mut CreateS3SourceRequest,
+    ) -> Result<(), BackupError> {
+        let keys = missing_keys(request)?;
+        let Some(service_id) = request.backing_service_id else {
+            if keys {
+                return Err(BackupError::Validation(format!(
+                    "S3 source '{}' needs an access key ID and a secret key, or a \
+                     backing_service_id naming the Temps-managed object store whose keys to use",
+                    request.name
+                )));
+            }
+            if request.region.trim().is_empty() {
+                return Err(BackupError::Validation(format!(
+                    "S3 source '{}' needs a region",
+                    request.name
+                )));
+            }
+            return Ok(());
+        };
+        if request.region.trim().is_empty() {
+            request.region = MANAGED_STORE_REGION.to_string();
+        }
+        if !keys && request.endpoint.is_some() {
+            return Ok(());
+        }
+        let use_tls = request.use_tls.unwrap_or(false);
+        let manager = &self.external_service_manager;
+        // The store's keys are read only when the request has none: a source
+        // with its own keys needs just the store's address.
+        let filled = if keys {
+            manager
+                .managed_s3_source_defaults(service_id, use_tls)
+                .await
+                .map(|defaults| {
+                    (
+                        defaults.endpoint,
+                        Some((defaults.access_key_id, defaults.secret_key)),
+                    )
+                })
+        } else {
+            manager
+                .managed_s3_source_endpoint(service_id, use_tls)
+                .await
+                .map(|endpoint| (endpoint, None))
+        };
+        let (endpoint, store_keys) = filled.map_err(|error| match error {
+            temps_providers::ExternalServiceError::ServiceNotFound { id } => {
+                BackupError::Validation(format!("Backing service {id} does not exist"))
+            }
+            temps_providers::ExternalServiceError::ParameterValidationFailed { reason, .. } => {
+                BackupError::Validation(format!(
+                    "Backing service {service_id} cannot supply S3 source '{}': {reason}",
+                    request.name
+                ))
+            }
+            other => BackupError::ExternalService(format!(
+                "could not read backing service {service_id} for S3 source '{}': {other}",
+                request.name
+            )),
+        })?;
+        if request.endpoint.is_none() {
+            request.endpoint = Some(endpoint);
+        }
+        if let Some((access_key_id, secret_key)) = store_keys {
+            request.access_key_id = SecretString::new(access_key_id);
+            request.secret_key = SecretString::new(secret_key);
+        }
+        debug!(
+            source = %request.name,
+            backing_service_id = service_id,
+            keys_from_service = keys,
+            "Filled the S3 source from its backing service"
+        );
+        Ok(())
     }
 
     /// Atomically make the given source the default. All other sources will be set to
@@ -822,6 +893,161 @@ pub struct PromotedDefaultSource {
 /// Name of the unique index that allows at most one default source.
 const SINGLE_DEFAULT_INDEX: &str = "idx_s3_sources_single_default";
 
+/// Region given to a source backed by a Temps-managed store when none was
+/// entered: the region RustFS and Garage answer to by default.
+const MANAGED_STORE_REGION: &str = "us-east-1";
+
+/// Whether the request left out its key pair (`true`), or gave both
+/// (`false`). Exactly one of the two is refused: the other half cannot come
+/// from anywhere else.
+fn missing_keys(request: &CreateS3SourceRequest) -> Result<bool, BackupError> {
+    match (
+        request.access_key_id.expose().trim().is_empty(),
+        request.secret_key.expose().trim().is_empty(),
+    ) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(BackupError::Validation(format!(
+            "S3 source '{}' needs both an access key ID and a secret key, or neither when a \
+             backing_service_id supplies them",
+            request.name
+        ))),
+    }
+}
+
+/// The outcome of [`BackupService::test_s3_source_connection_from_service`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3SourceServiceReach {
+    /// The credentials and bucket worked from the control plane, and the
+    /// service's container opened a connection to the endpoint it uses.
+    pub ok: bool,
+    /// What each check found, naming the endpoint and where it ran.
+    pub message: String,
+    /// The endpoint the service's backups use.
+    pub service_endpoint: Option<String>,
+}
+
+/// The endpoint a client uses for AWS S3 itself in `region`, when a source
+/// has none.
+fn aws_endpoint(region: &str) -> String {
+    format!("https://s3.{region}.amazonaws.com")
+}
+
+impl BackupService {
+    /// Test S3 source `id` from where backups of PostgreSQL service
+    /// `service_id` run: the credentials and bucket from the control plane,
+    /// as [`Self::test_s3_source_connection`] does, and a TCP connection to
+    /// the endpoint WAL-G uses from inside the service's container, on its
+    /// own node. A store reachable from the control plane can still be out of
+    /// reach of a worker's containers. Other engines upload from the control
+    /// plane, which the plain test already checks, so they are refused.
+    pub async fn test_s3_source_connection_from_service(
+        &self,
+        id: i32,
+        service_id: i32,
+    ) -> Result<S3SourceServiceReach, BackupError> {
+        let source = self.get_s3_source(id).await?;
+        let service = self
+            .external_service_manager
+            .get_service(service_id)
+            .await
+            .map_err(|error| service_lookup_error(service_id, error))?;
+        require_container_upload(&service)?;
+        let control_plane = self.test_s3_source_connection(id).await;
+        let reach = self
+            .external_service_manager
+            .container_s3_endpoint(&source, service.node_id)
+            .await
+            .map_err(|error| service_lookup_error(service_id, error))?;
+        let service_endpoint = reach
+            .endpoint(source.endpoint.as_deref())
+            .unwrap_or_else(|| aws_endpoint(&source.region));
+        let probe = self
+            .external_service_manager
+            .probe_from_service_container(service_id, &service_endpoint)
+            .await
+            .map_err(|error| service_lookup_error(service_id, error))?;
+        Ok(service_reach_report(
+            control_plane,
+            &reach,
+            &probe,
+            &service_endpoint,
+        ))
+    }
+}
+
+/// Engines whose backups upload from inside the service's container
+/// (WAL-G), so a check from that container means something.
+const CONTAINER_UPLOAD_ENGINES: &[&str] = &["postgres"];
+
+/// Refuse a check from a service whose backups do not upload from its
+/// container: the control-plane test is the one that applies to it.
+fn require_container_upload(
+    service: &temps_entities::external_services::Model,
+) -> Result<(), BackupError> {
+    if CONTAINER_UPLOAD_ENGINES.contains(&service.service_type.as_str()) {
+        return Ok(());
+    }
+    Err(BackupError::Validation(format!(
+        "Cannot check the connection from service {} ('{}'): its '{}' backups upload from the \
+         control plane, not from its container, so test the source without a service to check \
+         the connection they use",
+        service.id, service.name, service.service_type
+    )))
+}
+
+/// A service lookup or probe that failed, as the caller's error: a missing
+/// service is a 404, a service that cannot be checked from a 400.
+fn service_lookup_error(
+    service_id: i32,
+    error: temps_providers::ExternalServiceError,
+) -> BackupError {
+    match error {
+        temps_providers::ExternalServiceError::ServiceNotFound { id } => BackupError::NotFound {
+            resource: "ExternalService".to_string(),
+            detail: format!("External service {id} not found"),
+        },
+        temps_providers::ExternalServiceError::ParameterValidationFailed { reason, .. } => {
+            BackupError::Validation(format!(
+                "Cannot check the connection from service {service_id}: {reason}"
+            ))
+        }
+        other => BackupError::ExternalService(format!(
+            "Could not check the connection from service {service_id}: {other}"
+        )),
+    }
+}
+
+/// Combine the control plane's check and the container's probe. Pure.
+fn service_reach_report(
+    control_plane: Result<(), BackupError>,
+    reach: &temps_providers::ContainerS3Endpoint,
+    probe: &temps_providers::ServiceContainerProbe,
+    service_endpoint: &str,
+) -> S3SourceServiceReach {
+    let connected = probe.probe == temps_providers::externalsvc::tcp_probe::ConnectProbe::Connected;
+    let mut parts = vec![match &control_plane {
+        Ok(()) => "Credentials and bucket verified from the control plane.".to_string(),
+        Err(error) => format!("From the control plane: {error}."),
+    }];
+    parts.push(format!("{}.", probe.summary));
+    match reach {
+        temps_providers::ContainerS3Endpoint::Overlay { .. } => parts.push(format!(
+            "The managed store runs on another host, so this service's backups use its \
+             internal name, {service_endpoint}."
+        )),
+        temps_providers::ContainerS3Endpoint::OverlayUnavailable { reason } => {
+            parts.push(format!("The configured endpoint is used because {reason}"))
+        }
+        temps_providers::ContainerS3Endpoint::Configured => {}
+    }
+    S3SourceServiceReach {
+        ok: control_plane.is_ok() && connected,
+        message: parts.join(" "),
+        service_endpoint: Some(service_endpoint.to_string()),
+    }
+}
+
 /// Serialize every change to which source is the default (create, set
 /// default, delete) for the rest of `txn`. Each of them reads the current
 /// state and then writes based on it; without this, two writers both read
@@ -855,6 +1081,16 @@ fn is_single_default_violation(error: &sea_orm::DbErr) -> bool {
         Some(sea_orm::SqlErr::UniqueConstraintViolation(ref message))
             if message.contains(SINGLE_DEFAULT_INDEX)
     )
+}
+
+/// Spell out the scheme of the endpoint `request` holds once
+/// [`BackupService::fill_from_backing_service`] ran, so a preview tests the
+/// endpoint the saved source will use, including one taken from the backing
+/// service.
+fn normalize_filled_endpoint(request: &mut CreateS3SourceRequest) -> Result<(), BackupError> {
+    request.endpoint =
+        normalize_request_endpoint(&request.name, request.endpoint.as_deref(), request.use_tls)?;
+    Ok(())
 }
 
 /// The endpoint a create/update request stores: with its scheme spelled out,

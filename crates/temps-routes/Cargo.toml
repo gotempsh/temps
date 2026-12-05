@@ -15,6 +15,7 @@ homepage.workspace = true
 arc-swap.workspace = true
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
+uuid = { workspace = true }
 temps-database = { path = "../temps-database" }
 temps-entities = { path = "../temps-entities" }
 # The Shield mode and policy a worker route carries (ADR 066, D10).

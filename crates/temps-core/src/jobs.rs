@@ -385,6 +385,10 @@ pub struct RouteTableUpdatedJob {
     pub deployment_id: Option<i32>,
     /// Total number of routes loaded in this reload
     pub route_count: usize,
+    /// The [`ForceRouteReloadJob::request_id`] of the request this reload
+    /// answered; `None` for a reload nobody asked for by token.
+    #[serde(default)]
+    pub request_id: Option<uuid::Uuid>,
 }
 
 /// In-process request to reload the proxy's route table.
@@ -407,6 +411,11 @@ pub struct ForceRouteReloadJob {
     pub environment_id: Option<i32>,
     /// The deployment the environment now points to (used to match the confirmation).
     pub deployment_id: Option<i32>,
+    /// Echoed in the [`RouteTableUpdatedJob`] this request produces, so a
+    /// caller can tell its own reload from one that read the table before
+    /// its change.
+    #[serde(default)]
+    pub request_id: Option<uuid::Uuid>,
 }
 
 /// Trigger event for a backup. Published by the HTTP handler or the cron

@@ -19,6 +19,7 @@ import {
   type ClusterNetworkNode,
 } from '@/lib/cluster-network'
 import { AddWorkerNode } from '@/components/nodes/AddWorkerNode'
+import { drainResultToast } from '@/components/nodes/drain-result'
 import { MeshTurnOffCard } from '@/components/nodes/MeshTurnOffCard'
 import { MeshHubCard } from '@/components/nodes/MeshHubCard'
 import { NetworkIdAction } from '@/components/nodes/NetworkIdAction'
@@ -1174,7 +1175,12 @@ function NodeDetail({
         })
         return
       }
-      toast.success(`Node is now draining`)
+      const result = drainResultToast(resp.data)
+      if (result.tone === 'warning') {
+        toast.warning(result.title, { description: result.description })
+      } else {
+        toast.success(result.title)
+      }
       queryClient.invalidateQueries({
         queryKey: adminGetNodeOptions({ path: { node_id: nodeId } }).queryKey,
       })
