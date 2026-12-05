@@ -172,6 +172,11 @@ struct SentinelRange {
     finish: Option<u64>,
 }
 
+/// Most segments one base backup can need: 1 TiB of WAL written while it
+/// ran. A sentinel claiming more is damaged, and walking its range would
+/// tie up the server for as long as it claims.
+const MAX_NEEDED_SEGMENTS: u64 = 1 << 16;
+
 /// The segments `backup` needs, from its sentinel's body.
 fn needed_segments(backup: &str, sentinel: &[u8]) -> Result<(u32, u64, u64), String> {
     let timeline = backup_timeline(backup).ok_or_else(|| "bad backup name".to_string())?;
@@ -185,6 +190,13 @@ fn needed_segments(backup: &str, sentinel: &[u8]) -> Result<(u32, u64, u64), Str
     };
     let (first, last) = needed_segnos(start, finish)
         .ok_or_else(|| format!("FinishLSN {finish} is before LSN {start}"))?;
+    let needed = last - first + 1;
+    if needed > MAX_NEEDED_SEGMENTS {
+        return Err(format!(
+            "LSN {start} to FinishLSN {finish} spans {needed} WAL segments, more than the \
+             {MAX_NEEDED_SEGMENTS} one backup can need; the sentinel is damaged"
+        ));
+    }
     Ok((timeline, first, last))
 }
 
@@ -424,6 +436,30 @@ mod tests {
 
     /// A sentinel from a WAL-G that records no FinishLSN (or anything else
     /// unexpected) cannot prove the backup restorable.
+    /// A damaged sentinel claiming the whole LSN space made the check walk
+    /// about 10^12 segments on a server worker. It is refused at once.
+    #[test]
+    fn a_sentinel_claiming_an_unreasonable_range_is_refused() {
+        let backup = "base_000000010000000000000004";
+        let error = needed_segments(
+            backup,
+            format!(r#"{{"LSN":0,"FinishLSN":{}}}"#, u64::MAX).as_bytes(),
+        )
+        .expect_err("a range over the whole LSN space is damaged");
+        assert!(error.contains("damaged"), "{error}");
+        let at_most = MAX_NEEDED_SEGMENTS * WAL_SEGMENT_SIZE;
+        assert!(needed_segments(
+            backup,
+            format!(r#"{{"LSN":0,"FinishLSN":{at_most}}}"#).as_bytes()
+        )
+        .is_ok());
+        assert!(needed_segments(
+            backup,
+            format!(r#"{{"LSN":0,"FinishLSN":{}}}"#, at_most + 1).as_bytes()
+        )
+        .is_err());
+    }
+
     #[test]
     fn a_sentinel_without_the_range_is_refused() {
         let backup = "base_000000010000000000000004";

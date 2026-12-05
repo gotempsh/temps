@@ -39,6 +39,7 @@ use tracing::{info, warn};
 use super::postgres_walg_backup::{
     backup_push_env_on_port, current_wal_lsn, node_s3, refuse_overlapping_backup_push,
     run_walg_exec, walg_prefix, PostgresLogin, WalgBaseBackupError, WalgBaseBackupOutcome,
+    WalgExecOutput,
 };
 use super::tcp_probe::{
     connect_probe_script, endpoint_host_port, probe_env, ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS,
@@ -310,6 +311,21 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Whether the backup's exec is known to have ended: it exited (an exit
+/// code was read) or was never created. A cancel, a broken output stream
+/// (no exit code: it may still run) or a failed inspect leave it uncertain,
+/// and the backup is stopped in the container.
+fn exec_ended(ran: &Result<WalgExecOutput, WalgBaseBackupError>) -> bool {
+    match ran {
+        Ok(output) => output.exit_code >= 0,
+        Err(WalgBaseBackupError::Exec {
+            operation: "create exec",
+            ..
+        }) => true,
+        Err(_) => false,
+    }
+}
+
 /// Take a WAL-G base backup of a cluster from the member `request` names, in
 /// its container on `docker` (see the module documentation).
 pub async fn cluster_walg_base_backup(
@@ -368,16 +384,12 @@ pub async fn cluster_walg_base_backup(
         )),
     };
     let ran = run_walg_exec(docker, &container_name, CLUSTER_BACKUP_SCRIPT, &env, cancel).await;
-    let output = match ran {
-        Err(WalgBaseBackupError::Cancelled { container }) => {
-            stop_on_drop.stop_now().await;
-            return Err(WalgBaseBackupError::Cancelled { container });
-        }
-        other => {
-            stop_on_drop.disarm();
-            other?
-        }
-    };
+    if exec_ended(&ran) {
+        stop_on_drop.disarm();
+    } else {
+        stop_on_drop.stop_now().await;
+    }
+    let output = ran?;
     if output.exit_code != 0 {
         let or_empty = |text: &str| match text.trim() {
             "" => "<empty>".to_string(),
@@ -547,6 +559,37 @@ mod tests {
             bucket_path: "base".to_string(),
             backup_uuid: "uuid-1".to_string(),
         }
+    }
+
+    /// The reported failure: a broken output stream ends the read with no
+    /// exit code while the script may still upload and hold its slot, and
+    /// the stop was disarmed. Only an exec known to have ended disarms it.
+    #[test]
+    fn only_an_exec_known_to_have_ended_leaves_the_backup_unstopped() {
+        let exited = |exit_code| {
+            Ok(WalgExecOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        };
+        let exec_error = |operation| {
+            Err(WalgBaseBackupError::Exec {
+                container: "postgres-orders-ha-1".to_string(),
+                operation,
+                reason: "connection reset".to_string(),
+            })
+        };
+        assert!(exec_ended(&exited(0)));
+        assert!(exec_ended(&exited(73)));
+        assert!(exec_ended(&exec_error("create exec")));
+        // No exit code: the stream broke and the script may still run.
+        assert!(!exec_ended(&exited(-1)));
+        assert!(!exec_ended(&exec_error("start exec")));
+        assert!(!exec_ended(&exec_error("inspect exec")));
+        assert!(!exec_ended(&Err(WalgBaseBackupError::Cancelled {
+            container: "postgres-orders-ha-1".to_string(),
+        })));
     }
 
     /// The node backs up the member the request names by ordinal, in the
