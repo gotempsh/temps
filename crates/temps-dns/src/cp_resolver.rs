@@ -329,6 +329,136 @@ mod tests {
         assert_eq!(serving_now(None), None);
     }
 
+    /// The running feeder, not just the view function: with the registry
+    /// generation unchanged, clearing the serving slot (the control plane's
+    /// proxy stopped) must make the live resolver answer the workers'
+    /// addresses again, and setting it back must narrow the answer again.
+    #[tokio::test]
+    async fn the_running_feeder_rescopes_when_the_proxy_stops_serving() {
+        use crate::services::{EndpointDraft, OwnerKind, RecordType};
+        use hickory_resolver::config::{
+            NameServerConfig, ResolveHosts, ResolverConfig as ClientConfig, ResolverOpts,
+        };
+        use hickory_resolver::net::runtime::TokioRuntimeProvider;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::nodes;
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(_) => {
+                println!("Docker/DB not available, skipping test");
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let mut workers = Vec::new();
+        for name in ["worker-a", "worker-b"] {
+            let node = nodes::ActiveModel {
+                name: Set(name.to_string()),
+                token_hash: Set("unused".to_string()),
+                token_encrypted: Set(None),
+                address: Set("https://127.0.0.1:1".to_string()),
+                private_address: Set("127.0.0.1".to_string()),
+                role: Set("worker".to_string()),
+                status: Set("online".to_string()),
+                labels: Set(serde_json::json!({})),
+                capacity: Set(serde_json::json!({})),
+                dns_resolver_consecutive_failures: Set(0),
+                build_limits: Set(None),
+                public_ingress_enabled: Set(false),
+                public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            workers.push(node.id);
+        }
+        // Worker A's bridge shares the control plane's gateway address.
+        let gateway: IpAddr = "172.20.0.1".parse().unwrap();
+        let fqdn = "production.shop.temps.local";
+        let drafts: Vec<EndpointDraft> = [(workers[0], "172.20.0.1"), (workers[1], "10.206.0.1")]
+            .into_iter()
+            .map(|(node, ip)| EndpointDraft {
+                fqdn: fqdn.into(),
+                record_type: RecordType::A,
+                target_ip: Some(ip.into()),
+                target_port: Some(80),
+                ttl: 10,
+                owner_kind: OwnerKind::Deployment,
+                owner_id: 7,
+                node_id: Some(node),
+            })
+            .collect();
+        DnsRegistry::new(db.clone())
+            .replace_endpoints_for_owner(OwnerKind::Deployment, 7, &drafts)
+            .await
+            .unwrap();
+
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve test port");
+        let address = reservation.local_addr().expect("test address");
+        drop(reservation);
+        let mut config = ResolverConfig::new_local_feed(
+            0,
+            address.ip(),
+            std::env::temp_dir().join(format!("temps-cp-dns-serving-{}", uuid::Uuid::new_v4())),
+        );
+        config.listen_addrs = vec![address];
+        config.upstream_resolvers.clear();
+        let serving: OverlayDnsSlot = Arc::new(std::sync::RwLock::new(Some(gateway)));
+        let resolver = start_resolver(db, config, None, None, Some(serving.clone()))
+            .await
+            .expect("resolver starts");
+
+        let mut client_config = ClientConfig::default();
+        let mut name_server = NameServerConfig::udp(address.ip());
+        if let Some(connection) = name_server.connections.first_mut() {
+            connection.port = address.port();
+        }
+        client_config.add_name_server(name_server);
+        let mut options = ResolverOpts::default();
+        options.use_hosts_file = ResolveHosts::Never;
+        options.attempts = 1;
+        options.timeout = Duration::from_secs(2);
+        options.cache_size = 0;
+        let client = hickory_resolver::TokioResolver::builder_with_config(
+            client_config,
+            TokioRuntimeProvider::default(),
+        )
+        .with_options(options)
+        .build()
+        .expect("test DNS client");
+        let answer_becomes = |expected: Vec<&'static str>| {
+            let client = client.clone();
+            async move {
+                let mut last = Vec::new();
+                // The feeder passes every FEED_INTERVAL (1 s): allow several.
+                for _ in 0..50 {
+                    if let Ok(answer) = client.lookup_ip(format!("{fqdn}.")).await {
+                        let mut ips: Vec<String> = answer.iter().map(|ip| ip.to_string()).collect();
+                        ips.sort();
+                        if ips == expected {
+                            return;
+                        }
+                        last = ips;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                panic!("the resolver kept answering {last:?}, expected {expected:?}");
+            }
+        };
+
+        answer_becomes(vec!["172.20.0.1"]).await;
+        *serving.write().unwrap() = None;
+        answer_becomes(vec!["10.206.0.1", "172.20.0.1"]).await;
+        *serving.write().unwrap() = Some(gateway);
+        answer_becomes(vec!["172.20.0.1"]).await;
+        resolver.shutdown().await;
+    }
+
     #[test]
     fn a_gateway_that_is_not_on_this_machine_is_unsupported() {
         // TEST-NET-1 (RFC 5737) is never assigned to a local interface.
