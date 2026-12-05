@@ -12,7 +12,14 @@
 //!   port-80 calls to it with nftables, and falls back to the gateway's port
 //!   80 when it cannot (ADR-098). It never listens on `0.0.0.0`, and never
 //!   falls back to port 80 when this process's public proxy listens there
-//!   ([`direct_fallback`]).
+//!   ([`direct_fallback`]). Its redirect lives in a table of its own
+//!   (`CONTROL_PLANE_TABLE`), so a `temps agent` on the same host keeps its
+//!   own.
+//!
+//! It runs whether or not the cluster has workers (ADR-104 D6): the control
+//! plane's resolver answers its own containers' names with this gateway only,
+//! because a worker's proxy cannot tell which project a container on another
+//! host serves.
 //! - Its routes are a [`RouteStore`] fed from this process's route table by
 //!   [`temps_routes::route_sync::internal_route_entries`], the function that
 //!   builds a worker's snapshot, grants included (ADR 101 D5). The proxy
@@ -208,6 +215,8 @@ impl ControlPlaneRouting {
             docker,
             shutdown.clone(),
             fallback.clone(),
+            // Its own table: an agent on this host keeps `TABLE` (ADR-104 D6).
+            temps_node_agent::internal_redirect::CONTROL_PLANE_TABLE,
         ));
         info!(%gateway, fallback = ?fallback, "control-plane internal routing started (*.temps.local served to local containers)");
         Self {

@@ -78,6 +78,9 @@ impl TempsPlugin for ProvidersPlugin {
             // leaves local cluster members on Docker's embedded DNS.
             if let Some(slot) = context.get_service::<std::sync::RwLock<Option<std::net::IpAddr>>>()
             {
+                // Standalone PostgreSQL containers on this host get the same
+                // resolver, on every path that creates one.
+                temps_providers_core::cluster_dns::register(slot.clone());
                 external_service_manager = external_service_manager.with_cluster_dns_slot(slot);
             }
             // ADR-102: the one place a worker's S3 credential is derived,

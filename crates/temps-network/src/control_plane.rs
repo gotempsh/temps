@@ -23,14 +23,17 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::allocator::{AllocatorError, PostgresAllocator};
+use crate::overlay_routes::RouteSweep;
 use crate::{NetworkConfig, NetworkError, NetworkManager, NodeAlloc, Peer, Transport};
 
 const PEER_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 /// Every reconcile tick gives containers newly attached to the overlay their
-/// routes (one container listing, nothing spawned when there are none).
-/// Every container is refreshed when the peers change and otherwise every
-/// this many ticks (30 s), which repairs restarted containers: each refresh
-/// spawns a process per overlay-attached container.
+/// routes (one container listing, nothing spawned when there are none). A
+/// container that starts gets them at once from
+/// [`crate::overlay_route_events`], which also refreshes every container
+/// when the peers change and otherwise every this many ticks (30 s), the
+/// fallback for a missed start: each refresh spawns a process per
+/// overlay-attached container.
 const ROUTE_SWEEP_EVERY_TICKS: u32 = 6;
 
 /// Why the last attempt to bring up this process's control-plane overlay
@@ -173,8 +176,16 @@ impl ControlPlaneOverlay {
         tokio::spawn(async move {
             let allocator = PostgresAllocator::new(db.clone());
             let mut tick: u32 = 0;
-            // Containers already given their overlay routes.
+            // Containers already given their overlay routes by the cheap
+            // pass below.
             let mut routed = std::collections::HashSet::new();
+            // A container gets its routes when it starts; each target
+            // published here also runs a full pass (a restarted container
+            // keeps its id, so the cheap pass skips it). Stopped with this
+            // task.
+            let (route_targets, route_targets_rx) = tokio::sync::watch::channel(None);
+            let _route_events =
+                crate::overlay_route_events::spawn(docker.clone(), route_targets_rx);
             // Set when the mesh interface was recreated or reconfigured: the
             // overlay must be bootstrapped again, not just reconciled.
             let mut rebootstrap = false;
@@ -246,10 +257,15 @@ impl ControlPlaneOverlay {
                         } else {
                             reconcile_peer_snapshot(&manager, &docker, &config, &alloc, peers).await
                         };
-                        if matches!(result, Ok(true))
+                        if tick == 1
+                            || matches!(result, Ok(true))
                             || tick.is_multiple_of(ROUTE_SWEEP_EVERY_TICKS)
                         {
-                            routed.clear();
+                            route_targets.send_replace(Some(RouteSweep {
+                                overlay_network: config.docker_network_name.clone(),
+                                bridge_gateway: alloc.bridge_address.to_string(),
+                                peers: sweep_peers.clone(),
+                            }));
                         }
                         sweep_routes(&docker, &config, &alloc, &sweep_peers, &mut routed).await;
                         match result {

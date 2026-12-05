@@ -521,6 +521,7 @@ impl AgentCommand {
                         proxy_docker,
                         proxy_shutdown,
                         temps_node_agent::internal_routing::DirectFallback::Allowed,
+                        temps_node_agent::internal_redirect::TABLE,
                     )
                     .await;
                 });

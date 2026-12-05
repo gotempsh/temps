@@ -21,6 +21,7 @@ mod connection_limiter;
 pub mod console_unavailable;
 pub mod crawler_detector;
 pub mod edge_rules;
+pub mod fatal_service;
 pub mod handler;
 pub mod ingress;
 pub mod ip_access;

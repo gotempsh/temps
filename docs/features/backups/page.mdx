@@ -170,7 +170,7 @@ A bucket on an object store Temps runs for you (a RustFS or S3 managed service) 
 temps backups sources create --name local-store --bucket backups --backing-service-id 7 --yes
 ```
 
-On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. Check from where the backup runs:
+On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. A PostgreSQL container on the control plane is given the cluster resolver as well; one created before that gets it the next time the service is stopped and started, which recreates the container with its data kept. Check from where the backup runs:
 
 ```bash
 temps backups test-s3-source-connection 1 --service-id 12
