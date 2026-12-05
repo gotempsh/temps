@@ -198,12 +198,12 @@ pub async fn serve(
                 return Ok(());
             }
         };
-        match attend(stream, &mut state).await {
+        match attend(stream, &path, &mut state).await {
             Ended::Disconnected(reason) => {
                 if state.armed.is_some() {
-                    warn!(socket = %path.display(), %reason, "agent connection closed");
+                    warn!(socket = %path.display(), error = %reason, "agent connection ended");
                 } else {
-                    info!(socket = %path.display(), %reason, "agent connection closed before it armed the standby");
+                    info!(socket = %path.display(), error = %reason, "agent connection ended before it armed the standby");
                 }
             }
             Ended::Exit(mut framed) => {
@@ -229,12 +229,14 @@ fn remove_socket_file(path: &Path) {
 }
 
 enum Ended {
-    Disconnected(String),
+    /// Why the connection ended; [`StandbyError::Closed`] when the agent
+    /// closed it, which is how an exiting agent hands DNS over.
+    Disconnected(StandbyError),
     Exit(Framed<UnixStream, LinesCodec>),
 }
 
 /// Serve one agent's connection until it closes or says exit.
-async fn attend(stream: UnixStream, state: &mut State) -> Ended {
+async fn attend(stream: UnixStream, path: &Path, state: &mut State) -> Ended {
     let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_LINE_BYTES));
     let hello = StandbyMessage::Hello {
         protocol: PROTOCOL_VERSION,
@@ -242,18 +244,35 @@ async fn attend(stream: UnixStream, state: &mut State) -> Ended {
         pid: std::process::id(),
         serving: state.serving.is_some(),
     };
-    if let Err(reason) = send(&mut framed, &hello).await {
-        return Ended::Disconnected(reason);
+    if let Err(error) = send(&mut framed, &hello, path).await {
+        return Ended::Disconnected(error);
     }
     loop {
         let line = match framed.next().await {
-            None => return Ended::Disconnected("the agent closed it".to_string()),
-            Some(Err(error)) => return Ended::Disconnected(error.to_string()),
+            None => {
+                return Ended::Disconnected(StandbyError::Closed {
+                    path: path.to_path_buf(),
+                    operation: "waiting for the agent",
+                })
+            }
+            Some(Err(source)) => {
+                return Ended::Disconnected(StandbyError::Frame {
+                    path: path.to_path_buf(),
+                    operation: "waiting for the agent",
+                    source,
+                })
+            }
             Some(Ok(line)) => line,
         };
         let message = match serde_json::from_str::<AgentMessage>(&line) {
             Ok(message) => message,
-            Err(error) => return Ended::Disconnected(format!("unreadable message: {error}")),
+            Err(source) => {
+                return Ended::Disconnected(StandbyError::Decode {
+                    path: path.to_path_buf(),
+                    operation: "waiting for the agent",
+                    source,
+                })
+            }
         };
         match message {
             AgentMessage::Arm { config, policy } => {
@@ -271,8 +290,8 @@ async fn attend(stream: UnixStream, state: &mut State) -> Ended {
                     }
                 }
                 state.last_start_error = None;
-                if let Err(reason) = send(&mut framed, &StandbyMessage::Armed).await {
-                    return Ended::Disconnected(reason);
+                if let Err(error) = send(&mut framed, &StandbyMessage::Armed, path).await {
+                    return Ended::Disconnected(error);
                 }
             }
             AgentMessage::Exit => return Ended::Exit(framed),
@@ -283,7 +302,18 @@ async fn attend(stream: UnixStream, state: &mut State) -> Ended {
 async fn send(
     framed: &mut Framed<UnixStream, LinesCodec>,
     message: &StandbyMessage,
-) -> Result<(), String> {
-    let line = serde_json::to_string(message).map_err(|error| error.to_string())?;
-    framed.send(line).await.map_err(|error| error.to_string())
+    path: &Path,
+) -> Result<(), StandbyError> {
+    let line = serde_json::to_string(message).map_err(|source| StandbyError::Encode {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    framed
+        .send(line)
+        .await
+        .map_err(|source| StandbyError::Frame {
+            path: path.to_path_buf(),
+            operation: "answering the agent",
+            source,
+        })
 }

@@ -45,7 +45,7 @@ pub use authority::{ZoneAuthority, RESOLVER_MARKER_NAME, RESOLVER_MARKER_VALUE};
 pub use config::ResolverConfig;
 pub use error::ResolverError;
 #[cfg(feature = "sync")]
-pub use handle::{ResolverHandle, ResolverStatus, ResolverView};
+pub use handle::{ResolverHandle, ResolverLiveness, ResolverStatus, ResolverView};
 pub use observe::{DnsObserver, DnsReport, DnsResolverState};
 pub use record::{OwnerKind, RecordKind, ZoneRecord};
 #[cfg(feature = "sync")]

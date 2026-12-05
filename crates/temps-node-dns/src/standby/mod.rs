@@ -68,14 +68,51 @@ pub enum StandbyError {
     #[error("a standby resolver already answers on {path}; this one exits and leaves it running")]
     AlreadyRunning { path: PathBuf },
 
-    #[error("could not start the standby resolver with {program}: {reason}")]
-    Launch { program: String, reason: String },
+    #[error("could not start the standby resolver with {program}: {source}")]
+    Launch {
+        program: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
 
-    #[error("standby resolver on {path} sent an unexpected message while {operation}: {reason}")]
-    Protocol {
+    #[error("could not encode a message for the standby resolver on {path}: {source}")]
+    Encode {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("standby resolver control connection on {path} failed while {operation}: {source}")]
+    Frame {
         path: PathBuf,
         operation: &'static str,
-        reason: String,
+        #[source]
+        source: tokio_util::codec::LinesCodecError,
+    },
+
+    #[error("unreadable message on the standby resolver control connection {path} while {operation}: {source}")]
+    Decode {
+        path: PathBuf,
+        operation: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error(
+        "the other end closed the standby resolver control connection {path} while {operation}"
+    )]
+    Closed {
+        path: PathBuf,
+        operation: &'static str,
+    },
+
+    #[error(
+        "standby resolver control connection {path} got a {received} message while {operation}"
+    )]
+    UnexpectedMessage {
+        path: PathBuf,
+        operation: &'static str,
+        received: &'static str,
     },
 
     #[error("standby resolver on {path} did not {operation} within {timeout_ms} ms")]

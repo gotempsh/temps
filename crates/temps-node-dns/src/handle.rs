@@ -16,6 +16,7 @@
 //! `ResolverHandle::shutdown()` stops all child tasks and awaits them.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -184,6 +185,61 @@ pub struct ResolverHandle {
     sync_task: JoinHandle<()>,
     server_task: JoinHandle<()>,
     sync_status: Arc<RwLock<SyncStatus>>,
+    liveness: ResolverLiveness,
+}
+
+/// Whether a resolver's tasks are all still running, readable without the
+/// handle: one atomic load. Cleared when any task stops for any reason
+/// (returned, panicked or aborted, including by
+/// [`ResolverHandle::shutdown`]) and never set again; a restarted resolver
+/// has a new one. The standby link watches it, so a resolver that dies
+/// hands DNS to the standby even when nothing else notices.
+#[derive(Debug, Clone)]
+pub struct ResolverLiveness(Arc<AtomicBool>);
+
+impl ResolverLiveness {
+    pub fn is_alive(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether `self` and `other` watch the same resolver.
+    pub fn same_resolver(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A token a task holds: dropping it, however the task ends, clears
+    /// liveness.
+    fn guard(&self) -> LivenessGuard {
+        LivenessGuard(self.0.clone())
+    }
+
+    /// A liveness that stays alive until [`ResolverLiveness::mark_dead`],
+    /// for resolvers whose tasks this crate does not own (tests).
+    pub fn manual() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Clear it by hand (see [`ResolverLiveness::manual`]).
+    pub fn mark_dead(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Two livenesses are equal when they watch the same resolver.
+impl PartialEq for ResolverLiveness {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_resolver(other)
+    }
+}
+
+impl Eq for ResolverLiveness {}
+
+struct LivenessGuard(Arc<AtomicBool>);
+
+impl Drop for LivenessGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for ResolverHandle {
@@ -295,9 +351,14 @@ impl ResolverHandle {
         // at its `Default` (never-synced) value in this mode — callers should
         // read `disable_sync`/local-mode context separately rather than treat
         // that as a health signal.
+        // Cleared the moment either task stops for any reason (returned,
+        // panicked, aborted): what the standby link watches.
+        let liveness = ResolverLiveness(Arc::new(AtomicBool::new(true)));
+        let sync_alive = liveness.guard();
         let sync_task = if config.disable_sync {
             let sd = shutdown.clone();
             tokio::spawn(async move {
+                let _alive = sync_alive;
                 sd.notified().await;
             })
         } else {
@@ -307,11 +368,16 @@ impl ResolverHandle {
                 shutdown.clone(),
                 sync_status.clone(),
             )?;
-            tokio::spawn(async move { sync_client.run().await })
+            tokio::spawn(async move {
+                let _alive = sync_alive;
+                sync_client.run().await
+            })
         };
 
         let shutdown_for_server = shutdown.clone();
+        let server_alive = liveness.guard();
         let server_task = tokio::spawn(async move {
+            let _alive = server_alive;
             tokio::select! {
                 res = server.block_until_done() => {
                     if let Err(e) = res {
@@ -327,6 +393,7 @@ impl ResolverHandle {
         });
 
         Ok(Self {
+            liveness,
             #[cfg(unix)]
             standby: crate::standby::StandbyConfig::from_resolver(&config),
             view: ResolverView {
@@ -376,6 +443,12 @@ impl ResolverHandle {
     #[cfg(unix)]
     pub fn standby_config(&self) -> crate::standby::StandbyConfig {
         self.standby.clone()
+    }
+
+    /// Whether this resolver's tasks still run, readable from elsewhere
+    /// (the standby link checks it every second).
+    pub fn liveness(&self) -> ResolverLiveness {
+        self.liveness.clone()
     }
 
     /// A view for reporting on this resolver (ADR-095).
@@ -436,6 +509,33 @@ mod tests {
         })
         .await
         .expect("dropped handle must release listener");
+    }
+
+    #[tokio::test]
+    async fn liveness_clears_when_a_resolver_task_stops() {
+        let dir = tempfile::tempdir().expect("snapshot dir");
+        let mut config = ResolverConfig::new_local_feed(
+            0,
+            "127.0.0.1".parse().expect("ip"),
+            dir.path().to_path_buf(),
+        );
+        config.listen_addrs = vec!["127.0.0.1:0".parse().expect("addr")];
+        config.upstream_resolvers.clear();
+        let handle = ResolverHandle::start(config).await.expect("start");
+        let liveness = handle.liveness();
+        assert!(liveness.is_alive());
+        // A server task that dies on its own (here: aborted) clears it,
+        // with the handle still held.
+        handle.server_task.abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while liveness.is_alive() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("liveness clears when the server task stops");
+        assert!(!handle.status().tasks_alive);
+        handle.shutdown().await;
     }
 
     #[tokio::test]

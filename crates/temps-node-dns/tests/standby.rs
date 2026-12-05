@@ -30,7 +30,7 @@ use temps_node_dns::standby::{
     bind_control_socket, serve, StandbyError, StandbyLauncher, StandbyLink, StandbyLinkTimings,
     StandbyTimings, CONTROL_SOCKET_NAME,
 };
-use temps_node_dns::{DnsPolicySlot, ResolverConfig, ResolverHandle, ZoneRecord};
+use temps_node_dns::{DnsPolicySlot, ResolverConfig, ResolverHandle, ResolverLiveness, ZoneRecord};
 use temps_workload::{WorkloadKind, WorkloadRef};
 use temps_workload_netpol::dns::NamedWorkload;
 use temps_workload_netpol::{
@@ -83,9 +83,17 @@ async fn fake_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     (address, seen)
 }
 
+/// A loopback port free for both UDP and TCP right now (the resolver binds
+/// both). Tests run in parallel, so a port only checked for UDP can be held
+/// over TCP by another test's connection.
 fn free_address() -> SocketAddr {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap()
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = tcp.local_addr().unwrap();
+        if std::net::UdpSocket::bind(address).is_ok() {
+            return address;
+        }
+    }
 }
 
 /// The agent's resolver: fed locally, listening on `listen`, forwarding to
@@ -134,7 +142,10 @@ impl StandbyLauncher for AlreadyRunning {
     async fn launch(&self, socket: &Path) -> Result<(), StandbyError> {
         Err(StandbyError::Launch {
             program: "none".into(),
-            reason: format!("the test runs its own standby on {}", socket.display()),
+            source: Box::new(std::io::Error::other(format!(
+                "the test runs its own standby on {}",
+                socket.display()
+            ))),
         })
     }
 }
@@ -268,7 +279,7 @@ async fn dns_keeps_answering_while_the_agent_is_down_and_hands_back() {
         policy.clone(),
         fast_link(),
     );
-    link.arm(agent.standby_config());
+    link.arm(agent.standby_config(), agent.liveness());
     link.wait_for(Duration::from_secs(5), |state| state.armed)
         .await
         .expect("the standby is armed");
@@ -319,7 +330,10 @@ async fn dns_keeps_answering_while_the_agent_is_down_and_hands_back() {
         policy.clone(),
         fast_link(),
     );
-    link.arm(agent.standby_config());
+    // A liveness this test controls: below, the resolver is shut down with
+    // the link held to show the standby stood down, which the real one
+    // would (rightly) report as a dead resolver.
+    link.arm(agent.standby_config(), ResolverLiveness::manual());
     link.wait_for(Duration::from_secs(5), |state| state.armed)
         .await
         .expect("the standby is armed again");
@@ -347,6 +361,45 @@ async fn dns_keeps_answering_while_the_agent_is_down_and_hands_back() {
 }
 
 #[tokio::test]
+async fn the_standby_answers_when_the_agents_resolver_dies_but_the_agent_lives() {
+    // The agent process stays up and keeps its link (no reconcile runs: its
+    // control plane is unreachable), but its resolver's tasks stop.
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _) = fake_upstream().await;
+    let listen = free_address();
+    let socket = socket_in(dir.path());
+    let standby = spawn_standby(&socket);
+
+    let policy = open_policy();
+    let agent = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        policy.clone(),
+        true,
+    )
+    .await;
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        policy,
+        fast_link(),
+    );
+    link.arm(agent.standby_config(), agent.liveness());
+    link.wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("armed");
+
+    agent.shutdown().await;
+    link.wait_for(Duration::from_secs(5), |state| !state.armed)
+        .await
+        .expect("the link lets go of a dead resolver on its own");
+    let internal = query_until_answered(listen, INTERNAL_NAME).await;
+    assert_eq!(answer_ips(&internal), vec![INTERNAL_IP.to_string()]);
+
+    drop(link);
+    standby.abort();
+}
+
+#[tokio::test]
 async fn a_restricted_workload_stays_restricted_while_the_standby_answers() {
     let dir = tempfile::tempdir().unwrap();
     let (upstream, forwarded) = fake_upstream().await;
@@ -367,7 +420,7 @@ async fn a_restricted_workload_stays_restricted_while_the_standby_answers() {
         policy.clone(),
         fast_link(),
     );
-    link.arm(agent.standby_config());
+    link.arm(agent.standby_config(), agent.liveness());
     link.wait_for(Duration::from_secs(5), |state| state.armed)
         .await
         .expect("armed with the open policy");
@@ -424,7 +477,7 @@ async fn the_agent_starts_a_standby_when_none_runs() {
         !link.state().armed,
         "nothing happens before the agent arms it"
     );
-    link.arm(agent.standby_config());
+    link.arm(agent.standby_config(), agent.liveness());
     link.wait_for(Duration::from_secs(5), |state| state.armed)
         .await
         .expect("a launched standby is armed");

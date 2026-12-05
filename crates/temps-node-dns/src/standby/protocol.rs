@@ -91,6 +91,16 @@ pub(crate) enum StandbyMessage {
     Armed,
 }
 
+impl StandbyMessage {
+    /// The message's `type`, for errors.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "hello",
+            Self::Armed => "armed",
+        }
+    }
+}
+
 /// Which build of Temps this process runs: the version and the identity of
 /// the executable file, so two nightlies with the same version still differ.
 /// An upgrade replaces the file, so a standby started before it reports the

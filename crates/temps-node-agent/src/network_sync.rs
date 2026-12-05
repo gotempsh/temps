@@ -2609,7 +2609,7 @@ async fn reconcile_resolver(
             publish_resolver_address(overlay_bridge_address, answering.then_some(bridge_address));
             // The standby answers whenever this resolver does not.
             if answering {
-                dns_standby.arm(handle.standby_config());
+                dns_standby.arm(handle.standby_config(), handle.liveness());
             } else {
                 dns_standby.detach();
             }
@@ -2674,7 +2674,7 @@ async fn reconcile_resolver(
                 // Only now does a standby that answered while the agent was
                 // down stand back; a first start launches one.
                 if let Some(handle) = resolver.as_ref() {
-                    dns_standby.arm(handle.standby_config());
+                    dns_standby.arm(handle.standby_config(), handle.liveness());
                 }
             } else {
                 dns_standby.detach();

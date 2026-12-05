@@ -133,7 +133,27 @@ pub fn standby_args(socket: &Path) -> Vec<OsString> {
     args
 }
 
-async fn run_quietly(program: &str, args: &[OsString]) -> Result<(), String> {
+/// Why a helper command (`systemd-run`, `systemctl`) or the standby
+/// process could not be started.
+#[derive(Debug, thiserror::Error)]
+pub enum StandbyCommandError {
+    #[error("could not run {program}: {source}")]
+    Spawn {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{program} did not finish within {timeout_secs} s and was stopped")]
+    Timeout { program: String, timeout_secs: u64 },
+    #[error("{program} exited {status}: {stderr}")]
+    Failed {
+        program: String,
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+}
+
+async fn run_quietly(program: &str, args: &[OsString]) -> Result<(), StandbyCommandError> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
@@ -143,30 +163,31 @@ async fn run_quietly(program: &str, args: &[OsString]) -> Result<(), String> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SYSTEMD_TIMEOUT, command.output())
         .await
-        .map_err(|_| {
-            format!(
-                "{program} did not finish within {} s",
-                SYSTEMD_TIMEOUT.as_secs()
-            )
+        .map_err(|_| StandbyCommandError::Timeout {
+            program: program.to_string(),
+            timeout_secs: SYSTEMD_TIMEOUT.as_secs(),
         })?
-        .map_err(|error| format!("could not run {program}: {error}"))?;
+        .map_err(|source| StandbyCommandError::Spawn {
+            program: program.to_string(),
+            source,
+        })?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "{program} exited {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+        Err(StandbyCommandError::Failed {
+            program: program.to_string(),
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl StandbyLauncher for ProcessLauncher {
     async fn launch(&self, socket: &Path) -> Result<(), StandbyError> {
-        let failed = |reason: String| StandbyError::Launch {
+        let failed = |source: StandbyCommandError| StandbyError::Launch {
             program: self.program.display().to_string(),
-            reason,
+            source: Box::new(source),
         };
         match self.mode {
             LaunchMode::SystemdUnit => {
@@ -177,7 +198,7 @@ impl StandbyLauncher for ProcessLauncher {
                     // gone only once the process is), or by one that does
                     // not answer on its socket (the file was removed, the
                     // process hung). Neither can serve this agent: stop it.
-                    info!(unit = STANDBY_UNIT, reason = %first, "the standby resolver unit name is still taken; stopping that unit and starting it again");
+                    info!(unit = STANDBY_UNIT, error = %first, "the standby resolver unit name is still taken; stopping that unit and starting it again");
                     let stop = [OsString::from("stop"), OsString::from(STANDBY_UNIT)];
                     let _ = run_quietly("systemctl", &stop).await;
                     run_quietly("systemd-run", &args).await.map_err(failed)?;
@@ -193,7 +214,12 @@ impl StandbyLauncher for ProcessLauncher {
                     // does not reach it.
                     .process_group(0)
                     .kill_on_drop(false);
-                let mut child = command.spawn().map_err(|error| failed(error.to_string()))?;
+                let mut child = command.spawn().map_err(|source| {
+                    failed(StandbyCommandError::Spawn {
+                        program: self.program.display().to_string(),
+                        source,
+                    })
+                })?;
                 info!(pid = child.id(), socket = %socket.display(), "started the standby resolver");
                 // Reap it if it exits while the agent runs.
                 tokio::spawn(async move {
@@ -260,6 +286,13 @@ mod tests {
                 .to_string()
                 .contains("/nonexistent/temps-standby-test"),
             "{error}"
+        );
+        // The cause travels typed, not as text.
+        let cause = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<StandbyCommandError>());
+        assert!(
+            matches!(cause, Some(StandbyCommandError::Spawn { .. })),
+            "{cause:?}"
         );
     }
 }

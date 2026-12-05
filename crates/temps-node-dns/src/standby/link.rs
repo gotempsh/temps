@@ -21,7 +21,7 @@ use super::protocol::{
     build_identity, AgentMessage, StandbyConfig, StandbyMessage, MAX_LINE_BYTES, PROTOCOL_VERSION,
 };
 use super::StandbyError;
-use crate::DnsPolicySlot;
+use crate::{DnsPolicySlot, ResolverLiveness};
 
 /// Starts a standby process listening on a control socket. The agent's
 /// implementation runs `temps agent dns-standby` outside the agent's own
@@ -66,8 +66,9 @@ enum Desired {
     /// The agent's resolver does not answer: let go of the standby, which
     /// answers if it was ever armed.
     Detached,
-    /// The agent's resolver answers with this configuration.
-    Armed(StandbyConfig),
+    /// The agent's resolver answers with this configuration, while its
+    /// liveness holds.
+    Armed(StandbyConfig, ResolverLiveness),
     /// Cluster DNS is off: no standby.
     Retired,
 }
@@ -149,10 +150,14 @@ impl StandbyLink {
         .flatten()
     }
 
-    /// The agent's resolver answers with `config`: keep a standby armed.
-    /// Cheap when nothing changed.
-    pub fn arm(&self, config: StandbyConfig) {
-        self.set(Desired::Armed(config));
+    /// The agent's resolver answers with `config`: keep a standby armed
+    /// while `liveness` says its tasks run. The link checks it every
+    /// [`StandbyLinkTimings::policy_check`] on its own, so a resolver that
+    /// dies hands DNS to the standby even when the agent's reconcile loop
+    /// does not run (a control plane it cannot reach). Cheap when nothing
+    /// changed.
+    pub fn arm(&self, config: StandbyConfig, liveness: ResolverLiveness) {
+        self.set(Desired::Armed(config, liveness));
     }
 
     /// The agent's resolver does not answer: hand DNS to the standby.
@@ -232,10 +237,10 @@ impl Connection {
                     armed_with: None,
                 })
             }
-            other => Err(StandbyError::Protocol {
+            other => Err(StandbyError::UnexpectedMessage {
                 path: path.to_path_buf(),
                 operation: "waiting for its hello",
-                reason: format!("got {other:?}"),
+                received: other.kind(),
             }),
         }
     }
@@ -261,10 +266,10 @@ impl Connection {
         })
         .await?;
         if reply != StandbyMessage::Armed {
-            return Err(StandbyError::Protocol {
+            return Err(StandbyError::UnexpectedMessage {
                 path,
                 operation: "arming it",
-                reason: format!("got {reply:?}"),
+                received: reply.kind(),
             });
         }
         self.armed_with = Some((config.clone(), policy));
@@ -309,18 +314,17 @@ async fn send(
     message: &AgentMessage,
     path: &Path,
 ) -> Result<(), StandbyError> {
-    let line = serde_json::to_string(message).map_err(|error| StandbyError::Protocol {
+    let line = serde_json::to_string(message).map_err(|source| StandbyError::Encode {
         path: path.to_path_buf(),
-        operation: "encoding a message",
-        reason: error.to_string(),
+        source,
     })?;
     framed
         .send(line)
         .await
-        .map_err(|error| StandbyError::Protocol {
+        .map_err(|source| StandbyError::Frame {
             path: path.to_path_buf(),
             operation: "sending a message",
-            reason: error.to_string(),
+            source,
         })
 }
 
@@ -331,25 +335,24 @@ async fn receive(
 ) -> Result<StandbyMessage, StandbyError> {
     let line = match framed.next().await {
         Some(Ok(line)) => line,
-        Some(Err(error)) => {
-            return Err(StandbyError::Protocol {
+        Some(Err(source)) => {
+            return Err(StandbyError::Frame {
                 path: path.to_path_buf(),
                 operation,
-                reason: error.to_string(),
+                source,
             })
         }
         None => {
-            return Err(StandbyError::Protocol {
+            return Err(StandbyError::Closed {
                 path: path.to_path_buf(),
                 operation,
-                reason: "it closed the connection".to_string(),
             })
         }
     };
-    serde_json::from_str(&line).map_err(|error| StandbyError::Protocol {
+    serde_json::from_str(&line).map_err(|source| StandbyError::Decode {
         path: path.to_path_buf(),
         operation,
-        reason: format!("unreadable message: {error}"),
+        source,
     })
 }
 
@@ -460,7 +463,23 @@ async fn run(
                     return;
                 }
             }
-            Desired::Armed(config) => {
+            Desired::Armed(config, liveness) => {
+                if !liveness.is_alive() {
+                    // The agent's resolver died: let go, so the standby
+                    // answers until the agent starts one again and arms it.
+                    if connection.take().is_some() {
+                        warn!(
+                            socket = %path.display(),
+                            "the agent's resolver stopped; the standby resolver answers \
+                             until it is back"
+                        );
+                    }
+                    publish(false, None);
+                    if desired.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 if connection.is_none() {
                     match reach(&path, launcher.as_ref(), &timings).await {
                         Ok(reached) => connection = Some(reached),
