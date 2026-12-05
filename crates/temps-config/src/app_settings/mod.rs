@@ -1437,13 +1437,16 @@ pub struct AgentSandboxSettings {
     #[schema(example = 10, minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
     /// Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
-    /// counted from when it stopped (idle expiry or an explicit stop). An
-    /// ephemeral sandbox cannot be used while stopped, only resumed, so one
-    /// left stopped keeps its container, volumes and work directory for
-    /// nothing. Workspace sandboxes, AI application workspaces and agent-run
-    /// sandboxes are never destroyed by this. `None` = the built-in default
-    /// ([`DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS`]); `0` = never destroy
-    /// stopped sandboxes.
+    /// counted from when it stopped (idle expiry, or a pause through
+    /// `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+    /// destroys a sandbox at once). A sandbox paused before its idle deadline
+    /// is also kept until that deadline is this many days old, so it can stay
+    /// stopped longer than the period. An ephemeral sandbox cannot be used
+    /// while stopped, only resumed, so one left stopped keeps its container,
+    /// volumes and work directory for nothing. Workspace sandboxes, AI
+    /// application workspaces and agent-run sandboxes are never destroyed by
+    /// this. Omitted from a settings save, the stored value is kept; `null`
+    /// means the default of 7 days; `0` keeps stopped sandboxes forever.
     #[serde(default)]
     #[schema(example = 7, minimum = 0, maximum = 3650)]
     pub stopped_sandbox_retention_days: Option<u32>,
