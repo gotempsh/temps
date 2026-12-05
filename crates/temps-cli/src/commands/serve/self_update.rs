@@ -209,6 +209,18 @@ impl BinarySelfUpdater {
         updater
     }
 
+    /// What the console should wait for an automatic restart to report its
+    /// outcome: the restart, plus, where this process serves the public
+    /// ports, the time their check may take. Otherwise a check still running
+    /// would read in the console as a server that has not come back.
+    fn estimated_restart_secs(&self) -> u64 {
+        if self.public_listeners.is_empty() {
+            ESTIMATED_RESTART_SECS
+        } else {
+            ESTIMATED_RESTART_SECS + LISTENER_CONFIRM_DEADLINE.as_secs()
+        }
+    }
+
     /// Whether `attempt` is waiting for this process's public ports: it
     /// targeted the running version and has not been decided.
     fn awaits_listeners(&self, attempt: &SelfUpdateAttempt) -> bool {
@@ -699,7 +711,7 @@ impl SelfUpdater for BinarySelfUpdater {
             // Nothing goes down in manual mode, so the caller has nothing to
             // wait out.
             estimated_restart_secs: match restart_mode {
-                SelfUpdateRestartMode::Automatic => ESTIMATED_RESTART_SECS,
+                SelfUpdateRestartMode::Automatic => self.estimated_restart_secs(),
                 SelfUpdateRestartMode::Manual => 0,
             },
             restart_mode,

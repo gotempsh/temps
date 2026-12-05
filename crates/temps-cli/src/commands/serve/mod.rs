@@ -1067,6 +1067,13 @@ impl ServeCommand {
                 bound: listeners_bound.clone(),
             },
         ));
+        // An update this boot finishes is decided once the public ports
+        // answer. On this process's runtime rather than in console startup,
+        // which can fail while the proxy keeps serving.
+        {
+            let self_updater = self_updater.clone();
+            rt.spawn(async move { self_updater.confirm_public_listeners().await });
+        }
 
         // Connect to Docker once and share the handle between:
         //   1. OnDemandManager (wake-on-request scale-to-zero)

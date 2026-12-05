@@ -62,11 +62,14 @@ pub(crate) async fn wait_for_listeners(
         if refused.is_empty() {
             return Ok(());
         }
-        if tokio::time::Instant::now() + interval > give_up {
+        // The last wait is cut to the deadline, so a listener that binds just
+        // before it is still seen.
+        let remaining = give_up.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Err(refused);
         }
         pending = refused;
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(interval.min(remaining)).await;
     }
 }
 
@@ -120,6 +123,35 @@ mod tests {
             .await,
             Err(vec![closed])
         );
+    }
+
+    /// A listener that binds after the last full interval but before the
+    /// deadline is still seen: the last wait is cut to the deadline instead
+    /// of giving up one interval early.
+    #[tokio::test]
+    async fn a_listener_that_binds_just_before_the_deadline_is_seen() {
+        let address = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap()
+        };
+        // Checks at 0, 1.2 and 2.4 s refuse; the listener binds at 2.6 s;
+        // the check at the 3 s deadline finds it.
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_600)).await;
+            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(listener);
+        });
+        assert_eq!(
+            wait_for_listeners(
+                &[address.to_string()],
+                Duration::from_secs(3),
+                Duration::from_millis(1_200)
+            )
+            .await,
+            Ok(())
+        );
+        late.abort();
     }
 
     /// A listener that binds late, as Pingora's does after the console is

@@ -602,6 +602,21 @@ async fn test_a_newer_update_is_not_overwritten_by_a_late_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The console waits long enough for the public ports' check to report,
+/// so a check still running is not shown as a server that did not return.
+#[test]
+fn test_the_console_waits_for_the_public_ports_check_too() {
+    let dir = temp_dir("restart-budget");
+    let mut updater = updater(&dir, false, SupervisorKind::Systemd);
+    assert_eq!(updater.estimated_restart_secs(), ESTIMATED_RESTART_SECS);
+    updater.public_listeners = vec!["0.0.0.0:80".to_string()];
+    assert_eq!(
+        updater.estimated_restart_secs(),
+        ESTIMATED_RESTART_SECS + LISTENER_CONFIRM_DEADLINE.as_secs()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Nothing waits when no update is pending: a normal boot never probes.
 #[tokio::test]
 async fn test_no_pending_update_means_no_check() {
