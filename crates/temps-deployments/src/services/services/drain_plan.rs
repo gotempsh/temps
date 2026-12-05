@@ -235,10 +235,11 @@ impl DeploymentService {
             // the replicas running now. Only asked when there is somewhere to go
             // at all.
             let full = if can_place_elsewhere {
+                let replicas = replacement_replicas(config.replicas, dep, node_id)?;
                 can_place(
                     scheduler,
                     PlacementAsk {
-                        replicas: config.replicas,
+                        replicas,
                         anti_affinity: config.anti_affinity,
                         ..one(candidates)
                     },
@@ -410,6 +411,28 @@ impl PlacementRules {
     }
 }
 
+/// The replica count to ask the scheduler for, refused above
+/// `MAX_REPLICAS` as the deploy is: a row saved before the limit was checked
+/// on save can hold any count, and the scheduler allocates one assignment per
+/// replica. A planning error, not a refusal, so a bad setting stops the drain
+/// rather than retiring a replica.
+fn replacement_replicas(
+    configured: u32,
+    dep: &AffectedDeployment,
+    node_id: i32,
+) -> Result<u32, DeploymentError> {
+    let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+    if configured > max {
+        return Err(DeploymentError::InvalidInput(format!(
+            "environment {} of project {} is set to {configured} replicas, above the maximum of \
+             {max}, so the drain of node {node_id} cannot plan where deployment {} goes; lower \
+             it in the environment settings and drain again",
+            dep.environment_id, dep.project_id, dep.deployment_id
+        )));
+    }
+    Ok(configured)
+}
+
 /// What one scheduling pass answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Placed {
@@ -568,6 +591,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(PlacementRules::resolve(Some(&zero), None, None).replicas, 1);
+    }
+
+    /// A count saved before the limit existed stops the drain with an error
+    /// naming the environment, before the scheduler is asked to allocate it.
+    #[test]
+    fn a_replica_count_above_the_limit_stops_the_plan() {
+        let max = temps_entities::deployment_config::MAX_REPLICAS.unsigned_abs();
+        assert_eq!(
+            replacement_replicas(max, &dep(), 1).expect("at the limit"),
+            max
+        );
+        let resolved = PlacementRules::resolve(
+            Some(&DeploymentConfig {
+                replicas: i32::MAX,
+                ..Default::default()
+            }),
+            None,
+            None,
+        )
+        .replicas;
+        let error = replacement_replicas(resolved, &dep(), 1).expect_err("above the limit");
+        let message = error.to_string();
+        assert!(
+            matches!(error, DeploymentError::InvalidInput(_)),
+            "{message}"
+        );
+        assert!(message.contains("environment 2 of project 1"), "{message}");
+        assert!(message.contains("node 1"), "{message}");
     }
 
     /// A scheduler refusal is an answer the drain decides on; a failure to read
