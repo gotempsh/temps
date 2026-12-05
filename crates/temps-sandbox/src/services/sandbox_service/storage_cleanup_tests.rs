@@ -3061,7 +3061,7 @@ async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
         .expect_err("a removal that failed must not look like a destroy");
 
     assert!(
-        matches!(error, SandboxError::Provider(_)),
+        matches!(error, SandboxError::Unavailable { .. }),
         "expected the provider's error, got {error:?}"
     );
     assert!(dir.exists(), "a kept sandbox keeps its files");

@@ -251,7 +251,7 @@ impl SandboxService {
                             "Stopped-sandbox retention: the container could not be removed; \
                              the sandbox is kept and retried on a later pass"
                         );
-                        Err(SandboxError::Provider(e))
+                        Err(from_agent_error(public_id_value, e))
                     }
                     Err(_) => Err(self
                         .node_unreachable(

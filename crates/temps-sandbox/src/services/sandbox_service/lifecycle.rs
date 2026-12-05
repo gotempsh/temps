@@ -409,8 +409,11 @@ impl SandboxService {
         }
         // The stopped-sandbox retention destroys a sandbox while holding its
         // start lock. Taking it here makes an extension that lands during
-        // that destroy wait for it and find the sandbox gone, rather than
-        // succeed on a sandbox removed moments later.
+        // that destroy wait for its outcome: the sandbox is gone, or the
+        // removal failed and the sandbox stays. A worker that does not
+        // answer within the retention's deadline releases the lock with
+        // its removal still possibly in flight, the same window a user's
+        // own destroy of a sandbox on an unresponsive worker has.
         let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         let sandbox_id = row.id;
