@@ -46,12 +46,13 @@ pub struct StandbyLinkTimings {
     /// First and longest wait after a failure to reach the standby.
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
-    /// How long, from the link's start, the standby is not armed with the
-    /// placeholder policy a slot starts with
-    /// ([`crate::is_placeholder_dns_policy`]): a standby answering for the
-    /// previous agent keeps the restrictions it holds until this agent's
-    /// enforcer stores a snapshot. Past it (an enforcer that cannot start),
-    /// the placeholder is what the agent's own resolver answers with too.
+    /// How long, from the link's start, the standby is armed without a
+    /// policy while the slot holds the placeholder it starts with
+    /// ([`crate::is_placeholder_dns_policy`]): the standby stands down but
+    /// keeps the restrictions it holds from the previous agent until this
+    /// agent's enforcer stores a snapshot. Past it (an enforcer that cannot
+    /// start), it is armed with the placeholder, which is what the agent's
+    /// own resolver answers with too.
     pub placeholder_grace: Duration,
 }
 
@@ -203,8 +204,9 @@ struct Connection {
     build: String,
     protocol: u32,
     /// What it was last armed with (the policy by identity: the enforcer
-    /// swaps in a new `Arc` for every change).
-    armed_with: Option<(StandbyConfig, Arc<DnsPolicy>)>,
+    /// swaps in a new `Arc` for every change), and whether the policy was
+    /// left out so the standby keeps the one it holds.
+    armed_with: Option<(StandbyConfig, Arc<DnsPolicy>, bool)>,
 }
 
 impl Connection {
@@ -267,11 +269,12 @@ impl Connection {
         &mut self,
         config: &StandbyConfig,
         policy: Arc<DnsPolicy>,
+        keep_held_policy: bool,
         timings: &StandbyLinkTimings,
     ) -> Result<(), StandbyError> {
         let message = AgentMessage::Arm {
             config: config.clone(),
-            policy: policy.to_wire(),
+            policy: (!keep_held_policy).then(|| policy.to_wire()),
         };
         let path = self.path.clone();
         let reply = within(&path, "confirm it is armed", timings.reply_timeout, async {
@@ -286,7 +289,7 @@ impl Connection {
                 received: reply.kind(),
             });
         }
-        self.armed_with = Some((config.clone(), policy));
+        self.armed_with = Some((config.clone(), policy, keep_held_policy));
         Ok(())
     }
 
@@ -474,7 +477,7 @@ async fn run(
     // The build of the last standby this link started.
     let mut launched: Option<String> = None;
     let started = tokio::time::Instant::now();
-    let mut held_for_policy = false;
+    let mut kept_held_policy = false;
     loop {
         let want = desired.borrow_and_update().clone();
         match want {
@@ -577,43 +580,31 @@ async fn run(
                     continue;
                 };
                 let latest = policy.load_full();
-                // Nothing enforced yet: arming would replace the policy a
-                // standby answering for the previous agent holds with
-                // "everything open". Hold it until the enforcer's first
-                // snapshot (or the grace runs out).
-                if crate::is_placeholder_dns_policy(&latest)
-                    && started.elapsed() < timings.placeholder_grace
-                {
-                    if !held_for_policy {
-                        info!(
-                            socket = %path.display(),
-                            "not arming the standby resolver until the network policy's first \
-                             pass: it keeps the restrictions it holds meanwhile"
-                        );
-                        held_for_policy = true;
-                    }
-                    publish(false, None, false);
-                    let closed = tokio::select! {
-                        changed = desired.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            false
-                        }
-                        _ = tokio::time::sleep(timings.policy_check) => false,
-                        _ = current.closed() => true,
-                    };
-                    if closed {
-                        connection = None;
-                    }
-                    continue;
+                // Nothing enforced yet: arming with the placeholder would
+                // replace the policy a standby answering for the previous
+                // agent holds with "everything open". Arm it without one
+                // until the enforcer's first snapshot (or the grace runs
+                // out): it stands down, so it stops serving its zone, and
+                // keeps the restrictions it holds.
+                let keep_held_policy = crate::is_placeholder_dns_policy(&latest)
+                    && started.elapsed() < timings.placeholder_grace;
+                if keep_held_policy && !kept_held_policy {
+                    info!(
+                        socket = %path.display(),
+                        "the standby resolver keeps the network policy it holds until this \
+                         agent's first policy pass"
+                    );
+                    kept_held_policy = true;
                 }
-                let up_to_date = current
-                    .armed_with
-                    .as_ref()
-                    .is_some_and(|(held, held_policy)| {
-                        *held == config && Arc::ptr_eq(held_policy, &latest)
-                    });
+                let up_to_date =
+                    current
+                        .armed_with
+                        .as_ref()
+                        .is_some_and(|(held, held_policy, held_kept)| {
+                            *held == config
+                                && Arc::ptr_eq(held_policy, &latest)
+                                && *held_kept == keep_held_policy
+                        });
                 if !up_to_date {
                     // Reaching the standby can take seconds: a resolver that
                     // died meanwhile must not have the standby stand down.
@@ -622,7 +613,10 @@ async fn run(
                         continue;
                     }
                     let first = current.armed_with.is_none();
-                    if let Err(error) = current.arm(&config, latest, &timings).await {
+                    if let Err(error) = current
+                        .arm(&config, latest, keep_held_policy, &timings)
+                        .await
+                    {
                         warn!(socket = %path.display(), %error, "could not arm the standby resolver; reconnecting");
                         publish(false, Some(error.to_string()), false);
                         connection = None;

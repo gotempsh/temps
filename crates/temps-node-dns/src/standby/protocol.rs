@@ -70,10 +70,14 @@ impl StandbyConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum AgentMessage {
     /// The agent's resolver answers: stand by with this configuration and
-    /// policy, and stop answering if the standby was.
+    /// policy, and stop answering if the standby was. Without a policy, keep
+    /// the one the standby holds (open if it holds none): the agent has none
+    /// to send yet (its enforcer has not run), and the one held is what the
+    /// previous agent enforced.
     Arm {
         config: StandbyConfig,
-        policy: DnsPolicyWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<DnsPolicyWire>,
     },
     /// Stop answering and exit.
     Exit,

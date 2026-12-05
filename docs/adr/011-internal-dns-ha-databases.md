@@ -16,20 +16,27 @@
 > listen addresses, zone snapshot directory, upstreams and the network policy's
 > DNS view. It holds a control connection open for as long as its own resolver
 > answers. When that connection closes, the standby binds the same addresses
-> (both sides use `SO_REUSEPORT`) and answers in the agent's place:
+> (both sides use `SO_REUSEPORT`; the control plane's resolver does not) and
+> answers in the agent's place. If the agent was killed, its sockets close
+> before the standby notices, so the address is briefly unbound during that
+> takeover. Once bound, the standby answers:
 > `*.temps.local` from the last persisted snapshot, never forwarded; other
 > names forwarded upstream; restricted workloads refused under the last DNS
-> policy the agent sent. The agent passes each policy change on within a
-> second, so a workload restricted in the last second before the agent stopped
-> can stay unrestricted while the standby answers. A restarted agent sends no
+> policy the agent sent. The agent checks for a policy change every second and
+> then waits for the standby to confirm it (up to five seconds), so a workload
+> restricted shortly before the agent stopped can stay unrestricted while the
+> standby answers. A restarted agent stands the standby down without sending a
 > policy until its enforcer's first pass (or two minutes without one), so the
-> standby keeps the restrictions it holds meanwhile.
+> standby keeps the restrictions it holds meanwhile. That holds only for the
+> same standby: one from another build is replaced, and the replacement starts
+> with no policy from the previous agent and answers nothing until armed.
 > The standby holds no node credentials and does not sync, so internal names
 > stay at the last generation the agent applied until it is back. A restarted
 > agent binds next to the standby and only tells it to stand down once its own
 > resolver answers the readiness probe; the standby answers that probe with a
-> marker of its own, so its answer never counts as the agent's. The address is
-> never unbound. The agent replaces a standby from another build, but keeps
+> marker of its own, so its answer never counts as the agent's. On that
+> handback the address is never unbound. The agent replaces a standby from
+> another build, but keeps
 > one it just started from an executable an upgrade replaced. Giving
 > containers a second, public nameserver was rejected: names that fail on the
 > first server would leak to the second, and restricted workloads would bypass

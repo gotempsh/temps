@@ -507,15 +507,42 @@ async fn a_second_standby_refuses_to_replace_a_live_one() {
 }
 
 /// A restarted agent's policy slot holds a placeholder until its enforcer's
-/// first pass. Arming with it would replace the restrictions a standby
-/// answering for the previous agent holds; the link waits for a snapshot.
+/// first pass. The link arms the standby without a policy meanwhile: it
+/// stands down at once (it no longer serves the zone it loaded when the
+/// previous agent went down) but keeps the restrictions that agent sent,
+/// and takes the enforcer's first snapshot when it comes.
 #[tokio::test]
-async fn the_standby_is_not_armed_with_the_policy_placeholder() {
+async fn a_restarted_agent_stands_the_standby_down_but_keeps_its_restrictions() {
     let dir = tempfile::tempdir().unwrap();
-    let (upstream, _) = fake_upstream().await;
+    let (upstream, forwarded) = fake_upstream().await;
     let listen = free_address();
     let socket = socket_in(dir.path());
     let standby = spawn_standby(&socket);
+
+    // The previous agent restricted this source, then went down.
+    let previous_policy: DnsPolicySlot = Arc::new(ArcSwap::from_pointee(restricted_localhost()));
+    let previous = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        previous_policy.clone(),
+        true,
+    )
+    .await;
+    let previous_link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        previous_policy,
+        fast_link(),
+    );
+    previous_link.arm(previous.standby_config(), previous.liveness());
+    previous_link
+        .wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("armed with the restriction");
+    previous.shutdown().await;
+    drop(previous_link);
+    query_until_answered(listen, INTERNAL_NAME).await;
+
+    // The restarted agent: nothing enforced yet.
     let policy = temps_node_dns::open_dns_policy_slot();
     let agent = start_agent_resolver(
         agent_config(listen, dir.path(), upstream),
@@ -533,17 +560,71 @@ async fn the_standby_is_not_armed_with_the_policy_placeholder() {
         },
     );
     link.arm(agent.standby_config(), agent.liveness());
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let state = link.state();
-    assert!(!state.armed && state.arms == 0, "{state:?}");
-
-    // The enforcer's first pass, even one that finds the node open.
-    policy.store(Arc::new(DnsPolicy::open()));
-    link.wait_for(Duration::from_secs(5), |state| state.armed)
+    let stood_down = link
+        .wait_for(Duration::from_secs(5), |state| state.armed)
         .await
-        .expect("armed once a snapshot is enforced");
+        .expect("the standby stands down before any policy pass");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        link.state().arms,
+        stood_down.arms,
+        "the placeholder is not sent again on every check"
+    );
 
+    // The agent goes down again before its enforcer ran: the standby
+    // answers with the restriction it kept.
     agent.shutdown().await;
+    drop(link);
+    query_until_answered(listen, INTERNAL_NAME).await;
+    let external = query(listen, "example.com")
+        .await
+        .expect("a refused name is answered");
+    assert_eq!(external.rcode, "NXDOMAIN", "still no external lookups");
+    assert!(
+        forwarded.lock().unwrap().is_empty(),
+        "the restriction survived the restart: {:?}",
+        forwarded.lock().unwrap()
+    );
+
+    // Once the enforcer stores a snapshot, even one that finds the node
+    // open, the standby takes it.
+    let agent = start_agent_resolver(
+        agent_config(listen, dir.path(), upstream),
+        policy.clone(),
+        true,
+    )
+    .await;
+    let link = StandbyLink::start_with(
+        socket.clone(),
+        Arc::new(AlreadyRunning),
+        policy.clone(),
+        StandbyLinkTimings {
+            placeholder_grace: Duration::from_secs(60),
+            ..fast_link()
+        },
+    );
+    link.arm(agent.standby_config(), agent.liveness());
+    let kept = link
+        .wait_for(Duration::from_secs(5), |state| state.armed)
+        .await
+        .expect("stood down");
+    policy.store(Arc::new(DnsPolicy::open()));
+    link.wait_for(Duration::from_secs(5), |state| {
+        state.armed && state.arms > kept.arms
+    })
+    .await
+    .expect("armed with the enforcer's snapshot");
+    agent.shutdown().await;
+    drop(link);
+    query_until_answered(listen, INTERNAL_NAME).await;
+    query(listen, "example.com")
+        .await
+        .expect("an external name is answered");
+    assert!(
+        !forwarded.lock().unwrap().is_empty(),
+        "the open snapshot replaced the restriction"
+    );
+
     standby.abort();
 }
 

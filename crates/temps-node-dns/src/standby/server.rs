@@ -348,15 +348,22 @@ async fn attend(stream: UnixStream, path: &Path, state: &mut State) -> Ended {
         match message {
             AgentMessage::Arm { config, policy } => {
                 state.stand_down().await;
-                let policy = DnsPolicy::from_wire(&policy);
+                let policy = match policy {
+                    Some(wire) => Arc::new(DnsPolicy::from_wire(&wire)),
+                    // The agent has no policy yet: keep the one held.
+                    None => state.armed.as_ref().map_or_else(
+                        || Arc::new(DnsPolicy::open()),
+                        |armed| armed.policy.load_full(),
+                    ),
+                };
                 match &state.armed {
                     // Keep one slot, so a resolver started from it later
                     // always reads the latest policy.
-                    Some(armed) if armed.config == config => armed.policy.store(Arc::new(policy)),
+                    Some(armed) if armed.config == config => armed.policy.store(policy),
                     _ => {
                         state.armed = Some(Armed {
                             config,
-                            policy: Arc::new(ArcSwap::from_pointee(policy)),
+                            policy: Arc::new(ArcSwap::new(policy)),
                         })
                     }
                 }
