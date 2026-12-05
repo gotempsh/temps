@@ -513,7 +513,32 @@ impl ExternalServiceManager {
         service_id: i32,
         action: ClusterLifecycleAction,
     ) -> Result<(), ExternalServiceError> {
-        let service = self.claim_cluster(service_id, action).await?;
+        let service = self.claim_cluster(service_id, action, false).await?;
+        self.drive_claimed_cluster(service, action).await
+    }
+
+    /// Finish a Start of cluster `service_id` whose process died: run it
+    /// like [`Self::run_cluster_lifecycle`], but only if the cluster still
+    /// holds that abandoned `starting` claim when it is taken over. An
+    /// operator who stopped (or started) the cluster since the abandoned
+    /// claim was seen decided what it should be, and nothing is resumed.
+    pub(super) async fn resume_abandoned_cluster_start(
+        &self,
+        service_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        let action = ClusterLifecycleAction::Start;
+        let service = self.claim_cluster(service_id, action, true).await?;
+        self.drive_claimed_cluster(service, action).await
+    }
+
+    /// Act on the members of cluster `service`, claimed for `action`, and
+    /// release the claim with the result.
+    async fn drive_claimed_cluster(
+        &self,
+        service: external_services::Model,
+        action: ClusterLifecycleAction,
+    ) -> Result<(), ExternalServiceError> {
+        let service_id = service.id;
         let outcome = self.drive_cluster_members(&service, action).await;
 
         let previous = cluster_status_before_claim(&service.status);
@@ -531,6 +556,21 @@ impl ExternalServiceManager {
             // Refused, or the members could not be read: nothing changed.
             Err(_) => (previous, service.error_message.clone()),
         };
+
+        // A Start that leaves the cluster `running` still wants every member
+        // up: one it could not start (its node's agent was unreachable, say)
+        // is recorded `exited`, so the health monitor keeps starting it with
+        // backoff instead of leaving it stopped until someone notices.
+        // Written while the claim is held, before the watch can see it.
+        if let Ok(report) = &outcome {
+            if action == ClusterLifecycleAction::Start
+                && status == "running"
+                && !report.failed_member_ids.is_empty()
+            {
+                self.hand_unstarted_members_to_watch(service_id, &report.failed_member_ids)
+                    .await;
+            }
+        }
 
         // The role reconciler keeps the cluster's primary DNS record
         // pointed at the live primary. It is only started for running
@@ -562,6 +602,36 @@ impl ExternalServiceManager {
         }
     }
 
+    /// Record the `stopped` members `member_ids` of cluster `service_id`,
+    /// which a Start that leaves it running could not start, as `exited`.
+    /// Best-effort: a failed write leaves them `stopped`, as before, and is
+    /// logged.
+    async fn hand_unstarted_members_to_watch(&self, service_id: i32, member_ids: &[i32]) {
+        if let Err(e) = service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::Status,
+                sea_orm::sea_query::Expr::value(MEMBER_EXITED_STATUS),
+            )
+            .col_expr(
+                service_members::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Id.is_in(member_ids.iter().copied()))
+            .filter(service_members::Column::Status.eq("stopped"))
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(
+                service_id,
+                ?member_ids,
+                error = %e,
+                "Could not hand the cluster members a Start could not start to the health \
+                 monitor; they stay stopped until the next Start"
+            );
+        }
+    }
+
     /// After a Start that brought members up, converge the data nodes on
     /// their TLS setting. Data nodes keep their certificate across
     /// restarts, so this applies a mode changed while the cluster was
@@ -585,7 +655,9 @@ impl ExternalServiceManager {
 
     /// Claim cluster `service_id` for `action`: under the row lock, check
     /// [`cluster_claim_decision`] and move it to `stopping`/`starting`.
-    /// Returns the cluster as it was before the claim.
+    /// Returns the cluster as it was before the claim. With
+    /// `only_abandoned_claim`, only a stale claim of this same action is
+    /// taken over (see [`Self::resume_abandoned_cluster_start`]).
     ///
     /// The row lock lives only for this check and write. Add Replica and
     /// Retry check the status under the same lock, so once the claim
@@ -595,6 +667,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         action: ClusterLifecycleAction,
+        only_abandoned_claim: bool,
     ) -> Result<external_services::Model, ExternalServiceError> {
         let txn = self.db.begin().await?;
         let claimed = async {
@@ -603,6 +676,15 @@ impl ExternalServiceManager {
                 .one(&txn)
                 .await?
                 .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+            if only_abandoned_claim && service.status != action.claim_status() {
+                return Err(ExternalServiceError::ClusterNotSettled {
+                    service_id,
+                    action: "finish the interrupted start of",
+                    status: service.status.clone(),
+                    remedy: "Another action took it over since the interrupted Start was found; \
+                             its decision stands and nothing was resumed",
+                });
+            }
             cluster_claim_decision(
                 service_id,
                 &service.status,
@@ -758,27 +840,30 @@ impl ExternalServiceManager {
                 report.not_attempted.push(member.container_name.clone());
                 continue;
             }
-            let result = match self.set_cluster_member_running(member, action).await {
-                Ok(()) => match recorded_member_status(member, action) {
-                    Some(status) => (service_members::ActiveModel {
-                        id: Set(member.id),
-                        status: Set(status.to_string()),
-                        updated_at: Set(Utc::now()),
-                        ..Default::default()
-                    })
-                    .update(self.db.as_ref())
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| {
-                        format!(
-                            "its container is now {} but its row could not be updated: {}",
-                            action.member_status(),
-                            e
-                        )
-                    }),
-                    None => Ok(()),
+            let result = match (action, recorded_member_status(member, action)) {
+                // Stop records the member stopped before stopping its
+                // container: a container stopped while its row still said
+                // `running` would read as one that exited on its own, and
+                // the health monitor would start it again.
+                (ClusterLifecycleAction::Stop, Some(status)) => {
+                    self.stop_member_recorded_first(member, status).await
+                }
+                (_, recorded) => match self.set_cluster_member_running(member, action).await {
+                    Ok(()) => match recorded {
+                        Some(status) => self
+                            .record_cluster_member_status(member.id, status)
+                            .await
+                            .map_err(|e| {
+                                format!(
+                                    "its container is now {} but its row could not be updated: {}",
+                                    action.member_status(),
+                                    e
+                                )
+                            }),
+                        None => Ok(()),
+                    },
+                    Err(reason) => Err(reason),
                 },
-                Err(reason) => Err(reason),
             };
             match result {
                 Ok(()) => {
@@ -802,6 +887,7 @@ impl ExternalServiceManager {
                     report
                         .failures
                         .push(format!("'{}' ({})", member.container_name, reason));
+                    report.failed_member_ids.push(member.id);
                 }
             }
             self.refresh_cluster_claim(service_id, action).await;
@@ -809,10 +895,61 @@ impl ExternalServiceManager {
         Ok(report)
     }
 
+    /// Record member `member_id` as `status`.
+    async fn record_cluster_member_status(
+        &self,
+        member_id: i32,
+        status: &str,
+    ) -> Result<(), sea_orm::DbErr> {
+        service_members::ActiveModel {
+            id: Set(member_id),
+            status: Set(status.to_string()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .update(self.db.as_ref())
+        .await
+        .map(|_| ())
+    }
+
+    /// Stop `member` for a cluster Stop: record it `status` first, then
+    /// stop its container. If the container could not be stopped, its row
+    /// goes back to what it was, so the member is not reported stopped
+    /// while it runs; should that write fail too, it stays `stopped`, which
+    /// nothing starts on its own, and the error says so.
+    async fn stop_member_recorded_first(
+        &self,
+        member: &service_members::Model,
+        status: &str,
+    ) -> Result<(), String> {
+        self.record_cluster_member_status(member.id, status)
+            .await
+            .map_err(|e| {
+                format!("its row could not be recorded {status} before stopping it: {e}")
+            })?;
+        let Err(reason) = self
+            .set_cluster_member_running(member, ClusterLifecycleAction::Stop)
+            .await
+        else {
+            return Ok(());
+        };
+        match self
+            .record_cluster_member_status(member.id, &member.status)
+            .await
+        {
+            Ok(()) => Err(reason),
+            Err(e) => Err(format!(
+                "{reason}; its row still reads '{status}' because restoring '{}' failed: {e}",
+                member.status
+            )),
+        }
+    }
+
     /// Stop or start one cluster member's container, locally or through
     /// its node's agent. A container already in the wanted state is
-    /// success; so is a missing container of a member whose provisioning
-    /// failed, which has nothing to stop.
+    /// success; so is, for a Stop, a missing container of a member whose
+    /// provisioning failed or that was recorded `exited`, which has nothing
+    /// to stop.
     pub(super) async fn set_cluster_member_running(
         &self,
         member: &service_members::Model,
@@ -876,7 +1013,11 @@ impl ExternalServiceManager {
             }) => Ok(()),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
-            }) if action == ClusterLifecycleAction::Stop && member.status == "failed" => Ok(()),
+            }) if action == ClusterLifecycleAction::Stop
+                && member_without_container_counts_as_stopped(member) =>
+            {
+                Ok(())
+            }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => Err(format!(
@@ -1167,7 +1308,7 @@ mod tests {
                 .await;
 
         let before = manager
-            .claim_cluster(service_id, ClusterLifecycleAction::Stop)
+            .claim_cluster(service_id, ClusterLifecycleAction::Stop, false)
             .await
             .unwrap();
         assert_eq!(before.status, "running");
@@ -1177,7 +1318,7 @@ mod tests {
         );
 
         let busy = manager
-            .claim_cluster(service_id, ClusterLifecycleAction::Start)
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
             .await
             .unwrap_err();
         assert!(
@@ -1206,7 +1347,7 @@ mod tests {
 
         // A claim whose process died is taken over once stale.
         manager
-            .claim_cluster(service_id, ClusterLifecycleAction::Start)
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
             .await
             .unwrap();
         external_services::Entity::update_many()
@@ -1221,7 +1362,7 @@ mod tests {
             .await
             .unwrap();
         let taken_over = manager
-            .claim_cluster(service_id, ClusterLifecycleAction::Stop)
+            .claim_cluster(service_id, ClusterLifecycleAction::Stop, false)
             .await
             .unwrap();
         assert_eq!(taken_over.status, "starting");

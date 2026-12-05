@@ -473,6 +473,22 @@ fn a_member_found_down_degrades_the_cluster_verdict() {
     );
 }
 
+/// CodeRabbit on #2267: a cluster read while a member restart holds it
+/// (`restarting`) kept its outage alarm; clearing the verdict there would
+/// resolve the alarm and reset the failure count with no probe succeeding.
+/// Provisioning and stopped services are still cleared.
+#[test]
+fn a_member_restart_claim_keeps_the_health_verdict() {
+    assert_eq!(
+        lifecycle_probe(MEMBER_RESTART_CLAIM_STATUS),
+        LifecycleProbe::NotApplicable
+    );
+    assert!(!clears_health_verdict(MEMBER_RESTART_CLAIM_STATUS));
+    for status in ["pending", "creating", "starting", "stopping", "stopped"] {
+        assert!(clears_health_verdict(status), "{status}");
+    }
+}
+
 #[test]
 fn a_watch_that_found_nothing_leaves_the_verdict_alone() {
     let (status, message) = with_member_watch(

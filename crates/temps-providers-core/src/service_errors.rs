@@ -242,8 +242,8 @@ pub enum ExternalServiceError {
     },
 
     #[error(
-        "Cannot {action} cluster service {service_id}: another Stop or Start is already in \
-         progress on it. Try again once it finishes"
+        "Cannot {action} cluster service {service_id}: another Stop, Start or member restart \
+         is already in progress on it. Try again once it finishes"
     )]
     ClusterBusy {
         service_id: i32,

@@ -370,6 +370,8 @@ pub(super) struct ClusterLifecycleReport {
     pub(super) done: Vec<String>,
     pub(super) failures: Vec<String>,
     pub(super) not_attempted: Vec<String>,
+    /// Ids of the members in `failures`.
+    pub(super) failed_member_ids: Vec<i32>,
 }
 
 /// The members a cluster Stop/Start acts on, in the order it acts on them.
@@ -429,6 +431,20 @@ pub(super) fn cluster_lifecycle_order<'a>(
 /// claim whose process died gets this old.
 pub(super) const CLUSTER_CLAIM_STALE_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 
+/// Whether a cluster whose status is `status`, last changed at
+/// `updated_at`, is held by a Stop, a Start or a member restart (see
+/// `MEMBER_RESTART_CLAIM_STATUS`) that is still making progress.
+pub(super) fn cluster_claim_is_held(
+    status: &str,
+    updated_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    matches!(
+        status,
+        "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
+    ) && now - updated_at < CLUSTER_CLAIM_STALE_AFTER
+}
+
 /// Whether `action` may claim a cluster whose status is `status`, last
 /// changed at `updated_at`.
 pub(super) fn cluster_claim_decision(
@@ -451,9 +467,7 @@ pub(super) fn cluster_claim_decision(
         )),
         // `restarting`: the health monitor holds it while starting members
         // that exited on their own (see `MEMBER_RESTART_CLAIM_STATUS`).
-        ("stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS, _)
-            if now - updated_at < CLUSTER_CLAIM_STALE_AFTER =>
-        {
+        (status, _) if cluster_claim_is_held(status, updated_at, now) => {
             Err(ExternalServiceError::ClusterBusy {
                 service_id,
                 action: action.verb(),
@@ -545,9 +559,11 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 
 /// Member states Stop/Start can act on. Anything else (`pending`,
 /// `creating`) is still being provisioned by a background task that would
-/// race the action. An `exited` member (its container stopped on its own,
-/// see `MEMBER_EXITED_STATUS`) is settled: Stop records it stopped, Start
-/// starts it.
+/// race the action. An `exited` member (its container stopped on its own
+/// or is missing, see `MEMBER_EXITED_STATUS`) is settled: Stop records it
+/// stopped (a missing container has nothing left to stop, see
+/// [`member_without_container_counts_as_stopped`]), Start starts it, or
+/// reports that its container does not exist.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
     matches!(
         status,
@@ -563,6 +579,15 @@ pub(super) fn cluster_member_is_settled(status: &str) -> bool {
 /// container" as plain errors, so the state is checked rather than the
 /// error: a retried Stop must pass members an earlier attempt already
 /// stopped instead of halting on them again.
+/// Whether a Stop may treat `member`'s missing container as stopped: a
+/// member whose provisioning failed may never have had one, and an
+/// `exited` one was found without it. Neither can be promoted, so passing
+/// it never risks the failover Stop's order avoids; halting on it would
+/// leave every later member running. Start still reports it.
+pub(super) fn member_without_container_counts_as_stopped(member: &service_members::Model) -> bool {
+    matches!(member.status.as_str(), "failed" | MEMBER_EXITED_STATUS)
+}
+
 pub(super) fn remote_member_outcome(
     member: &service_members::Model,
     action: ClusterLifecycleAction,
@@ -571,7 +596,8 @@ pub(super) fn remote_member_outcome(
     let exists = status.container_id.is_some();
     match action {
         ClusterLifecycleAction::Stop
-            if !status.running && (exists || member.status == "failed") =>
+            if !status.running
+                && (exists || member_without_container_counts_as_stopped(member)) =>
         {
             Some(Ok(()))
         }
@@ -1163,9 +1189,11 @@ mod tests {
             container_id: exists.then(|| "abc123".to_string()),
             running,
             health: None,
+            state: None,
         };
         let healthy = cluster_member(2, "replica", "running");
         let failed = cluster_member(2, "replica", "failed");
+        let exited = cluster_member(2, "replica", MEMBER_EXITED_STATUS);
         let stop = ClusterLifecycleAction::Stop;
         let start = ClusterLifecycleAction::Start;
 
@@ -1187,12 +1215,24 @@ mod tests {
             remote_member_outcome(&healthy, start, &observed(true, false)),
             None
         );
-        // A missing container: fine to "stop" for a failed member only.
-        assert_eq!(
-            remote_member_outcome(&failed, stop, &observed(false, false)),
-            Some(Ok(()))
-        );
-        for (member, action) in [(&healthy, stop), (&healthy, start), (&failed, start)] {
+        // A missing container: fine to "stop" for a failed member, and for
+        // one recorded exited (CodeRabbit on #2267: halting on it left every
+        // later member running and the member stuck `exited`). Start still
+        // reports it.
+        for member in [&failed, &exited] {
+            assert_eq!(
+                remote_member_outcome(member, stop, &observed(false, false)),
+                Some(Ok(())),
+                "{}",
+                member.status
+            );
+        }
+        for (member, action) in [
+            (&healthy, stop),
+            (&healthy, start),
+            (&failed, start),
+            (&exited, start),
+        ] {
             let outcome = remote_member_outcome(member, action, &observed(false, false));
             assert!(
                 matches!(&outcome, Some(Err(reason)) if reason.contains("does not exist")),

@@ -20,6 +20,7 @@ use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
     abandoned_cluster_claim, record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline,
     ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
+    MEMBER_RESTART_CLAIM_STATUS,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -396,8 +397,12 @@ impl ExternalServiceHealthMonitor {
                     // down, and after three ticks of a slow image pull, fire
                     // a "Service down" alert). Clear any verdict left over
                     // from before, so the first real probe after `running`
-                    // is the first one the UI shows.
-                    self.clear_health_verdict(service).await;
+                    // is the first one the UI shows. Not while a member
+                    // restart holds the cluster (see
+                    // `clears_health_verdict`).
+                    if clears_health_verdict(&service.status) {
+                        self.clear_health_verdict(service).await;
+                    }
                     // A `starting` service waits on a readiness watch, which
                     // a restart of Temps loses; pick it back up so the
                     // service still reaches `running` or `failed`.
@@ -1567,6 +1572,16 @@ fn with_member_watch(
         None => summary,
     };
     (status, Some(message))
+}
+
+/// Whether a service skipped as [`LifecycleProbe::NotApplicable`] in
+/// `status` has its last verdict cleared. A cluster the health monitor
+/// holds (`restarting`) to start members that exited is still meant to be
+/// running: clearing would resolve an active outage alarm and reset the
+/// failure counter without any probe succeeding. Its verdict stays until
+/// the next probe, once the claim is released, decides.
+fn clears_health_verdict(status: &str) -> bool {
+    status != MEMBER_RESTART_CLAIM_STATUS
 }
 
 fn lifecycle_probe(status: &str) -> LifecycleProbe {

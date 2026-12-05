@@ -154,13 +154,81 @@ fn docker_states_are_classified() {
     ));
 }
 
+/// CodeRabbit on #2267: the Engine API requires neither `Status` nor
+/// `Running`. With no status, the running flag decides, and with neither
+/// nothing is concluded (an exited verdict would start the member).
+#[test]
+fn a_docker_state_without_status_is_judged_by_its_running_flag() {
+    let state = |running| ContainerState {
+        status: None,
+        running,
+        ..Default::default()
+    };
+    assert_eq!(
+        MemberContainerState::from_docker_state(Some(&state(Some(true)))),
+        MemberContainerState::Running
+    );
+    assert!(matches!(
+        MemberContainerState::from_docker_state(Some(&state(Some(false)))),
+        MemberContainerState::NotRunning { .. }
+    ));
+    assert!(matches!(
+        MemberContainerState::from_docker_state(Some(&state(None))),
+        MemberContainerState::Unknown { .. }
+    ));
+}
+
+/// CodeRabbit on #2267: Docker reports a container it is restarting as
+/// running. The agent now sends the lifecycle state, so a worker's member
+/// in a transitional state is left to Docker, as a local one is, instead
+/// of being recorded running (which reset its backoff).
+#[test]
+fn an_agent_reported_transitional_state_changes_nothing() {
+    let status = |state: &str| RemoteServiceStatus {
+        container_name: "postgres-db-1".to_string(),
+        container_id: Some("abc".to_string()),
+        running: true,
+        health: None,
+        state: Some(state.to_string()),
+    };
+    for busy in ["restarting", "paused", "removing"] {
+        let observed = MemberContainerState::from_agent_status(&status(busy));
+        assert_eq!(
+            observed,
+            MemberContainerState::Transitioning {
+                state: busy.to_string()
+            }
+        );
+        assert_eq!(
+            member_watch_decision("running", MEMBER_EXITED_STATUS, &observed),
+            MemberWatchDecision::LeaveAlone
+        );
+    }
+    assert_eq!(
+        MemberContainerState::from_agent_status(&status("running")),
+        MemberContainerState::Running
+    );
+    let exited = RemoteServiceStatus {
+        running: false,
+        ..status("exited")
+    };
+    assert_eq!(
+        MemberContainerState::from_agent_status(&exited),
+        MemberContainerState::NotRunning {
+            detail: "exited on its node".to_string()
+        }
+    );
+}
+
 #[test]
 fn agent_states_are_classified() {
+    // An agent that predates the lifecycle state.
     let status = |running, exists: bool| RemoteServiceStatus {
         container_name: "postgres-db-1".to_string(),
         container_id: exists.then(|| "abc".to_string()),
         running,
         health: None,
+        state: None,
     };
     assert_eq!(
         MemberContainerState::from_agent_status(&status(true, true)),
@@ -230,10 +298,99 @@ fn backoff_resets_only_after_the_member_stays_up() {
         RestartGate::Attempt { attempt: 3 }
     );
 
-    let later = start + Duration::from_secs(30) + MEMBER_RESTART_STABLE_AFTER;
+    // Uptime counts from the first check that found it running.
+    let later = start + Duration::from_secs(60) + MEMBER_RESTART_STABLE_AFTER;
+    backoff.observed_running(7, later - Duration::from_secs(1));
+    assert_eq!(backoff.len(), 1);
     backoff.observed_running(7, later);
     assert!(backoff.is_empty());
     assert_eq!(backoff.gate(7, later), RestartGate::Attempt { attempt: 1 });
+}
+
+/// CodeRabbit on #2267: a start that failed, followed by ten minutes in
+/// which the member could not be read, cleared the backoff on the first
+/// check that found it running, although it may have come up a second
+/// earlier. Uptime is measured from that check, and a down check between
+/// running ones starts it over.
+#[test]
+fn backoff_measures_uptime_from_the_first_running_check() {
+    let backoff = MemberRestartBackoff::default();
+    let start = Instant::now();
+    backoff.record_attempt(7, start);
+    backoff.record_attempt(7, start + Duration::from_secs(30));
+
+    // Unreadable for longer than the stable window, then seen running.
+    let seen = start + Duration::from_secs(30) + MEMBER_RESTART_STABLE_AFTER;
+    backoff.observed_running(7, seen);
+    assert_eq!(backoff.len(), 1, "one running check is not uptime");
+    assert_eq!(
+        backoff.gate(7, seen),
+        RestartGate::Attempt { attempt: 3 },
+        "a crash right after keeps backing off"
+    );
+
+    // Down in between: the window starts again at the next running check.
+    backoff.observed_down(7);
+    let again = seen + Duration::from_secs(60);
+    backoff.observed_running(7, again);
+    backoff.observed_running(7, seen + MEMBER_RESTART_STABLE_AFTER);
+    assert_eq!(backoff.len(), 1);
+    backoff.observed_running(7, again + MEMBER_RESTART_STABLE_AFTER);
+    assert!(backoff.is_empty());
+}
+
+fn member_info(name: &str, status: &str) -> ServiceMemberInfo {
+    crate::services::test_support::service_member_info(1, name, "replica", status)
+}
+
+/// CodeRabbit on #2267: the member list read each local member's
+/// container in turn with no deadline, so a slow Docker daemon held the
+/// response. All reads share one deadline; past it the rows are returned
+/// as stored.
+#[tokio::test(start_paused = true)]
+async fn the_member_overlay_gives_up_at_its_deadline() {
+    let mut members = vec![member_info("postgres-db-1", "running")];
+    let started = tokio::time::Instant::now();
+    overlay_member_states(&mut members, Duration::from_secs(2), |_| async {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        Some(MemberContainerState::Missing)
+    })
+    .await;
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert_eq!(members[0].status, "running");
+}
+
+#[tokio::test]
+async fn the_member_overlay_marks_down_local_members_exited() {
+    let mut members = vec![
+        member_info("down", "running"),
+        member_info("up", "running"),
+        member_info("unreadable", "running"),
+        member_info("stopped", "stopped"),
+        ServiceMemberInfo {
+            node_id: Some(3),
+            ..member_info("on-a-worker", "running")
+        },
+    ];
+    overlay_member_states(&mut members, Duration::from_secs(2), |name| async move {
+        match name.as_str() {
+            "down" | "stopped" | "on-a-worker" => Some(MemberContainerState::Missing),
+            "up" => Some(MemberContainerState::Running),
+            _ => None,
+        }
+    })
+    .await;
+    let statuses: Vec<&str> = members.iter().map(|m| m.status.as_str()).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            MEMBER_EXITED_STATUS,
+            "running",
+            "running",
+            "stopped",
+            "running"
+        ]
+    );
 }
 
 #[test]
@@ -749,5 +906,342 @@ mod docker {
             "running"
         );
         manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// The member row of cluster `service_id`'s only member.
+    async fn only_member(
+        manager: &ExternalServiceManager,
+        service_id: i32,
+    ) -> service_members::Model {
+        service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the member")
+    }
+
+    /// CodeRabbit on #2267: a member restart whose claim went stale and was
+    /// taken over (here recovered, then claimed by another watch) must
+    /// neither start another member nor release the new holder's claim.
+    #[tokio::test]
+    async fn a_taken_over_member_restart_claim_starts_and_releases_nothing() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("fenced");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "exited")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let service = manager.get_service(service_id).await.unwrap();
+        let member = only_member(&manager, service_id).await;
+
+        let mut first = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("a running cluster is claimed");
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            MEMBER_RESTART_CLAIM_STATUS,
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(
+            manager.recover_abandoned_cluster_claim(&stale).await,
+            Some(AbandonedClaim::MemberRestart)
+        );
+        let second = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("the recovered cluster is claimed again");
+
+        let backoff = MemberRestartBackoff::default();
+        let outcome = manager
+            .restart_member_under_claim(&service, &member, "exited", &mut first, &backoff)
+            .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(!is_running(&containers, &container).await);
+        assert!(backoff.is_empty(), "no attempt was made");
+
+        assert!(!manager.release_member_restart_claim(&first).await.unwrap());
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            MEMBER_RESTART_CLAIM_STATUS,
+            "the new holder keeps its claim"
+        );
+        assert!(manager.release_member_restart_claim(&second).await.unwrap());
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// CodeRabbit on #2267: two checks of one cluster (periodic and on
+    /// demand) both found a member due; the second, claiming once the
+    /// first released, started it again at once. The backoff is checked
+    /// again under the claim.
+    #[tokio::test]
+    async fn a_member_another_watch_just_tried_waits_for_its_backoff() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("regate");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "exited")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let service = manager.get_service(service_id).await.unwrap();
+        let member = only_member(&manager, service_id).await;
+
+        let backoff = MemberRestartBackoff::default();
+        assert_eq!(
+            backoff.gate(member.id, Instant::now()),
+            RestartGate::Attempt { attempt: 1 }
+        );
+        // The other check tried it after this one read the gate.
+        backoff.record_attempt(member.id, Instant::now());
+
+        let mut claim = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        let outcome = manager
+            .restart_member_under_claim(&service, &member, "exited", &mut claim, &backoff)
+            .await;
+        assert!(
+            matches!(outcome, Ok(MemberRestartOutcome::Waiting { .. })),
+            "{outcome:?}"
+        );
+        assert!(!is_running(&containers, &container).await);
+        assert!(manager.release_member_restart_claim(&claim).await.unwrap());
+    }
+
+    /// Greptile and CodeRabbit on #2267: an interrupted Start found stale,
+    /// then stopped by an operator before recovery claimed it, was started
+    /// again by the recovery. The Stop stands.
+    #[tokio::test]
+    async fn recovering_an_interrupted_start_never_undoes_a_later_stop() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("superseded");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "stopped")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        // The operator's Stop finishes after the stale claim was read.
+        hold_cluster(&manager, service_id, "stopped", chrono::Duration::zero()).await;
+
+        assert_eq!(manager.recover_abandoned_cluster_claim(&stale).await, None);
+        assert!(!is_running(&containers, &container).await);
+        assert_eq!(member_status(&manager, service_id).await, "stopped");
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "stopped"
+        );
+    }
+
+    /// CodeRabbit on #2267: a recovered Start that could not start a member
+    /// (its node's agent was unreachable, say) returned the cluster to
+    /// `running` with that member `stopped`, which nothing retried. It is
+    /// recorded `exited`, so the watch keeps starting it with backoff.
+    #[tokio::test]
+    async fn a_member_an_interrupted_start_could_not_start_is_retried() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("unstarted");
+        // No container: its start fails.
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "stopped")]).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+
+        assert_eq!(manager.recover_abandoned_cluster_claim(&stale).await, None);
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "running");
+        assert!(
+            service.error_message.is_some(),
+            "the failed Start is recorded"
+        );
+        assert_eq!(
+            member_status(&manager, service_id).await,
+            MEMBER_EXITED_STATUS
+        );
+
+        let backoff = MemberRestartBackoff::default();
+        let report = manager.watch_cluster_members(&service, &backoff).await;
+        assert!(
+            matches!(
+                report.down[..],
+                [DownMember {
+                    outcome: MemberRestartOutcome::Failed { attempt: 1, .. },
+                    ..
+                }]
+            ),
+            "{report:?}"
+        );
+    }
+
+    /// CodeRabbit on #2267: removing a replica did not honour the restart
+    /// claim, so a watch that had read the member could start its surviving
+    /// container after the removal. Removal is refused while a member
+    /// restart holds the cluster, and a member being removed is never
+    /// started.
+    #[tokio::test]
+    async fn a_member_being_removed_is_never_started() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("removing");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("replica", "exited")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let service = manager.get_service(service_id).await.unwrap();
+        let member = only_member(&manager, service_id).await;
+
+        let claim = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        let refused = manager.hold_member_for_removal(service_id, &member).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::ClusterBusy { service_id: id, .. }) if id == service_id
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            member_status(&manager, service_id).await,
+            MEMBER_EXITED_STATUS
+        );
+        assert!(manager.release_member_restart_claim(&claim).await.unwrap());
+
+        manager
+            .hold_member_for_removal(service_id, &member)
+            .await
+            .expect("removal may begin on a running cluster");
+        let mut claim = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        let backoff = MemberRestartBackoff::default();
+        let outcome = manager
+            .restart_member_under_claim(&service, &member, "exited", &mut claim, &backoff)
+            .await;
+        assert_eq!(
+            outcome,
+            Ok(MemberRestartOutcome::Skipped {
+                reason: format!("the member is now '{MEMBER_REMOVING_STATUS}'")
+            })
+        );
+        assert!(!is_running(&containers, &container).await);
+        assert!(manager.release_member_restart_claim(&claim).await.unwrap());
+    }
+
+    /// CodeRabbit on #2267: the watch records a member whose container is
+    /// missing as `exited`, and a Stop then halted on it ("does not
+    /// exist"), leaving every later member running. A missing container
+    /// of an `exited` member has nothing to stop; one of a `running` member
+    /// still fails the Stop, and its row stays as it was.
+    #[tokio::test]
+    async fn stop_passes_an_exited_member_whose_container_is_missing() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("gone");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "exited")]).await;
+        manager
+            .run_cluster_lifecycle(service_id, ClusterLifecycleAction::Stop)
+            .await
+            .expect("an exited member without a container is stopped");
+        assert_eq!(member_status(&manager, service_id).await, "stopped");
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "stopped"
+        );
+
+        let name = unique("lost");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let error = manager
+            .run_cluster_lifecycle(service_id, ClusterLifecycleAction::Stop)
+            .await
+            .expect_err("a running member's missing container fails the Stop");
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert_eq!(member_status(&manager, service_id).await, "running");
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+    }
+
+    /// CodeRabbit on #2267: a Stop that stopped a container and then could
+    /// not record it left the row `running`, and the watch started the
+    /// container again as one that had exited on its own. The member is
+    /// recorded stopped first: here that write fails, so its container is
+    /// never stopped.
+    #[tokio::test]
+    async fn a_stop_that_cannot_record_a_member_does_not_stop_it() {
+        use sea_orm::ConnectionTrait;
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("intent");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        containers
+            .docker
+            .start_container(
+                &container,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .expect("start the member container");
+        assert!(is_running(&containers, &container).await);
+        // This test's schema refuses to record any member stopped.
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_stopped_member() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.status = 'stopped' THEN \
+                 RAISE EXCEPTION 'test: refusing to record a stopped member'; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_stopped_member BEFORE UPDATE ON service_members \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_stopped_member();",
+            )
+            .await
+            .unwrap();
+
+        let error = manager
+            .run_cluster_lifecycle(service_id, ClusterLifecycleAction::Stop)
+            .await
+            .expect_err("the member could not be recorded stopped");
+        assert!(error.to_string().contains("before stopping it"), "{error}");
+        assert!(
+            is_running(&containers, &container).await,
+            "a member that could not be recorded stopped keeps running"
+        );
+        assert_eq!(member_status(&manager, service_id).await, "running");
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
     }
 }

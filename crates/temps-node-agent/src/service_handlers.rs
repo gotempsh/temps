@@ -1402,12 +1402,17 @@ pub async fn service_status(
                 .map(|s| format!("{:?}", s));
 
             let container_id = info.id.clone();
+            let lifecycle = state_info
+                .and_then(|s| s.status)
+                .filter(|s| *s != bollard::models::ContainerStateStatusEnum::EMPTY)
+                .map(|s| s.to_string());
 
             ok_response(ServiceStatus {
                 container_name: name,
                 container_id,
                 running,
                 health,
+                state: lifecycle,
             })
             .into_response()
         }
@@ -1419,6 +1424,7 @@ pub async fn service_status(
                     container_id: None,
                     running: false,
                     health: None,
+                    state: None,
                 })
                 .into_response()
             } else {
@@ -2162,6 +2168,7 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         container_id: c.id.clone(),
                         running,
                         health: c.status.clone(),
+                        state: c.state.as_ref().map(|s| s.to_string()),
                     }
                 })
                 .collect();

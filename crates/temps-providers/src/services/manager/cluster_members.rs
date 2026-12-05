@@ -1451,6 +1451,53 @@ impl ExternalServiceManager {
         })
     }
 
+    /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
+    /// member restart holds it ([`cluster_claim_is_held`]), else record
+    /// `member` as [`MEMBER_REMOVING_STATUS`]. The member restart claims the
+    /// cluster under the same lock, so either it sees the member being
+    /// removed, or the removal sees it busy.
+    pub(super) async fn hold_member_for_removal(
+        &self,
+        service_id: i32,
+        member: &service_members::Model,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = self.db.begin().await?;
+        let held: Result<(), ExternalServiceError> = async {
+            let service = external_services::Entity::find_by_id(service_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+            if cluster_claim_is_held(&service.status, service.updated_at, Utc::now()) {
+                return Err(ExternalServiceError::ClusterBusy {
+                    service_id,
+                    action: "remove a member from",
+                });
+            }
+            service_members::Entity::update_many()
+                .col_expr(
+                    service_members::Column::Status,
+                    sea_orm::sea_query::Expr::value(MEMBER_REMOVING_STATUS),
+                )
+                .col_expr(
+                    service_members::Column::UpdatedAt,
+                    sea_orm::sea_query::Expr::value(Utc::now()),
+                )
+                .filter(service_members::Column::Id.eq(member.id))
+                .exec(&txn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match held {
+            Ok(()) => {
+                txn.commit().await?;
+                Ok(())
+            }
+            Err(error) => Err(rollback_before_error(txn, error).await),
+        }
+    }
+
     /// Remove a single member from a running cluster.
     ///
     /// Safety guarantees (this function refuses to proceed unless they hold):
@@ -1575,6 +1622,13 @@ impl ExternalServiceManager {
                 ),
             });
         }
+
+        // Mark the member as being removed, unless a Stop, Start or member
+        // restart holds the cluster: the health monitor's restart re-reads
+        // each member's row under its claim and starts only `exited` ones,
+        // so a container this removal fails to delete is never started
+        // again by name after its row is gone.
+        self.hold_member_for_removal(service_id, &member).await?;
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat
