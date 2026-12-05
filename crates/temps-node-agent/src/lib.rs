@@ -1453,6 +1453,7 @@ mod tests {
                 .with_no_client_auth();
             tls.alpn_protocols = vec![b"http/1.1".to_vec()];
             reqwest::Client::builder()
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(10))
                 .use_preconfigured_tls(tls)
         };

@@ -8,7 +8,12 @@
 //! its own copy, over 100 KB per client. Temps keeps dozens of clients alive
 //! (one per service, provider and integration), so the copies added up to
 //! several megabytes, and a client built per request parsed the store again
-//! each time. Clients built here share one configuration, built once.
+//! each time. Clients built here share one configuration.
+//!
+//! The configuration is built again, reading the store afresh, for the first
+//! client built once it is [`REFRESH_AFTER`] old, so a CA the operator adds
+//! to the system store reaches new clients without a restart. A client keeps
+//! the configuration it was built with.
 //!
 //! The configuration trusts what a default `reqwest` client trusts: the
 //! system's certificate store (so an operator's private CA keeps working) and
@@ -22,7 +27,8 @@
 //! takes a builder and narrows its trust: it must replace the configuration
 //! with `use_preconfigured_tls`, since a TLS option would be ignored.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
@@ -34,7 +40,7 @@ use tracing::{debug, warn};
 pub fn client_builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
     match tls_config() {
-        Some(config) => builder.use_preconfigured_tls(config.clone()),
+        Some(config) => builder.use_preconfigured_tls(ClientConfig::clone(&config)),
         None => builder,
     }
 }
@@ -51,9 +57,45 @@ pub fn client() -> reqwest::Client {
     }
 }
 
-fn tls_config() -> Option<&'static ClientConfig> {
-    static CONFIG: OnceLock<Option<ClientConfig>> = OnceLock::new();
-    CONFIG.get_or_init(build_tls_config).as_ref()
+/// How long one configuration serves new clients before the system's
+/// certificate store is read again.
+pub const REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// A configuration and when it was built.
+struct Shared {
+    built: Instant,
+    config: Option<Arc<ClientConfig>>,
+}
+
+fn tls_config() -> Option<Arc<ClientConfig>> {
+    static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+    current_config(&SHARED, Instant::now(), build_tls_config)
+}
+
+/// The configuration in `shared`, built again with `build` when there is none
+/// yet or it is [`REFRESH_AFTER`] old at `now`. Client builders are not on a
+/// hot path, and a rebuild holds the lock for one read of the store.
+fn current_config(
+    shared: &Mutex<Option<Shared>>,
+    now: Instant,
+    build: impl FnOnce() -> Option<ClientConfig>,
+) -> Option<Arc<ClientConfig>> {
+    // A panic elsewhere cannot leave a half-written `Shared`: it is replaced
+    // in one assignment.
+    let mut shared = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(current) = shared.as_ref() {
+        if now.saturating_duration_since(current.built) < REFRESH_AFTER {
+            return current.config.clone();
+        }
+    }
+    let config = build().map(Arc::new);
+    *shared = Some(Shared {
+        built: now,
+        config: config.clone(),
+    });
+    config
 }
 
 fn build_tls_config() -> Option<ClientConfig> {
@@ -97,7 +139,34 @@ mod tests {
     fn every_client_gets_the_same_configuration() {
         let first = tls_config().unwrap();
         let second = tls_config().unwrap();
-        assert!(std::ptr::eq(first, second));
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// New clients share one configuration until it is old, then get one
+    /// built from the store as it is now.
+    #[test]
+    fn the_configuration_is_built_again_once_it_is_old() {
+        let shared = Mutex::new(None);
+        let builds = std::cell::Cell::new(0);
+        let build = || {
+            builds.set(builds.get() + 1);
+            build_tls_config()
+        };
+        let start = Instant::now();
+
+        let first = current_config(&shared, start, build).unwrap();
+        let later = start + REFRESH_AFTER - Duration::from_secs(1);
+        let second = current_config(&shared, later, build).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(builds.get(), 1);
+
+        let old = start + REFRESH_AFTER;
+        let refreshed = current_config(&shared, old, build).unwrap();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(builds.get(), 2);
+        let after = current_config(&shared, old + Duration::from_secs(1), build).unwrap();
+        assert!(Arc::ptr_eq(&refreshed, &after));
+        assert_eq!(builds.get(), 2);
     }
 
     #[test]
@@ -150,6 +219,8 @@ mod tests {
         });
 
         let error = client_builder()
+            // A developer's HTTPS_PROXY must not take the request elsewhere.
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap()
