@@ -37,7 +37,7 @@ impl ExternalServiceManager {
 
     /// Build cluster env vars, optionally provisioning a per-tenant
     /// database on the live primary first. When `resource_name` is
-    /// `Some(name)`:
+    /// `Some(name)` and `purpose` is [`ClusterEnvPurpose::Deployment`]:
     ///   1. Connect to the live primary as the admin user.
     ///   2. `CREATE DATABASE "<name>" OWNER "<admin>"` if missing.
     ///   3. Emit env vars whose `POSTGRES_DB` and `POSTGRES_URL` point
@@ -75,12 +75,14 @@ impl ExternalServiceManager {
             .unwrap_or_else(|| "postgres".to_string());
 
         // Per-tenant database: when the caller passes a resource name
-        // we provision a dedicated DB on the primary so each app gets
-        // its own. Falls back to the cluster's admin DB when no name
-        // is given.
+        // a deployment provisions a dedicated DB on the primary so each app
+        // gets its own; a preview only names it, side-effect free. Falls
+        // back to the cluster's admin DB when no name is given.
         let database = if let Some(name) = resource_name {
-            self.ensure_cluster_app_database(service.id, &username, &password, name)
-                .await?;
+            if purpose == ClusterEnvPurpose::Deployment {
+                self.ensure_cluster_app_database(service.id, &username, &password, name)
+                    .await?;
+            }
             name.to_string()
         } else {
             admin_database
@@ -1207,10 +1209,12 @@ impl temps_core::SandboxRuntimeCredentialsProvider for ExternalServiceManager {
 /// Who the cluster variables are built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClusterEnvPurpose {
-    /// A deployment or sandbox that bakes the values in: asks the monitor
-    /// which member is primary, so `POSTGRES_PRIMARY_URL` names it.
+    /// A deployment or sandbox that bakes the values in: creates the app's
+    /// database and asks the monitor which member is primary, so
+    /// `POSTGRES_PRIMARY_URL` names it.
     Deployment,
-    /// A preview or listing: never waits on the monitor, so
+    /// A preview or listing: side-effect free and never waits on the
+    /// monitor. The app's database is named, not created, and
     /// `POSTGRES_PRIMARY_URL` names the first running member.
     Preview,
 }
@@ -1407,7 +1411,10 @@ mod tests {
     /// `purpose`. The cluster has no monitor, so the health probe stops
     /// right after loading the members: a second query means the monitor
     /// lookup ran, with no network involved.
-    async fn cluster_env_queries(purpose: ClusterEnvPurpose) -> Option<usize> {
+    async fn cluster_env_queries(
+        purpose: ClusterEnvPurpose,
+        resource_name: Option<&str>,
+    ) -> Option<usize> {
         let members = vec![
             cluster_member(1, "replica", "running"),
             cluster_member(2, "replica", "running"),
@@ -1422,13 +1429,15 @@ mod tests {
         service.topology = "cluster".to_string();
 
         let vars = manager
-            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), None, purpose)
+            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), resource_name, purpose)
             .await
             .unwrap()
             .expect("a cluster yields variables");
+        let database = resource_name.unwrap_or("postgres");
+        assert_eq!(vars["POSTGRES_DB"], database);
         assert_eq!(
             vars["POSTGRES_PRIMARY_URL"],
-            "postgresql://postgres:@postgres-ha-1:5432/postgres"
+            format!("postgresql://postgres:@postgres-ha-1:5432/{database}")
         );
 
         drop(manager);
@@ -1440,15 +1449,29 @@ mod tests {
     /// deployment asks it which member is primary.
     #[tokio::test]
     async fn only_a_deployment_asks_the_monitor_for_the_primary() {
-        let Some(preview) = cluster_env_queries(ClusterEnvPurpose::Preview).await else {
+        let Some(preview) = cluster_env_queries(ClusterEnvPurpose::Preview, None).await else {
             println!("Docker not available, skipping test");
             return;
         };
-        let deployment = cluster_env_queries(ClusterEnvPurpose::Deployment)
+        let deployment = cluster_env_queries(ClusterEnvPurpose::Deployment, None)
             .await
             .expect("Docker client was available a moment ago");
         assert_eq!(preview, 1, "a preview only loads the members");
         assert_eq!(deployment, 2, "a deployment also probes the cluster health");
+    }
+
+    /// A project's variable preview names the app's database without
+    /// creating it: creating one would query the monitor and the primary,
+    /// and fail the preview whenever the monitor is down.
+    #[tokio::test]
+    async fn a_preview_names_the_app_database_without_creating_it() {
+        let Some(queries) =
+            cluster_env_queries(ClusterEnvPurpose::Preview, Some("shop_production")).await
+        else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        assert_eq!(queries, 1, "a preview only loads the members");
     }
 
     /// A generated or operator-set password can hold any character; both
