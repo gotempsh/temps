@@ -767,21 +767,7 @@ pub async fn failover_due_nodes(
             chrono::Utc::now(),
         )
         .await;
-        if let Some(services) = external_services {
-            if !lost_node_services::mark_lost_node_services(
-                node.id,
-                &node.name,
-                services,
-                alarm_service,
-            )
-            .await
-            {
-                pass.complete = false;
-            }
-        }
-        if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
-            pass.complete = false;
-        }
+        settle_failover_pass(node, &mut pass, external_services, alarm_service).await;
 
         if record_failover_outcome(node, &pass, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);
@@ -789,6 +775,33 @@ pub async fn failover_due_nodes(
     }
 
     failed_over
+}
+
+/// What a node's failover pass does after its deployments were handled:
+/// mark the node's managed services lost (with their alarms) and raise the
+/// alarms of recoveries it could not queue. Either failing leaves the pass
+/// incomplete, so the node stays unstamped and the next tick retries.
+async fn settle_failover_pass(
+    node: &nodes::Model,
+    pass: &mut FailoverPass,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
+    alarm_service: Option<&std::sync::Arc<AlarmService>>,
+) {
+    if let Some(services) = external_services {
+        if !lost_node_services::mark_lost_node_services(
+            node.id,
+            &node.name,
+            services,
+            alarm_service,
+        )
+        .await
+        {
+            pass.complete = false;
+        }
+    }
+    if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
+        pass.complete = false;
+    }
 }
 
 /// Raise one alarm per environment failover could not redeploy. Returns

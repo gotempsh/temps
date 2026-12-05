@@ -1015,3 +1015,52 @@ fn test_resource_breaches_all_three_metrics() {
     let metrics: Vec<&str> = breaches.iter().map(|b| b.0).collect();
     assert!(metrics.contains(&"CPU") && metrics.contains(&"memory") && metrics.contains(&"disk"));
 }
+
+/// Lost-service marking feeds the failover pass: when the node's managed
+/// services cannot be marked lost, the pass is left incomplete (the node
+/// stays unstamped and the next tick retries); when they can, a complete
+/// pass stays complete.
+#[tokio::test]
+async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
+    let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
+        println!("Docker client configuration unavailable, skipping");
+        return;
+    };
+    let docker = std::sync::Arc::new(docker);
+    let manager = |db: MockDatabase| {
+        let db = std::sync::Arc::new(db.into_connection());
+        temps_providers::ExternalServiceManager::new(
+            db.clone(),
+            std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+                "lost-node-failover-test",
+            )),
+            docker.clone(),
+            std::sync::Arc::new(temps_providers::DnsRegistry::new(db)),
+        )
+    };
+    let node = make_node(4, "worker-4", "offline", 600);
+
+    // No result queued: the services lookup fails.
+    let failing = manager(MockDatabase::new(DatabaseBackend::Postgres));
+    let mut failed = pass(true);
+    settle_failover_pass(&node, &mut failed, Some(&failing), None).await;
+    assert!(
+        !failed.complete,
+        "a failed marking must leave the pass incomplete"
+    );
+
+    // Nothing serving on the node: the pass stays complete.
+    let empty = manager(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .append_query_results([Vec::<temps_entities::service_members::Model>::new()]),
+    );
+    let mut settled = pass(true);
+    settle_failover_pass(&node, &mut settled, Some(&empty), None).await;
+    assert!(settled.complete);
+
+    // Without a service manager the pass is untouched.
+    let mut untouched = pass(true);
+    settle_failover_pass(&node, &mut untouched, None, None).await;
+    assert!(untouched.complete);
+}
