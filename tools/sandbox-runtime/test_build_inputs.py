@@ -165,6 +165,18 @@ class BuildInputsTests(unittest.TestCase):
         self.assertIn("cli_build_args<<__CLI_BUILD_ARGS__\nCODEX_VERSION=0.172.0\n", output)
         self.assertIn("sh.temps.cli.claude-code=2.1.330\n", output)
 
+    def test_the_daemon_is_compiled_on_the_debian_release_it_runs_on(self):
+        # A daemon linked against a newer glibc than the runtime image's does
+        # not start, so the build stage and the runtime base move together.
+        dockerfile = (PACKAGE / "Dockerfile").read_text()
+        build = re.search(r"^FROM rust:1-([a-z]+) AS build$", dockerfile, re.MULTILINE)
+        runtime = re.search(r"^FROM node:(\d+)-([a-z]+)-slim AS common$", dockerfile, re.MULTILINE)
+        self.assertIsNotNone(build, "the build stage must be a Debian-release rust:1 image")
+        self.assertIsNotNone(runtime, "the runtime must be a Debian-release node slim image")
+        self.assertEqual(build.group(1), runtime.group(2))
+        # Node.js even majors become LTS; odd ones never do.
+        self.assertEqual(int(runtime.group(1)) % 2, 0, "the runtime must use a Node.js LTS line")
+
     def test_every_published_image_build_uses_the_resolved_cli_releases(self):
         workflow = (ROOT / ".github/workflows/daemon-images.yml").read_text()
         builds = workflow.count("context: tools/sandbox-runtime")

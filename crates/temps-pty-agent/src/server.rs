@@ -524,9 +524,14 @@ pub async fn run(socket_path: &str) -> io::Result<()> {
 }
 
 /// `PATH` every terminal shell gets: the sandbox user's tool directories
-/// first, then the system ones. Pinned rather than inherited because the
-/// agent's own `PATH` can be the minimal one its supervisor started with.
-const SHELL_PATH: &str = "/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// first, then the preset images' toolchain directories (`go` and `cargo`
+/// live outside the system directories on the go and rust presets), then the
+/// system ones. Pinned rather than inherited because the agent's own `PATH`
+/// can be the minimal one its supervisor started with. The toolchain part is
+/// `SANDBOX_TOOLCHAIN_PATH` in temps-sandbox-providers, whose tests check this
+/// constant against it (this crate is compiled inside the image and cannot
+/// import it).
+const SHELL_PATH: &str = "/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:/go/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Variables the shell maintains itself; inheriting the agent's copies
 /// would start every tab with the agent's working directory and depth.

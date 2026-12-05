@@ -806,11 +806,7 @@ impl AgentExecutor {
                 .or(app_external_url)
                 .unwrap_or_else(|| "http://host.docker.internal:3000".to_string()),
         );
-        sandbox_env.insert(
-            "PATH".to_string(),
-            "/home/temps/.temps/bin:/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                .to_string(),
-        );
+        sandbox_env.insert("PATH".to_string(), run_sandbox_path());
 
         if let Some((token, token_id)) = self
             .issue_run_token(project.id, run_id, agent_slug, timeout_seconds)
@@ -4042,6 +4038,53 @@ fn mcp_not_offered_warning(names: &[&str]) -> String {
          installed in the sandbox but the agent cannot call them.",
         names.join(", ")
     )
+}
+
+/// The PATH a run's sandbox starts with. Setting PATH in the container env
+/// replaces the image's own, so it names the memory script and the per-user
+/// AI CLI directories, then every preset's toolchain directories (`go` and
+/// `cargo` live outside the system directories on the go and rust presets),
+/// then the system directories.
+fn run_sandbox_path() -> String {
+    format!(
+        "/home/temps/.temps/bin:/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:{}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        crate::sandbox::docker::SANDBOX_TOOLCHAIN_PATH
+    )
+}
+
+#[cfg(test)]
+mod run_sandbox_path_tests {
+    use super::run_sandbox_path;
+
+    #[test]
+    fn a_runs_path_keeps_every_preset_toolchain() {
+        let path = run_sandbox_path();
+        let dirs: Vec<&str> = path.split(':').collect();
+        for dir in crate::sandbox::docker::SANDBOX_TOOLCHAIN_PATH.split(':') {
+            assert!(dirs.contains(&dir), "{dir} missing from {path}");
+        }
+        for dir in ["/usr/local/go/bin", "/usr/local/cargo/bin"] {
+            assert!(dirs.contains(&dir), "{dir} missing from {path}");
+        }
+    }
+
+    #[test]
+    fn a_runs_path_keeps_the_cli_and_system_directories() {
+        let path = run_sandbox_path();
+        let dirs: Vec<&str> = path.split(':').collect();
+        assert_eq!(dirs.first(), Some(&"/home/temps/.temps/bin"));
+        for dir in [
+            "/home/temps/.local/bin",
+            "/home/temps/.bun/bin",
+            "/home/temps/.opencode/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ] {
+            assert!(dirs.contains(&dir), "{dir} missing from {path}");
+        }
+        assert!(!dirs.contains(&""), "empty entry in {path}");
+    }
 }
 
 #[cfg(test)]

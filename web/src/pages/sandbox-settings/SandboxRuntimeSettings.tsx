@@ -50,6 +50,7 @@ import {
   type SandboxApiLimitsDraft,
   type WorkspaceFileLimitsDraft,
 } from './sandbox-limits'
+import { RUNTIME_PRESETS } from './runtime-presets'
 import { SandboxNodesCard } from '@/components/sandboxes/SandboxNodesCard'
 import {
   MicrosandboxBackendOption,
@@ -69,46 +70,6 @@ interface SandboxStatus {
   firecracker_terminal: TerminalCapability
   microsandbox: MicrosandboxCapability
 }
-
-const RUNTIME_PRESETS = [
-  {
-    value: 'node',
-    label: 'Node.js',
-    description: 'Node.js 20, npm, npx',
-    stacks: 'Next.js, Vite, Express, any JS/TS',
-  },
-  {
-    value: 'bun',
-    label: 'Bun',
-    description: 'Bun runtime',
-    stacks: 'Bun-based projects',
-  },
-  {
-    value: 'python',
-    label: 'Python',
-    description: 'Python 3.12, pip, uv',
-    stacks: 'Django, FastAPI, Flask',
-  },
-  {
-    value: 'rust',
-    label: 'Rust',
-    description: 'Rust stable, cargo',
-    stacks: 'Rust projects',
-  },
-  { value: 'go', label: 'Go', description: 'Go 1.23', stacks: 'Go projects' },
-  {
-    value: 'full',
-    label: 'Full',
-    description: 'Node, Python, Go, uv',
-    stacks: 'Multi-language projects',
-  },
-  {
-    value: 'custom',
-    label: 'Custom image',
-    description: 'Your own Docker image',
-    stacks: 'Any stack you pre-build',
-  },
-]
 
 const RESOURCE_PRESETS = [
   { label: 'Light', cpu: 2, memory: 4096 },

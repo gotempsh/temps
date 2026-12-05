@@ -3,17 +3,17 @@
 
 # syntax=docker/dockerfile:1
 # Cargo.toml and Cargo.lock pin the public SDK; no sibling checkout is required.
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock temps/tools/sandbox-runtime/
 COPY src temps/tools/sandbox-runtime/src
 WORKDIR /build/temps/tools/sandbox-runtime
 RUN cargo build --locked --release
 
-FROM oven/bun:1.3.14 AS bun
-FROM node:22-bookworm-slim AS common
-ARG CODEX_VERSION=0.171.0
-ARG CLAUDE_VERSION=2.1.330
+FROM oven/bun:1.4.5 AS bun
+FROM node:26-trixie-slim AS common
+ARG CODEX_VERSION=0.174.0
+ARG CLAUDE_VERSION=2.1.337
 ARG OPENCODE_VERSION=1.19.6
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates git curl jq sudo procps iproute2 \
     && rm -rf /var/lib/apt/lists/* \

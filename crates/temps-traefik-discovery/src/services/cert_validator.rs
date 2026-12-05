@@ -1125,10 +1125,8 @@ mod tests {
 
         // Step 1: generate RSA-2048 key.
         // ring requires at least 2048 bits; this is the minimum acceptable.
-        // rsa 0.9 re-exports rand_core 0.6.x; the workspace rand is 0.10 (rand_core 0.9.x),
-        // so we use rsa's own OsRng re-export to avoid a rand_core version mismatch.
-        let rsa_key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
-            .expect("RSA-2048 key generation");
+        let rsa_key =
+            rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("RSA-2048 key generation");
 
         // Step 2: export the key as PKCS#8 PEM so rcgen can consume it via from_pem.
         // (from_der name-clashes with x509-parser's FromDer trait when both features
