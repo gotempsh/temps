@@ -1426,6 +1426,7 @@ mod tests {
     pub(super) enum Answer {
         Snapshot,
         NotFound,
+        Forbidden,
         Failing,
     }
 
@@ -1460,6 +1461,7 @@ mod tests {
         let answer = *plane.answer.lock().unwrap();
         match answer {
             Answer::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Answer::Forbidden => StatusCode::FORBIDDEN.into_response(),
             Answer::Failing => StatusCode::BAD_GATEWAY.into_response(),
             Answer::Snapshot
                 if query.revision != 0 && query.revision == plane.response.revision =>
