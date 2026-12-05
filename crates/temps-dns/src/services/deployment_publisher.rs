@@ -86,6 +86,9 @@ pub struct DeploymentDnsPublisher {
     /// there (ADR-104 D3), shared with the deployer. `None` for a publisher
     /// that never points names at the control plane.
     control_plane_gateway: Option<temps_node_dns::OverlayDnsSlot>,
+    /// When this publisher started: a node's silence counts from here
+    /// ([`temps_core::node_liveness::heartbeat_is_stale`]).
+    watching_since: chrono::DateTime<chrono::Utc>,
 }
 
 /// Where one environment's name points: a node's bridge gateway, or the
@@ -221,6 +224,7 @@ impl DeploymentDnsPublisher {
             db,
             registry,
             control_plane_gateway: None,
+            watching_since: chrono::Utc::now(),
         }
     }
 
@@ -497,29 +501,57 @@ impl DeploymentDnsPublisher {
         Ok(())
     }
 
-    /// Read every node's bridge-gateway IP — the `.1` of its
+    /// Read every answering node's bridge-gateway IP — the `.1` of its
     /// `compute_cidr`. Returns `(node_id, ip_string)` pairs.
     /// Nodes without a `compute_cidr` (not yet provisioned) are
     /// skipped silently; they'll appear once their agent registers.
     async fn collect_bridge_gateway_ips(&self) -> Result<Vec<(i32, String)>, DnsRegistryError> {
-        Ok(worker_bridge_gateways(self.db.as_ref()).await?)
+        Ok(worker_bridge_gateways(self.db.as_ref(), self.watching_since).await?)
     }
 }
 
-/// Every worker's bridge gateway, from its `compute_cidr`: where the names
-/// point while any is known. Empty on a single-server install, which is
-/// when the control plane serves its own containers' names (ADR-104 D1, D3).
+/// Every answering worker's bridge gateway, from its `compute_cidr`: where
+/// the names point while any is known. Empty on a single-server install,
+/// which is when the control plane serves its own containers' names
+/// (ADR-104 D1, D3). See [`answering_bridges`] for which workers answer.
 pub async fn worker_bridge_gateways<C: sea_orm::ConnectionTrait>(
     db: &C,
+    watching_since: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(i32, String)>, sea_orm::DbErr> {
     let nodes = nodes::Entity::find().all(db).await?;
-    let mut out = Vec::with_capacity(nodes.len());
+    Ok(answering_bridges(nodes, watching_since, chrono::Utc::now()))
+}
+
+/// The bridge gateways of `nodes` an environment's name may point at.
+///
+/// A worker that stopped sending heartbeats
+/// ([`temps_core::node_liveness::heartbeat_is_stale`]) is left out while any
+/// other worker answers: its proxy is unreachable, and a resolver that has no
+/// entry of its own (the control plane's while it serves no names, a new
+/// worker) would otherwise hand callers its address until the node was
+/// removed. The record comes back with the reload that sees the node's next
+/// heartbeat. When every worker is silent the set is kept as it is: there is
+/// nothing better to answer with, and withdrawing every address would turn a
+/// lost network path into NXDOMAIN, which clients cache.
+fn answering_bridges(
+    nodes: Vec<nodes::Model>,
+    watching_since: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<(i32, String)> {
+    let mut bridges = Vec::with_capacity(nodes.len());
     for node in nodes {
         let Some(cidr) = node.compute_cidr.as_deref() else {
             continue;
         };
         match bridge_gateway_from_cidr(cidr) {
-            Some(ip) => out.push((node.id, ip)),
+            Some(ip) => {
+                let silent = temps_core::node_liveness::heartbeat_is_stale(
+                    node.last_heartbeat,
+                    watching_since,
+                    now,
+                );
+                bridges.push((node.id, ip, silent));
+            }
             None => {
                 warn!(
                     node_id = node.id,
@@ -529,7 +561,21 @@ pub async fn worker_bridge_gateways<C: sea_orm::ConnectionTrait>(
             }
         }
     }
-    Ok(out)
+    let any_answering = bridges.iter().any(|(_, _, silent)| !silent);
+    bridges
+        .into_iter()
+        .filter(|(node_id, _, silent)| {
+            if *silent && any_answering {
+                debug!(
+                    node_id,
+                    "node stopped sending heartbeats; its internal names are withdrawn until it is back"
+                );
+                return false;
+            }
+            true
+        })
+        .map(|(node_id, ip, _)| (node_id, ip))
+        .collect()
 }
 
 /// The multi-A record set for one environment's stable name: one record
@@ -1001,6 +1047,187 @@ mod tests {
             answers(&control_plane, "production.shop.temps.local"),
             ["172.20.0.1"]
         );
+    }
+
+    fn worker(
+        id: i32,
+        cidr: &str,
+        heartbeat: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> nodes::Model {
+        let now = chrono::Utc::now();
+        let mut node: nodes::Model = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": format!("worker-{id}"),
+            "token_hash": "unused",
+            "address": "https://127.0.0.1:1",
+            "private_address": "127.0.0.1",
+            "role": "worker",
+            "status": "active",
+            "labels": {},
+            "capacity": {},
+            "dns_resolver_consecutive_failures": 0,
+            "public_ingress_enabled": false,
+            "public_ingress_unsupported_reasons": [],
+            "created_at": now,
+            "updated_at": now,
+        }))
+        .expect("node fixture matches the entity");
+        node.compute_cidr = Some(cidr.to_string());
+        node.last_heartbeat = heartbeat;
+        node
+    }
+
+    #[test]
+    fn a_silent_worker_gets_no_name_while_another_answers() {
+        let now = chrono::Utc::now();
+        let since = now - chrono::Duration::hours(1);
+        let stale = Some(now - chrono::Duration::minutes(10));
+        let bridges = answering_bridges(
+            vec![
+                worker(1, "172.20.0.0/24", Some(now)),
+                worker(2, "10.206.0.0/24", stale),
+                worker(3, "10.207.0.0/24", None),
+            ],
+            since,
+            now,
+        );
+        assert_eq!(bridges, vec![(1, "172.20.0.1".to_string())]);
+    }
+
+    #[test]
+    fn every_worker_keeps_its_name_when_all_are_silent() {
+        let now = chrono::Utc::now();
+        let stale = Some(now - chrono::Duration::minutes(10));
+        let bridges = answering_bridges(
+            vec![
+                worker(1, "172.20.0.0/24", stale),
+                worker(2, "10.206.0.0/24", stale),
+            ],
+            now - chrono::Duration::hours(1),
+            now,
+        );
+        assert_eq!(bridges.len(), 2, "nothing better to answer with");
+    }
+
+    #[test]
+    fn right_after_a_restart_no_worker_is_silent_yet() {
+        let now = chrono::Utc::now();
+        let bridges = answering_bridges(
+            vec![
+                worker(1, "172.20.0.0/24", Some(now)),
+                worker(2, "10.206.0.0/24", Some(now - chrono::Duration::hours(2))),
+            ],
+            now - chrono::Duration::seconds(30),
+            now,
+        );
+        assert_eq!(bridges.len(), 2);
+    }
+
+    /// An app's internal name stops pointing at a worker that went silent
+    /// and points at it again once the worker is back.
+    #[tokio::test]
+    async fn an_environment_name_withdraws_a_silent_worker_and_restores_it() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker/DB not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("could not create the test database: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("Shop".into()),
+            slug: Set("shop".into()),
+            repo_owner: Set("owner".into()),
+            repo_name: Set("repo".into()),
+            main_branch: Set("main".into()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            is_deleted: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let env = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".into()),
+            slug: Set("production".into()),
+            host: Set("shop-production.example.test".into()),
+            subdomain: Set("shop-production".into()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let deployment = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(env.id),
+            slug: Set("shop-production-1".into()),
+            state: Set("completed".into()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let mut current: environments::ActiveModel = env.clone().into();
+        current.current_deployment_id = Set(Some(deployment.id));
+        current.update(db.as_ref()).await.unwrap();
+
+        let stale = now - chrono::Duration::minutes(10);
+        let mut workers = Vec::new();
+        for (id, cidr, heartbeat) in [(11, "172.20.0.0/24", now), (12, "10.206.0.0/24", stale)] {
+            let node = nodes::ActiveModel::from(worker(id, cidr, Some(heartbeat)));
+            workers.push(node.insert(db.as_ref()).await.unwrap().id);
+        }
+
+        let registry = Arc::new(DnsRegistry::new(db.clone()));
+        let mut publisher = DeploymentDnsPublisher::new(db.clone(), registry.clone());
+        // Watching for longer than the stale threshold.
+        publisher.watching_since = now - chrono::Duration::hours(1);
+        let name_targets = || async {
+            let zone = registry.get_full_zone().await.unwrap().records;
+            // The control plane's resolver while it serves no names answers
+            // with the workers' addresses: what a caller there gets.
+            let view = scope_internal_names(zone, ResolverScope::ControlPlane { gateway: None });
+            let mut ips = answers(&view, "production.shop.temps.local");
+            ips.sort();
+            ips
+        };
+
+        publisher.reconcile_all().await.unwrap();
+        assert_eq!(
+            name_targets().await,
+            ["172.20.0.1"],
+            "the silent worker is withdrawn"
+        );
+
+        // The worker is back.
+        nodes::Entity::update_many()
+            .col_expr(
+                nodes::Column::LastHeartbeat,
+                sea_orm::sea_query::Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(nodes::Column::Id.eq(workers[1]))
+            .exec(db.as_ref())
+            .await
+            .unwrap();
+        publisher.reconcile_all().await.unwrap();
+        assert_eq!(name_targets().await, ["10.206.0.1", "172.20.0.1"]);
     }
 
     #[tokio::test]
