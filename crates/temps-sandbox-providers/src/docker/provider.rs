@@ -253,6 +253,17 @@ impl SandboxProvider for DockerSandboxProvider {
             });
         }
 
+        // The start-up sweep of data networks must not run while services
+        // are being attached before the sandbox: it would see no sandbox on
+        // the network. Like a create, wait out a sweep of this sandbox.
+        let _membership_change = loop {
+            if let Some(guard) =
+                CreateInFlight::try_new(&self.creates_in_flight, &handle.sandbox_name)
+            {
+                break guard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         let networks = self
             .docker
             .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
@@ -266,7 +277,15 @@ impl SandboxProvider for DockerSandboxProvider {
             .any(|network| network.name.as_deref() == Some(network_name))
         {
             self.docker
-                .create_network(sandbox_data_network_request(network_name))
+                .create_network(sandbox_data_network_request(
+                    network_name,
+                    &self
+                        .config
+                        .preview_gateway_container_name
+                        .read()
+                        .await
+                        .clone(),
+                ))
                 .await
                 .map_err(|error| AgentError::SandboxProviderUnavailable {
                     provider: "docker".to_string(),

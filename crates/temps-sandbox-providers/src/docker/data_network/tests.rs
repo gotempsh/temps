@@ -11,6 +11,8 @@ use serde_json::json;
 const SANDBOX: &str = "temps-sandbox-abc123";
 const SANDBOX_ID: &str = "sandbox-id";
 const NETWORK: &str = "temps-sandbox-data-abc123";
+/// The preview gateway of the provider under test: this instance.
+const GATEWAY: &str = crate::preview_gateway::PREVIEW_GATEWAY_CONTAINER;
 
 /// What the scripted daemon answers. A network or container it does not
 /// list is "No such ...".
@@ -24,14 +26,15 @@ struct Daemon {
     members: Vec<serde_json::Value>,
 }
 
-/// A data network as Docker reports it, `created` seconds after the epoch.
+/// A data network as Docker reports it, created at `created`. A labelled one
+/// is labelled for this instance's gateway.
 fn network(
     name: &str,
     labelled: bool,
     created: chrono::DateTime<chrono::Utc>,
 ) -> serde_json::Value {
     let labels = if labelled {
-        json!({ SANDBOX_DATA_NETWORK_LABEL: "true" })
+        json!({ SANDBOX_DATA_NETWORK_LABEL: "true", SANDBOX_PREVIEW_GATEWAY_LABEL: GATEWAY })
     } else {
         json!({})
     };
@@ -52,6 +55,21 @@ fn long_ago() -> chrono::DateTime<chrono::Utc> {
 
 fn ours() -> serde_json::Value {
     network(NETWORK, true, long_ago())
+}
+
+/// `network` labelled for the preview gateway `gateway`, or for none: one
+/// created before data networks carried the label.
+fn for_gateway(mut network: serde_json::Value, gateway: Option<&str>) -> serde_json::Value {
+    let labels = &mut network["Labels"];
+    match gateway {
+        Some(gateway) => labels[SANDBOX_PREVIEW_GATEWAY_LABEL] = json!(gateway),
+        None => {
+            if let Some(labels) = labels.as_object_mut() {
+                labels.remove(SANDBOX_PREVIEW_GATEWAY_LABEL);
+            }
+        }
+    }
+    network
 }
 
 /// The sandbox container, on its data network.
@@ -252,16 +270,17 @@ fn a_data_network_is_temps_only_when_labelled_and_named_as_one() {
     assert!(temps(ours()));
     assert!(!temps(network(NETWORK, false, long_ago())));
     assert!(!temps(network("someone-elses", true, long_ago())));
-    let request = sandbox_data_network_request(NETWORK);
-    assert_eq!(
-        request
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.get(SANDBOX_DATA_NETWORK_LABEL))
-            .map(String::as_str),
-        Some("true"),
+    let request = sandbox_data_network_request(NETWORK, GATEWAY);
+    let labels = request.labels.as_ref();
+    assert!(
+        is_temps_data_network(Some(&request.name), labels),
         "what Temps creates is what its cleanup recognises"
     );
+    assert!(
+        labelled_for_gateway(labels, GATEWAY),
+        "and it says which instance created it"
+    );
+    assert!(!labelled_for_gateway(labels, "another-gateway"));
     assert_eq!(request.internal, Some(true));
 }
 
@@ -426,18 +445,96 @@ async fn a_data_network_a_sandbox_is_still_on_is_left_alone() {
     assert!(!touched(&requests, NETWORK), "{requests:?}");
 }
 
-/// The start-up sweep removes old data networks of sandboxes that are gone,
-/// and leaves a young one (it may be being set up), one whose sandbox is
-/// being created, and anything Temps did not create.
+/// Deleting a sandbox leaves a data network another Temps instance on the
+/// same daemon labelled as its own.
+#[tokio::test]
+async fn a_data_network_of_another_instance_is_never_touched() {
+    let (provider, requests) = provider_for(Daemon {
+        sandbox: Some(sandbox_on_its_network()),
+        networks: HashMap::from([(
+            NETWORK.to_string(),
+            for_gateway(ours(), Some("another-gateway")),
+        )]),
+        members: vec![service("postgres-id")],
+    })
+    .await;
+
+    assert_eq!(
+        provider.remove_data_network_if_unused(NETWORK).await,
+        DataNetworkRemoval::OtherInstance("another-gateway".to_string())
+    );
+    provider.destroy(&handle(), true).await.expect("destroy");
+    let requests = sent(&requests);
+    assert!(!touched(&requests, NETWORK), "{requests:?}");
+}
+
+/// A change of who is on a sandbox's data network waits out a sweep of that
+/// sandbox, as a create does: services are attached before the sandbox, so
+/// a sweep in between would see no sandbox on the network.
+#[tokio::test]
+async fn a_membership_change_waits_out_a_sweep_of_its_sandbox() {
+    let (provider, requests) = provider_for(Daemon {
+        sandbox: Some(sandbox_on_its_network()),
+        networks: HashMap::from([(NETWORK.to_string(), ours())]),
+        members: vec![service("postgres-id")],
+    })
+    .await;
+    let provider = Arc::new(provider);
+
+    let claim = ReapClaim::try_new(&provider.creates_in_flight, SANDBOX).expect("no create");
+    let change = tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            let _ = provider
+                .configure_application_network(&handle(), NETWORK, &["postgres-id".to_string()])
+                .await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        sent(&requests).is_empty(),
+        "nothing changes while the sweep holds the sandbox"
+    );
+    drop(claim);
+    tokio::time::timeout(std::time::Duration::from_secs(10), change)
+        .await
+        .expect("the change goes ahead once the sweep is done")
+        .expect("the change task");
+    assert!(!sent(&requests).is_empty());
+
+    // And a sweep skips a sandbox whose membership is changing.
+    let changing = CreateInFlight::try_new(&provider.creates_in_flight, SANDBOX).expect("no reap");
+    assert!(ReapClaim::try_new(&provider.creates_in_flight, SANDBOX).is_none());
+    drop(changing);
+}
+
+/// The start-up sweep removes old data networks of this instance's sandboxes
+/// that are gone, and leaves a young one (it may be being set up), one whose
+/// sandbox is being created, one of another instance, one created before data
+/// networks said which instance they belong to, and anything Temps did not
+/// create.
 #[tokio::test]
 async fn the_sweep_removes_only_old_unused_data_networks_temps_created() {
     let young = "temps-sandbox-data-young";
     let creating = "temps-sandbox-data-creating";
     let unlabelled = "temps-sandbox-data-unlabelled";
+    let elsewhere = "temps-sandbox-data-elsewhere";
+    let unattributed = "temps-sandbox-data-unattributed";
     let (provider, requests) = provider_for(Daemon {
         sandbox: None,
         networks: HashMap::from([
             (NETWORK.to_string(), ours()),
+            (
+                elsewhere.to_string(),
+                for_gateway(
+                    network(elsewhere, true, long_ago()),
+                    Some("another-gateway"),
+                ),
+            ),
+            (
+                unattributed.to_string(),
+                for_gateway(network(unattributed, true, long_ago()), None),
+            ),
             (young.to_string(), network(young, true, chrono::Utc::now())),
             (creating.to_string(), network(creating, true, long_ago())),
             (
@@ -463,7 +560,14 @@ async fn the_sweep_removes_only_old_unused_data_networks_temps_created() {
     let requests = sent(&requests);
     assert_eq!(reaped, 1, "{requests:?}");
     assert!(requests.contains(&format!("DELETE /networks/{NETWORK}")));
-    for left in [young, creating, unlabelled, "someone-elses"] {
+    for left in [
+        young,
+        creating,
+        unlabelled,
+        elsewhere,
+        unattributed,
+        "someone-elses",
+    ] {
         assert!(!touched(&requests, left), "{left}: {requests:?}");
     }
 }
@@ -505,7 +609,7 @@ async fn a_data_network_lives_exactly_as_long_as_a_sandbox_is_on_it() {
     let network = format!("{SANDBOX_DATA_NETWORK_PREFIX}{id}");
     let sandbox = format!("data-net-life-sandbox-{id}");
     let service = format!("data-net-life-service-{id}");
-    let mut request = sandbox_data_network_request(&network);
+    let mut request = sandbox_data_network_request(&network, GATEWAY);
     // Pinned, so the test does not need a free default address pool.
     request.ipam = Some(bollard::models::Ipam {
         config: Some(vec![bollard::models::IpamConfig {

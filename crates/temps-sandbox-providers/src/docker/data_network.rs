@@ -15,6 +15,15 @@
 //! [`SANDBOX_DATA_NETWORK_PREFIX`]`<id>`. One that a sandbox container,
 //! running or stopped, is still on is left alone, since a stopped sandbox
 //! gets its endpoint back from it when it starts.
+//!
+//! Each new data network is also labelled with this Temps instance's preview
+//! gateway ([`SANDBOX_PREVIEW_GATEWAY_LABEL`]), the instance scope isolated
+//! sandbox networks already carry. The start-up sweep only removes networks
+//! with that label for this instance, so it never races another instance on
+//! the same Docker daemon that is (re)attaching one of its sandboxes, and no
+//! removal touches a network labelled for another instance. Within this
+//! process, a membership change and a sweep of the same sandbox exclude each
+//! other through the same claim a create holds.
 
 use super::*;
 
@@ -26,21 +35,35 @@ pub(super) const SANDBOX_DATA_NETWORK_LABEL: &str = "sh.temps.sandbox-data-netwo
 pub(super) const SANDBOX_DATA_NETWORK_PREFIX: &str = "temps-sandbox-data-";
 
 /// The request a sandbox data network is created with: an internal,
-/// IPv4-only bridge labelled as Temps'.
+/// IPv4-only bridge labelled as Temps', for the instance whose preview
+/// gateway is `gateway`.
 pub(super) fn sandbox_data_network_request(
     network_name: &str,
+    gateway: &str,
 ) -> bollard::models::NetworkCreateRequest {
     bollard::models::NetworkCreateRequest {
         name: network_name.to_string(),
         driver: Some("bridge".to_string()),
         internal: Some(true),
         enable_ipv6: Some(false),
-        labels: Some(HashMap::from([(
-            SANDBOX_DATA_NETWORK_LABEL.to_string(),
-            "true".to_string(),
-        )])),
+        labels: Some(HashMap::from([
+            (SANDBOX_DATA_NETWORK_LABEL.to_string(), "true".to_string()),
+            (
+                SANDBOX_PREVIEW_GATEWAY_LABEL.to_string(),
+                gateway.to_string(),
+            ),
+        ])),
         ..Default::default()
     }
+}
+
+/// Whether a network is labelled for the instance whose preview gateway is
+/// `gateway`: positive ownership, which a network created before data
+/// networks carried the label does not have.
+fn labelled_for_gateway(labels: Option<&HashMap<String, String>>, gateway: &str) -> bool {
+    labels
+        .and_then(|labels| labels.get(SANDBOX_PREVIEW_GATEWAY_LABEL))
+        .is_some_and(|labelled| labelled == gateway)
 }
 
 /// The data network Temps names for the sandbox container `container_name`
@@ -114,6 +137,9 @@ pub(super) enum DataNetworkRemoval {
     Absent,
     /// The network exists but Temps did not create it; it was not touched.
     NotManaged,
+    /// The network is labelled for another Temps instance's preview gateway
+    /// (another instance on the same Docker daemon); it was not touched.
+    OtherInstance(String),
     /// A sandbox container (running or stopped) is still on the network, so
     /// it was left as it was. Holds the containers' names.
     InUse(Vec<String>),
@@ -188,6 +214,20 @@ impl DockerSandboxProvider {
                  (it lacks the {SANDBOX_DATA_NETWORK_LABEL}=true label)"
             );
             return DataNetworkRemoval::NotManaged;
+        }
+        let gateway = self
+            .config
+            .preview_gateway_container_name
+            .read()
+            .await
+            .clone();
+        if let Some(labelled) = network_labelled_for_another_gateway(&network, &gateway) {
+            tracing::warn!(
+                network = name,
+                network_gateway = %labelled,
+                "Leaving a sandbox data network that belongs to another Temps instance's preview gateway"
+            );
+            return DataNetworkRemoval::OtherInstance(labelled.to_string());
         }
 
         // Stopped containers keep their endpoint configuration, and are not
@@ -300,11 +340,16 @@ impl DockerSandboxProvider {
     }
 
     /// Remove the sandbox data networks at least `min_age` old that no
-    /// sandbox container is on: those of sandboxes deleted before data
-    /// networks were removed with them, or whose removal failed. Only networks
-    /// Temps created are candidates ([`is_temps_data_network`]), and the age
-    /// keeps a network that is being set up right now. Returns how many were
-    /// removed. Best effort: failures are logged and never block the caller.
+    /// sandbox container is on: those whose removal with their sandbox failed,
+    /// or whose sandbox was removed behind Temps' back. Only networks Temps
+    /// created ([`is_temps_data_network`]) *and* labelled for this instance's
+    /// preview gateway are candidates: another instance on the same daemon may
+    /// be attaching one of its sandboxes right now, which this instance cannot
+    /// see. A sandbox of this instance whose network is being reconfigured,
+    /// or which is being created, holds a claim that makes the sweep skip it,
+    /// and the age keeps a network that is being set up right now. Returns how
+    /// many were removed. Best effort: failures are logged and never block
+    /// the caller.
     pub(super) async fn reap_orphaned_data_networks(&self, min_age: std::time::Duration) -> usize {
         let networks = match self
             .docker
@@ -329,10 +374,17 @@ impl DockerSandboxProvider {
             .map_or(0, |elapsed| {
                 i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
             });
+        let gateway = self
+            .config
+            .preview_gateway_container_name
+            .read()
+            .await
+            .clone();
         let mut reaped = 0;
         for network in &networks {
             // Docker's label filter is trusted for nothing: check again.
             if !is_temps_data_network(network.name.as_deref(), network.labels.as_ref())
+                || !labelled_for_gateway(network.labels.as_ref(), &gateway)
                 || !is_old_enough(network, now_unix, min_age)
             {
                 continue;
@@ -340,8 +392,9 @@ impl DockerSandboxProvider {
             let Some(name) = network.name.as_deref() else {
                 continue;
             };
-            // A create of the sandbox this network is named for waits for the
-            // reap, and the reap skips a sandbox being created right now.
+            // A create of the sandbox this network is named for, or a change
+            // of who is on its data network, waits for the reap, and the reap
+            // skips a sandbox that is in either right now.
             let owner = container_for_data_network(name).unwrap_or_default();
             let Some(_claim) = ReapClaim::try_new(&self.creates_in_flight, &owner) else {
                 continue;
