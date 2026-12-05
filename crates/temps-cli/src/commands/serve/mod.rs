@@ -6,6 +6,7 @@ mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
 mod internal_routing;
+mod listener_probe;
 mod node_api;
 pub(crate) mod on_demand_cert;
 mod private_ingress;
@@ -1051,6 +1052,14 @@ impl ServeCommand {
             update_status.clone(),
             database_url.clone(),
             self.pre_migration_backup,
+            // Only a process that serves the public ports can say whether the
+            // update left them serving (issue #2251).
+            match self.role {
+                ServeRole::All => std::iter::once(self.address.clone())
+                    .chain(self.tls_address.clone())
+                    .collect(),
+                ServeRole::Console => Vec::new(),
+            },
         ));
 
         // Connect to Docker once and share the handle between:
