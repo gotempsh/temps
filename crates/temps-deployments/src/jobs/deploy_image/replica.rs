@@ -669,30 +669,28 @@ impl DeployImageJob {
         replica_index: u32,
         container_port: Option<u16>,
     ) -> Result<HashMap<String, String>, WorkflowError> {
-        let mut environment_vars = if !assignment.is_local() {
-            // Refuse to start a container that has been handed a connection
-            // string which cannot possibly connect. Managed service ports
-            // bind to 127.0.0.1 on their own host, so when the planner could
-            // not produce a resolvable name there is no working address at
-            // all — and a container that boots and then fails to reach its
-            // database forever is the exact silent failure this guards.
-            let unreachable = match assignment {
-                NodeAssignment::Remote {
-                    node_id: replica_node_id,
-                    ..
-                } => cross_node_unreachable_error(
-                    node_name,
-                    *replica_node_id,
-                    &self.config.cross_node_service_blockers,
-                ),
-                NodeAssignment::Local => None,
-            };
-            if let Some(error) = unreachable {
-                tracing::error!("{}", error);
-                self.log(context, format!("❌ {}", error)).await?;
-                return Err(error);
-            }
+        // Refuse to start a container that has been handed a connection
+        // string which cannot possibly connect. Managed service ports bind
+        // to 127.0.0.1 on their own host, so when the planner could not
+        // produce a resolvable name there is no working address at all — and
+        // a container that boots and then fails to reach its database
+        // forever is the exact silent failure this guards. That holds on the
+        // control plane too, for a service that runs on a worker.
+        let replica_node_id = match assignment {
+            NodeAssignment::Remote { node_id, .. } => Some(*node_id),
+            NodeAssignment::Local => None,
+        };
+        if let Some(error) = cross_node_unreachable_error(
+            node_name,
+            replica_node_id,
+            &self.config.cross_node_service_blockers,
+        ) {
+            tracing::error!("{}", error);
+            self.log(context, format!("❌ {}", error)).await?;
+            return Err(error);
+        }
 
+        let mut environment_vars = if !assignment.is_local() {
             if let Some(ref remote_vars) = self.config.remote_environment_variables {
                 tracing::info!(
                     "Using REMOTE environment variables for non-local assignment (has {} remote vars)",
@@ -2051,8 +2049,10 @@ mod tests {
         );
     }
 
+    /// A blocked service on the control plane is out of reach of workers
+    /// only: a replica on the control plane reaches it by container name.
     #[tokio::test]
-    async fn a_local_replica_ignores_cross_node_blockers_and_its_remote_env() {
+    async fn a_local_replica_is_not_blocked_by_a_service_on_the_control_plane() {
         let deployer = Arc::new(ScriptedDeployer::default());
         let job = builder()
             .cross_node_service_blockers(vec![crate::services::CrossNodeServiceBlocker {
@@ -2077,6 +2077,78 @@ mod tests {
         assert_eq!(env["TEMPS_NODE_NAME"], "control-plane");
         assert_eq!(env["TEMPS_NODE_ID"], "0");
         assert_eq!(env["TEMPS_REPLICA"], "1");
+    }
+
+    /// A replica on the control plane linked to a blocked service on a
+    /// worker would get a container name that only resolves on that worker:
+    /// it is refused with the reason, before any container is created.
+    #[tokio::test]
+    async fn a_local_replica_is_refused_when_a_worker_service_is_unreachable() {
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .cross_node_service_blockers(vec![crate::services::CrossNodeServiceBlocker {
+                service_id: 3,
+                service_name: "db".to_string(),
+                node_id: Some(9),
+                fqdn: None,
+                detail: "cluster DNS is disabled".to_string(),
+                remedy: "enable cluster DNS".to_string(),
+                setup_path: "/settings".to_string(),
+            }])
+            .build(deployer.clone())
+            .unwrap();
+        let writer = Arc::new(RecordingLogWriter::default());
+        let context = context_writing_to(&writer);
+
+        let error = deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                WorkflowError::CrossNodeServiceUnreachable { ref node_name, .. }
+                    if node_name == "control-plane"
+            ),
+            "{error:?}"
+        );
+        assert!(writer
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("cluster DNS is disabled")));
+        assert_nothing_created(&job, &deployer);
+    }
+
+    /// A replica on the control plane starts with the local map, which the
+    /// planner has already pointed at a worker service's internal DNS name;
+    /// the remote map is for workers only.
+    #[tokio::test]
+    async fn a_local_replica_starts_with_the_control_plane_map() {
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .environment_variables(HashMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://app:pw@db.temps.local:5432/app".to_string(),
+            )]))
+            .remote_environment_variables(Some(HashMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://app:pw@remote-only.example:5432/app".to_string(),
+            )])))
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("the replica starts");
+
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].environment_vars["DATABASE_URL"],
+            "postgres://app:pw@db.temps.local:5432/app"
+        );
     }
 
     /// A replica on this host of an environment that records starts with
