@@ -449,7 +449,11 @@ pub(super) fn cluster_claim_decision(
         ("failed", ClusterLifecycleAction::Start) => Err(not_settled(
             "Its provisioning failed; use Retry to provision it again instead of starting it",
         )),
-        ("stopping" | "starting", _) if now - updated_at < CLUSTER_CLAIM_STALE_AFTER => {
+        // `restarting`: the health monitor holds it while starting members
+        // that exited on their own (see `MEMBER_RESTART_CLAIM_STATUS`).
+        ("stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS, _)
+            if now - updated_at < CLUSTER_CLAIM_STALE_AFTER =>
+        {
             Err(ExternalServiceError::ClusterBusy {
                 service_id,
                 action: action.verb(),
@@ -505,7 +509,7 @@ pub(super) fn cluster_lifecycle_failure(
 /// died has no meaningful "before", and its members may be running.
 pub(super) fn cluster_status_before_claim(previous: &str) -> &str {
     match previous {
-        "stopping" | "starting" => "running",
+        "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS => "running",
         other => other,
     }
 }
@@ -1046,6 +1050,29 @@ mod tests {
         assert_eq!(cluster_status_before_claim("stopped"), "stopped");
         assert_eq!(cluster_status_before_claim("failed"), "failed");
         assert_eq!(cluster_status_before_claim("stopping"), "running");
+    }
+
+    /// The health monitor's member-restart claim excludes an operator's Stop
+    /// or Start like theirs exclude each other, and is taken over the same
+    /// way once its process died.
+    #[test]
+    fn a_member_restart_claim_is_busy_until_stale() {
+        let now = Utc::now();
+        let fresh = now - chrono::Duration::minutes(1);
+        let stale = now - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::seconds(1);
+        for action in [ClusterLifecycleAction::Stop, ClusterLifecycleAction::Start] {
+            assert!(matches!(
+                cluster_claim_decision(7, MEMBER_RESTART_CLAIM_STATUS, fresh, now, action),
+                Err(ExternalServiceError::ClusterBusy { .. })
+            ));
+            assert!(
+                cluster_claim_decision(7, MEMBER_RESTART_CLAIM_STATUS, stale, now, action).is_ok()
+            );
+        }
+        assert_eq!(
+            cluster_status_before_claim(MEMBER_RESTART_CLAIM_STATUS),
+            "running"
+        );
     }
 
     /// A cluster whose provisioning failed can still be stopped: members it

@@ -18,8 +18,8 @@ use crate::externalsvc::mariadb::{BinlogArchiveInterval, MariaDbConfig, MariaDbS
 use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
-    record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline, ExternalServiceManager,
-    MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
+    abandoned_cluster_claim, record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline,
+    ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -403,13 +403,26 @@ impl ExternalServiceHealthMonitor {
                     // service still reaches `running` or `failed`.
                     if service.status == crate::readiness::STARTING_STATUS {
                         self.manager.resume_readiness_watch(service).await;
-                        // A cluster's `starting` is a Start's (or a member
-                        // restart's) claim, not a readiness wait: one whose
-                        // owner died goes back to `running`, so the next
-                        // tick checks it and restarts its members again.
-                        self.manager
-                            .recover_abandoned_cluster_start_claim(service)
-                            .await;
+                    }
+                    // A cluster's `starting`/`restarting` is a claim, not a
+                    // readiness wait: one whose owner died is recovered so
+                    // the cluster is checked and healed again. Finishing an
+                    // interrupted Start can take minutes, so it runs on its
+                    // own task; it refreshes the claim at once, so the next
+                    // tick does not start a second one.
+                    if abandoned_cluster_claim(
+                        &service.topology,
+                        &service.status,
+                        service.updated_at,
+                        Utc::now(),
+                    )
+                    .is_some()
+                    {
+                        let manager = self.manager.clone();
+                        let service = service.clone();
+                        tokio::spawn(async move {
+                            manager.recover_abandoned_cluster_claim(&service).await;
+                        });
                     }
                     return Ok(());
                 }

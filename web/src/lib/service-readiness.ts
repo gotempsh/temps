@@ -112,9 +112,15 @@ export function startingProgress(
   return `Waiting ${view.elapsedSecs}s so far${deadline}.`
 }
 
-/** Whether the detail page should keep polling the service record. */
+/**
+ * Whether the detail page should keep polling the service record.
+ * `restarting`: Temps holds a cluster while it starts members that stopped
+ * on their own.
+ */
 export function isServiceSettling(status: string | undefined): boolean {
-  return status === 'creating' || status === 'starting'
+  return (
+    status === 'creating' || status === 'starting' || status === 'restarting'
+  )
 }
 
 /**

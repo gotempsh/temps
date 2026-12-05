@@ -300,30 +300,43 @@ fn the_report_says_what_was_down_and_what_temps_did() {
 }
 
 /// Regression: a member restart (or a Start) whose process died left the
-/// cluster `starting` for good, so it was never checked or healed again.
+/// cluster held for good, so it was never checked or healed again. The two
+/// claims are told apart: an interrupted Start is finished, not just
+/// relabelled `running` while members it never reached stay stopped.
 #[test]
-fn only_a_stale_cluster_start_claim_is_abandoned() {
+fn abandoned_cluster_claims_are_told_apart() {
     let now = Utc::now();
     let stale = now - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::minutes(1);
     let fresh = now - chrono::Duration::minutes(1);
-    assert!(start_claim_is_abandoned("cluster", "starting", stale, now));
-    assert!(start_claim_is_abandoned(
-        "cluster",
-        "starting",
-        now - CLUSTER_CLAIM_STALE_AFTER,
-        now
-    ));
-    assert!(!start_claim_is_abandoned("cluster", "starting", fresh, now));
+    assert_eq!(
+        abandoned_cluster_claim("cluster", MEMBER_RESTART_CLAIM_STATUS, stale, now),
+        Some(AbandonedClaim::MemberRestart)
+    );
+    assert_eq!(
+        abandoned_cluster_claim("cluster", "starting", stale, now),
+        Some(AbandonedClaim::Start)
+    );
+    assert_eq!(
+        abandoned_cluster_claim("cluster", "starting", now - CLUSTER_CLAIM_STALE_AFTER, now),
+        Some(AbandonedClaim::Start)
+    );
+    for status in [MEMBER_RESTART_CLAIM_STATUS, "starting"] {
+        assert_eq!(abandoned_cluster_claim("cluster", status, fresh, now), None);
+    }
     // A stop may have stopped members for an operator: theirs to finish.
-    assert!(!start_claim_is_abandoned("cluster", "stopping", stale, now));
-    assert!(!start_claim_is_abandoned("cluster", "running", stale, now));
+    assert_eq!(
+        abandoned_cluster_claim("cluster", "stopping", stale, now),
+        None
+    );
+    assert_eq!(
+        abandoned_cluster_claim("cluster", "running", stale, now),
+        None
+    );
     // A standalone service's `starting` is a readiness wait.
-    assert!(!start_claim_is_abandoned(
-        "standalone",
-        "starting",
-        stale,
-        now
-    ));
+    assert_eq!(
+        abandoned_cluster_claim("standalone", "starting", stale, now),
+        None
+    );
 }
 
 #[cfg(feature = "docker-tests")]
@@ -639,48 +652,98 @@ mod docker {
         );
     }
 
-    /// A cluster left `starting` by a start that died goes back to
-    /// `running` once the claim is stale, and not before.
+    /// Set cluster `service_id` to `status`, last changed `age` ago, and
+    /// return its row. `update_many`: a model save would stamp `updated_at`
+    /// with now.
+    async fn hold_cluster(
+        manager: &ExternalServiceManager,
+        service_id: i32,
+        status: &str,
+        age: chrono::Duration,
+    ) -> external_services::Model {
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::Status,
+                sea_orm::sea_query::Expr::value(status),
+            )
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - age),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        manager.get_service(service_id).await.unwrap()
+    }
+
+    /// A cluster left `restarting` by a member restart that died goes back
+    /// to `running` once the claim is stale, and not before.
     #[tokio::test]
-    async fn an_abandoned_start_claim_is_returned_to_running() {
+    async fn an_abandoned_member_restart_claim_is_returned_to_running() {
         let (manager, _test_db) = setup_test_manager_or_skip!();
         let name = unique("abandoned");
         let service_id =
             insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
-        // `update_many`: a model save would stamp `updated_at` with now.
-        let set_claim = |age: chrono::Duration| {
-            let db = manager.db.clone();
-            async move {
-                external_services::Entity::update_many()
-                    .col_expr(
-                        external_services::Column::Status,
-                        sea_orm::sea_query::Expr::value("starting"),
-                    )
-                    .col_expr(
-                        external_services::Column::UpdatedAt,
-                        sea_orm::sea_query::Expr::value(Utc::now() - age),
-                    )
-                    .filter(external_services::Column::Id.eq(service_id))
-                    .exec(db.as_ref())
-                    .await
-                    .unwrap();
-                external_services::Entity::find_by_id(service_id)
-                    .one(db.as_ref())
-                    .await
-                    .unwrap()
-                    .expect("the cluster")
-            }
-        };
 
-        let fresh = set_claim(chrono::Duration::minutes(1)).await;
-        assert!(!manager.recover_abandoned_cluster_start_claim(&fresh).await);
+        let fresh = hold_cluster(
+            &manager,
+            service_id,
+            MEMBER_RESTART_CLAIM_STATUS,
+            chrono::Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(manager.recover_abandoned_cluster_claim(&fresh).await, None);
         assert_eq!(
             manager.get_service(service_id).await.unwrap().status,
-            "starting"
+            MEMBER_RESTART_CLAIM_STATUS
         );
 
-        let stale = set_claim(CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1)).await;
-        assert!(manager.recover_abandoned_cluster_start_claim(&stale).await);
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            MEMBER_RESTART_CLAIM_STATUS,
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(
+            manager.recover_abandoned_cluster_claim(&stale).await,
+            Some(AbandonedClaim::MemberRestart)
+        );
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// Regression: an operator's Start of a stopped cluster that died before
+    /// reaching every member was relabelled `running` while those members
+    /// stayed stopped. It is finished instead: the member runs and is
+    /// recorded running, and so is the cluster.
+    #[tokio::test]
+    async fn an_interrupted_start_is_finished() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("interrupted");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "stopped")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+
+        assert_eq!(
+            manager.recover_abandoned_cluster_claim(&stale).await,
+            Some(AbandonedClaim::Start)
+        );
+        assert!(is_running(&containers, &container).await);
+        assert_eq!(member_status(&manager, service_id).await, "running");
         assert_eq!(
             manager.get_service(service_id).await.unwrap().status,
             "running"

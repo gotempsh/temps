@@ -737,6 +737,7 @@ export function ServiceDetail() {
     pending: { tone: 'running', label: 'Pending' },
     creating: { tone: 'running', label: 'Creating' },
     starting: { tone: 'running', label: 'Starting' },
+    restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
   }
   // A running cluster with a member whose container is not running is not

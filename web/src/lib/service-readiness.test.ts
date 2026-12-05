@@ -95,9 +95,10 @@ describe('readiness view', () => {
     expect(readinessView({ status: 'stopped' })).toEqual({ kind: 'none' })
   })
 
-  it('keeps polling only while a service is creating or starting', () => {
+  it('keeps polling only while a service is creating, starting or restarting', () => {
     expect(isServiceSettling('starting')).toBe(true)
     expect(isServiceSettling('creating')).toBe(true)
+    expect(isServiceSettling('restarting')).toBe(true)
     expect(isServiceSettling('running')).toBe(false)
     expect(isServiceSettling('failed')).toBe(false)
     expect(isServiceSettling(undefined)).toBe(false)

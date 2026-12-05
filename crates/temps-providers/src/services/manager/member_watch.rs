@@ -34,6 +34,13 @@ use tracing::{debug, error, info, warn};
 /// not (it exited, died, was never started, or is missing).
 pub const MEMBER_EXITED_STATUS: &str = "exited";
 
+/// `external_services.status` of a running cluster while the health monitor
+/// holds it to start members that exited on their own. Distinct from a
+/// Start's `starting`, so an abandoned claim can be told apart: this one
+/// goes back to `running`, an operator's Start is finished instead (see
+/// [`ExternalServiceManager::recover_abandoned_cluster_claim`]).
+pub const MEMBER_RESTART_CLAIM_STATUS: &str = "restarting";
+
 /// Delay after the first restart attempt of a member; each later attempt
 /// doubles it, up to [`MEMBER_RESTART_MAX_DELAY`].
 pub const MEMBER_RESTART_BASE_DELAY: Duration = Duration::from_secs(30);
@@ -191,20 +198,42 @@ pub fn member_watch_decision(
     }
 }
 
-/// Whether a cluster recorded as `status`, last changed at `updated_at`,
-/// holds a `starting` claim nobody finished: see
-/// [`ExternalServiceManager::recover_abandoned_cluster_start_claim`].
+/// A cluster claim whose process died or whose release was never written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbandonedClaim {
+    /// The health monitor's member restart (`restarting`): the cluster was
+    /// `running` before it, and goes back to `running`.
+    MemberRestart,
+    /// An operator's Start (`starting`): members it had not reached yet are
+    /// still stopped, so the Start is finished.
+    Start,
+}
+
+/// Which claim a cluster recorded as `status`, last changed at
+/// `updated_at`, holds and nobody is finishing, if any: see
+/// [`ExternalServiceManager::recover_abandoned_cluster_claim`]. Both kinds
+/// are refreshed after every member, each bounded well under
+/// [`CLUSTER_CLAIM_STALE_AFTER`], so one older than that is abandoned.
 /// Standalone services also use `starting` (waiting for readiness), which
-/// their own readiness watch resolves, so only clusters qualify.
-pub fn start_claim_is_abandoned(
+/// their own readiness watch resolves, so only clusters qualify. An
+/// abandoned `stopping` may have stopped members on an operator's behalf
+/// and is left for the operator.
+pub fn abandoned_cluster_claim(
     topology: &str,
     status: &str,
     updated_at: chrono::DateTime<Utc>,
     now: chrono::DateTime<Utc>,
-) -> bool {
-    topology == "cluster"
-        && status == ClusterLifecycleAction::Start.claim_status()
-        && now - updated_at >= CLUSTER_CLAIM_STALE_AFTER
+) -> Option<AbandonedClaim> {
+    if topology != "cluster" || now - updated_at < CLUSTER_CLAIM_STALE_AFTER {
+        return None;
+    }
+    match status {
+        MEMBER_RESTART_CLAIM_STATUS => Some(AbandonedClaim::MemberRestart),
+        status if status == ClusterLifecycleAction::Start.claim_status() => {
+            Some(AbandonedClaim::Start)
+        }
+        _ => None,
+    }
 }
 
 /// The wait after a member's `attempts`-th restart attempt before the next
@@ -737,15 +766,7 @@ impl ExternalServiceManager {
         }
 
         if holds_claim {
-            if let Err(error) = self
-                .release_cluster_claim(
-                    service.id,
-                    ClusterLifecycleAction::Start,
-                    "running",
-                    service.error_message.clone(),
-                )
-                .await
-            {
+            if let Err(error) = self.release_member_restart_claim(service.id).await {
                 error!(
                     service_id = service.id,
                     cluster = %service.name,
@@ -849,80 +870,138 @@ impl ExternalServiceManager {
         }
     }
 
-    /// Return a cluster whose `starting` claim was abandoned to `running`.
+    /// Recover cluster `service`'s abandoned claim (see
+    /// [`abandoned_cluster_claim`]), so it is health-checked and healed
+    /// again: both checks only act on `running` clusters, and the claim
+    /// would otherwise last until an operator happened to take it over.
     ///
-    /// A Start, and the member restart above, hold a cluster as `starting`
-    /// and refresh the claim after every member (each bounded well under
-    /// [`CLUSTER_CLAIM_STALE_AFTER`]). A claim older than that belongs to a
-    /// process that died or whose release could not be written. Left alone,
-    /// the cluster would never be health-checked or have its members
-    /// restarted again, because both only act on `running` clusters, until
-    /// an operator happened to take the claim over. `running` is what an
-    /// abandoned `starting` claim falls back to elsewhere too
-    /// (`cluster_status_before_claim`); the members' real state is checked
-    /// on the next tick.
+    /// - A member restart's claim goes back to `running`; the members' real
+    ///   state is checked on the next tick.
+    /// - An operator's Start is finished: it takes the stale claim over and
+    ///   starts every member, as the operator asked. Setting the cluster
+    ///   `running` instead would report it running while the members the
+    ///   Start never reached stay stopped. If it fails, the cluster records
+    ///   the error like any failed Start.
     ///
-    /// Returns whether the cluster was recovered. Only `starting` is
-    /// recovered: an abandoned `stopping` claim may have stopped members on
-    /// an operator's behalf, so it is left for the operator.
-    pub async fn recover_abandoned_cluster_start_claim(
+    /// Returns which claim was recovered, if any. Can take as long as a
+    /// Start, so the health monitor runs it on its own task.
+    pub async fn recover_abandoned_cluster_claim(
         &self,
         service: &external_services::Model,
-    ) -> bool {
-        let now = Utc::now();
-        if !start_claim_is_abandoned(&service.topology, &service.status, service.updated_at, now) {
-            return false;
+    ) -> Option<AbandonedClaim> {
+        let claim = abandoned_cluster_claim(
+            &service.topology,
+            &service.status,
+            service.updated_at,
+            Utc::now(),
+        )?;
+        match claim {
+            AbandonedClaim::MemberRestart => {
+                let now = Utc::now();
+                let recovered = external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::Status,
+                        sea_orm::sea_query::Expr::value("running"),
+                    )
+                    .col_expr(
+                        external_services::Column::UpdatedAt,
+                        sea_orm::sea_query::Expr::value(now),
+                    )
+                    .filter(external_services::Column::Id.eq(service.id))
+                    .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
+                    .filter(
+                        external_services::Column::UpdatedAt.lt(now - CLUSTER_CLAIM_STALE_AFTER),
+                    )
+                    .exec(self.db.as_ref())
+                    .await;
+                match recovered {
+                    Ok(result) if result.rows_affected > 0 => {
+                        warn!(
+                            service_id = service.id,
+                            cluster = %service.name,
+                            claimed_at = %service.updated_at,
+                            "Cluster was left 'restarting' by a member restart that did not \
+                             finish; returned it to 'running' so its members are checked again"
+                        );
+                        // Boot only starts the role reconciler of running
+                        // clusters. Idempotent when one is already running.
+                        self.spawn_role_reconciler(service.id, service.name.clone())
+                            .await;
+                        Some(claim)
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        warn!(
+                            service_id = service.id,
+                            cluster = %service.name,
+                            %error,
+                            "Could not return a cluster with an abandoned member restart to \
+                             'running'"
+                        );
+                        None
+                    }
+                }
+            }
+            AbandonedClaim::Start => {
+                warn!(
+                    service_id = service.id,
+                    cluster = %service.name,
+                    claimed_at = %service.updated_at,
+                    "Cluster was left 'starting' by a Start that did not finish; finishing it"
+                );
+                match self
+                    .run_cluster_lifecycle(service.id, ClusterLifecycleAction::Start)
+                    .await
+                {
+                    Ok(()) => {
+                        info!(
+                            service_id = service.id,
+                            cluster = %service.name,
+                            "Finished the interrupted Start of the cluster"
+                        );
+                        Some(claim)
+                    }
+                    // Refused (another action took it first) or members
+                    // failed; a failure is recorded on the cluster.
+                    Err(error) => {
+                        warn!(
+                            service_id = service.id,
+                            cluster = %service.name,
+                            %error,
+                            "Could not finish the interrupted Start of the cluster"
+                        );
+                        None
+                    }
+                }
+            }
         }
-        let recovered = external_services::Entity::update_many()
+    }
+
+    /// End the member restart's claim on cluster `service_id`, only while
+    /// it still holds it.
+    async fn release_member_restart_claim(&self, service_id: i32) -> Result<(), sea_orm::DbErr> {
+        external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
                 sea_orm::sea_query::Expr::value("running"),
             )
             .col_expr(
                 external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(now),
+                sea_orm::sea_query::Expr::value(Utc::now()),
             )
-            .filter(external_services::Column::Id.eq(service.id))
-            .filter(
-                external_services::Column::Status.eq(ClusterLifecycleAction::Start.claim_status()),
-            )
-            .filter(external_services::Column::UpdatedAt.lt(now - CLUSTER_CLAIM_STALE_AFTER))
+            .filter(external_services::Column::Id.eq(service_id))
+            .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
             .exec(self.db.as_ref())
-            .await;
-        match recovered {
-            Ok(result) if result.rows_affected > 0 => {
-                warn!(
-                    service_id = service.id,
-                    cluster = %service.name,
-                    claimed_at = %service.updated_at,
-                    "Cluster was left 'starting' by a start that did not finish; returned it to \
-                     'running' so its members are checked and started again"
-                );
-                // A Start that died before it finished never started the
-                // role reconciler, which only boot starts for running
-                // clusters. Idempotent when one is already running.
-                self.spawn_role_reconciler(service.id, service.name.clone())
-                    .await;
-                true
-            }
-            Ok(_) => false,
-            Err(error) => {
-                warn!(
-                    service_id = service.id,
-                    cluster = %service.name,
-                    %error,
-                    "Could not return a cluster with an abandoned 'starting' claim to 'running'"
-                );
-                false
-            }
-        }
+            .await
+            .map(|_| ())
     }
 
     /// Claim cluster `service_id` for restarting members, only while it is
-    /// `running`: under the row lock, move it to `starting` as a Start does.
-    /// `Ok(None)` when it is not running (an operator stopped it, or another
-    /// action holds it). Released with
-    /// [`Self::release_cluster_claim`]`(.., Start, "running", ..)`.
+    /// `running`: under the row lock, move it to
+    /// [`MEMBER_RESTART_CLAIM_STATUS`], which an operator's Stop or Start
+    /// treats as busy until it is released or stale. `Ok(None)` when it is
+    /// not running (an operator stopped it, or another action holds it).
+    /// Released with `release_member_restart_claim`.
     pub(super) async fn claim_running_cluster_for_member_restart(
         &self,
         service_id: i32,
@@ -941,7 +1020,7 @@ impl ExternalServiceManager {
             }
             external_services::ActiveModel {
                 id: Set(service_id),
-                status: Set(ClusterLifecycleAction::Start.claim_status().to_string()),
+                status: Set(MEMBER_RESTART_CLAIM_STATUS.to_string()),
                 updated_at: Set(Utc::now()),
                 ..Default::default()
             }
