@@ -12,6 +12,40 @@ use sea_orm::{
 use temps_entities::{external_services, service_members};
 use tracing::{debug, error, info, warn};
 
+/// Why a cluster Stop could not stop one member
+/// (see `ExternalServiceManager::stop_member_recorded_first`). Its text
+/// goes into the Stop's report, after the member's name.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum MemberStopError {
+    /// Nothing changed: the container was not touched.
+    #[error(
+        "member {member_id}'s row could not be recorded {status} before stopping it: {source}"
+    )]
+    RecordBeforeStop {
+        member_id: i32,
+        status: &'static str,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+    /// The container could not be stopped; its row reads as before.
+    #[error("member {member_id} could not be stopped: {reason}")]
+    Stop { member_id: i32, reason: String },
+    /// The container could not be stopped, and its row could not be put
+    /// back, so it reads `status`, which nothing starts on its own.
+    #[error(
+        "member {member_id} could not be stopped: {reason}; its row still reads '{status}' \
+         because restoring '{previous}' failed: {source}"
+    )]
+    Restore {
+        member_id: i32,
+        reason: String,
+        status: &'static str,
+        previous: String,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+}
+
 impl ExternalServiceManager {
     /// Spawn the per-cluster Postgres role reconciler. Idempotent — if one is
     /// already running for `service_id`, returns immediately.
@@ -846,7 +880,10 @@ impl ExternalServiceManager {
                 // `running` would read as one that exited on its own, and
                 // the health monitor would start it again.
                 (ClusterLifecycleAction::Stop, Some(status)) => {
-                    self.stop_member_recorded_first(member, status).await
+                    // Text only here, for the Stop's report.
+                    self.stop_member_recorded_first(member, status)
+                        .await
+                        .map_err(|error| error.to_string())
                 }
                 (_, recorded) => match self.set_cluster_member_running(member, action).await {
                     Ok(()) => match recorded {
@@ -920,12 +957,14 @@ impl ExternalServiceManager {
     async fn stop_member_recorded_first(
         &self,
         member: &service_members::Model,
-        status: &str,
-    ) -> Result<(), String> {
+        status: &'static str,
+    ) -> Result<(), MemberStopError> {
         self.record_cluster_member_status(member.id, status)
             .await
-            .map_err(|e| {
-                format!("its row could not be recorded {status} before stopping it: {e}")
+            .map_err(|source| MemberStopError::RecordBeforeStop {
+                member_id: member.id,
+                status,
+                source,
             })?;
         let Err(reason) = self
             .set_cluster_member_running(member, ClusterLifecycleAction::Stop)
@@ -937,11 +976,17 @@ impl ExternalServiceManager {
             .record_cluster_member_status(member.id, &member.status)
             .await
         {
-            Ok(()) => Err(reason),
-            Err(e) => Err(format!(
-                "{reason}; its row still reads '{status}' because restoring '{}' failed: {e}",
-                member.status
-            )),
+            Ok(()) => Err(MemberStopError::Stop {
+                member_id: member.id,
+                reason,
+            }),
+            Err(source) => Err(MemberStopError::Restore {
+                member_id: member.id,
+                reason,
+                status,
+                previous: member.status.clone(),
+                source,
+            }),
         }
     }
 

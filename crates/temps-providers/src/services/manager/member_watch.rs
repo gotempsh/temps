@@ -33,7 +33,9 @@ pub const MEMBER_EXITED_STATUS: &str = "exited";
 
 /// `service_members.status` of a member whose removal has begun. Nothing
 /// starts it again: the watch only starts members still `exited` once it
-/// holds the cluster.
+/// holds the cluster, and a cluster Start skips it. A cluster Stop stops
+/// what is left of it, so a removal that was interrupted never blocks the
+/// cluster; removing the member again finishes it.
 pub const MEMBER_REMOVING_STATUS: &str = "removing";
 
 /// `external_services.status` of a running cluster while the health monitor
@@ -60,6 +62,10 @@ pub const MEMBER_RESTART_STABLE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// start is in flight: far below [`CLUSTER_CLAIM_STALE_AFTER`], so no Stop
 /// can take the cluster over while a member it would stop is being started.
 pub const MEMBER_RESTART_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// How long after its last refresh a member restart stops acting on its
+/// claim. Below [`CLUSTER_CLAIM_STALE_AFTER`], after which another action
+/// may take the claim over, with a margin for clock and scheduling delays.
+pub const MEMBER_RESTART_CLAIM_SELF_EXPIRY: Duration = Duration::from_secs(10 * 60);
 /// How long reading one member's container state may take: an agent that
 /// does not answer must not hold the whole health cycle.
 const MEMBER_OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -230,23 +236,45 @@ pub fn member_watch_decision(
     }
 }
 
-/// A member-restart claim this watch holds on cluster `service_id`. The
-/// claim's `updated_at`, written by this watch and refreshed before each
-/// member, is its fence: once a stale claim is taken over (by a Stop, a
-/// Start, or another watch after recovery) none of this watch's refreshes
-/// or its release match any more, so it starts nothing further and cannot
-/// release a claim that is not its own.
+/// A member-restart claim this watch holds on cluster `service_id`.
+///
+/// Its fence is its own age, not a value stored on the row: unrelated
+/// writes (a health result, a settings save) stamp the row's `updated_at`,
+/// so an equality check on it would lose the claim to them. A claim can
+/// only be taken over once it went [`CLUSTER_CLAIM_STALE_AFTER`] without a
+/// refresh. This watch stops refreshing, starting members and releasing as
+/// soon as its last successful refresh is [`MEMBER_RESTART_CLAIM_SELF_EXPIRY`]
+/// old, well before that, so it never acts on, or releases, a claim that
+/// another action took over after it went stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberRestartClaim {
     pub service_id: i32,
-    token: chrono::DateTime<Utc>,
+    /// When the claim was last taken or refreshed, read before the write.
+    refreshed_at: Instant,
 }
 
-/// A claim's fence: now, at the database's microsecond precision, so the
-/// value read back compares equal to the one written.
-fn member_restart_claim_token() -> chrono::DateTime<Utc> {
-    use chrono::SubsecRound;
-    Utc::now().trunc_subsecs(6)
+impl MemberRestartClaim {
+    /// Whether this watch may still act on the claim at `now`.
+    fn is_current(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.refreshed_at) < MEMBER_RESTART_CLAIM_SELF_EXPIRY
+    }
+}
+
+/// Why a member restart stopped starting members: its claim on the cluster
+/// is gone, or could not be confirmed.
+#[derive(Debug, thiserror::Error)]
+pub enum MemberRestartClaimLost {
+    #[error(
+        "the member restart claim on cluster {service_id} was taken over by another action, \
+         or is too old to act on"
+    )]
+    TakenOver { service_id: i32 },
+    #[error("the member restart claim on cluster {service_id} could not be refreshed: {source}")]
+    Refresh {
+        service_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
 }
 
 /// A cluster claim whose process died or whose release was never written.
@@ -826,7 +854,8 @@ impl ExternalServiceManager {
                     {
                         Ok(outcome) => outcome,
                         // Taken over: no later member may be started either.
-                        Err(reason) => {
+                        Err(lost) => {
+                            let reason = lost.to_string();
                             claim = Err(reason.clone());
                             MemberRestartOutcome::Skipped { reason }
                         }
@@ -873,7 +902,7 @@ impl ExternalServiceManager {
         state: &str,
         claim: &mut MemberRestartClaim,
         backoff: &MemberRestartBackoff,
-    ) -> Result<MemberRestartOutcome, String> {
+    ) -> Result<MemberRestartOutcome, MemberRestartClaimLost> {
         // Another watch of this cluster may have tried it since the gate was
         // first read, and then released the claim this one now holds.
         let attempt = match backoff.gate(member.id, Instant::now()) {
@@ -893,7 +922,9 @@ impl ExternalServiceManager {
                     member = %member.container_name,
                     "Not starting cluster member: the cluster was taken over by another action"
                 );
-                return Err("the cluster was taken over by another action".to_string());
+                return Err(MemberRestartClaimLost::TakenOver {
+                    service_id: service.id,
+                });
             }
             Err(error) => {
                 warn!(
@@ -902,9 +933,10 @@ impl ExternalServiceManager {
                     %error,
                     "Could not refresh the cluster's member restart claim; not starting members"
                 );
-                return Err(format!(
-                    "the cluster's claim could not be refreshed ({error})"
-                ));
+                return Err(MemberRestartClaimLost::Refresh {
+                    service_id: service.id,
+                    source: error,
+                });
             }
         }
         // What the row says now that the cluster is held: a Stop that
@@ -1154,13 +1186,18 @@ impl ExternalServiceManager {
         }
     }
 
-    /// End `claim` on its cluster, only while this watch still holds it:
-    /// a claim taken over after it went stale, even by another member
-    /// restart, is left alone. Returns whether the cluster was released.
+    /// End `claim` on its cluster, only while it is current (see
+    /// [`MemberRestartClaim`]): a claim that may have been taken over after
+    /// it went stale, even by another member restart, is left alone, and
+    /// stale-claim recovery returns the cluster to `running`. Returns
+    /// whether the cluster was released.
     pub(super) async fn release_member_restart_claim(
         &self,
         claim: &MemberRestartClaim,
     ) -> Result<bool, sea_orm::DbErr> {
+        if !claim.is_current(Instant::now()) {
+            return Ok(false);
+        }
         external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
@@ -1172,34 +1209,36 @@ impl ExternalServiceManager {
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
-            .filter(external_services::Column::UpdatedAt.eq(claim.token))
             .exec(self.db.as_ref())
             .await
             .map(|result| result.rows_affected > 0)
     }
 
     /// Refresh `claim` so it stays younger than
-    /// [`CLUSTER_CLAIM_STALE_AFTER`], only while this watch still holds it.
-    /// Returns whether it does.
+    /// [`CLUSTER_CLAIM_STALE_AFTER`], only while it is current and the
+    /// cluster still reads `restarting`. Returns whether this watch still
+    /// holds it.
     pub(super) async fn refresh_member_restart_claim(
         &self,
         claim: &mut MemberRestartClaim,
     ) -> Result<bool, sea_orm::DbErr> {
-        let token = member_restart_claim_token();
+        let now = Instant::now();
+        if !claim.is_current(now) {
+            return Ok(false);
+        }
         let refreshed = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(token),
+                sea_orm::sea_query::Expr::value(Utc::now()),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
-            .filter(external_services::Column::UpdatedAt.eq(claim.token))
             .exec(self.db.as_ref())
             .await?
             .rows_affected
             > 0;
         if refreshed {
-            claim.token = token;
+            claim.refreshed_at = now;
         }
         Ok(refreshed)
     }
@@ -1215,6 +1254,8 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<Option<MemberRestartClaim>, ExternalServiceError> {
+        // Read before the claim is written, so its age is never understated.
+        let claimed_at = Instant::now();
         let txn = self.db.begin().await?;
         let claimed: Result<Option<MemberRestartClaim>, ExternalServiceError> = async {
             let Some(service) = external_services::Entity::find_by_id(service_id)
@@ -1227,9 +1268,6 @@ impl ExternalServiceManager {
             if service.status != "running" {
                 return Ok(None);
             }
-            // `update_many`: a model save would stamp its own `updated_at`,
-            // and the claim is told apart by the one written here.
-            let token = member_restart_claim_token();
             external_services::Entity::update_many()
                 .col_expr(
                     external_services::Column::Status,
@@ -1237,12 +1275,15 @@ impl ExternalServiceManager {
                 )
                 .col_expr(
                     external_services::Column::UpdatedAt,
-                    sea_orm::sea_query::Expr::value(token),
+                    sea_orm::sea_query::Expr::value(Utc::now()),
                 )
                 .filter(external_services::Column::Id.eq(service_id))
                 .exec(&txn)
                 .await?;
-            Ok(Some(MemberRestartClaim { service_id, token }))
+            Ok(Some(MemberRestartClaim {
+                service_id,
+                refreshed_at: claimed_at,
+            }))
         }
         .await;
         match claimed {

@@ -419,7 +419,7 @@ pub(super) fn cluster_lifecycle_order<'a>(
     };
     let mut ordered: Vec<_> = members
         .iter()
-        .filter(|member| action == ClusterLifecycleAction::Stop || member.status != "failed")
+        .filter(|member| action == ClusterLifecycleAction::Stop || !member_is_never_started(member))
         .collect();
     ordered.sort_by_key(|m| (tier(m), m.ordinal));
     ordered
@@ -528,15 +528,22 @@ pub(super) fn cluster_status_before_claim(previous: &str) -> &str {
     }
 }
 
+/// Whether a cluster Start skips `member` and a Stop leaves its row as it
+/// is: one whose provisioning failed (Retry provisions it), and one being
+/// removed (`MEMBER_REMOVING_STATUS`), whose removal may have been
+/// interrupted. Stopping either's leftover container does not make it
+/// startable; removing it again does.
+pub(super) fn member_is_never_started(member: &service_members::Model) -> bool {
+    matches!(member.status.as_str(), "failed" | MEMBER_REMOVING_STATUS)
+}
+
 /// The status to record for `member` once `action` succeeded on it, or
-/// `None` to keep its row as is. A member whose provisioning failed stays
-/// `failed`: stopping its leftover container does not make it startable,
-/// and the next Start must keep skipping it.
+/// `None` to keep its row as is: see [`member_is_never_started`].
 pub(super) fn recorded_member_status(
     member: &service_members::Model,
     action: ClusterLifecycleAction,
 ) -> Option<&'static str> {
-    (member.status != "failed").then(|| action.member_status())
+    (!member_is_never_started(member)).then(|| action.member_status())
 }
 
 /// Treat members a failed cluster left `pending` or `creating` as failed.
@@ -563,11 +570,14 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 /// or is missing, see `MEMBER_EXITED_STATUS`) is settled: Stop records it
 /// stopped (a missing container has nothing left to stop, see
 /// [`member_without_container_counts_as_stopped`]), Start starts it, or
-/// reports that its container does not exist.
+/// reports that its container does not exist. A member being removed is
+/// settled too: Stop stops what is left of it and Start skips it (see
+/// [`member_is_never_started`]), so a removal that was interrupted never
+/// blocks the cluster's Stop or Start.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
     matches!(
         status,
-        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS
+        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS | MEMBER_REMOVING_STATUS
     )
 }
 
@@ -580,12 +590,13 @@ pub(super) fn cluster_member_is_settled(status: &str) -> bool {
 /// error: a retried Stop must pass members an earlier attempt already
 /// stopped instead of halting on them again.
 /// Whether a Stop may treat `member`'s missing container as stopped: a
-/// member whose provisioning failed may never have had one, and an
-/// `exited` one was found without it. Neither can be promoted, so passing
-/// it never risks the failover Stop's order avoids; halting on it would
-/// leave every later member running. Start still reports it.
+/// member whose provisioning failed may never have had one, a member being
+/// removed may have lost it already, and an `exited` one was found without
+/// it. None of them can be promoted, so passing it never risks the
+/// failover Stop's order avoids; halting on it would leave every later
+/// member running. Start still reports it.
 pub(super) fn member_without_container_counts_as_stopped(member: &service_members::Model) -> bool {
-    matches!(member.status.as_str(), "failed" | MEMBER_EXITED_STATUS)
+    member_is_never_started(member) || member.status == MEMBER_EXITED_STATUS
 }
 
 pub(super) fn remote_member_outcome(
@@ -1176,6 +1187,27 @@ mod tests {
             ClusterLifecycleAction::Start
         )
         .is_empty());
+    }
+
+    /// Greptile on #2267: a member an interrupted removal left `removing`
+    /// is settled, so it never blocks the cluster's Stop or Start: Stop
+    /// stops what is left of it (a missing container included) and keeps
+    /// its row, Start skips it.
+    #[test]
+    fn a_member_being_removed_is_settled_stopped_and_never_started() {
+        let removing = cluster_member(2, "replica", MEMBER_REMOVING_STATUS);
+        assert!(cluster_member_is_settled(MEMBER_REMOVING_STATUS));
+        assert!(member_is_never_started(&removing));
+        assert!(member_without_container_counts_as_stopped(&removing));
+        for action in [ClusterLifecycleAction::Stop, ClusterLifecycleAction::Start] {
+            assert_eq!(recorded_member_status(&removing, action), None);
+        }
+        let members = std::slice::from_ref(&removing);
+        assert_eq!(
+            cluster_lifecycle_order(members, None, ClusterLifecycleAction::Stop).len(),
+            1
+        );
+        assert!(cluster_lifecycle_order(members, None, ClusterLifecycleAction::Start).is_empty());
     }
 
     /// Greptile on #1366: a retried Stop/Start passes remote members an

@@ -339,6 +339,24 @@ fn backoff_measures_uptime_from_the_first_running_check() {
     assert!(backoff.is_empty());
 }
 
+/// A claim stops being acted on once its last refresh is the self-expiry
+/// old, before any other action may take it over.
+#[test]
+fn a_member_restart_claim_expires_before_it_can_be_taken_over() {
+    assert!(
+        MEMBER_RESTART_CLAIM_SELF_EXPIRY.as_secs() < CLUSTER_CLAIM_STALE_AFTER.num_seconds() as u64
+    );
+    assert!(MEMBER_RESTART_TIMEOUT < MEMBER_RESTART_CLAIM_SELF_EXPIRY);
+    let now = Instant::now();
+    let claim = |age: Duration| MemberRestartClaim {
+        service_id: 7,
+        refreshed_at: now.checked_sub(age).expect("the clock is past it"),
+    };
+    assert!(claim(Duration::ZERO).is_current(now));
+    assert!(claim(MEMBER_RESTART_CLAIM_SELF_EXPIRY - Duration::from_secs(1)).is_current(now));
+    assert!(!claim(MEMBER_RESTART_CLAIM_SELF_EXPIRY).is_current(now));
+}
+
 fn member_info(name: &str, status: &str) -> ServiceMemberInfo {
     crate::services::test_support::service_member_info(1, name, "replica", status)
 }
@@ -941,6 +959,11 @@ mod docker {
             .await
             .unwrap()
             .expect("a running cluster is claimed");
+        // This watch stalled: its claim went stale in the database and, by
+        // its own clock, past the point where it may act on it.
+        first.refreshed_at = Instant::now()
+            .checked_sub(MEMBER_RESTART_CLAIM_SELF_EXPIRY + Duration::from_secs(1))
+            .expect("the clock is past the self-expiry");
         let stale = hold_cluster(
             &manager,
             service_id,
@@ -962,7 +985,13 @@ mod docker {
         let outcome = manager
             .restart_member_under_claim(&service, &member, "exited", &mut first, &backoff)
             .await;
-        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            matches!(
+                outcome,
+                Err(MemberRestartClaimLost::TakenOver { service_id: id }) if id == service_id
+            ),
+            "{outcome:?}"
+        );
         assert!(!is_running(&containers, &container).await);
         assert!(backoff.is_empty(), "no attempt was made");
 
@@ -1145,11 +1174,13 @@ mod docker {
         let outcome = manager
             .restart_member_under_claim(&service, &member, "exited", &mut claim, &backoff)
             .await;
-        assert_eq!(
-            outcome,
-            Ok(MemberRestartOutcome::Skipped {
-                reason: format!("the member is now '{MEMBER_REMOVING_STATUS}'")
-            })
+        assert!(
+            matches!(
+                &outcome,
+                Ok(MemberRestartOutcome::Skipped { reason })
+                    if *reason == format!("the member is now '{MEMBER_REMOVING_STATUS}'")
+            ),
+            "{outcome:?}"
         );
         assert!(!is_running(&containers, &container).await);
         assert!(manager.release_member_restart_claim(&claim).await.unwrap());
@@ -1243,5 +1274,71 @@ mod docker {
             manager.get_service(service_id).await.unwrap().status,
             "running"
         );
+    }
+
+    /// Greptile on #2267: the claim was fenced on the row's `updated_at`,
+    /// which a health result or settings save also stamps, so such a write
+    /// made the restart lose its own claim and leave the cluster
+    /// `restarting` for the stale window. The claim survives them.
+    #[tokio::test]
+    async fn unrelated_writes_to_the_cluster_keep_the_member_restart_claim() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("unrelated");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "exited")]).await;
+        let mut claim = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("claim");
+        // A health check saves its result (the model save stamps `updated_at`).
+        external_services::ActiveModel {
+            id: Set(service_id),
+            health_status: Set(Some("degraded".to_string())),
+            ..Default::default()
+        }
+        .update(manager.db.as_ref())
+        .await
+        .unwrap();
+
+        assert!(manager
+            .refresh_member_restart_claim(&mut claim)
+            .await
+            .unwrap());
+        assert!(manager.release_member_restart_claim(&claim).await.unwrap());
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
+    }
+
+    /// Greptile on #2267: a member left `removing` by an interrupted removal
+    /// made every later cluster Stop and Start fail as "still being
+    /// provisioned". Stop stops what is left of it and Start skips it; its
+    /// row keeps saying `removing` until it is removed again.
+    #[tokio::test]
+    async fn an_interrupted_removal_never_blocks_stop_or_start() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("half-removed");
+        // Its container is already gone.
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[("replica", MEMBER_REMOVING_STATUS)],
+        )
+        .await;
+        for action in [ClusterLifecycleAction::Stop, ClusterLifecycleAction::Start] {
+            manager
+                .run_cluster_lifecycle(service_id, action)
+                .await
+                .unwrap_or_else(|error| panic!("{action:?}: {error}"));
+            assert_eq!(
+                member_status(&manager, service_id).await,
+                MEMBER_REMOVING_STATUS,
+                "{action:?}"
+            );
+        }
+        manager.stop_role_reconciler(service_id).await;
     }
 }
