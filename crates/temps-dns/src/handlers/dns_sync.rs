@@ -38,6 +38,8 @@ use axum::{
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{self, Problem};
+
+use crate::services::deployment_publisher::{scope_internal_names, ResolverScope};
 use temps_entities::{nodes, service_endpoints};
 use tracing::{error, warn};
 use utoipa::{IntoParams, ToSchema};
@@ -164,14 +166,14 @@ pub async fn get_dns_changes(
         .await
         .map_err(Problem::from)?;
 
+    // Each node's resolver answers an environment's name with that node's
+    // own internal proxy (ADR-104 D6). Done here, not in the agent, so an
+    // agent that predates it gets the right answer too.
+    let records = scope_internal_names(change_set.records, ResolverScope::Worker(node_id));
     Ok(Json(DnsChangesResponse {
         generation: change_set.generation,
         full_snapshot: change_set.full_snapshot,
-        records: change_set
-            .records
-            .into_iter()
-            .map(EndpointDto::from)
-            .collect(),
+        records: records.into_iter().map(EndpointDto::from).collect(),
         removed_ids: change_set.removed_ids,
     }))
 }

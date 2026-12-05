@@ -1,4 +1,4 @@
-FROM rust:1-slim AS pty-agent-builder
+FROM rust:1-slim-trixie AS pty-agent-builder
 WORKDIR /build
 # Copy the whole pty-agent context at once — Cargo needs the manifest and
 # the src tree in a consistent state before it'll resolve anything.
@@ -15,7 +15,7 @@ RUN cargo build --release --bin temps-pty-agent \
 # The daemon runs as a different uid (1001) and holds the workspace's
 # deployment token in its own memory + a 0600 env file the user can't
 # read. See temps-git-credential/src/lib.rs for the full architecture.
-FROM rust:1-slim AS git-credential-builder
+FROM rust:1-slim-trixie AS git-credential-builder
 WORKDIR /build
 COPY git-credential/ ./
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
@@ -23,12 +23,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 RUN cargo build --release --bin temps-git-credential-helper --bin temps-git-credential-daemon \
     && strip target/release/temps-git-credential-helper \
     && strip target/release/temps-git-credential-daemon
-FROM python:3.12-slim
+FROM python:3.15-slim-trixie
 ENV DEBIAN_FRONTEND=noninteractive
-ENV PATH=/home/temps/.local/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PATH=/home/temps/.local/bin:/usr/local/bun/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl jq sudo unzip dtach socat nodejs wget tmux bubblewrap && rm -rf /var/lib/apt/lists/*
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash \
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s "bun-v1.4.5" \
     && ln -s /usr/local/bun/bin/bun /usr/local/bin/bun \
     && ln -s /usr/local/bun/bin/bunx /usr/local/bin/bunx
 # Install GitHub CLI from official apt repo
@@ -38,7 +38,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | t
     && apt-get update && apt-get install -y --no-install-recommends gh && rm -rf /var/lib/apt/lists/*
 # Install GitLab CLI (glab) from official release tarball
 RUN GLAB_ARCH=$(dpkg --print-architecture) \
-    && GLAB_VERSION=1.91.0 \
+    && GLAB_VERSION=1.135.0 \
     && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${GLAB_ARCH}.tar.gz" -o /tmp/glab.tar.gz \
     && tar -xzf /tmp/glab.tar.gz -C /tmp \
     && mv /tmp/bin/glab /usr/local/bin/glab \
@@ -112,7 +112,7 @@ RUN curl -fsSL https://claude.ai/install.sh | bash \
     && echo 'export PATH=/home/temps/.local/bin:/home/temps/.bun/bin:/home/temps/.opencode/bin:$PATH' >> /home/temps/.bashrc
 # Codex installs via `bun add -g` into ~/.bun. Two snags worth knowing:
 #
-#  1. `oven/bun:latest` bakes `BUN_INSTALL_BIN=/usr/local/bin` into the
+#  1. The `oven/bun` image bakes `BUN_INSTALL_BIN=/usr/local/bin` into the
 #     image env. That overrides BUN_INSTALL for the symlink step, so
 #     `bun add -g` (running here as the unprivileged `temps` user) tries
 #     to write its bin shim to /usr/local/bin and fails with EACCES. We

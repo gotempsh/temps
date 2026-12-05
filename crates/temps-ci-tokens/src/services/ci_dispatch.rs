@@ -1756,9 +1756,9 @@ mod tests {
         axum::http::StatusCode::NOT_FOUND.into_response()
     }
     fn identity_key() -> (jsonwebtoken::EncodingKey, serde_json::Value) {
-        let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
-        let public = rsa::RsaPublicKey::from(&private);
-        let jwk = serde_json::json!({"keys": [{"kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig", "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()), "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be())}]});
+        let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let public = private.to_public_key();
+        let jwk = serde_json::json!({"keys": [{"kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig", "n": URL_SAFE_NO_PAD.encode(public.n_bytes()), "e": URL_SAFE_NO_PAD.encode(public.e_bytes())}]});
         let key = jsonwebtoken::EncodingKey::from_rsa_pem(
             private.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes(),
         )

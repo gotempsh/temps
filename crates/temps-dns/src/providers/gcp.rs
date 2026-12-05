@@ -265,27 +265,33 @@ impl GcpProvider {
         let message = format!("{}.{}", header_b64, claims_b64);
 
         // Sign with RSA private key
-        let signature = self.sign_rs256(&message, &self.credentials.private_key)?;
+        let signature = Self::sign_rs256(&message, &self.credentials.private_key)?;
         let signature_b64 = URL_SAFE_NO_PAD.encode(&signature);
 
         Ok(format!("{}.{}", message, signature_b64))
     }
 
-    /// Sign message with RS256 (RSA-SHA256)
-    fn sign_rs256(&self, message: &str, private_key_pem: &str) -> Result<Vec<u8>, DnsError> {
-        use rsa::pkcs1v15::SigningKey;
+    /// Sign `message` with RS256: RSASSA-PKCS1-v1_5 over SHA-256 (RFC 7518
+    /// §3.3), which encodes the SHA-256 DigestInfo prefix into the signature
+    /// (RFC 8017 §9.2). Google's token endpoint verifies exactly that, so an
+    /// unprefixed signature is rejected as an invalid JWT signature.
+    fn sign_rs256(message: &str, private_key_pem: &str) -> Result<Vec<u8>, DnsError> {
         use rsa::pkcs8::DecodePrivateKey;
-        use rsa::signature::{SignatureEncoding, Signer};
-        use rsa::RsaPrivateKey;
-        use sha2_010::Sha256;
+        use rsa::sha2::Sha256;
 
-        let private_key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
-            .map_err(|e| DnsError::InvalidCredentials(format!("Invalid private key: {}", e)))?;
+        let private_key = rsa::PrivateKey::from_pkcs8_pem(private_key_pem).map_err(|e| {
+            DnsError::InvalidCredentials(format!(
+                "GCP service account private_key is not a PKCS#8 RSA key: {e}"
+            ))
+        })?;
 
-        let signing_key = SigningKey::<Sha256>::new_unprefixed(private_key);
-        let signature = signing_key.sign(message.as_bytes());
-
-        Ok(signature.to_vec())
+        private_key
+            .pkcs1v15_sign::<Sha256>(message.as_bytes())
+            .map_err(|e| {
+                DnsError::InvalidCredentials(format!(
+                    "Signing the GCP service account JWT assertion with RS256 failed: {e}"
+                ))
+            })
     }
 
     /// Send one authenticated request and return its status and body,
@@ -1017,6 +1023,46 @@ impl DnsProvider for GcpProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A standard RS256 verifier (PKCS#1 v1.5 with the SHA-256 DigestInfo
+    /// prefix) must accept the JWT assertion signature. A signature produced
+    /// without the prefix verifies only against an unprefixed key, which is
+    /// what Google's token endpoint rejected.
+    #[test]
+    fn sign_rs256_produces_a_standard_rs256_signature() {
+        use rsa::pkcs1v15::{Signature, VerifyingKey};
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        use rsa::sha2::Sha256;
+        use rsa::signature::Verifier;
+
+        let private_key = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
+        let pem = private_key
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("PKCS#8 PEM");
+        let message = "eyJhbGciOiJSUzI1NiJ9.eyJzY29wZSI6ImRucyJ9";
+
+        let signature_bytes = GcpProvider::sign_rs256(message, &pem).expect("RS256 signature");
+        let signature = Signature::try_from(signature_bytes.as_slice()).expect("signature bytes");
+
+        VerifyingKey::<Sha256>::new(private_key.to_public_key())
+            .verify(message.as_bytes(), &signature)
+            .expect("a prefixed RS256 verifier accepts the signature");
+        assert!(
+            VerifyingKey::<Sha256>::new_unprefixed(private_key.to_public_key())
+                .verify(message.as_bytes(), &signature)
+                .is_err(),
+            "the signature must carry the DigestInfo prefix"
+        );
+    }
+
+    #[test]
+    fn sign_rs256_rejects_a_key_that_is_not_pkcs8_rsa() {
+        let err = GcpProvider::sign_rs256("header.claims", "not a key").expect_err("invalid key");
+        assert!(
+            matches!(&err, DnsError::InvalidCredentials(msg) if msg.contains("PKCS#8 RSA key")),
+            "unexpected error: {err:?}"
+        );
+    }
 
     #[test]
     fn test_normalize_domain() {
