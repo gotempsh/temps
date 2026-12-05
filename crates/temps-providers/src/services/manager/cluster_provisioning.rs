@@ -1165,6 +1165,17 @@ impl ExternalServiceManager {
         // Capture name before we move `service` into the ActiveModel below.
         let service_name = service.name.clone();
 
+        // Readiness gate: containers running and registered with the monitor
+        // is not enough. Linked apps log in as the managed superuser, whose
+        // password each data node sets from a background loop once
+        // PostgreSQL accepts connections. Only mark the cluster running once
+        // that login works on the primary (re-applying the password if the
+        // primary refuses it); otherwise the error fails the cluster with
+        // the service, the member and the reason. Members are kept so their
+        // logs can be read; Retry rebuilds them.
+        self.gate_cluster_on_superuser_login(service_id, &service_name)
+            .await?;
+
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();
         service_update.status = Set("running".to_string());

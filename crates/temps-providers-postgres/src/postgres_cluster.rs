@@ -521,12 +521,133 @@ fi"#;
 /// psql (`:'var'`) and `format()` (`%I` / `%L`), never spliced as text, so
 /// any user-chosen password is safe. `password_encryption` is pinned so
 /// the stored password is always a SCRAM verifier.
-const APP_USER_SQL: &str = r#"SET password_encryption = 'scram-sha-256';
+macro_rules! app_user_sql {
+    () => {
+        r#"SET password_encryption = 'scram-sha-256';
 SELECT format('CREATE ROLE %I LOGIN SUPERUSER', :'app_user')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user')\gexec
 SELECT format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', :'app_user', :'app_password')\gexec
 SELECT format('CREATE DATABASE %I OWNER %I', :'app_db', :'app_user')
-WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'app_db')\gexec"#;
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'app_db')\gexec"#
+    };
+}
+/// [`app_user_sql!`] as a constant, for the tests that pin its contents;
+/// production embeds it through [`NODE_APP_USER_APPLY_FN`].
+#[cfg(test)]
+const APP_USER_SQL: &str = app_user_sql!();
+
+/// Exit status of [`NODE_APP_USER_APPLY_FN`] (and of
+/// [`PostgresClusterService::superuser_repair_command`]) when the member is a
+/// standby: it is read-only, and the managed superuser reaches it from the
+/// primary through replication.
+pub const SUPERUSER_APPLY_STANDBY_EXIT: i64 = 3;
+/// Exit status when PostgreSQL on the member does not accept local
+/// connections yet (still starting, cloning, or down).
+pub const SUPERUSER_APPLY_UNREACHABLE_EXIT: i64 = 4;
+/// Exit status when PostgreSQL answered as a primary but the statements
+/// failed. psql's own output is withheld: it can echo the statement, and the
+/// statement carries the password.
+pub const SUPERUSER_APPLY_FAILED_EXIT: i64 = 5;
+
+/// Data node: shell function `temps_apply_app_user`, which creates or
+/// updates the configured application superuser (`POSTGRES_USER` /
+/// `POSTGRES_PASSWORD`) and its database (`POSTGRES_DB`) on this member,
+/// once, if it is the primary. Expects `NODE_PORT`.
+///
+/// Returns 0 when applied, [`SUPERUSER_APPLY_STANDBY_EXIT`] on a standby,
+/// [`SUPERUSER_APPLY_UNREACHABLE_EXIT`] when PostgreSQL does not answer and
+/// [`SUPERUSER_APPLY_FAILED_EXIT`] when the statements failed. Shared by the
+/// entrypoint's retry loop ([`NODE_APP_USER_LOOP`]) and the control plane's
+/// repair ([`PostgresClusterService::superuser_repair_command`]), so both
+/// run exactly the same SQL.
+///
+/// The SQL is a fixed, quoted heredoc (`<<'SQL_EOF'`): the shell expands
+/// nothing in it. The user, password and database travel as psql variables
+/// and are quoted by psql (`:'var'`) and by `format()` (`%I` identifier, `%L`
+/// literal), so a password containing `'`, `$`, backticks or backslashes can
+/// neither break nor extend the SQL. The file is made readable to the
+/// `postgres` user `gosu` drops to (it is created 600 root:root), and psql's
+/// output is discarded because an error can echo the statement.
+const NODE_APP_USER_APPLY_FN: &str = concat!(
+    r#"temps_apply_app_user() {
+  local IN_RECOVERY SQL_FILE STATUS=0
+  IN_RECOVERY=$(gosu postgres psql -X -At -p "$NODE_PORT" -d postgres -c 'SELECT pg_is_in_recovery()' 2>/dev/null || true)
+  case "$IN_RECOVERY" in
+    f) ;;
+    t) return 3 ;;
+    *) return 4 ;;
+  esac
+  SQL_FILE=$(mktemp /tmp/temps-app-user-XXXXXX.sql) || return 5
+  cat > "$SQL_FILE" <<'SQL_EOF'
+"#,
+    app_user_sql!(),
+    r#"
+SQL_EOF
+  chmod 644 "$SQL_FILE"
+  gosu postgres psql -X -q -p "$NODE_PORT" -d postgres -v ON_ERROR_STOP=1 \
+    -v app_user="$POSTGRES_USER" -v app_password="$POSTGRES_PASSWORD" -v app_db="$POSTGRES_DB" \
+    -f "$SQL_FILE" >/dev/null 2>&1 || STATUS=5
+  rm -f "$SQL_FILE"
+  return "$STATUS"
+}"#
+);
+
+/// Data node, entrypoint: keep applying the managed superuser until it is
+/// set on a primary. Starts a background job.
+///
+/// pg_auto_failover's initdb leaves the superuser without a password, so
+/// every remote login fails until the password is set, and it can only be
+/// set once PostgreSQL accepts connections, which on a fresh member is after
+/// `pg_autoctl create` registered with the monitor and (for a standby)
+/// cloned the primary. That takes as long as it takes: an image pull, a slow
+/// monitor or a large base backup can push it past any fixed window. The
+/// loop this replaces gave up silently after 60 attempts (about two
+/// minutes); a primary that came up later was left without the password
+/// while the service reported `running`. So this loop never gives up on a
+/// node that may still become primary:
+///
+/// - not answering yet: retry with a backoff capped at 30 s, and say so in
+///   the container log every few minutes;
+/// - a standby: keep watching every 15 s. The role normally arrives through
+///   replication, but if the password was never set on the old primary, or
+///   this standby had not replayed it yet when it was promoted, the new
+///   primary must set it itself, and this loop is still here to do it;
+/// - a primary: apply it and stop.
+///
+/// The control plane checks the result independently (the cluster
+/// readiness gate and the health monitor's self-heal), so a member restarted
+/// after this loop ended is covered too. The password is never printed.
+const NODE_APP_USER_LOOP: &str = r#"(
+  ATTEMPT=0
+  DELAY=2
+  REPORTED_STANDBY=
+  while :; do
+    ATTEMPT=$((ATTEMPT + 1))
+    APPLY_STATUS=0
+    temps_apply_app_user || APPLY_STATUS=$?
+    case "$APPLY_STATUS" in
+      0)
+        echo "temps: set the password of the managed superuser on this primary (attempt $ATTEMPT)" >&2
+        exit 0
+        ;;
+      3)
+        if [ -z "$REPORTED_STANDBY" ]; then
+          echo "temps: this member is a standby; the managed superuser arrives from the primary, and is set here if this member is promoted" >&2
+          REPORTED_STANDBY=1
+        fi
+        DELAY=15
+        ;;
+      *)
+        if [ $((ATTEMPT % 10)) -eq 1 ]; then
+          echo "temps: cannot set the password of the managed superuser yet (PostgreSQL on port $NODE_PORT: status $APPLY_STATUS, attempt $ATTEMPT); retrying until it accepts connections" >&2
+        fi
+        DELAY=$((DELAY * 2))
+        if [ "$DELAY" -gt 30 ]; then DELAY=30; fi
+        ;;
+    esac
+    sleep "$DELAY"
+  done
+) &"#;
 
 /// Data node, application auth: choose the method of the application
 /// catch-all rules (`host`/`hostssl all all 0.0.0.0/0` and `::/0`).
@@ -843,6 +964,48 @@ fi"#
         vec!["bash".to_string(), "-c".to_string(), script.join("\n")]
     }
 
+    /// Command that sets the managed superuser's password (and creates the
+    /// role and database if missing) once, inside a running data node
+    /// (`docker exec`, as root). Used by the control plane when it cannot
+    /// log in with the stored credentials.
+    ///
+    /// The container's own environment supplies `NODE_PORT`; the caller
+    /// passes [`Self::superuser_repair_env`] as the exec environment, so the
+    /// stored credentials, not whatever the container was created with, are
+    /// applied, and the password never appears in the command line. Exits 0
+    /// when applied, or with [`SUPERUSER_APPLY_STANDBY_EXIT`],
+    /// [`SUPERUSER_APPLY_UNREACHABLE_EXIT`] or [`SUPERUSER_APPLY_FAILED_EXIT`]
+    /// and a one-line reason on stderr that never contains the password.
+    pub fn superuser_repair_command() -> Vec<String> {
+        let script = [
+            NODE_APP_USER_APPLY_FN,
+            r#"APPLY_STATUS=0
+temps_apply_app_user || APPLY_STATUS=$?
+case "$APPLY_STATUS" in
+  0) ;;
+  3) echo "temps: this member is a standby (in recovery); the managed superuser can only be set on the primary" >&2 ;;
+  4) echo "temps: PostgreSQL on port $NODE_PORT is not accepting local connections" >&2 ;;
+  *) echo "temps: PostgreSQL on port $NODE_PORT refused the statements that set the managed superuser '$POSTGRES_USER' (psql output withheld: it can contain the password)" >&2 ;;
+esac
+exit "$APPLY_STATUS""#,
+        ]
+        .join("\n");
+        vec!["bash".to_string(), "-c".to_string(), script]
+    }
+
+    /// Exec environment for [`Self::superuser_repair_command`].
+    pub fn superuser_repair_env(
+        username: &str,
+        password: &str,
+        database: &str,
+    ) -> HashMap<String, String> {
+        HashMap::from([
+            ("POSTGRES_USER".to_string(), username.to_string()),
+            ("POSTGRES_PASSWORD".to_string(), password.to_string()),
+            ("POSTGRES_DB".to_string(), database.to_string()),
+        ])
+    }
+
     /// Build the startup command for the monitor container.
     ///
     /// The hostname is passed via the `MONITOR_HOSTNAME` environment variable
@@ -980,61 +1143,15 @@ fi"#
                 "  done",
                 ") &",
                 // Separate background loop: ensure the configured app user
-                // exists with the configured password, idempotently.
-                //
-                // Why a separate loop: pg_auto_failover's initdb leaves local
-                // connections on `trust`, so the superuser has no
-                // password, so external md5 auth always fails until we
-                // ALTER it. We can't run this synchronously at script
-                // top because Postgres isn't listening yet; we can't
-                // batch it with the HBA patcher (which exits on first
-                // patch) because Postgres might come up *after* the HBA
-                // patcher finishes. So this is its own loop that retries
-                // every 2s until the ALTER succeeds, then exits.
-                //
-                // The SQL is a fixed, quoted heredoc (`<<'SQL_EOF'`): the
-                // shell expands nothing in it. The user, password and
-                // database travel as psql variables and are quoted by
-                // psql (`:'var'`) and by `format()` (`%I` identifier,
-                // `%L` literal), so a password containing `'`, `$`,
-                // backticks or backslashes can neither break nor extend
-                // the SQL. (Splicing `${POSTGRES_PASSWORD}` into
-                // `PASSWORD '...'` let a `'` in a user-chosen password
-                // inject SQL running as superuser.)
-                //
-                // `password_encryption` is pinned for the session so the
-                // app user always stores a SCRAM verifier, which the
-                // `scram-sha-256` catch-all rule above requires.
-                //
-                // A standby is read-only and receives the role from the
-                // primary through replication, so it skips the ALTER.
-                //
-                // We chmod the file 644 so `gosu postgres psql` (which
-                // drops to the postgres user) can read it — without
-                // this it lives as 600 root:root, every retry hits
-                // EACCES, the loop times out and the password never
-                // gets ALTERed, breaking auth for every external
-                // caller including Browse Data.
-                "(",
-                "  SQL_FILE=$(mktemp /tmp/temps-app-user-XXXX.sql)",
-                "  cat > \"$SQL_FILE\" <<'SQL_EOF'",
-                APP_USER_SQL,
-                "SQL_EOF",
-                "  chmod 644 \"$SQL_FILE\"",
-                "  for _ in $(seq 1 60); do",
-                "    IN_RECOVERY=$(gosu postgres psql -X -At -p \"$NODE_PORT\" -d postgres -c 'SELECT pg_is_in_recovery()' 2>/dev/null || true)",
-                "    if [ \"$IN_RECOVERY\" = t ]; then",
-                "      break",
-                "    fi",
-                "    if [ \"$IN_RECOVERY\" = f ] && gosu postgres psql -X -q -p \"$NODE_PORT\" -d postgres -v ON_ERROR_STOP=1 \\",
-                "      -v app_user=\"$POSTGRES_USER\" -v app_password=\"$POSTGRES_PASSWORD\" -v app_db=\"$POSTGRES_DB\" \\",
-                "      -f \"$SQL_FILE\" >/dev/null 2>&1; then",
-                "      break",
-                "    fi",
-                "    sleep 2",
-                "  done",
-                "  rm -f \"$SQL_FILE\"",
-                ") &",
+                // exists with the configured password, idempotently. It
+                // runs beside `pg_autoctl create`/`run` because PostgreSQL
+                // is not listening yet, and it never gives up while this
+                // member may still become primary: see NODE_APP_USER_LOOP.
+                // `password_encryption` is pinned so the app user always
+                // stores a SCRAM verifier, which the `scram-sha-256`
+                // catch-all rule above requires.
+                NODE_APP_USER_APPLY_FN,
+                NODE_APP_USER_LOOP,
                 NODE_PGPASS_SNIPPET,
                 "if ! gosu postgres pg_autoctl config get --pgdata \"$PGDATA\" postgresql.pgdata >/dev/null 2>&1; then",
                 "  gosu postgres pg_autoctl create postgres \\",
@@ -2767,7 +2884,243 @@ host app_db app_user 10.0.0.0/8 md5
             .expect("recovery probe");
         let alter = script.find("-f \"$SQL_FILE\"").expect("SQL applied");
         assert!(probe < alter);
-        assert!(script.contains("if [ \"$IN_RECOVERY\" = f ] && gosu postgres psql"));
+        assert!(script.contains("    t) return 3 ;;"));
+    }
+
+    /// `APP_USER_SQL` and the SQL in [`NODE_APP_USER_APPLY_FN`] come from
+    /// the same macro; this pins that the function really embeds it.
+    #[test]
+    fn app_user_apply_fn_embeds_app_user_sql() {
+        assert!(NODE_APP_USER_APPLY_FN.contains(&format!("<<'SQL_EOF'\n{APP_USER_SQL}\nSQL_EOF")));
+        assert_eq!(SUPERUSER_APPLY_STANDBY_EXIT, 3);
+        assert_eq!(SUPERUSER_APPLY_UNREACHABLE_EXIT, 4);
+        assert_eq!(SUPERUSER_APPLY_FAILED_EXIT, 5);
+        assert!(NODE_APP_USER_APPLY_FN.contains("*) return 4 ;;"));
+        assert!(NODE_APP_USER_APPLY_FN.contains("|| STATUS=5"));
+    }
+
+    /// Password used by the app-user script tests; must never be printed.
+    const APP_USER_TEST_PASSWORD: &str = "app-Secret-7c1e";
+
+    /// Fake `gosu`: `psql -c 'SELECT pg_is_in_recovery()'` fails (server not
+    /// up) for the first `$DOWN_PROBES` calls, answers `t` (standby) for the
+    /// next `$STANDBY_PROBES`, then `f`; `psql -f` records the application
+    /// and the password it was handed, and fails when `$APPLY_FAILS` is set.
+    #[cfg(unix)]
+    const FAKE_APP_USER_GOSU: &str = r#"#!/bin/bash
+shift 2
+case " $* " in
+  *pg_is_in_recovery*)
+    n=$(cat "$STATE/probes" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$STATE/probes"
+    if [ "$n" -le "$DOWN_PROBES" ]; then
+      echo "psql: error: connection to server on socket failed" >&2
+      exit 2
+    fi
+    if [ "$n" -le $((DOWN_PROBES + STANDBY_PROBES)) ]; then echo t; else echo f; fi
+    ;;
+  *" -f "*)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        app_password=*) printf '%s' "${1#app_password=}" > "$STATE/password" ;;
+        -f) grep -q "ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L" "$2" || exit 9 ;;
+      esac
+      shift
+    done
+    if [ -n "$APPLY_FAILS" ]; then
+      echo "ERROR: ALTER ROLE app PASSWORD '$POSTGRES_PASSWORD'" >&2
+      exit 3
+    fi
+    echo applied >> "$STATE/applied"
+    ;;
+esac
+exit 0
+"#;
+
+    #[cfg(unix)]
+    struct AppUserRun {
+        status: Option<i32>,
+        stdout: String,
+        stderr: String,
+        probes: u32,
+        applied: u32,
+        password_seen: String,
+    }
+
+    /// Run `script` with [`FAKE_APP_USER_GOSU`], `sleep` stubbed and
+    /// `mktemp` confined to a scratch directory (which must be empty again
+    /// afterwards). `None` when bash is unavailable.
+    #[cfg(unix)]
+    fn run_app_user_script(
+        script: &str,
+        down_probes: u32,
+        standby_probes: u32,
+        apply_fails: bool,
+    ) -> Option<AppUserRun> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let state = dir.path().join("state");
+        let scratch = dir.path().join("tmp");
+        for d in [&bin, &state, &scratch] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let write_exec = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exec("gosu", FAKE_APP_USER_GOSU);
+        write_exec("sleep", "#!/bin/sh\nexit 0\n");
+        write_exec(
+            "mktemp",
+            &format!(
+                "#!/bin/sh\nexec /usr/bin/mktemp \"{}/app-user.XXXXXX\"\n",
+                scratch.display()
+            ),
+        );
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("STATE", &state)
+            .env("DOWN_PROBES", down_probes.to_string())
+            .env("STANDBY_PROBES", standby_probes.to_string())
+            .env("APPLY_FAILS", if apply_fails { "1" } else { "" })
+            .env("NODE_PORT", "5432")
+            .env("POSTGRES_USER", "app")
+            .env("POSTGRES_PASSWORD", APP_USER_TEST_PASSWORD)
+            .env("POSTGRES_DB", "appdb")
+            .output()
+            .ok()?;
+        let leftovers: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
+        assert!(leftovers.is_empty(), "SQL file left behind: {leftovers:?}");
+        let read = |name: &str| std::fs::read_to_string(state.join(name)).unwrap_or_default();
+        Some(AppUserRun {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            probes: read("probes").trim().parse().unwrap_or(0),
+            applied: read("applied").lines().count() as u32,
+            password_seen: read("password"),
+        })
+    }
+
+    /// The entrypoint's app-user loop, run in the foreground to completion.
+    #[cfg(unix)]
+    fn entrypoint_app_user_loop() -> String {
+        format!("{NODE_APP_USER_APPLY_FN}\n{NODE_APP_USER_LOOP}\nwait $!")
+    }
+
+    /// Regression: the loop gave up after 60 attempts (about two minutes)
+    /// and a primary whose PostgreSQL came up later never got the password.
+    /// It must keep going past that window and apply it once it can.
+    #[cfg(unix)]
+    #[test]
+    fn app_user_loop_keeps_retrying_past_a_slow_start_until_it_applies() {
+        let Some(run) = run_app_user_script(&entrypoint_app_user_loop(), 150, 0, false) else {
+            eprintln!("bash unavailable; skipping");
+            return;
+        };
+        assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+        assert_eq!(
+            run.probes, 151,
+            "one probe per attempt until PostgreSQL answered"
+        );
+        assert_eq!(run.applied, 1, "applied exactly once");
+        assert_eq!(run.password_seen, APP_USER_TEST_PASSWORD);
+        assert!(
+            run.stderr
+                .contains("cannot set the password of the managed superuser yet")
+                && run.stderr.contains("attempt 141"),
+            "progress is reported periodically: {}",
+            run.stderr
+        );
+        assert!(run
+            .stderr
+            .contains("set the password of the managed superuser on this primary (attempt 151)"));
+        assert!(!run.stderr.contains(APP_USER_TEST_PASSWORD));
+        assert!(!run.stdout.contains(APP_USER_TEST_PASSWORD));
+    }
+
+    /// A standby does not stop watching: if it is promoted before the
+    /// password reached it (or it was never set on the old primary), it
+    /// sets it itself as soon as it is the primary.
+    #[cfg(unix)]
+    #[test]
+    fn app_user_loop_on_a_standby_applies_the_password_once_promoted() {
+        let Some(run) = run_app_user_script(&entrypoint_app_user_loop(), 3, 40, false) else {
+            eprintln!("bash unavailable; skipping");
+            return;
+        };
+        assert_eq!(run.status, Some(0), "stderr: {}", run.stderr);
+        assert_eq!(run.applied, 1);
+        assert_eq!(run.probes, 44);
+        assert_eq!(
+            run.stderr.matches("this member is a standby").count(),
+            1,
+            "standby reported once: {}",
+            run.stderr
+        );
+    }
+
+    /// The repair the control plane execs: applies once on a primary,
+    /// refuses on a standby or a server that is down, with a distinct exit
+    /// status and a reason, and never prints the password, even when psql's
+    /// own error output would contain it.
+    #[cfg(unix)]
+    #[test]
+    fn superuser_repair_command_applies_once_and_explains_refusals() {
+        let script = PostgresClusterService::superuser_repair_command()[2].clone();
+        let Some(primary) = run_app_user_script(&script, 0, 0, false) else {
+            eprintln!("bash unavailable; skipping");
+            return;
+        };
+        assert_eq!(primary.status, Some(0), "stderr: {}", primary.stderr);
+        assert_eq!((primary.probes, primary.applied), (1, 1));
+        assert_eq!(primary.password_seen, APP_USER_TEST_PASSWORD);
+
+        let standby = run_app_user_script(&script, 0, 5, false).unwrap();
+        assert_eq!(standby.status, Some(SUPERUSER_APPLY_STANDBY_EXIT as i32));
+        assert_eq!(standby.applied, 0);
+        assert!(standby.stderr.contains("standby"), "{}", standby.stderr);
+
+        let down = run_app_user_script(&script, 5, 0, false).unwrap();
+        assert_eq!(down.status, Some(SUPERUSER_APPLY_UNREACHABLE_EXIT as i32));
+        assert!(
+            down.stderr.contains("not accepting local connections"),
+            "{}",
+            down.stderr
+        );
+
+        let refused = run_app_user_script(&script, 0, 0, true).unwrap();
+        assert_eq!(refused.status, Some(SUPERUSER_APPLY_FAILED_EXIT as i32));
+        assert!(
+            refused.stderr.contains("refused the statements"),
+            "{}",
+            refused.stderr
+        );
+
+        for run in [&primary, &standby, &down, &refused] {
+            assert!(
+                !run.stderr.contains(APP_USER_TEST_PASSWORD),
+                "{}",
+                run.stderr
+            );
+            assert!(
+                !run.stdout.contains(APP_USER_TEST_PASSWORD),
+                "{}",
+                run.stdout
+            );
+        }
+        // The password travels in the exec environment, never the command.
+        assert!(!script.contains(APP_USER_TEST_PASSWORD));
+        let env =
+            PostgresClusterService::superuser_repair_env("app", APP_USER_TEST_PASSWORD, "appdb");
+        assert_eq!(env["POSTGRES_PASSWORD"], APP_USER_TEST_PASSWORD);
+        assert_eq!(env["POSTGRES_USER"], "app");
+        assert_eq!(env["POSTGRES_DB"], "appdb");
     }
 
     #[test]
@@ -3620,6 +3973,143 @@ mod scram_docker_tests {
                 )
                 .await;
             assert!(code == 0 && out.contains('1'), "app user login after upgrade: {out}");
+        })
+        .catch_unwind()
+        .await;
+        fx.cleanup().await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The reported failure, on a real cluster: the first primary never set
+    /// the managed superuser's password (its entrypoint loop had given up
+    /// before PostgreSQL came up), so apps were refused. After a failover
+    /// the promoted standby, whose loop kept watching, must set it; and the
+    /// repair the control plane execs must put it back on the primary after
+    /// it is lost, and refuse on a standby.
+    #[tokio::test]
+    async fn managed_superuser_is_set_after_a_failover_and_repaired_on_the_primary() {
+        let Some(mut fx) = Fixture::new().await else {
+            return;
+        };
+        let suffix = &fx.network[fx.network.len() - 8..];
+        let svc = PostgresClusterService::new(format!("suit{suffix}"));
+        let auth = ClusterAuthSecrets::generate();
+        let password = "SuperuserSecret456";
+        let config = PostgresClusterConfig {
+            database: "appdb".to_string(),
+            username: "appuser".to_string(),
+            password: Some(password.to_string()),
+            max_connections: 100,
+            replicas: 1,
+            docker_image: None,
+            ssl_mode: "prefer".to_string(),
+        };
+        let monitor = svc.monitor_container_name();
+        let n1 = svc.node_container_name(1);
+        let n2 = svc.node_container_name(2);
+        let members: Vec<ClusterMemberSpec> = (0..3)
+            .map(|ordinal| ClusterMemberSpec {
+                role: if ordinal == 0 { "monitor" } else { "replica" }.to_string(),
+                node_id: None,
+                ordinal,
+                hostname: Some(if ordinal == 0 {
+                    monitor.clone()
+                } else {
+                    svc.node_container_name(ordinal)
+                }),
+            })
+            .collect();
+        let login = |host: &str| {
+            format!(
+                "PGPASSFILE=/dev/null PGPASSWORD={password} PGCONNECT_TIMEOUT=5 psql -X -At \
+                 \"host={host} port=5432 user=appuser dbname=appdb sslmode=require\" -c 'SELECT 1' 2>&1"
+            )
+        };
+
+        let result = std::panic::AssertUnwindSafe(async {
+            for spec in &members {
+                let params = svc.build_member_params(
+                    spec,
+                    &config,
+                    &monitor,
+                    5432,
+                    5432,
+                    crate::externalsvc::ServiceResourceLimits::default(),
+                    &auth,
+                );
+                let mut command = params.command.clone().expect("member command");
+                if spec.ordinal == 1 {
+                    // The first primary never sets the password.
+                    let original = command[2].clone();
+                    command[2] = original.replace(NODE_APP_USER_LOOP, "true");
+                    assert_ne!(command[2], original, "entrypoint runs NODE_APP_USER_LOOP");
+                }
+                fx.run(&params.container_name, &params.environment, command)
+                    .await;
+                if spec.ordinal == 1 {
+                    fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+                        .await;
+                }
+            }
+            fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+                .await;
+            fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+                .await;
+
+            let (code, out) = fx.sh(&n2, &login(&n1)).await;
+            assert_ne!(code, 0, "precondition: the first primary refuses the app user: {out}");
+
+            // Failover: the standby's loop is still watching and sets the
+            // password as soon as it is the primary.
+            controlled_failover(&fx, &monitor).await;
+            fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(240))
+                .await;
+            let start = Instant::now();
+            loop {
+                let (code, out) = fx.sh(&n1, &login(&n2)).await;
+                if code == 0 && out.contains('1') {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "the promoted primary never set the managed superuser: {out}\n{}",
+                    fx.describe(&n2).await
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+
+            // The control plane's repair refuses on the demoted member...
+            fx.wait_for(&monitor, &n1, "secondary", Duration::from_secs(240))
+                .await;
+            let repair = PostgresClusterService::superuser_repair_command();
+            let env = PostgresClusterService::superuser_repair_env("appuser", password, "appdb");
+            let (code, out) = fx.exec(&n1, repair.clone(), &env).await;
+            assert_eq!(code, SUPERUSER_APPLY_STANDBY_EXIT, "standby: {out}");
+            assert!(!out.contains(password), "{out}");
+
+            // ...and puts a lost password back on the primary.
+            let (code, out) = fx
+                .sh(
+                    &n2,
+                    "gosu postgres psql -X -q -p 5432 -d postgres -c 'ALTER ROLE appuser PASSWORD NULL'",
+                )
+                .await;
+            assert_eq!(code, 0, "wipe the password: {out}");
+            let (code, out) = fx.sh(&n1, &login(&n2)).await;
+            assert_ne!(code, 0, "apps are refused without the password: {out}");
+            assert!(out.contains("password authentication failed"), "{out}");
+            let (code, out) = fx.exec(&n2, repair, &env).await;
+            assert_eq!(code, 0, "repair on the primary: {out}");
+            assert!(!out.contains(password), "{out}");
+            let (code, out) = fx.sh(&n1, &login(&n2)).await;
+            assert!(code == 0 && out.contains('1'), "login after the repair: {out}");
+            // The members' own logs never carry it either.
+            for node in [&n1, &n2] {
+                let logs = fx.describe(node).await;
+                assert!(!logs.contains(password), "{node} logged the password:\n{logs}");
+            }
         })
         .catch_unwind()
         .await;
