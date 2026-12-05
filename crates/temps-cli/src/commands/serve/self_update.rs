@@ -104,6 +104,15 @@ async fn refresh_lock_capacity_warning(state: &RwLock<UpdaterState>, database_ur
     }
 }
 
+/// The public ports a `temps serve` process serves, and the signal that its
+/// own proxy holds them: what decides whether an update left them serving.
+pub struct PublicListeners {
+    /// `--address` and `--tls-address` under `--role=all`; empty under
+    /// `--role=console`, whose proxy is another process.
+    pub addresses: Vec<String>,
+    pub bound: temps_proxy::fatal_service::ListenersBound,
+}
+
 /// Replaces the on-disk binary and exits so the supervisor restarts it.
 pub struct BinarySelfUpdater {
     /// Binary that gets replaced — the running executable, symlinks resolved.
@@ -131,6 +140,9 @@ pub struct BinarySelfUpdater {
     /// (`--role=all`): an update is a success only once they accept
     /// connections. Empty when another process does (`--role=console`).
     public_listeners: Vec<String>,
+    /// Turns true once this process's own proxy holds those listeners. A
+    /// connection alone could be answered by another program on the port.
+    listeners_bound: temps_proxy::fatal_service::ListenersBound,
 }
 
 impl BinarySelfUpdater {
@@ -150,7 +162,7 @@ impl BinarySelfUpdater {
         update_status: Arc<UpdateStatusSlot>,
         database_url: String,
         pre_migration_backup: bool,
-        public_listeners: Vec<String>,
+        public: PublicListeners,
     ) -> Self {
         let binary_path = std::env::current_exe()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -177,7 +189,8 @@ impl BinarySelfUpdater {
             state: Arc::new(RwLock::new(UpdaterState::default())),
             database_url,
             pre_migration_backup,
-            public_listeners,
+            public_listeners: public.addresses,
+            listeners_bound: public.bound,
         };
 
         let last_attempt = updater.reconcile_journal();
@@ -205,9 +218,10 @@ impl BinarySelfUpdater {
     }
 
     /// Decide an attempt left `pending` by [`Self::reconcile_journal`]: a
-    /// success once every public listener accepts connections, a failure if
-    /// one still does not after [`LISTENER_CONFIRM_DEADLINE`]. Returns at once
-    /// when nothing waits. Run once per process, after startup begins.
+    /// success once this process's proxy holds every public listener and
+    /// each accepts connections, a failure if that is still not so after
+    /// [`LISTENER_CONFIRM_DEADLINE`]. Returns at once when nothing waits. Run
+    /// once per process, after startup begins.
     pub(crate) async fn confirm_public_listeners(&self) {
         self.confirm_public_listeners_within(LISTENER_CONFIRM_DEADLINE, LISTENER_PROBE_INTERVAL)
             .await;
@@ -227,18 +241,34 @@ impl BinarySelfUpdater {
         let Some(mut attempt) = waiting else {
             return;
         };
-        let outcome =
-            super::listener_probe::wait_for_listeners(&self.public_listeners, deadline, interval)
-                .await;
+        let started = tokio::time::Instant::now();
+        // Bound by this process first: before that, whatever answers on the
+        // port (another program, the startup bind check) is not the proxy.
+        let outcome = if self.listeners_bound.wait(deadline).await {
+            super::listener_probe::wait_for_listeners(
+                &self.public_listeners,
+                deadline.saturating_sub(started.elapsed()),
+                interval,
+            )
+            .await
+        } else {
+            Err(self.public_listeners.clone())
+        };
         record_listener_outcome(&mut attempt, outcome, &self.binary_path, deadline);
 
-        let Ok(mut state) = self.state.write() else {
-            return;
-        };
-        // A newer attempt started meanwhile owns the journal now.
-        let still_ours = state.last_attempt.as_ref().is_some_and(|current| {
-            current.started_at == attempt.started_at && current.status == SelfUpdateStatus::Pending
-        });
+        // The journal is written under the state lock, which a new attempt
+        // takes in `try_claim` before it writes its own journal. So either
+        // this write lands first and the new attempt's replaces it, or a new
+        // attempt is under way (or done) and this one is no longer the last.
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_ours = !state.phase.is_active()
+            && state.last_attempt.as_ref().is_some_and(|current| {
+                current.started_at == attempt.started_at
+                    && current.status == SelfUpdateStatus::Pending
+            });
         if !still_ours {
             return;
         }
@@ -1532,7 +1562,7 @@ fn record_listener_outcome(
                 None => String::new(),
             };
             attempt.error = Some(format!(
-                "Restarted on {target}, but nothing accepts connections on {} {} s after it \
+                "Restarted on {target}, but its proxy was not serving {} {} s after it \
                  started, so applications are unreachable. Its log names the cause: a bind \
                  error means another program holds the port.{rollback}",
                 refused.join(", "),
@@ -1594,822 +1624,4 @@ fn write_journal(path: &Path, attempt: &SelfUpdateAttempt) -> anyhow::Result<()>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::commands::upgrade::{update_verdict, update_verdict_with, OrderingEvidence};
-
-    fn published(rfc3339: &str) -> Option<chrono::DateTime<Utc>> {
-        Some(
-            chrono::DateTime::parse_from_rfc3339(rfc3339)
-                .unwrap()
-                .with_timezone(&Utc),
-        )
-    }
-
-    #[test]
-    fn test_implicit_downgrade_across_channels_is_refused() {
-        // A nightly host switched to beta, where the newest beta predates it.
-        let nightly = "v0.1.0-nightly.20261004.32a8e9c1";
-        let verdict = update_verdict_with(
-            nightly,
-            "v0.1.0-beta.56",
-            &OrderingEvidence {
-                current_published_at: published("2026-10-04T03:40:00Z"),
-                latest_published_at: published("2026-09-20T12:00:00Z"),
-                ..OrderingEvidence::default()
-            },
-        );
-        let err = ensure_not_implicit_downgrade(
-            Some(verdict),
-            UpgradeChannel::Beta,
-            nightly,
-            "v0.1.0-beta.56",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Refusing to downgrade"), "{err}");
-        assert!(err.contains("'beta' channel"), "{err}");
-    }
-
-    #[test]
-    fn test_newer_beta_is_installed_over_an_older_nightly() {
-        // Before the fix every `0.1.0-nightly.*` outranked every
-        // `0.1.0-beta.*`, so this was refused as a downgrade.
-        let nightly = "v0.1.0-nightly.20261128.4e35ef2b2";
-        let verdict = update_verdict_with(
-            nightly,
-            "v0.1.0-beta.67",
-            &OrderingEvidence {
-                current_published_at: published("2026-11-28T03:40:00Z"),
-                latest_published_at: published("2026-12-01T10:00:00Z"),
-                ..OrderingEvidence::default()
-            },
-        );
-        assert!(ensure_not_implicit_downgrade(
-            Some(verdict),
-            UpgradeChannel::Beta,
-            nightly,
-            "v0.1.0-beta.67",
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn test_release_that_cannot_be_ordered_is_refused_unless_pinned() {
-        let err = ensure_not_implicit_downgrade(
-            Some(update_verdict(
-                "v0.1.0-beta.67",
-                "v0.1.0-nightly.20261128.4e35ef2b2",
-            )),
-            UpgradeChannel::Nightly,
-            "v0.1.0-beta.67",
-            "v0.1.0-nightly.20261128.4e35ef2b2",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Could not establish"), "{err}");
-        assert!(
-            err.contains("pin v0.1.0-nightly.20261128.4e35ef2b2"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn test_build_without_a_version_tag_needs_a_pinned_release() {
-        // A fork's own tag, or a development build: the release may be older.
-        for current in ["v2026.12-custom", "local-dev"] {
-            let verdict = update_verdict(current, "v0.1.0");
-            assert_eq!(verdict, UpdateVerdict::Incomparable);
-            let err = ensure_not_implicit_downgrade(
-                Some(verdict),
-                UpgradeChannel::Stable,
-                current,
-                "v0.1.0",
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("Could not establish"), "{err}");
-            assert!(err.contains(current), "{err}");
-            assert!(err.contains("pin v0.1.0"), "{err}");
-            assert!(
-                ensure_not_implicit_downgrade(None, UpgradeChannel::Stable, current, "v0.1.0")
-                    .is_ok()
-            );
-        }
-    }
-
-    #[test]
-    fn test_pinned_rollback_and_real_upgrades_are_allowed() {
-        assert!(ensure_not_implicit_downgrade(
-            None,
-            UpgradeChannel::Beta,
-            "v0.1.0-nightly.20261004.32a8e9c1",
-            "v0.1.0-beta.56",
-        )
-        .is_ok());
-        assert!(ensure_not_implicit_downgrade(
-            Some(update_verdict(
-                "v0.1.0-nightly.20261003.6f74680e",
-                "v0.1.0-nightly.20261004.32a8e9c1"
-            )),
-            UpgradeChannel::Nightly,
-            "v0.1.0-nightly.20261003.6f74680e",
-            "v0.1.0-nightly.20261004.32a8e9c1",
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn test_redact_dsn_strips_credentials() {
-        let line = "error connecting to postgresql://app:hunter2@db:5432/temps: connection refused";
-        let redacted = redact_dsn(line);
-        assert!(!redacted.contains("hunter2"), "{redacted}");
-        assert!(!redacted.contains("app:"), "{redacted}");
-        assert!(redacted.contains("***@db:5432/temps"), "{redacted}");
-    }
-
-    #[test]
-    fn test_redact_dsn_leaves_credential_free_lines_untouched() {
-        let line = "FATAL: password authentication failed for user \"app\"";
-        assert_eq!(redact_dsn(line), line);
-    }
-
-    #[test]
-    fn test_redact_dsn_leaves_url_without_userinfo_untouched() {
-        let line = "fetching https://example.com/releases/latest";
-        assert_eq!(redact_dsn(line), line);
-    }
-
-    #[test]
-    fn test_redact_dsn_handles_multiple_urls_in_one_line() {
-        let line = "postgres://a:b@host1/db and postgres://c:d@host2/db";
-        let redacted = redact_dsn(line);
-        assert!(!redacted.contains("a:b"), "{redacted}");
-        assert!(!redacted.contains("c:d"), "{redacted}");
-        assert_eq!(
-            redacted,
-            "postgres://***@host1/db and postgres://***@host2/db"
-        );
-    }
-
-    fn updater(
-        dir: &Path,
-        disabled_by_flag: bool,
-        supervisor: SupervisorKind,
-    ) -> BinarySelfUpdater {
-        BinarySelfUpdater {
-            // A path inside the temp dir: present and writable, so the write
-            // check passes and the test exercises the blocker being asserted.
-            binary_path: dir.join("temps"),
-            data_dir: dir.to_path_buf(),
-            disabled_by_flag,
-            supervisor,
-            topology_caveat: None,
-            update_status: Arc::new(UpdateStatusSlot::new()),
-            state: Arc::new(RwLock::new(UpdaterState::default())),
-            // Tests don't exercise the migrate subprocess, so the URL value
-            // doesn't matter — it only needs to be present in the struct.
-            database_url: String::new(),
-            pre_migration_backup: false,
-            public_listeners: Vec::new(),
-        }
-    }
-
-    /// Settings-backed policy for tests: enabled/disabled, channel inferred.
-    fn policy(enabled: bool) -> SelfUpdatePolicy {
-        SelfUpdatePolicy {
-            enabled,
-            channel: None,
-        }
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("temps-self-update-test-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        std::fs::write(dir.join("temps"), b"#!/bin/sh\n").expect("write fake binary");
-        dir
-    }
-
-    #[test]
-    fn test_flag_blocks_even_when_everything_else_is_fine() {
-        let dir = temp_dir("flag");
-        let cap = updater(&dir, true, SupervisorKind::Systemd).capability(&policy(true));
-        assert!(!cap.can_apply);
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByFlag));
-        // The reason must say the flag cannot be cleared from the UI, or an
-        // admin will hunt for a toggle that does not exist.
-        assert!(cap.reason.unwrap().contains("--disable-self-update"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_flag_wins_over_settings_toggle() {
-        // Both off: the flag is the one the operator cannot undo in the UI, so
-        // it must be the reported blocker.
-        let dir = temp_dir("flag-wins");
-        let cap = updater(&dir, true, SupervisorKind::Systemd).capability(&policy(false));
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledByFlag));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_settings_toggle_blocks() {
-        let dir = temp_dir("setting");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(false));
-        assert!(!cap.can_apply);
-        assert_eq!(cap.blocker, Some(SelfUpdateBlocker::DisabledBySetting));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_container_installs_with_a_caveat_instead_of_being_refused() {
-        let dir = temp_dir("container");
-        let cap = updater(&dir, false, SupervisorKind::Container).capability(&policy(true));
-        // The operator asked for the binary to be updated; a container is a
-        // reason to warn, not to refuse.
-        assert!(cap.can_apply, "blocked by {:?}", cap.blocker);
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Manual);
-        // ...but they must be told the swap does not survive a recreate.
-        let caveat = cap.caveat.expect("container needs a caveat");
-        assert!(
-            caveat.contains("recreating") || caveat.contains("recreate"),
-            "{caveat}"
-        );
-        // The durable fix points at the image, not `temps upgrade`.
-        assert!(cap.manual_command.contains("docker"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_unsupervised_installs_without_restarting() {
-        let dir = temp_dir("unsupervised");
-        let cap = updater(&dir, false, SupervisorKind::None).capability(&policy(true));
-        // Installing still works with no supervisor — only the restart is out
-        // of reach, and that is stated rather than used as a refusal.
-        assert!(cap.can_apply, "blocked by {:?}", cap.blocker);
-        assert_eq!(cap.blocker, None);
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Manual);
-        let caveat = cap.caveat.expect("manual restart needs a caveat");
-        assert!(caveat.contains("restart it"), "{caveat}");
-        assert_eq!(cap.manual_command, "temps upgrade");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_supervised_install_restarts_automatically_and_has_no_caveat() {
-        let dir = temp_dir("supervised-mode");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
-        assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
-        assert_eq!(cap.caveat, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_split_topology_caveat_is_kept_alongside_the_restart_caveat() {
-        let dir = temp_dir("caveats");
-        let mut u = updater(&dir, false, SupervisorKind::None);
-        u.topology_caveat = Some("Console only; restart the proxy too.".to_string());
-        let caveat = u.capability(&policy(true)).caveat.expect("both caveats");
-        assert!(caveat.contains("restart it"), "{caveat}");
-        assert!(caveat.contains("restart the proxy too"), "{caveat}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_supervised_install_can_apply() {
-        let dir = temp_dir("ok");
-        let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
-        assert!(
-            cap.can_apply,
-            "blocked by {:?}: {:?}",
-            cap.blocker, cap.reason
-        );
-        assert_eq!(cap.blocker, None);
-        assert_eq!(cap.phase, SelfUpdatePhase::Idle);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_refused_when_disabled_reports_blocker() {
-        let dir = temp_dir("start-refused");
-        let err = updater(&dir, false, SupervisorKind::Systemd)
-            .start(None, Some(1), &policy(false))
-            .expect_err("must refuse when disabled in settings");
-        assert_eq!(err.blocker(), Some(SelfUpdateBlocker::DisabledBySetting));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_rejects_a_bad_version_without_claiming_the_updater() {
-        // A typo must fail the request outright and leave the updater free,
-        // not occupy it and surface later as a background failure.
-        let dir = temp_dir("bad-version");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        let err = updater
-            .start(
-                Some("v/../../../../../owner/repo/releases/latest".to_string()),
-                Some(1),
-                &policy(true),
-            )
-            .expect_err("must reject a traversal-shaped version");
-        assert!(matches!(err, SelfUpdateError::InvalidVersion { .. }));
-        assert_eq!(
-            err.blocker(),
-            None,
-            "a bad argument is not an install blocker"
-        );
-        // Still idle, so a corrected retry works immediately.
-        assert_eq!(
-            updater.capability(&policy(true)).phase,
-            SelfUpdatePhase::Idle
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_start_refused_while_another_attempt_runs() {
-        let dir = temp_dir("start-busy");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        updater.set_phase(SelfUpdatePhase::Downloading, None);
-        let err = updater
-            .start(None, Some(1), &policy(true))
-            .expect_err("must refuse a concurrent attempt");
-        assert!(matches!(err, SelfUpdateError::AlreadyRunning { .. }));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_concurrent_starts_claim_the_updater_exactly_once() {
-        // Two callers racing on the same updater must not both win: they
-        // would share the binary, the .bak and the temp files, and can leave a
-        // truncated executable behind. The claim is a test-and-set under one
-        // lock, so exactly one wins however they interleave.
-        let dir = temp_dir("concurrent-claim");
-        let updater = Arc::new(updater(&dir, false, SupervisorKind::Systemd));
-
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let updater = updater.clone();
-                let accepted = accepted.clone();
-                let rejected = rejected.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    match updater.try_claim() {
-                        Ok(()) => accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                        Err(SelfUpdateError::AlreadyRunning { .. }) => {
-                            rejected.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                        }
-                        Err(e) => panic!("unexpected error: {e}"),
-                    };
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().expect("thread");
-        }
-
-        assert_eq!(
-            accepted.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "exactly one caller may claim the updater"
-        );
-        assert_eq!(rejected.load(std::sync::atomic::Ordering::SeqCst), 7);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_failed_phase_does_not_block_a_retry() {
-        // A previous failure must not wedge the updater — the operator has to
-        // be able to try again after fixing whatever broke.
-        let dir = temp_dir("retry");
-        let updater = updater(&dir, false, SupervisorKind::Systemd);
-        updater.set_phase(SelfUpdatePhase::Failed, Some("network down".to_string()));
-        let cap = updater.capability(&policy(true));
-        assert!(cap.can_apply);
-        assert_eq!(cap.phase, SelfUpdatePhase::Failed);
-        assert_eq!(cap.phase_error.as_deref(), Some("network down"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_pending_journal_resolves_to_succeeded_on_matching_version() {
-        let dir = temp_dir("journal-ok");
-        let running = current_version_tag();
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some(running.clone()),
-            status: SelfUpdateStatus::Pending,
-            started_at: Utc::now(),
-            finished_at: None,
-            triggered_by_user_id: Some(3),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: None,
-            migrations_total: None,
-        };
-        let path = dir.join(SELF_UPDATE_JOURNAL_FILE);
-        write_journal(&path, &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        assert!(resolved.finished_at.is_some());
-        // Resolution is persisted, so a later boot doesn't redo it.
-        let reread = read_journal(&path).expect("read").expect("entry");
-        assert_eq!(reread.status, SelfUpdateStatus::Succeeded);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An attempt that reached the running version, written by the process
-    /// that installed it, with where the old binary was kept.
-    fn pending_on_this_version(dir: &Path) -> SelfUpdateAttempt {
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some(current_version_tag()),
-            status: SelfUpdateStatus::Pending,
-            started_at: Utc::now(),
-            finished_at: None,
-            triggered_by_user_id: Some(3),
-            error: None,
-            previous_binary_path: Some("/usr/local/bin/temps.bak".to_string()),
-            migrations_applied: None,
-            migrations_total: None,
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-        attempt
-    }
-
-    /// The updater a `--role=all` process builds: it serves `listeners`.
-    fn serving(dir: &Path, listeners: Vec<String>) -> BinarySelfUpdater {
-        let mut updater = updater(dir, false, SupervisorKind::Systemd);
-        updater.public_listeners = listeners;
-        let last_attempt = updater.reconcile_journal();
-        updater.state.write().unwrap().last_attempt = last_attempt;
-        updater
-    }
-
-    /// Issue #2251: booting on the new version is not a success while the
-    /// public ports may still not serve; the attempt waits, on disk too, so
-    /// a process that dies before they do is not recorded as a success.
-    #[test]
-    fn test_matching_version_waits_for_the_public_ports_before_succeeding() {
-        let dir = temp_dir("journal-awaits-listeners");
-        pending_on_this_version(&dir);
-        let updater = serving(&dir, vec!["0.0.0.0:80".to_string()]);
-        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
-        assert_eq!(attempt.status, SelfUpdateStatus::Pending);
-        assert_eq!(attempt.finished_at, None);
-        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
-            .expect("read")
-            .expect("entry");
-        assert_eq!(reread.status, SelfUpdateStatus::Pending);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn test_public_ports_that_answer_make_the_update_succeed() {
-        let dir = temp_dir("journal-listeners-up");
-        pending_on_this_version(&dir);
-        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let updater = serving(&dir, vec![http.local_addr().unwrap().to_string()]);
-
-        updater
-            .confirm_public_listeners_within(
-                std::time::Duration::from_secs(5),
-                std::time::Duration::from_millis(50),
-            )
-            .await;
-
-        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
-        assert_eq!(attempt.status, SelfUpdateStatus::Succeeded);
-        assert!(attempt.finished_at.is_some());
-        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
-            .expect("read")
-            .expect("entry");
-        assert_eq!(reread.status, SelfUpdateStatus::Succeeded);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The issue's outage: the process runs the new version, its console
-    /// answers, and nothing serves the public port. The update fails, names
-    /// the port and says how to go back.
-    #[tokio::test]
-    async fn test_public_ports_that_never_answer_fail_the_update_with_a_rollback() {
-        let dir = temp_dir("journal-listeners-down");
-        pending_on_this_version(&dir);
-        let closed = {
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            socket.local_addr().unwrap().to_string()
-        };
-        let updater = serving(&dir, vec![closed.clone()]);
-
-        updater
-            .confirm_public_listeners_within(
-                std::time::Duration::from_millis(200),
-                std::time::Duration::from_millis(50),
-            )
-            .await;
-
-        let attempt = updater.state.read().unwrap().last_attempt.clone().unwrap();
-        assert_eq!(attempt.status, SelfUpdateStatus::Failed);
-        let error = attempt.error.expect("a failure explains itself");
-        assert!(error.contains(&closed), "{error}");
-        assert!(
-            error.contains("sudo mv /usr/local/bin/temps.bak"),
-            "{error}"
-        );
-        let reread = read_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE))
-            .expect("read")
-            .expect("entry");
-        assert_eq!(reread.status, SelfUpdateStatus::Failed);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Nothing waits when no update is pending: a normal boot never probes.
-    #[tokio::test]
-    async fn test_no_pending_update_means_no_check() {
-        let dir = temp_dir("journal-listeners-none");
-        let updater = serving(&dir, vec!["127.0.0.1:1".to_string()]);
-        updater
-            .confirm_public_listeners_within(
-                std::time::Duration::from_secs(60),
-                std::time::Duration::from_secs(1),
-            )
-            .await;
-        assert!(updater.state.read().unwrap().last_attempt.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_pending_journal_resolves_to_failed_on_version_mismatch() {
-        let dir = temp_dir("journal-fail");
-        let attempt = SelfUpdateAttempt {
-            from_version: current_version_tag(),
-            // A version we are demonstrably not running.
-            to_version: Some("v999.0.0".to_string()),
-            status: SelfUpdateStatus::Pending,
-            started_at: Utc::now(),
-            finished_at: None,
-            triggered_by_user_id: None,
-            error: None,
-            previous_binary_path: Some("/usr/local/bin/temps.bak".to_string()),
-            migrations_applied: None,
-            migrations_total: None,
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Failed);
-        let error = resolved.error.expect("failure must explain itself");
-        assert!(error.contains("v999.0.0"), "{error}");
-        // The operator needs to be told where the old binary went.
-        assert!(error.contains("/usr/local/bin/temps.bak"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_resolved_journal_is_left_alone() {
-        // Already-decided attempts must not be re-resolved on every boot,
-        // which would rewrite a success into a failure once the NEXT version
-        // is installed.
-        let dir = temp_dir("journal-stable");
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some("v0.0.2".to_string()),
-            status: SelfUpdateStatus::Succeeded,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: None,
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(2),
-            migrations_total: Some(2),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-        let resolved = updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        assert_eq!(resolved.to_version.as_deref(), Some("v0.0.2"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_installed_pending_restart_survives_a_restart_on_the_old_version() {
-        // The operator installed an update but has not restarted yet. Booting
-        // the OLD binary must not turn that into a failure — the new binary is
-        // still sitting there waiting.
-        let dir = temp_dir("journal-pending-restart");
-        let attempt = SelfUpdateAttempt {
-            from_version: current_version_tag(),
-            to_version: Some("v999.0.0".to_string()),
-            status: SelfUpdateStatus::InstalledPendingRestart,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: Some(1),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(0),
-            migrations_total: Some(0),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::None)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::InstalledPendingRestart);
-        assert_eq!(resolved.error, None, "waiting is not a failure");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_installed_pending_restart_resolves_once_the_new_version_boots() {
-        let dir = temp_dir("journal-pending-done");
-        let running = current_version_tag();
-        let attempt = SelfUpdateAttempt {
-            from_version: "v0.0.1".to_string(),
-            to_version: Some(running.clone()),
-            status: SelfUpdateStatus::InstalledPendingRestart,
-            started_at: Utc::now(),
-            finished_at: Some(Utc::now()),
-            triggered_by_user_id: Some(1),
-            error: None,
-            previous_binary_path: None,
-            migrations_applied: Some(1),
-            migrations_total: Some(1),
-        };
-        write_journal(&dir.join(SELF_UPDATE_JOURNAL_FILE), &attempt).expect("write journal");
-
-        let resolved = updater(&dir, false, SupervisorKind::None)
-            .reconcile_journal()
-            .expect("journal entry");
-        assert_eq!(resolved.status, SelfUpdateStatus::Succeeded);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_missing_journal_is_not_an_error() {
-        let dir = temp_dir("journal-absent");
-        assert!(updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_corrupt_journal_degrades_instead_of_failing_startup() {
-        let dir = temp_dir("journal-corrupt");
-        std::fs::write(dir.join(SELF_UPDATE_JOURNAL_FILE), "{not json").expect("write");
-        assert!(updater(&dir, false, SupervisorKind::Systemd)
-            .reconcile_journal()
-            .is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_preflight_rejects_a_binary_that_cannot_run() {
-        let dir = temp_dir("preflight");
-        let staged_path = dir.join("staged");
-        std::fs::write(&staged_path, b"definitely not an executable").unwrap();
-        // Not a valid executable — exec must fail, and the error must say the
-        // running version is untouched.
-        let err = preflight_staged_binary(&staged_path).expect_err("must reject");
-        assert!(err.to_string().contains("left untouched"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_preflight_accepts_valid_binary_after_staging_handle_is_closed() {
-        use std::io::Write;
-
-        let dir = temp_dir("preflight-valid");
-        let mut staged = create_upgrade_temp_file(&dir, ".temps-selfupdate-bin.")
-            .expect("create staged executable");
-        staged
-            .as_file_mut()
-            .write_all(b"#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\nexit 1\n")
-            .expect("write staged executable");
-
-        let staged_path = seal_staged_binary(staged).expect("seal staged executable");
-        preflight_staged_binary(staged_path.as_ref())
-            .expect("a valid staged binary must execute after its write handle is closed");
-
-        drop(staged_path);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn migrate_child_takes_the_backup_only_when_serve_was_started_with_it() {
-        assert_eq!(
-            migrate_child_args(None),
-            vec!["migrate", "--yes", "--progress-format=json"]
-        );
-        assert_eq!(
-            migrate_child_args(Some(Path::new("/srv/temps-data"))),
-            vec![
-                "migrate",
-                "--yes",
-                "--progress-format=json",
-                "--pre-migration-backup",
-                "--data-dir",
-                "/srv/temps-data",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_backup_keeps_the_original_in_place() {
-        let dir = temp_dir("backup");
-        let binary = dir.join("temps");
-        let backup = backup_current_binary(&binary)
-            .expect("backup")
-            .expect("path");
-        assert!(binary.exists(), "the original must never be moved away");
-        assert!(backup.exists());
-        assert_eq!(
-            std::fs::read(&binary).unwrap(),
-            std::fs::read(&backup).unwrap()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_post_swap_migration_error_carries_to_version_and_backup_path() {
-        // This is the one failure mode that did not exist before migrations were
-        // added to the update flow: a failure AFTER the binary was replaced.
-        // The error must carry the `to_version` so the journal entry can record
-        // what binary is now on disk (not None, which would be wrong), and the
-        // `backup_path` so the operator knows how to recover.
-        let err = ExecuteError::PostSwapMigration {
-            to_version: "v0.2.0".to_string(),
-            backup_path: Some("/usr/local/bin/temps.bak".to_string()),
-            error: "migrate exited with code 1".to_string(),
-            migrations_applied: Some(2),
-            migrations_total: Some(5),
-        };
-
-        let msg = err.to_string();
-        // Must name the version that is now on disk.
-        assert!(msg.contains("v0.2.0"), "error message: {msg}");
-        // Must tell the operator where the old binary is.
-        assert!(msg.contains("temps.bak"), "error message: {msg}");
-        // Must NOT claim the running binary was untouched.
-        assert!(!msg.contains("left untouched"), "error message: {msg}");
-        // Must tell the operator to run migrate themselves.
-        assert!(
-            msg.contains("temps migrate") || msg.contains("migrate"),
-            "error message: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_migrating_phase_blocks_a_concurrent_trigger() {
-        // `Migrating` must be active (i.e. block a second trigger) so two
-        // concurrent updates can't race the migrate step against the same schema.
-        let dir = temp_dir("migrating-blocks");
-        let u = updater(&dir, false, SupervisorKind::Systemd);
-        u.set_phase(SelfUpdatePhase::Migrating, None);
-        let err = u
-            .start(None, Some(1), &policy(true))
-            .expect_err("must refuse while migrating");
-        assert!(matches!(err, SelfUpdateError::AlreadyRunning { .. }));
-        let cap = u.capability(&policy(true));
-        assert_eq!(cap.phase, SelfUpdatePhase::Migrating);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_capability_reports_migration_progress_from_state() {
-        // While migrating, the live progress fields should be visible in the
-        // capability so the frontend can show "2 of 5 migrations applied".
-        let dir = temp_dir("migration-progress");
-        let u = updater(&dir, false, SupervisorKind::Systemd);
-        {
-            let mut state = u.state.write().expect("write lock");
-            state.phase = SelfUpdatePhase::Migrating;
-            state.migrations_applied = Some(2);
-            state.migrations_total = Some(5);
-            state.current_migration_name = Some("m20260811_add_column".to_string());
-        }
-        let cap = u.capability(&policy(true));
-        assert_eq!(cap.phase, SelfUpdatePhase::Migrating);
-        assert_eq!(cap.migrations_applied, Some(2));
-        assert_eq!(cap.migrations_total, Some(5));
-        assert_eq!(
-            cap.current_migration_name.as_deref(),
-            Some("m20260811_add_column")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

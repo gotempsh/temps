@@ -981,7 +981,10 @@ pub fn setup_proxy_server(
 
     // A panic in the service (its listeners cannot bind) ends the process
     // instead of one thread, so the service manager sees it (issue #2251).
-    server.add_service(crate::fatal_service::ExitOnPanic::new(proxy_service));
+    server.add_service(crate::fatal_service::ExitOnPanic::new(
+        proxy_service,
+        proxy_config.listeners_bound.clone().unwrap_or_default(),
+    ));
 
     info!("Starting proxy server on {}", proxy_config.address);
     if let Some(ref tls_addr) = proxy_config.tls_address {

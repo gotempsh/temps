@@ -601,6 +601,7 @@ pub fn start_proxy_server(
     console_startup: Arc<temps_core::console_startup::ConsoleStartupState>,
     tunnel_origin: Option<Arc<temps_core::tunnel_origin::ControlPlaneTunnelOrigin>>,
     private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    listeners_bound: temps_proxy::fatal_service::ListenersBound,
 ) -> anyhow::Result<()> {
     let console_address = config.console_address.clone();
     let console_ingress_address = config.public_surface_address().map(str::to_string);
@@ -761,6 +762,8 @@ pub fn start_proxy_server(
         tunnel_origin,
         // ADR-115 D3: node 0's private addresses, once consented.
         private_ingress,
+        // Read by the self-updater (issue #2251).
+        listeners_bound: Some(listeners_bound),
     };
 
     info!(
