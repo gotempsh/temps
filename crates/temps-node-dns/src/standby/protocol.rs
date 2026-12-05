@@ -61,6 +61,7 @@ impl StandbyConfig {
         config.listen_addrs = self.listen_addrs.clone();
         config.upstream_resolvers = self.upstream_resolvers.clone();
         config.standby = true;
+        config.share_address = true;
         config
     }
 }

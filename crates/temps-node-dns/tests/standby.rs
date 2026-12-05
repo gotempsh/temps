@@ -102,6 +102,7 @@ fn agent_config(listen: SocketAddr, dir: &Path, upstream: SocketAddr) -> Resolve
     let mut config = ResolverConfig::new_local_feed(0, listen.ip(), dir.to_path_buf());
     config.listen_addrs = vec![listen];
     config.upstream_resolvers = vec![upstream];
+    config.share_address = true;
     config
 }
 

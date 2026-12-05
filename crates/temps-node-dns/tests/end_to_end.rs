@@ -59,6 +59,7 @@ fn make_resolver_config(
         control_plane_ca_pem: None,
         control_plane_legacy_cert_pem: None,
         standby: false,
+        share_address: true,
     };
     (cfg, listen)
 }

@@ -45,28 +45,32 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pending TCP connections the kernel queues per listener.
 const TCP_BACKLOG: i32 = 1024;
 
-/// A UDP socket on `addr` that shares the address with other sockets of the
-/// same user (`SO_REUSEPORT`). The agent's resolver and the node's standby
-/// resolver ([`crate::standby`]) both bind the bridge address: while the
-/// agent is down the standby answers, and when the agent comes back it binds
-/// next to the standby before the standby lets go, so no query finds the
-/// address unbound. Only another process of this user can join the group;
-/// a foreign resolver on the address still fails the bind as before.
-fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+/// A UDP socket on `addr`. With `share`, it shares the address with other
+/// sockets of the same user (`SO_REUSEPORT`): the agent's resolver and the
+/// node's standby resolver ([`crate::standby`]) both bind the bridge
+/// address; while the agent is down the standby answers, and when the agent
+/// comes back it binds next to the standby before the standby lets go, so no
+/// query finds the address unbound. Only another process of this user can
+/// join the group; a foreign resolver on the address still fails the bind.
+/// Without `share` ([`ResolverConfig::share_address`]), any other socket on
+/// the address fails the bind.
+fn bind_udp(addr: SocketAddr, share: bool) -> std::io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    socket.set_reuse_port(share)?;
+    #[cfg(not(unix))]
+    let _ = share;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     UdpSocket::from_std(socket.into())
 }
 
 /// [`bind_udp`] for the TCP listener.
-fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+fn bind_tcp(addr: SocketAddr, share: bool) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -74,7 +78,9 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
     )?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    socket.set_reuse_port(share)?;
+    #[cfg(not(unix))]
+    let _ = share;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(TCP_BACKLOG)?;
@@ -314,15 +320,19 @@ impl ResolverHandle {
         let mut server = Server::new(SharedAuthority(authority.clone()));
 
         for addr in &config.listen_addrs {
-            let udp = bind_udp(*addr).map_err(|source| ResolverError::UdpBindFailed {
-                addr: *addr,
-                source,
+            let udp = bind_udp(*addr, config.share_address).map_err(|source| {
+                ResolverError::UdpBindFailed {
+                    addr: *addr,
+                    source,
+                }
             })?;
             server.register_socket(udp);
 
-            let tcp = bind_tcp(*addr).map_err(|source| ResolverError::TcpBindFailed {
-                addr: *addr,
-                source,
+            let tcp = bind_tcp(*addr, config.share_address).map_err(|source| {
+                ResolverError::TcpBindFailed {
+                    addr: *addr,
+                    source,
+                }
             })?;
             // 65535 = the maximum DNS-over-TCP message size (2-byte length
             // prefix), so a single response never has to be split.
@@ -491,9 +501,8 @@ mod tests {
         let handle = ResolverHandle::start(config.clone())
             .await
             .expect("first bind");
-        // The resolver shares its address (SO_REUSEPORT), so a second
-        // resolver would bind next to a leaked one. A plain bind only
-        // succeeds once nothing holds the address any more.
+        // A sharing resolver (SO_REUSEPORT) would bind next to a leaked
+        // one; a plain bind only succeeds once nothing holds the address.
         assert!(
             std::net::UdpSocket::bind(address).is_err(),
             "a plain bind must fail while the resolver holds the address"
@@ -550,6 +559,7 @@ mod tests {
         let mut config = ResolverConfig::new_local_feed(0, address.ip(), dir.path().to_path_buf());
         config.listen_addrs = vec![address];
         config.upstream_resolvers.clear();
+        config.share_address = true;
         let first = ResolverHandle::start(config.clone())
             .await
             .expect("first bind");
@@ -562,5 +572,41 @@ mod tests {
             "the remaining resolver answers on the shared address"
         );
         second.shutdown().await;
+    }
+
+    /// The control plane's resolver does not share its address: a second
+    /// one fails to bind rather than splitting the address's queries, even
+    /// when the one holding it does share.
+    #[tokio::test]
+    async fn a_resolver_that_does_not_share_its_address_keeps_it() {
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve port");
+        let address = reservation.local_addr().expect("test address");
+        drop(reservation);
+        let dir = tempfile::tempdir().expect("snapshot dir");
+        let mut config = ResolverConfig::new_local_feed(0, address.ip(), dir.path().to_path_buf());
+        config.listen_addrs = vec![address];
+        config.upstream_resolvers.clear();
+        assert!(!config.share_address, "the control plane's default");
+        let first = ResolverHandle::start(config.clone())
+            .await
+            .expect("first bind");
+        let mut sharing = config.clone();
+        sharing.share_address = true;
+        assert!(
+            ResolverHandle::start(config.clone()).await.is_err(),
+            "a second resolver cannot bind an address one holds unshared"
+        );
+        assert!(
+            ResolverHandle::start(sharing.clone()).await.is_err(),
+            "nor can a sharing one join it"
+        );
+        first.shutdown().await;
+
+        let shared = ResolverHandle::start(sharing).await.expect("shared bind");
+        assert!(
+            ResolverHandle::start(config).await.is_err(),
+            "an unshared resolver cannot join a sharing one either"
+        );
+        shared.shutdown().await;
     }
 }
