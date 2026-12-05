@@ -101,42 +101,53 @@ pub struct NameTarget {
 /// its internal proxy serves there, with or without workers. Each resolver
 /// then answers with its own entry only ([`scope_internal_names`]). IPv6
 /// gateways are skipped: the internal names are A records.
+///
+/// A control-plane gateway equal to a worker's bridge address adds no
+/// target: the registry keys records by `(fqdn, record_type, target_ip)`, so a
+/// second draft for that address would overwrite the worker's `node_id` with
+/// `NULL` and drop the name from that worker's view. The worker keeps the
+/// record, and the control plane's resolver recognises it as its own by
+/// address ([`ResolverScope::ControlPlane`]).
 pub fn name_targets(
     worker_bridges: Vec<(i32, String)>,
     control_plane_gateway: Option<std::net::IpAddr>,
 ) -> Vec<NameTarget> {
+    let control_plane = control_plane_gateway
+        .filter(std::net::IpAddr::is_ipv4)
+        .map(|gateway| gateway.to_string())
+        .filter(|gateway| !worker_bridges.iter().any(|(_, ip)| ip == gateway))
+        .map(|ip| NameTarget { node_id: None, ip });
     worker_bridges
         .into_iter()
         .map(|(node_id, ip)| NameTarget {
             node_id: Some(node_id),
             ip,
         })
-        .chain(
-            control_plane_gateway
-                .filter(std::net::IpAddr::is_ipv4)
-                .map(|gateway| NameTarget {
-                    node_id: None,
-                    ip: gateway.to_string(),
-                }),
-        )
+        .chain(control_plane)
         .collect()
 }
 
 /// Whose resolver a view of the zone is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolverScope {
-    /// The control plane's resolver, on its app-network gateway. Its records
-    /// carry `node_id` `NULL`.
-    ControlPlane,
+    /// The control plane's resolver, on its app-network gateway `gateway`.
+    /// Its records carry `node_id` `NULL`; a worker's record at the gateway's
+    /// own address is its too (see [`name_targets`]).
+    ControlPlane { gateway: Option<std::net::IpAddr> },
     /// A worker's resolver, on its overlay bridge (`nodes.id`).
     Worker(i32),
 }
 
 impl ResolverScope {
-    fn owns(self, node_id: Option<i32>) -> bool {
+    /// Whether `record` is this resolver's own proxy. `gateway` is the
+    /// control plane's gateway, formatted once per view.
+    fn owns(self, record: &service_endpoints::Model, gateway: Option<&str>) -> bool {
         match self {
-            ResolverScope::ControlPlane => node_id.is_none(),
-            ResolverScope::Worker(id) => node_id == Some(id),
+            ResolverScope::ControlPlane { .. } => {
+                record.node_id.is_none()
+                    || gateway.is_some_and(|gateway| record.target_ip.as_deref() == Some(gateway))
+            }
+            ResolverScope::Worker(id) => record.node_id == Some(id),
         }
     }
 }
@@ -177,9 +188,14 @@ pub fn scope_internal_names(
     records: Vec<service_endpoints::Model>,
     scope: ResolverScope,
 ) -> Vec<service_endpoints::Model> {
+    let gateway = match scope {
+        ResolverScope::ControlPlane { gateway } => gateway.map(|gateway| gateway.to_string()),
+        ResolverScope::Worker(_) => None,
+    };
+    let gateway = gateway.as_deref();
     let served_here: HashSet<String> = records
         .iter()
-        .filter(|record| is_internal_proxy_name(record) && scope.owns(record.node_id))
+        .filter(|record| is_internal_proxy_name(record) && scope.owns(record, gateway))
         .map(|record| record.fqdn.clone())
         .collect();
     records
@@ -189,10 +205,10 @@ pub fn scope_internal_names(
                 return true;
             }
             if served_here.contains(&record.fqdn) {
-                return scope.owns(record.node_id);
+                return scope.owns(record, gateway);
             }
             match scope {
-                ResolverScope::ControlPlane => true,
+                ResolverScope::ControlPlane { .. } => true,
                 ResolverScope::Worker(_) => record.node_id.is_some(),
             }
         })
@@ -653,6 +669,11 @@ mod tests {
 
     const NAME: &str = "production.shop.temps.local";
 
+    /// The control plane's gateway in [`zone`].
+    fn cp() -> Option<std::net::IpAddr> {
+        Some("172.20.0.1".parse().unwrap())
+    }
+
     /// One environment's name on a cluster of two workers and a control
     /// plane that runs replicas, plus a database member on worker 4.
     fn zone() -> Vec<service_endpoints::Model> {
@@ -710,7 +731,8 @@ mod tests {
         let worker_4 = scope_internal_names(zone(), ResolverScope::Worker(4));
         assert_eq!(answers(&worker_4, NAME), ["10.206.0.1"]);
 
-        let control_plane = scope_internal_names(zone(), ResolverScope::ControlPlane);
+        let control_plane =
+            scope_internal_names(zone(), ResolverScope::ControlPlane { gateway: cp() });
         assert_eq!(answers(&control_plane, NAME), ["172.20.0.1"]);
         assert_eq!(answers(&control_plane, "shop.temps.local"), ["172.20.0.1"]);
     }
@@ -722,7 +744,7 @@ mod tests {
         for scope in [
             ResolverScope::Worker(3),
             ResolverScope::Worker(4),
-            ResolverScope::ControlPlane,
+            ResolverScope::ControlPlane { gateway: cp() },
         ] {
             let view = scope_internal_names(zone(), scope);
             assert_eq!(
@@ -750,8 +772,41 @@ mod tests {
             .into_iter()
             .filter(|record| record.node_id.is_some())
             .collect();
-        let view = scope_internal_names(zone, ResolverScope::ControlPlane);
+        let view = scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
         assert_eq!(answers(&view, NAME), ["10.205.0.1", "10.206.0.1"]);
+    }
+
+    /// A worker bridge at the control plane's gateway address: one target,
+    /// the worker's, so the registry does not overwrite its `node_id` with
+    /// `NULL`; both resolvers then answer with that address alone.
+    #[test]
+    fn a_gateway_shared_with_a_worker_keeps_the_worker_record_for_both() {
+        let targets = name_targets(
+            vec![(3, "172.20.0.1".into()), (4, "10.206.0.1".into())],
+            cp(),
+        );
+        assert_eq!(
+            targets,
+            vec![
+                NameTarget {
+                    node_id: Some(3),
+                    ip: "172.20.0.1".into()
+                },
+                NameTarget {
+                    node_id: Some(4),
+                    ip: "10.206.0.1".into()
+                },
+            ]
+        );
+        let zone = vec![
+            record(1, NAME, "environment", "172.20.0.1", Some(3)),
+            record(2, NAME, "environment", "10.206.0.1", Some(4)),
+        ];
+        let worker = scope_internal_names(zone.clone(), ResolverScope::Worker(3));
+        assert_eq!(answers(&worker, NAME), ["172.20.0.1"]);
+        let control_plane =
+            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
+        assert_eq!(answers(&control_plane, NAME), ["172.20.0.1"]);
     }
 
     /// A single-server install: one record, the control plane's, served as
@@ -760,7 +815,7 @@ mod tests {
     fn a_single_server_zone_is_unchanged() {
         let zone = vec![record(1, NAME, "environment", "172.20.0.1", None)];
         assert_eq!(
-            scope_internal_names(zone.clone(), ResolverScope::ControlPlane),
+            scope_internal_names(zone.clone(), ResolverScope::ControlPlane { gateway: cp() }),
             zone
         );
     }

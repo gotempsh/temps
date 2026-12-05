@@ -208,11 +208,15 @@ async fn start_resolver(
                     if snapshot.generation != last_generation {
                         // The control plane's containers get its own
                         // internal proxy for environment names (ADR-104 D6).
-                        let records: Vec<ZoneRecord> =
-                            scope_internal_names(snapshot.records, ResolverScope::ControlPlane)
-                                .into_iter()
-                                .map(to_zone_record)
-                                .collect();
+                        let records: Vec<ZoneRecord> = scope_internal_names(
+                            snapshot.records,
+                            ResolverScope::ControlPlane {
+                                gateway: Some(bridge_gateway),
+                            },
+                        )
+                        .into_iter()
+                        .map(to_zone_record)
+                        .collect();
                         zone.replace(snapshot.generation, records);
                         last_generation = snapshot.generation;
                     }
