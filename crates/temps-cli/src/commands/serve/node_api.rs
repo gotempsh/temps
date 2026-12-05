@@ -798,8 +798,13 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// How long a key exchange over loopback may take. It finishes in
+    /// milliseconds, so reaching this means an end stalled.
+    const KEY_EXCHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// Connect `client` to the node API's own TLS configuration and return
-    /// the key exchange group each end reports, client first.
+    /// the key exchange group each end reports, client first. An exchange
+    /// that stalls fails the test at the deadline, it does not hang it.
     async fn node_api_key_exchange(
         ca: &temps_core::node_pki::ClusterCa,
         client: rustls::ClientConfig,
@@ -817,16 +822,29 @@ mod tests {
             let group = tls.get_ref().1.negotiated_key_exchange_group();
             group.expect("a finished handshake has a group").name()
         });
-        let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
-            .connect(ServerName::IpAddress(address.into()), stream)
-            .await
-            .expect("the node API accepts the connection");
-        let group = tls.get_ref().1.negotiated_key_exchange_group();
-        (
-            group.expect("a finished handshake has a group").name(),
-            server.await.unwrap(),
-        )
+        let stop_server = server.abort_handle();
+        let exchange = async {
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect(ServerName::IpAddress(address.into()), stream)
+                .await
+                .expect("the node API accepts the connection");
+            let group = tls.get_ref().1.negotiated_key_exchange_group();
+            (
+                group.expect("a finished handshake has a group").name(),
+                server.await.unwrap(),
+            )
+        };
+        match tokio::time::timeout(KEY_EXCHANGE_DEADLINE, exchange).await {
+            Ok(groups) => groups,
+            Err(_) => {
+                stop_server.abort();
+                panic!(
+                    "the key exchange with the node API on {bound} did not finish within \
+                     {KEY_EXCHANGE_DEADLINE:?}"
+                );
+            }
+        }
     }
 
     /// A node and the node API, both on this release, exchange keys with the
