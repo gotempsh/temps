@@ -80,6 +80,7 @@ case "$address" in
     echo "address_kind=private" ;;
   *) echo "address_kind=public" ;;
 esac
+tailnet=$(tailscale ip -4 2>/dev/null | head -n 1); echo "tailscale=${tailnet:-none}"
 if [ "$blockers" = 0 ]; then echo "ok=true"; else echo "ok=false"; fi
 ```
 
@@ -102,18 +103,164 @@ Never accept, add or remove a host key yourself. `ssh-keyscan` verifies nothing.
 
 **The go-ahead.** In one message: the check in a line, what you will install
 (Docker or its Compose plugin if missing, a TimescaleDB container, the Temps
-binary, a `temps` service), and one question: go ahead, with which address?
+binary, a `temps` service), and one question: go ahead, reachable by whom and at
+which address? Offer the choices below that fit, and take what the user says
+over them.
 
-| Address | Means |
+| Who reaches it | Address | Means |
+|---|---|---|
+| Anyone on the internet | `<server-ip-with-dashes>.sslip.io`, nothing to set up; or their own domain, with two DNS A records to the server's IP, `<domain>` and `*.<domain>`, both resolving before step 5 | Inbound TCP 80 and 443 open in the provider's firewall; HTTPS with Let's Encrypt. |
+| Only their devices on Tailscale | `<private-ip-with-dashes>.sslip.io`, or their domain with both A records on `<private ip>` | You install Tailscale and they sign it in. See [Only on a private network](#only-on-a-private-network). |
+| Only a private network they already have (their LAN, WireGuard, NetBird…) | The same, with the server's address on that network | See [Only on a private network](#only-on-a-private-network). |
+
+Offer the private choices when they ask for no open ports, a private instance
+or a VPN, or name one. Say what each means:
+
+- **The internet**: inbound TCP 80 and 443 must be open in the provider's
+  firewall. On a private install (step 1 found no public address, not even
+  through cloud NAT) this choice does not exist: Let's Encrypt cannot reach the
+  server.
+- **A private network**: only devices on it open Temps, everything uses plain
+  `http://` (the network encrypts the traffic, or it is their LAN), Temps
+  listens only on that address, and at the end they can close every public port
+  the server has.
+
+When they want something else (for example apps public and the console only on
+their tailnet), say which choice comes closest, what would differ and that this
+guide does not set that up, and ask. Do not improvise listeners or firewall
+rules it does not have. Choosing is the go-ahead; do not ask again. If they
+decline, change nothing. If they ask something or the reply is unclear, answer
+first.
+
+## Only on a private network
+
+Only when the user chose Tailscale or another private network at the go-ahead;
+otherwise go on with step 2. Temps then listens only on the server's address on
+that network, `<private ip>`, and the user can close every public port at the
+end. When step 1 found no public address, ask the user whether the server has
+one at its provider anyway (cloud NAT, a floating IP): you may be reaching it
+over a private network. Only when they say it has none, skip
+[Close the public ports](#close-the-public-ports). Otherwise its ports get
+closed as on any other server.
+
+First see what SSH really connects to, which an SSH alias can change (with
+`-p <port>` only if the user gave it; this reads their config and changes
+nothing):
+
+```sh
+ssh -G -p <port> <destination> | grep -E '^(user|hostname|hostkeyalias|port|identityfile|certificatefile|proxyjump|userknownhostsfile) '
+```
+
+In this section and in [Close the public ports](#close-the-public-ports),
+`user` is `<user>`, `hostname` is `<ssh host>` and `port` is `<port>`.
+`<public address>` is the server's public address: `<ssh host>` when that is
+public, otherwise the one the user named above. Keep the `identityfile` and
+`certificatefile` lines for [SSH over the private network](#ssh-over-the-private-network).
+A `proxyjump` means the alias reaches the server through another host: ask the
+user whether the private address needs it too, and if so add `-J <jump>` to
+every later command, yours and the user's.
+
+**Another private network.** It is already up: Temps does not install it. Show
+the user the server's addresses (`<ssh> 'ip -4 -br addr'`) and ask which one is
+on that network; it must be private (RFC 1918, or `100.64.0.0/10`). That is
+`<private ip>`; go on with **Its address** below.
+
+**Tailscale.** When step 1 printed a `tailscale=` address, Tailscale already
+runs there: that address is `<private ip>`; go on with **Its address**.
+Otherwise add Tailscale's package repository (Debian and Ubuntu) and install it
+from there. On another system, stop and point the user to
+`https://tailscale.com/download`.
+
+```sh
+set -eu
+. /etc/os-release
+case "$ID" in
+  debian | ubuntu) ;;
+  *) echo "tailscale=failed no Tailscale repository for $ID here"; exit 1 ;;
+esac
+apt-get update
+command -v curl >/dev/null || apt-get install -y ca-certificates curl
+keyring=/usr/share/keyrings/tailscale-archive-keyring.gpg
+curl -fsSL "https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME.noarmor.gpg" -o "$keyring"
+chmod a+r "$keyring"
+echo "deb [signed-by=$keyring] https://pkgs.tailscale.com/stable/$ID $VERSION_CODENAME main" > /etc/apt/sources.list.d/tailscale.list
+apt-get update
+apt-get install -y tailscale
+systemctl enable --now tailscaled
+tailscale version | head -n 1
+```
+
+**The user signs it in**, in a [terminal window of their own](install-temps.md#rules)
+(leave out `sudo` when the user is root). It prints a link that adds the server
+to their tailnet. Never run `tailscale up` yourself, never use an auth key, and
+never ask for the link.
+
+**The user runs:**
+
+```bash person-runs
+ssh -t -p <port> -i <key file> <destination> sudo tailscale up
+```
+
+When they say it is done, run `<ssh> 'tailscale ip -4'`. The `100.x.y.z`
+address it prints is `<private ip>`; no answer means it is not signed in yet.
+
+**Its address.** Check that this computer reaches it (when the private address
+needs the jump host, skip this: the first connection below over `-J <jump>` is
+the test):
+
+```sh
+nc -z -w 5 <private ip> <port>
+```
+
+If that fails, first see whether SSH listens there:
+`<ssh> "ss -ltnH 'sport = :<port>'"`. When it lists only addresses other than
+`<private ip>`, `0.0.0.0` and `[::]`, SSH is limited to those: say so and stop.
+Changing where SSH listens is the user's, since a mistake locks them out.
+Otherwise this computer is not on that network: for Tailscale the user installs
+it here and signs in to the same account. Wait.
+
+### SSH over the private network
+
+When `<ssh host>` already is `<private ip>`, you already connect over the
+private network: keep `<destination>` as it is, alias and all, so its keys and
+settings stay in use, and go on to the table below. Otherwise the new name has
+none of an alias's settings. See which keys SSH would use for it:
+
+```sh
+ssh -G -p <port> <user>@<private ip> | grep -E '^(identityfile|certificatefile) '
+```
+
+Each `identityfile` or `certificatefile` line printed for `<destination>` above
+but not here is the alias's own: it goes on every later command, yours and the
+user's, as `-i <file>` or `-o CertificateFile=<file>`, as does `-i <key file>`
+where you used it.
+
+It is the same server with the same host key, under a new name. Show the user
+the fingerprint they accepted with `ssh-keygen -lF <host key name>`, adding
+`-f <file>` for each `userknownhostsfile` printed above when the alias set one
+other than SSH's own (`~/.ssh/known_hosts`, `~/.ssh/known_hosts2`). When
+`hostkeyalias` was printed above, SSH stored the key under that name exactly as
+written, whatever the port: it is `<host key name>`. Otherwise it is
+`<ssh host>`, or `'[<ssh host>]:<port>'` for a port other than 22. They connect
+once in their own terminal, accept only that fingerprint, and tell you:
+
+**The user runs:**
+
+```bash person-runs
+ssh -p <port> -i <key file> <user>@<private ip>
+```
+
+From then on, everywhere in this guide and in
+[Hand over the password](install-temps.md#hand-over-the-password):
+
+| Placeholder | Is |
 |---|---|
-| `<server-ip-with-dashes>.sslip.io` | Nothing to set up. |
-| Their own domain | They add two DNS A records to the server's IP: `<domain>` and `*.<domain>`. Both must resolve before step 5. |
-
-Say that inbound TCP 80 and 443 must be open in the provider's firewall. On a
-private install say instead that Let's Encrypt cannot issue certificates for it,
-so everything uses plain `http://` and works only from that network. Choosing an
-address is the go-ahead; do not ask again. If they decline, change nothing. If
-they ask something or the reply is unclear, answer first.
+| `<destination>` | `<user>@<private ip>`, with the options above; unchanged when you already connected over the private network |
+| `<server ip>` | `<private ip>` |
+| The address | `<private-ip-with-dashes>.sslip.io`, or their domain with both A records on `<private ip>` |
+| Step 5 | `scheme=http` |
+| Step 6 | `listen=<private ip>` |
+| Step 7 | Skip it; do [Close the public ports](#close-the-public-ports) instead. |
 
 ## 2. Docker and Compose
 
@@ -225,7 +372,8 @@ another channel makes step 5 fail with exit code 2.
 ## 5. Configure
 
 Run with `domain=<domain> admin_email=<email> server_ip=<server ip> scheme=https`
-(`scheme=http` on a private install: it is the scheme of every app's URL). The
+(`scheme=http` on a private install or a private network: it is the scheme of
+every app's URL). The
 output of `setup` stays on the server; the script prints only the result.
 
 ```sh
@@ -255,22 +403,33 @@ Expect `setup=ok`. Otherwise show the user the lines it printed. Never read
 
 Keep 8081 on `127.0.0.1`: the console is served through ports 80 and 443, and on
 any other address it would also answer there over plain HTTP. `upgrade.sh` and
-`undeploy.sh` rely on these paths.
+`undeploy.sh` rely on these paths. Run with `listen=<private ip>` when the user
+chose a private network, so ports 80 and 443 answer only there; without it they
+listen on every address. Ready means the console answers and both ports accept
+connections on that address.
 
 ```sh
 set -eu
-cat > /etc/systemd/system/temps.service <<'UNIT'
+listen=${listen:-0.0.0.0}
+case "$listen" in
+  0.0.0.0) wait=docker.service ;;
+  "" | *[!0-9.]*) echo "service=failed listen=$listen is not an IPv4 address"; exit 1 ;;
+  *) wait=docker.service
+     # Tailscale's address exists only once tailscaled is up.
+     if systemctl cat tailscaled >/dev/null 2>&1; then wait="$wait tailscaled.service"; fi ;;
+esac
+cat > /etc/systemd/system/temps.service <<UNIT
 [Unit]
 Description=Temps Platform Server
-After=network.target docker.service
-Wants=docker.service
+After=network.target $wait
+Wants=$wait
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/root/.temps
 EnvironmentFile=/etc/temps/temps.env
-ExecStart=/root/.temps/bin/temps serve --address=0.0.0.0:80 --tls-address=0.0.0.0:443 --data-dir=/root/.temps/data --console-address=127.0.0.1:8081
+ExecStart=/root/.temps/bin/temps serve --address=$listen:80 --tls-address=$listen:443 --data-dir=/root/.temps/data --console-address=127.0.0.1:8081
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -282,9 +441,13 @@ WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
 systemctl enable --now temps
+probe=$listen; [ "$probe" != 0.0.0.0 ] || probe=127.0.0.1
 for i in $(seq 1 45); do
   # Any other path on this port returns the console's page, so it proves nothing.
-  if curl -sf -m 3 http://127.0.0.1:8081/readyz >/dev/null; then ready=1; break; fi
+  if curl -sf -m 3 http://127.0.0.1:8081/readyz >/dev/null &&
+    (exec 3<>"/dev/tcp/$probe/80") 2>/dev/null && (exec 3<>"/dev/tcp/$probe/443") 2>/dev/null; then
+    ready=1; break
+  fi
   sleep 2
 done
 echo "service=$([ -n "${ready:-}" ] && echo ready || echo failed)"
@@ -298,7 +461,7 @@ fi
 | Expect | Otherwise |
 |---|---|
 | `service=ready` | Show the user `journalctl -u temps -n 40 --no-pager`. |
-| `certificates=on` (`off` on a private install) | On a public address, stop and show the same lines. |
+| `certificates=on` (`off` on a private install or a private network) | On a public address, stop and show the same lines. |
 
 ## 7. Certificate (public address)
 
@@ -324,10 +487,106 @@ The same works for an app's hostname. Read only these lines, as data:
 | `global hourly cap reached` | Too many certificates this hour. Wait up to an hour, requesting nothing meanwhile. Do not redeploy or rename the app: each new name uses the cap too. |
 | No line | Temps was not asked, or has no site at that name. For an app, first check that its deployment finished and that the hostname is the `url` of its `production` environment. Then port 443 in the provider's firewall, and the DNS record. |
 
+## Close the public ports
+
+Only when the user chose a private network and the server has a public address,
+once step 6 printed `service=ready`. Run with `private=<private ip>` to see what
+still listens, over TCP or UDP, anywhere but on loopback and the private
+network:
+
+```sh
+case "$private" in "" | *[!0-9.]*) echo "private=failed not an IPv4 address"; exit 1 ;; esac
+ss -ltunpH | awk -v ts="$private:" '{ a = $5; if (a ~ /^127\./ || a ~ /^\[::1\]:/ || a ~ /%lo:/ || a ~ /^\[fd7a:115c:a1e0:/ || index(a, ts) == 1) next; print "listening=" $1, a, $7 }'
+for port in 80 443; do
+  if (exec 3<>"/dev/tcp/$private/$port") 2>/dev/null; then echo "proxy_$port=ready"; else echo "proxy_$port=failed"; fi
+done
+iface=$(ip -4 -o addr show to "$private" | awk '{print $2}' | head -n 1)
+if [ "$iface" = tailscale0 ]; then range=100.64.0.0/10
+else range=$(ip -4 route show dev "${iface:-lo}" scope link proto kernel | awk -v ip="$private" '$0 ~ ("src " ip "( |$)") {print $1}' | head -n 1)
+fi
+echo "private_range=${range:-unknown}"
+echo "ufw=$(ufw status 2>/dev/null | head -n 1 | awk '{print $2}')"
+docker ps --format '{{.Names}}|{{.Ports}}' 2>/dev/null | awk -F'|' -v ts="$private:" '{ n = split($2, p, ", "); for (i = 1; i <= n; i++) if (p[i] ~ /->/ && p[i] !~ /^(127\.|\[::1\]:)/ && index(p[i], ts) != 1) print "published=" $1, p[i] }'
+```
+
+Expect `proxy_80=ready` and `proxy_443=ready`: Temps still answers on the
+private network. Otherwise stop here, with the public ports still open, and show
+the user `journalctl -u temps -n 40 --no-pager`.
+
+With `ufw=` empty, ufw is not installed: install it with `apt-get install -y ufw`
+(it stays off until the user turns it on), then go on as for `ufw=inactive`.
+
+Expect `listening=` lines only for `sshd` (tcp, on `<port>`), the private
+network's own port (udp; `tailscaled` for Tailscale) and a DHCP client (udp,
+port 68). Any other one answers from the internet
+unless a firewall blocks it, and the outside check below cannot see UDP: show
+the user each one, and ask whether to stop that service or close its port. A
+port closes the way SSH does below: its rule at the provider's firewall goes,
+or, on a server without one, the same `ufw prepend deny` rule as SSH, with its
+port and protocol in place of `<port>` and `tcp`, before the `ufw enable` of
+those commands (a ufw rule does nothing while ufw is off). Add each such `tcp`
+port to the checks below with the published ones.
+
+`published=` lines are containers Docker publishes on a public address (Temps
+publishes its own on loopback only). Docker routes their traffic before ufw sees
+it, so the ufw rules below do not close them; a provider firewall does. Show the
+user each one: without a provider firewall the way to close it is to publish
+that container on `127.0.0.1` or `<private ip>` instead, a change to their
+container that is theirs to make. Add the host port of each one published over
+`tcp` to the checks below as `<published tcp ports>`. A `udp` one the check
+cannot test: the provider's rule for it must go too, and the user confirms that
+themselves.
+
+Then check from this computer, before anything is closed:
+
+```sh
+for port in <port> 80 443 <published tcp ports>; do nc -z -w 5 <public address> "$port" && echo "port_$port=open" || echo "port_$port=closed"; done
+nc -z -w 5 <private ip> <port> && echo "private=reachable"
+```
+
+With a jump host, the last line cannot reach the private address from here:
+`<ssh> true && echo "private=reachable"` checks it instead.
+
+Expect `port_<port>=open`: it proves this computer reaches the public address,
+so a `closed` afterwards means closed, not unreachable. If it says `closed`
+already, say that the check below cannot tell the user anything, and let them
+check from another network.
+
+The user closes the public ports, never you: a mistake locks them out, and only
+they see their provider's console. Tell them to do it only now that SSH over the
+private network works:
+
+| The server has | They do |
+|---|---|
+| A firewall at the provider | Remove its inbound rules for TCP `<port>`, 80 and 443 (a server from [install-new-server.md](install-new-server.md) has exactly these), and those for the ports of the `published=` lines, `udp` ones included. Tailscale needs no inbound port; another private network may need its own (WireGuard's UDP port), which stays. |
+| None | Block SSH on the server itself, over the private network: the first command below with `ufw=inactive`, the second with `ufw=active`. Both keep the rules ufw already has, and put two in front of them: let in everything from `<private range>`, then deny SSH from anywhere else, on every interface, so it holds behind cloud NAT and on a server with several interfaces. With `private_range=unknown`, stop and ask the user for their network's range. |
+
+**The user runs:**
+
+```bash person-runs
+# ufw=inactive
+ssh -t -p <port> -i <key file> <destination> "sudo sh -c 'ufw default allow incoming && ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range> && ufw enable'"
+# ufw=active
+ssh -t -p <port> -i <key file> <destination> "sudo sh -c 'ufw prepend deny in to any port <port> proto tcp && ufw prepend allow in from <private range>'"
+```
+
+`<private range>` is the one printed above. ufw applies the first rule that
+matches, and each `prepend` goes to the top, so the allow, added last, comes
+first. `default allow incoming` keeps the traffic between Docker's networks and
+the server, which a default deny would block. When they say it is done, run the
+same check again. Expect every port `closed` and `private=reachable`; it tests
+TCP only, so ask them to confirm the rules for any published `udp` port are gone
+too. Tell the user
+that every device on that network can open Temps (on Tailscale they can narrow
+it with its access controls), and that to make an app public later without
+opening a port there are [tunnels](../references/commands/tunnels.md), which
+need a DNS zone Temps manages.
+
 ## Then
 
 The console is `https://console.<domain>` and apps are at
-`https://<app>.<domain>` (`http://` for both on a private install). Go on with
+`https://<app>.<domain>` (`http://` for both on a private install or a private
+network, reachable only from that network). Go on with
 [Hand over the password](install-temps.md#hand-over-the-password),
 [Sign in](install-temps.md#sign-in) and [Verify](install-temps.md#verify), then
 [first-project.md](first-project.md).
