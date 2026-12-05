@@ -1107,7 +1107,7 @@ fn immutable_digest_rebuild_is_rejected_before_any_docker_action() {
 #[test]
 fn test_dockerfile_for_runtime_node() {
     let df = dockerfile_for_runtime("node");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
     assert!(
         df.contains("claude.ai/install.sh"),
         "must use native Claude installer"
@@ -1115,8 +1115,8 @@ fn test_dockerfile_for_runtime_node() {
     assert!(df.contains("git"));
     assert!(df.contains("jq"), "jq must be installed for memory script");
     assert!(
-        df.contains("nodesource"),
-        "node runtime must install Node.js via NodeSource"
+        df.contains("https://deb.nodesource.com/setup_26.x"),
+        "node runtime must install the Node.js LTS line via NodeSource"
     );
 }
 
@@ -1136,7 +1136,7 @@ fn test_all_runtimes_install_jq() {
 #[test]
 fn test_dockerfile_for_runtime_python() {
     let df = dockerfile_for_runtime("python");
-    assert!(df.contains("FROM python:3.12-slim"));
+    assert!(df.contains("FROM python:3.15-slim-trixie"));
     assert!(df.contains("claude.ai/install.sh"));
     assert!(df.contains("uv"));
 }
@@ -1144,39 +1144,116 @@ fn test_dockerfile_for_runtime_python() {
 #[test]
 fn test_dockerfile_for_runtime_rust() {
     let df = dockerfile_for_runtime("rust");
-    assert!(df.contains("FROM rust:1-slim"));
+    assert!(df.contains("FROM rust:1-slim-trixie\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_bun() {
     let df = dockerfile_for_runtime("bun");
-    assert!(df.contains("FROM oven/bun:latest"));
+    assert!(df.contains("FROM oven/bun:1.4.5\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_go() {
     let df = dockerfile_for_runtime("go");
-    assert!(df.contains("FROM golang:1.23-bookworm"));
+    assert!(df.contains("FROM golang:1.27-trixie\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_full() {
     let df = dockerfile_for_runtime("full");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
     assert!(df.contains("claude.ai/install.sh"));
     assert!(df.contains("python3"));
-    assert!(df.contains("golang-go"));
-    assert!(df.contains("nodejs"));
+    // Go comes from the go preset's image, not Ubuntu's older golang-go.
+    assert!(!df.contains("golang-go"));
+    assert!(df.contains("COPY --from=golang:1.27-trixie /usr/local/go /usr/local/go\n"));
+    assert!(df.contains("ln -s /usr/local/go/bin/go /usr/local/bin/go"));
+    // Node.js is the same LTS line as the node preset, not Ubuntu's package.
+    assert!(df.contains("https://deb.nodesource.com/setup_26.x"));
     assert!(df.contains("uv"));
+}
+
+/// The sandbox image extends its base image's PATH. The golang and rust
+/// images keep their toolchains in /usr/local/go/bin and
+/// /usr/local/cargo/bin, and a PATH that replaced the base's left `go` and
+/// `cargo` missing from their own presets.
+#[test]
+fn every_runtime_keeps_its_base_image_path() {
+    for runtime in ["node", "bun", "python", "rust", "go", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        let path_lines: Vec<&str> = df
+            .lines()
+            .filter(|line| line.starts_with("ENV PATH="))
+            .collect();
+        assert!(!path_lines.is_empty(), "{runtime}");
+        for line in path_lines {
+            assert!(line.ends_with(":$PATH"), "{runtime} replaces PATH: {line}");
+        }
+    }
+}
+
+/// uv lands where the sandbox user can run it (and where its sudoers entry
+/// points), not in root's home, which that user cannot read.
+#[test]
+fn uv_is_installed_for_the_sandbox_user() {
+    for runtime in ["python", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        assert!(
+            df.contains("astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin "),
+            "{runtime}"
+        );
+        assert!(df.contains("/usr/local/bin/uv"), "{runtime}");
+    }
+}
+
+/// Every preset carries the same Bun release, the one the bun preset's base
+/// image ships, instead of whatever is newest when the image is rebuilt.
+#[test]
+fn every_runtime_pins_the_same_bun_release() {
+    for runtime in ["node", "python", "rust", "go", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        assert!(
+            df.contains(r#"bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s "bun-v1.4.5""#),
+            "{runtime}"
+        );
+    }
+    let bun = dockerfile_for_runtime("bun");
+    assert!(bun.contains("FROM oven/bun:1.4.5\n"));
+    assert!(!bun.contains("bun.sh/install"));
+}
+
+/// The helper binaries are compiled on the same Debian release as the
+/// Debian-based presets, so they never need a newer glibc than the image
+/// they are copied into.
+#[test]
+fn the_helper_builders_use_the_presets_debian_release() {
+    for runtime in ["node", "bun", "python", "rust", "go", "full"] {
+        for df in [
+            dockerfile_for_runtime(runtime),
+            published_dockerfile_for_runtime(runtime),
+        ] {
+            let builders: Vec<&str> = df
+                .lines()
+                .filter(|line| {
+                    line.starts_with("FROM ") && line.contains("rust:") && line.contains(" AS ")
+                })
+                .collect();
+            assert!(!builders.is_empty(), "{runtime}");
+            for line in builders {
+                assert!(line.contains("rust:1-slim-trixie AS "), "{runtime}: {line}");
+            }
+        }
+    }
 }
 
 #[test]
 fn test_dockerfile_for_unknown_runtime_defaults_to_node() {
     let df = dockerfile_for_runtime("unknown");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
 }
 
 #[test]
