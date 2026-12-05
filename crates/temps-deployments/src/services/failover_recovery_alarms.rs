@@ -16,12 +16,14 @@
 //!
 //! Event-driven on purpose: a periodic scan for failed recoveries would read
 //! the deployments table every tick with no index to bound it. One lookup per
-//! failed deployment is O(changes). An event missed while the listener lags
-//! is logged; the deployment itself still shows as failed.
+//! failed deployment is O(changes). Database failures are retried a few times
+//! with backoff; an event missed while the listener lags is logged, and the
+//! deployment itself still shows as failed.
 
 use std::sync::Arc;
 
 use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
 use temps_entities::{deployments, projects};
 use temps_monitoring::alarm_service::{
@@ -35,6 +37,11 @@ const FAILOVER_RECOVERY_TRIGGER: &str = "failover_recovery";
 /// Longest failure reason quoted in an alarm; the deployment's logs have the
 /// rest.
 const MAX_REASON_CHARS: usize = 500;
+
+/// Attempts per event: a database blip must not lose an alarm, and a
+/// database that stays down must not hold up the events behind it for long
+/// (at most about 7 s with the default backoff).
+const MAX_ATTEMPTS: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FailoverRecoveryAlarmError {
@@ -69,11 +76,26 @@ pub enum FailoverRecoveryAlarmError {
     },
 }
 
+impl FailoverRecoveryAlarmError {
+    /// Whether trying again may succeed: a database or alarm-store failure.
+    /// Every variant is one today; an alarm error that is not about storage
+    /// (validation, a missing alarm) is not.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Database { .. } => true,
+            Self::Fire { source, .. } | Self::Resolve { source, .. } => {
+                matches!(source, AlarmError::Database { .. })
+            }
+        }
+    }
+}
+
 /// Raises an alarm for failed failover recovery deployments; see the module
 /// documentation.
 pub struct FailoverRecoveryAlarms {
     db: Arc<DatabaseConnection>,
     alarm_service: Arc<AlarmService>,
+    retry: RetryConfig,
 }
 
 /// The deployment a failover recovery replaced, when `deployment` is one.
@@ -146,7 +168,37 @@ pub(crate) fn failed_recovery_alarm(
 
 impl FailoverRecoveryAlarms {
     pub fn new(db: Arc<DatabaseConnection>, alarm_service: Arc<AlarmService>) -> Self {
-        Self { db, alarm_service }
+        Self {
+            db,
+            alarm_service,
+            retry: RetryConfig::new(MAX_ATTEMPTS),
+        }
+    }
+
+    /// [`Self::on_deployment_failed`], retrying transient failures.
+    pub async fn on_deployment_failed_retrying(
+        &self,
+        event: &DeploymentFailedJob,
+    ) -> Result<bool, FailoverRecoveryAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_deployment_failed(event),
+                FailoverRecoveryAlarmError::is_transient,
+            )
+            .await
+    }
+
+    /// [`Self::on_deployment_succeeded`], retrying transient failures.
+    pub async fn on_deployment_succeeded_retrying(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<(), FailoverRecoveryAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_deployment_succeeded(event),
+                FailoverRecoveryAlarmError::is_transient,
+            )
+            .await
     }
 
     /// Listen for deployment outcomes for as long as the process runs.
@@ -157,7 +209,7 @@ impl FailoverRecoveryAlarms {
             loop {
                 match receiver.recv().await {
                     Ok(Job::DeploymentFailed(event)) => {
-                        if let Err(e) = self.on_deployment_failed(&event).await {
+                        if let Err(e) = self.on_deployment_failed_retrying(&event).await {
                             error!(
                                 deployment_id = event.deployment_id,
                                 project_id = event.project_id,
@@ -167,7 +219,7 @@ impl FailoverRecoveryAlarms {
                         }
                     }
                     Ok(Job::DeploymentSucceeded(event)) => {
-                        if let Err(e) = self.on_deployment_succeeded(&event).await {
+                        if let Err(e) = self.on_deployment_succeeded_retrying(&event).await {
                             warn!(deployment_id = event.deployment_id, "{e}");
                         }
                     }
@@ -480,6 +532,57 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("deployment 42"), "{message}");
         assert!(message.contains("connection lost"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_database_blip_is_retried_and_the_alarm_still_raised() {
+        let context = serde_json::json!({ "trigger": "failover_recovery" });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .append_query_results([vec![deployment(42, Some(context))]])
+                .append_query_results([vec![project()]])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([vec![inserted_alarm(5)]])
+                .into_connection(),
+        );
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(RecordingQueue::default()),
+        ));
+        let mut listener = FailoverRecoveryAlarms::new(db, alarms);
+        listener.retry = RetryConfig::new(MAX_ATTEMPTS)
+            .with_base_delay(std::time::Duration::from_millis(1))
+            .with_max_delay(std::time::Duration::from_millis(1));
+        assert!(listener
+            .on_deployment_failed_retrying(&failed_event(42))
+            .await
+            .expect("the second attempt succeeds"));
+    }
+
+    #[test]
+    fn only_storage_failures_are_retried() {
+        let database = FailoverRecoveryAlarmError::Database {
+            deployment_id: 1,
+            what: "the deployment",
+            source: DbErr::Custom("gone".into()),
+        };
+        assert!(database.is_transient());
+        let fire = |source| FailoverRecoveryAlarmError::Fire {
+            deployment_id: 1,
+            source,
+        };
+        assert!(fire(AlarmError::Database {
+            operation: "insert".into(),
+            reason: "gone".into(),
+        })
+        .is_transient());
+        assert!(!fire(AlarmError::NotFound {
+            alarm_id: 1,
+            project_id: None,
+        })
+        .is_transient());
     }
 
     #[test]

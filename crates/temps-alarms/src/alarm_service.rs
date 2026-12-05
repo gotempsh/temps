@@ -1059,8 +1059,29 @@ impl AlarmService {
             .await?)
     }
 
-    /// Resolve `alarms`, read with [`Self::open_system_alarms`] for the same
-    /// `alarm_type`. Returns the ones this call closed: one that was closed
+    /// Every open (firing or acknowledged) alarm of `alarm_type` that names a
+    /// node in `metadata.node_id`, whichever project it belongs to: a node's
+    /// outage raises alarms for the node itself and, for a failover that
+    /// cannot move an environment, for that environment.
+    pub async fn open_node_alarms(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'node_id' IS NOT NULL",
+            ))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve `alarms`, read with [`Self::open_system_alarms`] or
+    /// [`Self::open_node_alarms`] for the same `alarm_type`. Returns the ones this call closed: one that was closed
     /// meanwhile sends no second recovery notification.
     pub async fn resolve_open_alarms(
         &self,
