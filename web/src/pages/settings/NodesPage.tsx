@@ -640,11 +640,17 @@ function NodeRoleDescription({ labels }: { labels: unknown }) {
 // ── Node Table ──
 
 /** A node's cross-node overlay (ADR 056); the cause is in the title. */
-function OverlayBadge({ node }: { node: ClusterNetworkNode | undefined }) {
+function OverlayBadge({
+  node,
+  nodeStatus,
+}: {
+  node: ClusterNetworkNode | undefined
+  nodeStatus: string
+}) {
   if (!node) {
     return <span className="text-xs text-muted-foreground">—</span>
   }
-  const view = nodeOverlayStatus(node)
+  const view = nodeOverlayStatus(node, nodeStatus)
   const variant =
     view.tone === 'ok'
       ? 'success-subtle'
@@ -776,7 +782,10 @@ function NodeTable({
                 )}
                 {showOverlay && (
                   <TableCell>
-                    <OverlayBadge node={overlayNodes.get(node.id)} />
+                    <OverlayBadge
+                      node={overlayNodes.get(node.id)}
+                      nodeStatus={node.status}
+                    />
                   </TableCell>
                 )}
                 <TableCell>
@@ -1794,8 +1803,12 @@ export function NodesPage() {
   } = useWireguardMesh()
   const stranded = strandedPublicNodes(mesh)
   const { data: clusterNetwork } = useClusterNetwork()
+  // An offline node's overlay state is its agent's last report, not now.
+  const nodeStatuses = new Map(
+    (data?.nodes ?? []).map((node) => [node.id, node.status])
+  )
   const overlayDown = (clusterNetwork?.nodes ?? []).filter(
-    (node) => nodeOverlayStatus(node).tone === 'warn'
+    (node) => nodeOverlayStatus(node, nodeStatuses.get(node.id)).tone === 'warn'
   )
   const invalidateCapability = useInvalidateNodeCapability()
   const nodes = data?.nodes ?? []

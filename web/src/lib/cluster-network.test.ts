@@ -89,6 +89,28 @@ describe('nodeOverlayStatus', () => {
     )
   })
 
+  test('an offline node is not shown as connected from its last report', () => {
+    const view = nodeOverlayStatus(node({ overlay_status: 'ready' }), 'offline')
+    expect(view.label).toBe('Offline')
+    expect(view.tone).toBe('muted')
+    expect(view.description).toContain('last reported it up on 10.202.0.0/24')
+    // Not counted as a node whose cross-node network is down either.
+    expect(
+      nodeOverlayStatus(node({ overlay_status: 'unavailable' }), 'offline').tone
+    ).toBe('muted')
+    // An active or draining node still shows what its agent reports.
+    expect(
+      nodeOverlayStatus(node({ overlay_status: 'ready' }), 'active').label
+    ).toBe('Connected')
+    expect(
+      nodeOverlayStatus(node({ overlay_status: 'ready' }), 'draining').label
+    ).toBe('Connected')
+    // Without a subnet there is nothing to report, offline or not.
+    expect(
+      nodeOverlayStatus(node({ compute_cidr: null }), 'offline').label
+    ).toBe('No subnet')
+  })
+
   test('an automatic move is mentioned', () => {
     const view = nodeOverlayStatus(
       node({
