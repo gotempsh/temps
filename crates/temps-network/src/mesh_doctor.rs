@@ -55,6 +55,23 @@ pub struct Expected {
     pub endpoint: Option<SocketAddr>,
     pub peers: Vec<ExpectedPeer>,
     pub lockdown: MeshLockdown,
+    /// Members whose mesh paths this host probes, whether it reaches them
+    /// directly or through the hub.
+    pub probe_targets: Vec<ProbeTarget>,
+}
+
+/// A member whose mesh paths this host can probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub name: String,
+    /// Its mesh address.
+    pub address: Ipv4Addr,
+    /// An address on its overlay bridge, reached through VXLAN over the
+    /// mesh: `None` when either end has no VXLAN overlay.
+    pub overlay_gateway: Option<Ipv4Addr>,
+    /// Where this host calls its agent API over the mesh (only the control
+    /// plane does): `None` when it does not.
+    pub agent_api: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,12 +81,9 @@ pub struct ExpectedPeer {
     /// Where this host dials the peer; `None` when the peer dials in.
     pub endpoint: Option<SocketAddr>,
     pub address: Ipv4Addr,
-    /// An address on the peer's overlay bridge, reached through VXLAN over
-    /// the mesh: `None` when either end has no VXLAN overlay.
-    pub overlay_gateway: Option<Ipv4Addr>,
-    /// Where this host calls the peer's agent API over the mesh (only the
-    /// control plane does): `None` when it does not.
-    pub agent_api: Option<SocketAddr>,
+    /// When the peer is the mesh hub: the members this host reaches through
+    /// it.
+    pub relayed: Vec<Ipv4Addr>,
 }
 
 /// Whether something else holds the mesh port.
@@ -225,35 +239,52 @@ fn is_live(state: &MeshInterfaceState, peer: &ExpectedPeer, now: SystemTime) -> 
         .is_some_and(|age| age < LIVE_HANDSHAKE)
 }
 
-/// The paths from this host to each peer that this host can probe: VXLAN
-/// to every peer with an overlay, and (on the control plane) each worker's
-/// agent API. Probed concurrently; a peer whose tunnel is down is not probed
-/// (its peer check already fails, and a probe would blame the firewall).
-pub fn paths_to_probe(expected: &Expected) -> Vec<(&ExpectedPeer, MeshPath)> {
+/// How many path probes run at once: bounds the processes and sockets the
+/// doctor opens on a large cluster.
+const PATH_PROBE_CONCURRENCY: usize = 8;
+
+/// The peer carrying traffic to `address`: the member itself when it is a
+/// direct peer, otherwise the hub that relays for it.
+fn carrier(expected: &Expected, address: Ipv4Addr) -> Option<&ExpectedPeer> {
+    expected
+        .peers
+        .iter()
+        .find(|peer| peer.address == address)
+        .or_else(|| {
+            expected
+                .peers
+                .iter()
+                .find(|peer| peer.relayed.contains(&address))
+        })
+}
+
+/// The paths from this host that it can probe: VXLAN to every member with
+/// an overlay, and (on the control plane) each worker's agent API.
+pub fn paths_to_probe(expected: &Expected) -> Vec<(&ProbeTarget, MeshPath)> {
     let mesh = expected.lockdown.mesh.trunc();
     let mut paths = Vec::new();
-    for peer in &expected.peers {
-        if peer.overlay_gateway.is_some() {
+    for target in &expected.probe_targets {
+        if target.overlay_gateway.is_some() {
             paths.push((
-                peer,
+                target,
                 MeshPath {
                     kind: MeshPathKind::Vxlan,
                     protocol: Protocol::Udp,
                     port: expected.lockdown.vxlan_port,
                     source: mesh,
-                    destination: peer.address,
+                    destination: target.address,
                 },
             ));
         }
-        if let Some(api) = peer.agent_api {
+        if let Some(api) = target.agent_api {
             paths.push((
-                peer,
+                target,
                 MeshPath {
                     kind: MeshPathKind::AgentApi,
                     protocol: Protocol::Tcp,
                     port: api.port(),
                     source: ipnet::Ipv4Net::from(expected.address),
-                    destination: peer.address,
+                    destination: target.address,
                 },
             ));
         }
@@ -261,34 +292,50 @@ pub fn paths_to_probe(expected: &Expected) -> Vec<(&ExpectedPeer, MeshPath)> {
     paths
 }
 
+/// Probe [`paths_to_probe`], at most [`PATH_PROBE_CONCURRENCY`] at a time.
+/// A member whose tunnel (or whose hub's tunnel) is down is not probed: its
+/// peer check already fails, and a probe would blame the firewall.
 async fn probe_paths(
     expected: &Expected,
     state: &MeshInterfaceState,
     now: SystemTime,
 ) -> Vec<PathProbe> {
-    let probes = paths_to_probe(expected).into_iter().map(|(peer, path)| {
-        let live = is_live(state, peer, now);
+    use futures::StreamExt;
+    let probes = paths_to_probe(expected).into_iter().map(|(target, path)| {
+        let carrier = carrier(expected, target.address);
+        let live = carrier.map(|peer| is_live(state, peer, now));
         async move {
-            let outcome = if !live {
-                ProbeOutcome::NotRun(format!(
+            let outcome = match (live, carrier) {
+                (None, _) | (_, None) => ProbeOutcome::NotRun(format!(
+                    "{} is not among this host's mesh peers, directly or through the hub",
+                    target.name
+                )),
+                (Some(false), Some(peer)) => ProbeOutcome::NotRun(format!(
                     "the tunnel to {} is down; fix its peer check first",
                     peer.name
-                ))
-            } else {
-                match (path.kind, peer.overlay_gateway, peer.agent_api) {
-                    (MeshPathKind::Vxlan, Some(gateway), _) => probe_overlay(gateway).await,
-                    (MeshPathKind::AgentApi, _, Some(api)) => probe_tcp(api).await,
-                    _ => ProbeOutcome::NotRun("nothing to probe".to_string()),
-                }
+                )),
+                (Some(true), Some(_)) => match path.kind {
+                    MeshPathKind::Vxlan => match target.overlay_gateway {
+                        Some(gateway) => probe_overlay(gateway).await,
+                        None => ProbeOutcome::NotRun("no overlay address".to_string()),
+                    },
+                    MeshPathKind::AgentApi | MeshPathKind::NodeApi => match target.agent_api {
+                        Some(api) => probe_tcp(api).await,
+                        None => ProbeOutcome::NotRun("no agent API address".to_string()),
+                    },
+                },
             };
             PathProbe {
-                peer: peer.name.clone(),
+                peer: target.name.clone(),
                 path,
                 outcome,
             }
         }
     });
-    futures::future::join_all(probes).await
+    futures::stream::iter(probes)
+        .buffered(PATH_PROBE_CONCURRENCY)
+        .collect()
+        .await
 }
 
 /// An echo request to an address on the peer's overlay bridge: it leaves
@@ -586,7 +633,7 @@ pub fn diagnose(expected: &Expected, observed: &Observed, now: SystemTime) -> Ve
             Err(error) => {
                 let fix = match expected.role {
                     HostRole::Node => match node_api_over_mesh(expected, &probe.target) {
-                        Some(path) if !error.to_ascii_lowercase().contains("refused") => format!(
+                        Some(path) if looks_blocked(error) => format!(
                             "If the control plane's handshake above fails, fix that first. \
                              Otherwise the control plane's host firewall drops {} ({}): on the \
                              control plane, {}. {}.",
@@ -622,6 +669,24 @@ pub fn diagnose(expected: &Expected, observed: &Observed, now: SystemTime) -> Ve
 }
 
 const LOCKDOWN_LABEL: &str = "Mesh lockdown";
+
+/// Whether a failed connection reads as a firewall dropping or rejecting it
+/// (no answer, or an ICMP rejection), as opposed to an answer from the far
+/// end (a reset, a TLS or certificate failure, an HTTP error), which no
+/// firewall rule fixes.
+fn looks_blocked(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "no route to host",
+        "host is unreachable",
+        "network is unreachable",
+        "unreachable",
+    ]
+    .iter()
+    .any(|sign| error.contains(sign))
+}
 
 /// What Temps adds to the host firewall itself, for fixes.
 fn installs_itself() -> String {
@@ -899,8 +964,7 @@ mod tests {
                 public_key: key(9),
                 endpoint: None,
                 address: "10.201.0.1".parse().unwrap(),
-                overlay_gateway: Some("172.20.0.1".parse().unwrap()),
-                agent_api: None,
+                relayed: Vec::new(),
             }],
             lockdown: MeshLockdown {
                 vxlan_port: 4789,
@@ -909,6 +973,12 @@ mod tests {
                 agent_api: None,
                 relay: false,
             },
+            probe_targets: vec![ProbeTarget {
+                name: "control-plane".into(),
+                address: "10.201.0.1".parse().unwrap(),
+                overlay_gateway: Some("172.20.0.1".parse().unwrap()),
+                agent_api: None,
+            }],
         }
     }
 
@@ -1160,6 +1230,11 @@ mod tests {
             public_key: key(9),
             endpoint: None,
             address: "10.201.0.5".parse().unwrap(),
+            relayed: Vec::new(),
+        }];
+        expected.probe_targets = vec![ProbeTarget {
+            name: "worker-2".into(),
+            address: "10.201.0.5".parse().unwrap(),
             overlay_gateway: None,
             agent_api: Some("10.201.0.5:3100".parse().unwrap()),
         }];
@@ -1218,7 +1293,7 @@ mod tests {
             from: "10.201.0.1".parse().unwrap(),
             port: 3100,
         });
-        expected.peers[0].overlay_gateway = None;
+        expected.probe_targets.clear();
         let mut observed = healthy(now);
         observed.paths.clear();
         let checks = diagnose(&expected, &observed, now);
@@ -1274,5 +1349,55 @@ mod tests {
         let checks = diagnose(&expected(), &observed, now);
         let fix = status_of(&checks, "Control plane").fix.clone().unwrap();
         assert!(!fix.contains("ufw"), "{fix}");
+    }
+
+    /// A member reached through the hub is still probed: whether its paths
+    /// can be probed follows the hub's handshake. One that is no peer at all
+    /// is not checked rather than dropped.
+    #[test]
+    fn a_relayed_member_is_carried_by_the_hub() {
+        let mut expected = expected();
+        expected.peers[0].relayed = vec!["10.201.0.9".parse().unwrap()];
+        let hub = carrier(&expected, "10.201.0.9".parse().unwrap()).unwrap();
+        assert_eq!(hub.name, "control-plane");
+        let direct = carrier(&expected, "10.201.0.1".parse().unwrap()).unwrap();
+        assert_eq!(direct.name, "control-plane");
+        assert!(carrier(&expected, "10.201.0.77".parse().unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_member_is_not_checked_and_never_probed() {
+        let now = SystemTime::now();
+        let mut expected = expected();
+        expected.probe_targets[0].address = "10.201.0.77".parse().unwrap();
+        let observed = healthy(now);
+        let Ok(Some(state)) = &observed.interface else {
+            panic!("healthy has an interface");
+        };
+        let probes = probe_paths(&expected, state, now).await;
+        assert_eq!(probes.len(), 1);
+        assert!(
+            matches!(&probes[0].outcome, ProbeOutcome::NotRun(reason) if reason.contains("not among")),
+            "{probes:?}"
+        );
+    }
+
+    /// Only a timeout or an ICMP rejection points at a firewall: a TLS or
+    /// certificate failure is an answer from the far end.
+    #[test]
+    fn tls_failures_do_not_get_firewall_advice() {
+        let now = SystemTime::now();
+        let mut observed = healthy(now);
+        observed.node_api = Some(NodeApiProbe {
+            target: "https://10.201.0.1:8443".into(),
+            result: Err("invalid peer certificate: Expired".into()),
+        });
+        let checks = diagnose(&expected(), &observed, now);
+        let fix = status_of(&checks, "Control plane").fix.clone().unwrap();
+        assert!(!fix.contains("ufw"), "{fix}");
+        for blocked in ["timed out", "No route to host (os error 113)"] {
+            assert!(looks_blocked(blocked), "{blocked}");
+        }
+        assert!(!looks_blocked("connection refused"));
     }
 }

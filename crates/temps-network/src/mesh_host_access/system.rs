@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use super::{ChainListing, CommandOutcome, FirewallHost};
+use super::{ChainListing, CommandOutcome, FirewallCommandError, FirewallHost};
 use crate::linux::firewall::{classify_chain_probe, ChainProbe};
 
 /// `firewall-cmd --reload` rebuilds the whole ruleset; on a busy host that
@@ -29,12 +29,15 @@ impl FirewallHost for SystemFirewall {
             .kill_on_drop(true)
             .output();
         match tokio::time::timeout(IPTABLES_LIST_TIMEOUT, run).await {
-            Err(_) => ChainListing::Failed(format!(
-                "`{backend} -S INPUT` did not finish within {}s",
-                IPTABLES_LIST_TIMEOUT.as_secs()
-            )),
+            Err(_) => ChainListing::Failed(FirewallCommandError::TimedOut {
+                command: format!("{backend} -S INPUT"),
+                seconds: IPTABLES_LIST_TIMEOUT.as_secs(),
+            }),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => ChainListing::Absent,
-            Ok(Err(error)) => ChainListing::Failed(format!("spawn {backend}: {error}")),
+            Ok(Err(error)) => ChainListing::Failed(FirewallCommandError::Spawn {
+                command: format!("{backend} -S INPUT"),
+                reason: error.to_string(),
+            }),
             Ok(Ok(output)) => match classify_chain_probe(
                 output.status.code(),
                 &String::from_utf8_lossy(&output.stderr),
@@ -43,13 +46,27 @@ impl FirewallHost for SystemFirewall {
                     ChainListing::Present(String::from_utf8_lossy(&output.stdout).into_owned())
                 }
                 ChainProbe::Absent | ChainProbe::NoBinary => ChainListing::Absent,
-                ChainProbe::Failed(reason) => ChainListing::Failed(reason),
+                ChainProbe::Failed(reason) => {
+                    ChainListing::Failed(FirewallCommandError::Rejected {
+                        command: format!("{backend} -S INPUT"),
+                        reason,
+                    })
+                }
             },
         }
     }
 
-    async fn restore(&self, backend: &'static str, batch: &str) -> Result<(), String> {
-        crate::resolver_access::restore(backend, batch).await
+    async fn restore(
+        &self,
+        backend: &'static str,
+        batch: &str,
+    ) -> Result<(), FirewallCommandError> {
+        crate::resolver_access::restore(backend, batch)
+            .await
+            .map_err(|reason| FirewallCommandError::Rejected {
+                command: format!("{backend}-restore -w --noflush"),
+                reason,
+            })
     }
 
     async fn firewall_cmd(&self, args: &[String]) -> CommandOutcome {
@@ -60,15 +77,19 @@ impl FirewallHost for SystemFirewall {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output();
+        let command = || format!("firewall-cmd {}", args.join(" "));
         match tokio::time::timeout(FIREWALL_CMD_TIMEOUT, run).await {
-            Err(_) => CommandOutcome::Failed(format!(
-                "did not finish within {}s",
-                FIREWALL_CMD_TIMEOUT.as_secs()
-            )),
+            Err(_) => CommandOutcome::Failed(FirewallCommandError::TimedOut {
+                command: command(),
+                seconds: FIREWALL_CMD_TIMEOUT.as_secs(),
+            }),
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 CommandOutcome::Missing
             }
-            Ok(Err(error)) => CommandOutcome::Failed(format!("spawn firewall-cmd: {error}")),
+            Ok(Err(error)) => CommandOutcome::Failed(FirewallCommandError::Spawn {
+                command: command(),
+                reason: error.to_string(),
+            }),
             Ok(Ok(output)) => CommandOutcome::Exited {
                 code: output.status.code(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

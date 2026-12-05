@@ -2162,10 +2162,8 @@ pub fn mesh_doctor_expectations(
                     name: peer.name.clone(),
                     public_key: parsed.public_key,
                     endpoint: parsed.endpoint,
-                    overlay_gateway: gateways.get(&parsed.address).copied(),
                     address: parsed.address,
-                    // Only the control plane calls agent APIs.
-                    agent_api: None,
+                    relayed: parsed.relayed,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -2181,9 +2179,35 @@ pub fn mesh_doctor_expectations(
             .endpoint
             .as_deref()
             .and_then(|endpoint| temps_network::mesh::parse_endpoint(endpoint).ok()),
+        probe_targets: worker_probe_targets(&gateways, &peers),
         peers,
         lockdown: mesh_lockdown(config, cidr, wire.hub, vxlan_port),
     }))
+}
+
+/// Each overlay peer's VXLAN path, named after its mesh peer (or by address
+/// when it is reached through the hub, whose entry carries no names). Only
+/// the control plane calls agent APIs, so a worker probes none.
+fn worker_probe_targets(
+    gateways: &std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr>,
+    peers: &[temps_network::mesh_doctor::ExpectedPeer],
+) -> Vec<temps_network::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = gateways
+        .iter()
+        .map(
+            |(address, gateway)| temps_network::mesh_doctor::ProbeTarget {
+                name: peers
+                    .iter()
+                    .find(|peer| peer.address == *address)
+                    .map_or_else(|| format!("node at {address}"), |peer| peer.name.clone()),
+                address: *address,
+                overlay_gateway: Some(*gateway),
+                agent_api: None,
+            },
+        )
+        .collect();
+    targets.sort_by_key(|target| target.address);
+    targets
 }
 
 /// Where containers on this node call `<environment>.<project>.temps.local`,

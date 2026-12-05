@@ -40,22 +40,50 @@ use std::collections::BTreeMap;
 
 use ipnet::Ipv4Net;
 
-use super::{FirewallHost, MeshHostAccess, MeshPath, Protocol, FIREWALLD_ZONE};
+use super::{
+    CommandOutcome, FirewallCommandError, FirewallHost, MeshHostAccess, MeshPath, Protocol,
+    FIREWALLD_ZONE,
+};
 use crate::mesh::MESH_INTERFACE;
 
 /// What firewalld needed this pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum FirewalldOutcome {
-    /// firewalld is not installed or not running.
+    /// firewalld is not installed: nothing to open or remove.
     #[default]
-    NotRunning,
+    NotInstalled,
+    /// firewalld is installed but not running: nothing filters now, but a
+    /// saved zone (to remove) would come back when it starts.
+    Stopped,
     Current,
     Changed,
     /// The zone is saved but not active, because activating it needs a
-    /// reload that would discard runtime-only changes; says which, and what
-    /// to run.
-    ReloadPending(String),
-    Failed(String),
+    /// reload that would discard runtime-only changes in `differing` (zones
+    /// and policies).
+    ReloadPending {
+        differing: Vec<String>,
+    },
+    Failed(FirewallCommandError),
+}
+
+impl FirewalldOutcome {
+    /// What the outcome means and what to run, for logs.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NotInstalled => "firewalld is not installed".to_string(),
+            Self::Stopped => "firewalld is not running".to_string(),
+            Self::Current => format!("zone {FIREWALLD_ZONE} is current"),
+            Self::Changed => format!("zone {FIREWALLD_ZONE} was updated"),
+            Self::ReloadPending { differing } => format!(
+                "zone {FIREWALLD_ZONE} for {MESH_INTERFACE} is saved but not active: activating \
+                 it needs a reload, which would discard runtime-only firewalld changes in {}. \
+                 Run `sudo firewall-cmd --runtime-to-permanent` to keep those changes (or accept \
+                 losing them), then `sudo firewall-cmd --reload`",
+                differing.join(", ")
+            ),
+            Self::Failed(error) => error.to_string(),
+        }
+    }
 }
 
 /// One rich rule in the form this module writes.
@@ -330,39 +358,42 @@ fn args<const N: usize>(values: [&str; N]) -> Vec<String> {
     values.into_iter().map(str::to_string).collect()
 }
 
-async fn run(host: &dyn FirewallHost, args: Vec<String>) -> Result<String, String> {
+async fn run(host: &dyn FirewallHost, args: Vec<String>) -> Result<String, FirewallCommandError> {
     let what = args.join(" ");
     host.firewall_cmd(&args).await.success(&what)
 }
 
-/// Whether firewalld runs: `Ok(false)` when it is not installed or stopped.
-async fn running(host: &dyn FirewallHost) -> Result<bool, String> {
+/// Whether firewalld runs: `Some(outcome)` when it does not.
+async fn not_running(
+    host: &dyn FirewallHost,
+) -> Result<Option<FirewalldOutcome>, FirewallCommandError> {
     match host.firewall_cmd(&args(["--state"])).await {
-        super::CommandOutcome::Missing => Ok(false),
-        super::CommandOutcome::Exited {
+        CommandOutcome::Missing => Ok(Some(FirewalldOutcome::NotInstalled)),
+        CommandOutcome::Exited {
             code,
             stdout,
             stderr,
         } => {
             if code == Some(0) && stdout.trim() == "running" {
-                Ok(true)
+                Ok(None)
             } else if code == Some(252)
                 || stdout.contains("not running")
                 || stderr.contains("not running")
             {
-                Ok(false)
+                Ok(Some(FirewalldOutcome::Stopped))
             } else {
-                Err(format!(
-                    "`firewall-cmd --state` exited with status {code:?}: {}",
-                    stderr.trim()
-                ))
+                Err(FirewallCommandError::Exited {
+                    command: "firewall-cmd --state".to_string(),
+                    code,
+                    stderr: stderr.trim().to_string(),
+                })
             }
         }
-        super::CommandOutcome::Failed(reason) => Err(format!("`firewall-cmd --state`: {reason}")),
+        CommandOutcome::Failed(error) => Err(error),
     }
 }
 
-async fn has_zone(host: &dyn FirewallHost, permanent: bool) -> Result<bool, String> {
+async fn has_zone(host: &dyn FirewallHost, permanent: bool) -> Result<bool, FirewallCommandError> {
     let mut query = Vec::new();
     if permanent {
         query.push("--permanent".to_string());
@@ -384,8 +415,13 @@ fn zone_args(permanent: bool, rest: &[String]) -> Vec<String> {
     all
 }
 
-async fn view(host: &dyn FirewallHost, permanent: bool) -> Result<ZoneView, String> {
-    parse_zone(&run(host, zone_args(permanent, &args(["--list-all"]))).await?)
+async fn view(host: &dyn FirewallHost, permanent: bool) -> Result<ZoneView, FirewallCommandError> {
+    let query = zone_args(permanent, &args(["--list-all"]));
+    let output = run(host, query.clone()).await?;
+    parse_zone(&output).map_err(|reason| FirewallCommandError::UnreadableOutput {
+        command: format!("firewall-cmd {}", query.join(" ")),
+        reason,
+    })
 }
 
 /// Reconcile firewalld with `desired` (`None`: remove our zone).
@@ -393,10 +429,10 @@ pub async fn reconcile(
     host: &dyn FirewallHost,
     desired: Option<&MeshHostAccess>,
 ) -> FirewalldOutcome {
-    match running(host).await {
-        Ok(true) => {}
-        Ok(false) => return FirewalldOutcome::NotRunning,
-        Err(reason) => return FirewalldOutcome::Failed(reason),
+    match not_running(host).await {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return outcome,
+        Err(error) => return FirewalldOutcome::Failed(error),
     }
     let result = match desired {
         Some(access) => install(host, access).await,
@@ -408,7 +444,7 @@ pub async fn reconcile(
 async fn install(
     host: &dyn FirewallHost,
     access: &MeshHostAccess,
-) -> Result<FirewalldOutcome, String> {
+) -> Result<FirewalldOutcome, FirewallCommandError> {
     let mut changed = false;
     if !has_zone(host, true).await? {
         run(
@@ -436,12 +472,9 @@ async fn install(
         runtime.set_target
     };
     if needs_reload {
-        if let Err(reason) = reload_is_safe(host).await {
-            return Ok(FirewalldOutcome::ReloadPending(format!(
-                "zone {FIREWALLD_ZONE} for {MESH_INTERFACE} is saved but not active: {reason}. \
-                 Run `sudo firewall-cmd --runtime-to-permanent` to keep those changes or accept \
-                 losing them, then `sudo firewall-cmd --reload`"
-            )));
+        let differing = runtime_only_changes(host).await?;
+        if !differing.is_empty() {
+            return Ok(FirewalldOutcome::ReloadPending { differing });
         }
         run(host, args(["--reload"])).await?;
         changed = true;
@@ -457,7 +490,10 @@ async fn install(
     })
 }
 
-async fn apply_runtime(host: &dyn FirewallHost, changes: &ZoneChanges) -> Result<bool, String> {
+async fn apply_runtime(
+    host: &dyn FirewallHost,
+    changes: &ZoneChanges,
+) -> Result<bool, FirewallCommandError> {
     for command in &changes.commands {
         run(host, zone_args(false, std::slice::from_ref(command))).await?;
     }
@@ -467,7 +503,7 @@ async fn apply_runtime(host: &dyn FirewallHost, changes: &ZoneChanges) -> Result
 /// Mesh off: empty the runtime zone (the interface returns to the default
 /// zone) and delete the permanent one. The empty runtime zone goes with the
 /// next reload, whoever does it; it matches nothing meanwhile.
-async fn remove(host: &dyn FirewallHost) -> Result<FirewalldOutcome, String> {
+async fn remove(host: &dyn FirewallHost) -> Result<FirewalldOutcome, FirewallCommandError> {
     let mut changed = false;
     if has_zone(host, false).await? {
         let runtime = view(host, false).await?;
@@ -546,9 +582,12 @@ fn differing(runtime: &str, permanent: &str) -> Vec<String> {
     names
 }
 
-/// A reload makes the permanent configuration the runtime one. Safe only
-/// when that changes nothing but our zone.
-async fn reload_is_safe(host: &dyn FirewallHost) -> Result<(), String> {
+/// A reload makes the permanent configuration the runtime one. The zones
+/// and policies (ours aside) whose runtime configuration differs from the
+/// permanent one, which a reload would change: empty when it is safe.
+async fn runtime_only_changes(
+    host: &dyn FirewallHost,
+) -> Result<Vec<String>, FirewallCommandError> {
     let runtime = run(host, args(["--list-all-zones"])).await?;
     let permanent = run(host, args(["--permanent", "--list-all-zones"])).await?;
     let mut changed: Vec<String> = differing(&runtime, &permanent)
@@ -565,18 +604,9 @@ async fn reload_is_safe(host: &dyn FirewallHost) -> Result<(), String> {
                 .map(|policy| format!("policy {policy}")),
         ),
         (Err(_), Err(_)) => {}
-        (Err(reason), Ok(_)) | (Ok(_), Err(reason)) => {
-            return Err(format!("could not compare firewalld policies: {reason}"))
-        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
     }
-    if changed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "a reload would discard runtime-only firewalld changes in {}",
-            changed.join(", ")
-        ))
-    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -841,11 +871,12 @@ mod tests {
         host.script("--list-all-policies", Err(1));
         host.script("--permanent --list-all-policies", Err(1));
 
-        let FirewalldOutcome::ReloadPending(reason) = reconcile(&host, Some(&worker())).await
-        else {
-            panic!("expected a pending reload");
+        let outcome = reconcile(&host, Some(&worker())).await;
+        let FirewalldOutcome::ReloadPending { differing } = &outcome else {
+            panic!("expected a pending reload, got {outcome:?}");
         };
-        assert!(reason.contains("zone public"), "{reason}");
+        assert_eq!(differing, &["zone public".to_string()]);
+        let reason = outcome.describe();
         assert!(reason.contains("firewall-cmd --reload"), "{reason}");
         assert!(
             host.firewalld_writes().is_empty(),
@@ -932,13 +963,13 @@ mod tests {
         let host = FakeHost::default();
         assert_eq!(
             reconcile(&host, Some(&worker())).await,
-            FirewalldOutcome::NotRunning
+            FirewalldOutcome::NotInstalled
         );
         let stopped = FakeHost::default();
         stopped.script("--state", Err(252));
         assert_eq!(
             reconcile(&stopped, Some(&worker())).await,
-            FirewalldOutcome::NotRunning
+            FirewalldOutcome::Stopped
         );
         let broken = FakeHost::default();
         broken.script("--state", Err(1));

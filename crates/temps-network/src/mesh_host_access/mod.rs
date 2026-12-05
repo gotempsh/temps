@@ -54,7 +54,14 @@
 //! [`FirewallHost`], so the reconcile is tested without a kernel.
 
 // The planning logic is exercised by tests everywhere but only applied on Linux.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "the firewall shell-outs are Linux-only; the planning logic is still compiled and \
+                  tested on every platform"
+    )
+)]
 
 pub mod firewalld;
 pub mod iptables;
@@ -281,13 +288,39 @@ impl MeshHostAccess {
     }
 }
 
+/// Why a firewall command did not give a usable answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FirewallCommandError {
+    #[error("`{command}` exited with status {code:?}: {stderr}")]
+    Exited {
+        command: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    #[error("`{command}`: {program} is not installed")]
+    NotInstalled {
+        command: String,
+        program: &'static str,
+    },
+    #[error("`{command}` could not be started: {reason}")]
+    Spawn { command: String, reason: String },
+    #[error("`{command}` did not finish within {seconds}s")]
+    TimedOut { command: String, seconds: u64 },
+    /// The command ran and reported a failure in its own words (the shared
+    /// iptables helpers return their reason as text).
+    #[error("`{command}` failed: {reason}")]
+    Rejected { command: String, reason: String },
+    #[error("`{command}` printed output this version cannot read: {reason}")]
+    UnreadableOutput { command: String, reason: String },
+}
+
 /// What `<backend> -S INPUT` returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainListing {
     Present(String),
     /// The backend is not installed, or has no `INPUT` chain.
     Absent,
-    Failed(String),
+    Failed(FirewallCommandError),
 }
 
 /// How a `firewall-cmd` invocation ended.
@@ -301,26 +334,30 @@ pub enum CommandOutcome {
     /// The binary is not installed.
     Missing,
     /// It could not be started or did not finish in time.
-    Failed(String),
+    Failed(FirewallCommandError),
 }
 
 impl CommandOutcome {
-    /// Standard output of a successful run, or why there is none.
-    pub(crate) fn success(self, what: &str) -> Result<String, String> {
+    /// Standard output of a successful run of `firewall-cmd <what>`, or why
+    /// there is none.
+    pub(crate) fn success(self, what: &str) -> Result<String, FirewallCommandError> {
+        let command = format!("firewall-cmd {what}");
         match self {
             Self::Exited {
                 code: Some(0),
                 stdout,
                 ..
             } => Ok(stdout),
-            Self::Exited { code, stderr, .. } => Err(format!(
-                "`firewall-cmd {what}` exited with status {code:?}: {}",
-                stderr.trim()
-            )),
-            Self::Missing => Err(format!(
-                "`firewall-cmd {what}`: firewall-cmd is not installed"
-            )),
-            Self::Failed(reason) => Err(format!("`firewall-cmd {what}`: {reason}")),
+            Self::Exited { code, stderr, .. } => Err(FirewallCommandError::Exited {
+                command,
+                code,
+                stderr: stderr.trim().to_string(),
+            }),
+            Self::Missing => Err(FirewallCommandError::NotInstalled {
+                command,
+                program: "firewall-cmd",
+            }),
+            Self::Failed(error) => Err(error),
         }
     }
 }
@@ -332,7 +369,8 @@ pub trait FirewallHost: Send + Sync {
     /// `<backend> -w 5 -S INPUT`.
     async fn list_input(&self, backend: &'static str) -> ChainListing;
     /// `<backend>-restore -w --noflush` with `batch` on stdin.
-    async fn restore(&self, backend: &'static str, batch: &str) -> Result<(), String>;
+    async fn restore(&self, backend: &'static str, batch: &str)
+        -> Result<(), FirewallCommandError>;
     /// `firewall-cmd <args>`.
     async fn firewall_cmd(&self, args: &[String]) -> CommandOutcome;
 }
@@ -345,26 +383,27 @@ pub struct MeshAccessReport {
     /// iptables backends whose rules were already in place.
     pub current: Vec<&'static str>,
     /// iptables backends whose chain could not be read or written.
-    pub failed: Vec<(&'static str, String)>,
+    pub failed: Vec<(&'static str, FirewallCommandError)>,
     pub firewalld: firewalld::FirewalldOutcome,
 }
 
 impl MeshAccessReport {
-    /// Everything that went wrong, one line, or `None`.
+    /// Everything that went wrong, formatted for one log line, or `None`.
     pub fn failure(&self) -> Option<String> {
         let mut reasons: Vec<String> = self
             .failed
             .iter()
-            .map(|(backend, reason)| format!("{backend}: {reason}"))
+            .map(|(backend, error)| format!("{backend}: {error}"))
             .collect();
         match &self.firewalld {
-            firewalld::FirewalldOutcome::Failed(reason) => {
-                reasons.push(format!("firewalld: {reason}"))
+            firewalld::FirewalldOutcome::Failed(error) => {
+                reasons.push(format!("firewalld: {error}"))
             }
-            firewalld::FirewalldOutcome::ReloadPending(reason) => {
-                reasons.push(format!("firewalld: {reason}"))
+            pending @ firewalld::FirewalldOutcome::ReloadPending { .. } => {
+                reasons.push(format!("firewalld: {}", pending.describe()))
             }
-            firewalld::FirewalldOutcome::NotRunning
+            firewalld::FirewalldOutcome::NotInstalled
+            | firewalld::FirewalldOutcome::Stopped
             | firewalld::FirewalldOutcome::Current
             | firewalld::FirewalldOutcome::Changed => {}
         }
@@ -374,6 +413,14 @@ impl MeshAccessReport {
     /// Whether anything was written this pass.
     pub fn changed_anything(&self) -> bool {
         !self.changed.is_empty() || self.firewalld == firewalld::FirewalldOutcome::Changed
+    }
+
+    /// Whether nothing is left to retry. A removal while firewalld is
+    /// stopped is not settled: its saved zone could not be deleted and
+    /// comes back when firewalld starts.
+    pub fn settled(&self, removing: bool) -> bool {
+        self.failure().is_none()
+            && !(removing && self.firewalld == firewalld::FirewalldOutcome::Stopped)
     }
 }
 
@@ -458,7 +505,7 @@ impl MeshAccessGuard {
         self.last = Some(Attempt {
             desired: desired.cloned(),
             at: Instant::now(),
-            clean: report.failure().is_none(),
+            clean: report.settled(desired.is_none()),
         });
         Some(report)
     }
@@ -605,13 +652,20 @@ pub(crate) mod tests {
                 .unwrap_or(ChainListing::Absent)
         }
 
-        async fn restore(&self, backend: &'static str, batch: &str) -> Result<(), String> {
+        async fn restore(
+            &self,
+            backend: &'static str,
+            batch: &str,
+        ) -> Result<(), FirewallCommandError> {
             self.restores
                 .lock()
                 .unwrap()
                 .push((backend, batch.to_string()));
             match self.restore_error.lock().unwrap().clone() {
-                Some(reason) => Err(reason),
+                Some(reason) => Err(FirewallCommandError::Rejected {
+                    command: format!("{backend}-restore"),
+                    reason,
+                }),
                 None => Ok(()),
             }
         }
@@ -752,7 +806,7 @@ pub(crate) mod tests {
         );
         let report = reconcile_with(&host, Some(&worker())).await;
         assert_eq!(report.changed, ["iptables"]);
-        assert_eq!(report.firewalld, firewalld::FirewalldOutcome::NotRunning);
+        assert_eq!(report.firewalld, firewalld::FirewalldOutcome::NotInstalled);
         assert_eq!(report.failure(), None);
         let restores = host.restores.lock().unwrap();
         assert_eq!(restores.len(), 1);
@@ -762,7 +816,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn failures_are_reported_per_backend() {
         let host = FakeHost::default();
-        host.listing("iptables", ChainListing::Failed("locked".into()));
+        host.listing(
+            "iptables",
+            ChainListing::Failed(FirewallCommandError::Exited {
+                command: "iptables -w 5 -S INPUT".into(),
+                code: Some(4),
+                stderr: "locked".into(),
+            }),
+        );
         host.listing(
             "iptables-nft",
             ChainListing::Present("-P INPUT DROP\n".into()),
@@ -771,8 +832,24 @@ pub(crate) mod tests {
         let report = reconcile_with(&host, Some(&worker())).await;
         assert_eq!(
             report.failure().unwrap(),
-            "iptables: locked; iptables-nft: exit 4"
+            "iptables: `iptables -w 5 -S INPUT` exited with status Some(4): locked; \
+             iptables-nft: `iptables-nft-restore` failed: exit 4"
         );
+    }
+
+    /// Mesh off while firewalld is stopped: its saved zone could not be
+    /// deleted, so the removal is retried rather than recorded as done.
+    #[tokio::test]
+    async fn a_removal_while_firewalld_is_stopped_is_retried() {
+        let host = FakeHost::default();
+        host.script("--state", Err(252));
+        let mut guard = MeshAccessGuard::new();
+        let report = guard.ensure_with(&host, None).await.unwrap();
+        assert_eq!(report.firewalld, firewalld::FirewalldOutcome::Stopped);
+        assert!(!report.settled(true));
+        assert!(guard.due(None, Instant::now() + MESH_ACCESS_RECHECK));
+        // Opening with firewalld stopped is settled: there is nothing to open.
+        assert!(report.settled(false));
     }
 
     #[test]

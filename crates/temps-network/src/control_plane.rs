@@ -923,23 +923,18 @@ pub async fn mesh_doctor_expectations(
         .filter(temps_entities::nodes::Column::MeshWgAddress.is_not_null())
         .all(db)
         .await?;
-    let reach = mesh_probe_targets(&nodes, overlay);
+    // Every member, including those reached through the hub, which are not
+    // direct WireGuard peers.
+    let probe_targets = mesh_probe_targets(&nodes, overlay);
     let peers = crate::mesh::peers(db, None)
         .await?
         .into_iter()
-        .map(|named| {
-            let (agent_api, overlay_gateway) = reach
-                .get(&named.peer.address)
-                .copied()
-                .unwrap_or((None, None));
-            ExpectedPeer {
-                name: named.name,
-                public_key: named.peer.public_key,
-                endpoint: named.peer.endpoint,
-                address: named.peer.address,
-                overlay_gateway,
-                agent_api,
-            }
+        .map(|named| ExpectedPeer {
+            name: named.name,
+            public_key: named.peer.public_key,
+            endpoint: named.peer.endpoint,
+            address: named.peer.address,
+            relayed: named.peer.relayed,
         })
         .collect();
     Ok(Some(Expected {
@@ -960,26 +955,35 @@ pub async fn mesh_doctor_expectations(
             agent_api: None,
             relay: cfg.mesh_hub_control_plane,
         },
+        probe_targets,
     }))
 }
 
-/// Per node mesh address: where the control plane calls its agent API over
-/// the mesh, and the first address of its overlay subnet (its bridge).
+/// Every node on the mesh, with where the control plane calls its agent API
+/// over the mesh and the first address of its overlay subnet (its bridge).
 fn mesh_probe_targets(
     nodes: &[temps_entities::nodes::Model],
     overlay: bool,
-) -> std::collections::HashMap<std::net::Ipv4Addr, MeshProbeTarget> {
-    nodes
+) -> Vec<crate::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = nodes
         .iter()
         .filter_map(|node| {
-            mesh_probe_target(
+            let (address, (agent_api, overlay_gateway)) = mesh_probe_target(
                 node.mesh_wg_address.as_deref()?,
                 &node.agent_endpoint().dial_url,
                 node.compute_cidr.as_deref(),
                 overlay,
-            )
+            )?;
+            Some(crate::mesh_doctor::ProbeTarget {
+                name: node.name.clone(),
+                address,
+                overlay_gateway,
+                agent_api,
+            })
         })
-        .collect()
+        .collect();
+    targets.sort_by(|left, right| left.name.cmp(&right.name));
+    targets
 }
 
 /// `(agent API on the mesh, overlay bridge)` for one node.
