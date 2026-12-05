@@ -1312,14 +1312,18 @@ impl SandboxProvider for DockerSandboxProvider {
             }
         }
         let errors = self.remove_isolated_sandbox_network(&full_name).await;
-        // A create that failed after the sandbox was joined to its services,
-        // or a container removed behind Temps' back, leaves the data network.
-        // This release is how a delete of such a sandbox finishes, so a
-        // network Docker will not remove is logged (by the removal) and does
-        // not stop the rest of the delete. The claim held above already keeps
-        // changes of who is on the network out.
+        // A container removed behind Temps' back leaves the data network.
+        // This release also runs when a rebuild or restore finds the
+        // container already gone (a worker's destroy without purge), which
+        // keeps the sandbox's home volume and must keep its data network too:
+        // it is only removed once the home volume is gone. A network Docker
+        // will not remove is logged (by the removal) and does not stop the
+        // rest of the delete. The claim held above already keeps changes of
+        // who is on the network out.
         if let Some(network) = data_network::data_network_for_container(&full_name) {
-            self.remove_data_network_if_unused(&network).await;
+            if !self.sandbox_may_be_kept(&full_name).await {
+                self.remove_data_network_if_unused(&network).await;
+            }
         }
         if errors.is_empty() {
             return Ok(());

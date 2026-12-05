@@ -411,6 +411,29 @@ async fn a_failed_create_releases_its_data_network() {
     );
 }
 
+/// A worker's destroy without purge (a rebuild or restore) that finds the
+/// container already gone also releases the sandbox's leftovers. The home
+/// volume it keeps says the sandbox is coming back, so its data network and
+/// the services on it stay.
+#[tokio::test]
+async fn releasing_a_sandbox_kept_for_a_rebuild_keeps_its_data_network() {
+    let (provider, requests) = provider_for(Daemon {
+        sandbox: None,
+        networks: HashMap::from([(NETWORK.to_string(), ours())]),
+        members: vec![service("postgres-id")],
+        volumes: vec![DockerSandboxProvider::home_volume_name(SANDBOX)],
+    })
+    .await;
+
+    provider
+        .release_orphaned_resources("abc123")
+        .await
+        .expect("release the leftovers of the replaced container");
+
+    let requests = sent(&requests);
+    assert!(!touched(&requests, NETWORK), "{requests:?}");
+}
+
 /// A data network that is already gone does not fail any removal path.
 #[tokio::test]
 async fn an_already_missing_data_network_does_not_fail_removal() {

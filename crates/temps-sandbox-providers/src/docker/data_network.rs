@@ -173,9 +173,8 @@ impl DockerSandboxProvider {
     ) -> Result<CreateInFlight<'_>, AgentError> {
         let give_up = tokio::time::Instant::now() + deadline;
         loop {
-            if let Some(guard) = CreateInFlight::try_new(&self.creates_in_flight, container_name) {
-                return Ok(guard);
-            }
+            // The deadline first: a claim that frees up only at or after it
+            // is not taken.
             let now = tokio::time::Instant::now();
             if now >= give_up {
                 return Err(AgentError::SandboxConflictOnNode {
@@ -188,7 +187,10 @@ impl DockerSandboxProvider {
                     ),
                 });
             }
-            // Never sleep past the deadline: the last try is at it.
+            if let Some(guard) = CreateInFlight::try_new(&self.creates_in_flight, container_name) {
+                return Ok(guard);
+            }
+            // Never sleep past the deadline.
             tokio::time::sleep(CLAIM_POLL.min(give_up - now)).await;
         }
     }
@@ -203,12 +205,12 @@ impl DockerSandboxProvider {
     ) -> Option<ReapClaim<'_>> {
         let give_up = tokio::time::Instant::now() + deadline;
         loop {
-            if let Some(claim) = ReapClaim::try_new(&self.creates_in_flight, container_name) {
-                return Some(claim);
-            }
             let now = tokio::time::Instant::now();
             if now >= give_up {
                 return None;
+            }
+            if let Some(claim) = ReapClaim::try_new(&self.creates_in_flight, container_name) {
+                return Some(claim);
             }
             tokio::time::sleep(CLAIM_POLL.min(give_up - now)).await;
         }
@@ -242,6 +244,35 @@ impl DockerSandboxProvider {
         networks.sort();
         networks.dedup();
         networks
+    }
+
+    /// Whether the sandbox `container_name`, whose container is gone, may be
+    /// coming back under the same name, so its data network must stay: its
+    /// home volume still exists. A rebuild, restore or runtime replacement
+    /// keeps that volume while it replaces the container, and only a full
+    /// delete removes it. When Docker cannot say, the sandbox may be kept.
+    pub(super) async fn sandbox_may_be_kept(&self, container_name: &str) -> bool {
+        let home_volume = Self::home_volume_name(container_name);
+        match self.docker.inspect_volume(&home_volume).await {
+            Err(error) if docker_error_is_not_found(&error) => false,
+            Ok(_) => {
+                tracing::debug!(
+                    sandbox = container_name,
+                    volume = %home_volume,
+                    "Keeping a sandbox's data network: its home volume still exists"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    sandbox = container_name,
+                    volume = %home_volume,
+                    "Could not check whether a sandbox is kept for a rebuild; \
+                     leaving its data network: {error}"
+                );
+                true
+            }
+        }
     }
 
     /// Remove the data networks `networks` of the deleted sandbox
@@ -504,26 +535,8 @@ impl DockerSandboxProvider {
             let Some(_claim) = ReapClaim::try_new(&self.creates_in_flight, &owner) else {
                 continue;
             };
-            let home_volume = Self::home_volume_name(&owner);
-            match self.docker.inspect_volume(&home_volume).await {
-                Err(error) if docker_error_is_not_found(&error) => {}
-                Ok(_) => {
-                    tracing::debug!(
-                        network = name,
-                        volume = %home_volume,
-                        "Keeping a sandbox data network: its sandbox's home volume still exists"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        network = name,
-                        volume = %home_volume,
-                        "Could not check whether the sandbox of a data network was kept; \
-                         leaving the network: {error}"
-                    );
-                    continue;
-                }
+            if self.sandbox_may_be_kept(&owner).await {
+                continue;
             }
             if self.remove_data_network_if_unused(id).await == DataNetworkRemoval::Removed {
                 reaped += 1;
