@@ -22,16 +22,17 @@ pub use temps_service_protocol::{
     MariadbPhysicalBackupRequest, MariadbPhysicalBackupResult, MariadbRestoreRequest,
     MariadbRestoreResult, MongodbBackupMode, MongodbBackupRequest, MongodbBackupResult,
     MongodbRestoreRequest, MongodbRestoreResult, PostgresClusterWalgBackupRequest,
-    PostgresWalgArchiveRequest, PostgresWalgArchiveResult, PostgresWalgBackupOutcomeRequest,
-    PostgresWalgBackupProgress, PostgresWalgBackupRequest, PostgresWalgBackupResult,
-    PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult, PostgresWalgRestoreRequest,
-    PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest, RedisRdbBackupResult,
-    RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
-    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
-    RemoteRuntimeEnvResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
-    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthRequest,
-    RemoteWalHealthResponse, ServiceContainerRuntime, ServiceContainerStats, WorkerRestoreEngine,
-    WorkerRestoreOutcomeRequest, WorkerRestoreProgress, WorkerRestoreResult, WorkerS3Destination,
+    PostgresWalgArchiveRequest, PostgresWalgArchiveResult, PostgresWalgBackupCancel,
+    PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress, PostgresWalgBackupRequest,
+    PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
+    PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest,
+    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
+    RedisWalgBackupResult, RemoteHealthProbeRequest, RemoteHealthProbeResponse,
+    RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse, RemoteServiceBackupRequest,
+    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
+    RemoteWalHealthRequest, RemoteWalHealthResponse, ServiceContainerRuntime,
+    ServiceContainerStats, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
+    WorkerRestoreResult, WorkerS3Destination,
 };
 
 /// Whether a node's agent has a route this release added. An agent that
@@ -555,6 +556,21 @@ impl RemoteServiceClient {
     ) -> Result<PostgresWalgBackupProgress, ExternalServiceError> {
         self.agent_post_with_timeout(
             "/agent/services/postgres/walg-backup/outcome",
+            request,
+            RESTORE_OUTCOME_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Stop the WAL-G base backup a backup request started under
+    /// `backup_uuid` on the remote node, when its engine can be stopped (an
+    /// HA cluster's). Its task then ends and frees the node's slot.
+    pub async fn postgres_walg_backup_cancel(
+        &self,
+        request: &PostgresWalgBackupOutcomeRequest,
+    ) -> Result<PostgresWalgBackupCancel, ExternalServiceError> {
+        self.agent_post_with_timeout(
+            "/agent/services/postgres/walg-backup/cancel",
             request,
             RESTORE_OUTCOME_TIMEOUT,
         )

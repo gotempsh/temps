@@ -18,6 +18,11 @@
 //!   the request's `backup_uuid`, for the control plane to ask for instead
 //!   of starting another backup.
 //!
+//! - A backup whose engine can be stopped (an HA cluster's WAL-G backup)
+//!   registers a cancellation token; [`BackupOutcomes::cancel`] fires it, so
+//!   a backup cancelled on the control plane stops here too and frees this
+//!   node's slot instead of uploading to its end.
+//!
 //! The running backup of each service, which holds it, is kept apart from
 //! the outcomes of ended backups, which are kept by service and backup id:
 //! a backup that starts after another ended never hides that one's
@@ -30,7 +35,10 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use temps_service_protocol::{PostgresWalgBackupProgress, PostgresWalgBackupResult};
+use temps_service_protocol::{
+    PostgresWalgBackupCancel, PostgresWalgBackupProgress, PostgresWalgBackupResult,
+};
+use tokio_util::sync::CancellationToken;
 
 /// How long an ended backup's outcome is kept for its caller to read.
 pub(crate) const RETENTION: Duration = Duration::from_secs(24 * 3600);
@@ -60,10 +68,17 @@ pub(crate) struct BackupInFlight {
     pub(crate) backup_uuid: String,
 }
 
+/// A backup that runs now.
+struct Running {
+    backup_uuid: String,
+    /// Set when its engine can be stopped ([`BackupTracker::cancellation`]).
+    cancel: Option<CancellationToken>,
+}
+
 #[derive(Default)]
 struct State {
-    /// Service name → the id of its running backup.
-    running: HashMap<String, String>,
+    /// Service name → its running backup.
+    running: HashMap<String, Running>,
     /// (service name, backup id) → when and how that backup ended.
     ended: HashMap<(String, String), Ended>,
     /// Orders ended outcomes, oldest first, as instants can tie.
@@ -107,12 +122,16 @@ impl BackupOutcomes {
             .retain(|_, ended| now.saturating_duration_since(ended.at) < RETENTION);
         if let Some(running) = state.running.get(service) {
             return Err(BackupInFlight {
-                backup_uuid: running.clone(),
+                backup_uuid: running.backup_uuid.clone(),
             });
         }
-        state
-            .running
-            .insert(service.to_string(), backup_uuid.to_string());
+        state.running.insert(
+            service.to_string(),
+            Running {
+                backup_uuid: backup_uuid.to_string(),
+                cancel: None,
+            },
+        );
         Ok(BackupTracker {
             outcomes: self,
             service: service.to_string(),
@@ -132,7 +151,7 @@ impl BackupOutcomes {
         if state
             .running
             .get(service)
-            .is_some_and(|running| running == backup_uuid)
+            .is_some_and(|running| running.backup_uuid == backup_uuid)
         {
             return PostgresWalgBackupProgress::Running;
         }
@@ -156,12 +175,34 @@ impl BackupOutcomes {
         }
     }
 
+    /// Stop the backup of `service` started under `backup_uuid`, when its
+    /// engine can be stopped. Its outcome is recorded as usual once its task
+    /// ends, which frees the service and this node's slot.
+    pub(crate) fn cancel(&self, service: &str, backup_uuid: &str) -> PostgresWalgBackupCancel {
+        let state = self.lock();
+        match state.running.get(service) {
+            Some(running) if running.backup_uuid == backup_uuid => match &running.cancel {
+                Some(cancel) => {
+                    cancel.cancel();
+                    PostgresWalgBackupCancel::Cancelling
+                }
+                None => PostgresWalgBackupCancel::NotCancellable {
+                    reason: format!(
+                        "backup {backup_uuid} of service '{service}' runs an engine that cannot \
+                         be stopped safely mid-way; it runs to its end"
+                    ),
+                },
+            },
+            _ => PostgresWalgBackupCancel::NotRunning,
+        }
+    }
+
     fn end(&self, service: &str, backup_uuid: &str, outcome: Outcome) {
         let mut state = self.lock();
         if state
             .running
             .get(service)
-            .is_none_or(|running| running != backup_uuid)
+            .is_none_or(|running| running.backup_uuid != backup_uuid)
         {
             return;
         }
@@ -200,6 +241,21 @@ pub(crate) struct BackupTracker {
 }
 
 impl BackupTracker {
+    /// Make this backup stoppable by [`BackupOutcomes::cancel`]: the token
+    /// its engine watches.
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        let mut state = self.outcomes.lock();
+        if let Some(running) = state
+            .running
+            .get_mut(&self.service)
+            .filter(|running| running.backup_uuid == self.backup_uuid)
+        {
+            running.cancel = Some(token.clone());
+        }
+        token
+    }
+
     fn end(&mut self, outcome: Outcome) {
         self.ended = true;
         self.outcomes.end(&self.service, &self.backup_uuid, outcome);
@@ -365,6 +421,40 @@ mod tests {
         assert_eq!(
             outcomes.walg_progress("orders", "b-2"),
             PostgresWalgBackupProgress::Running
+        );
+    }
+
+    /// The reported failure: a cancelled cluster backup kept uploading on the
+    /// node and held its slot. A stoppable backup is stopped by its id; a
+    /// backup of another id, or one that cannot be stopped, is not.
+    #[test]
+    fn a_stoppable_backup_is_cancelled_by_its_id_only() {
+        let outcomes = outcomes();
+        let tracker = outcomes.begin("orders", "b-1").expect("begin");
+        assert!(matches!(
+            outcomes.cancel("orders", "b-1"),
+            PostgresWalgBackupCancel::NotCancellable { reason } if reason.contains("b-1")
+        ));
+        let token = tracker.cancellation();
+        assert_eq!(
+            outcomes.cancel("orders", "b-2"),
+            PostgresWalgBackupCancel::NotRunning
+        );
+        assert!(!token.is_cancelled());
+        assert_eq!(
+            outcomes.cancel("orders", "b-1"),
+            PostgresWalgBackupCancel::Cancelling
+        );
+        assert!(token.is_cancelled());
+        tracker.finish_walg::<String>(&Ok(completed()));
+        assert_eq!(
+            outcomes.cancel("orders", "b-1"),
+            PostgresWalgBackupCancel::NotRunning,
+            "an ended backup has nothing to stop"
+        );
+        assert!(
+            outcomes.begin("orders", "b-2").is_ok(),
+            "the service is free"
         );
     }
 

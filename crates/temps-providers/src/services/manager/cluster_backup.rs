@@ -592,6 +592,28 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Stop the WAL-G base backup of cluster `service_id` started under
+    /// `backup_uuid` on node `node_id` (its primary's), for a backup
+    /// cancelled on the control plane: the node stops the script in the
+    /// member's container and frees its slot.
+    pub async fn cancel_walg_backup_worker_postgres_cluster(
+        &self,
+        service_id: i32,
+        node_id: i32,
+        backup_uuid: &str,
+    ) -> Result<crate::remote_service_client::PostgresWalgBackupCancel, ExternalServiceError> {
+        let service = self.get_service(service_id).await?;
+        self.get_remote_client(node_id)
+            .await?
+            .postgres_walg_backup_cancel(
+                &crate::remote_service_client::PostgresWalgBackupOutcomeRequest {
+                    service: service.name,
+                    backup_uuid: backup_uuid.to_string(),
+                },
+            )
+            .await
+    }
+
     /// Restore a Postgres HA cluster from a WAL-G backup.
     ///
     /// **In-place destructive** restore: every existing data node is

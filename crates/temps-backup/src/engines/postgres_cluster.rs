@@ -15,6 +15,12 @@
 //! with this host's Docker for a primary on this host, and on the primary's
 //! worker, by its agent, for one on a worker. Everything else, and so every
 //! artifact, is the same for both.
+//!
+//! The members run without continuous archiving, so the node half pushes the
+//! WAL the base backup needs along with it. Before the backup is completed,
+//! the repository is checked for every segment of that WAL
+//! ([`super::walg_wal_range`]): a backup that could not be restored is
+//! failed, never recorded as completed.
 
 use std::sync::Arc;
 
@@ -34,7 +40,7 @@ use temps_providers::ServiceMemberInfo;
 use tracing::{info, warn};
 
 use super::postgres_walg::{
-    await_worker_backup, backup_error, node_backup_runs_on, worker_outcome, BACKUP_OUTCOME_WAIT,
+    await_worker_backup, backup_error, worker_outcome, BACKUP_OUTCOME_WAIT,
 };
 use super::v2_common;
 use super::walg_size::load_backup_size_bytes;
@@ -232,11 +238,39 @@ impl BackupEngine for PostgresClusterEngine {
                 "primary_ordinal": primary_member.ordinal,
                 "primary_node_id": primary_member.node_id,
                 "lsn": outcome.lsn.unwrap_or_default(),
+                // The WAL the backup carries; it restores to its end, with no
+                // point-in-time recovery (no continuous archive).
+                "wal_included": true,
                 "service": { "id": service_id, "name": service.name },
             })),
         )
         .await?;
         let snapshot = super::walg_size::pushed_snapshot_name(&outcome.stdout, &outcome.stderr)?;
+        // Only a backup whose WAL is all in the repository can be restored.
+        let wal = super::walg_wal_range::check_wal_range(
+            &s3_client,
+            &s3_source.bucket_name,
+            &s3_list_prefix,
+            snapshot,
+        )
+        .await?;
+        if !wal.is_complete() {
+            return Err(BackupError::PermanentFailure {
+                reason: format!(
+                    "{} (cluster service {service_id}, '{}')",
+                    wal.gap(&walg_prefix),
+                    service.name
+                ),
+            });
+        }
+        info!(
+            backup_id,
+            backup = snapshot,
+            first = %wal.first,
+            last = %wal.last,
+            segments = wal.needed,
+            "PostgresClusterEngine: the backup's WAL is in the repository",
+        );
         v2_common::record_snapshot_identity(
             deps.db.as_ref(),
             backup_id,
@@ -285,12 +319,25 @@ async fn backup_on_this_host(
                 reason: format!("decrypt {field} of S3 source {}: {e}", s3_source.id),
             })
     };
+    // WAL-G runs in the member's container: a managed object store on a
+    // worker is reached by its overlay name, not the worker's address.
+    let endpoint = deps
+        .external_service_manager
+        .container_s3_endpoint(s3_source, None)
+        .await
+        .map_err(|error| BackupError::Failed {
+            reason: format!(
+                "could not work out how cluster service {} ('{}') reaches S3 source {}: {error}",
+                service.id, service.name, s3_source.id
+            ),
+        })?
+        .endpoint(s3_source.endpoint.as_deref());
     let s3 = temps_providers::externalsvc::S3Credentials {
         access_key_id: decrypt("access key", &s3_source.access_key_id)?,
         secret_key: decrypt("secret key", &s3_source.secret_key)?,
         session_token: v2_common::decrypt_session_token(s3_source, &deps.encryption_service)?,
         region: s3_source.region.clone(),
-        endpoint: s3_source.endpoint.clone(),
+        endpoint,
         bucket_name: s3_source.bucket_name.clone(),
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
@@ -333,9 +380,12 @@ async fn backup_on_worker(
     backup_uuid: &str,
 ) -> Result<WalgBaseBackupOutcome, BackupError> {
     // A one-shot credential, limited to the cluster's own WAL-G repository:
-    // the cluster backup writes no `walg.env` that would keep using it.
+    // the cluster backup writes no `walg.env` that would keep using it. WAL-G
+    // runs in the member's container, so a managed store on another node is
+    // named by its overlay address, which that container can reach.
     let mint = || {
-        super::worker_agent::scoped_destination(
+        super::worker_agent::scoped_container_destination(
+            deps.external_service_manager.as_ref(),
             &deps.worker_credentials,
             deps.db.as_ref(),
             s3_source_id,
@@ -372,7 +422,7 @@ async fn backup_on_worker(
     );
     let result = tokio::select! {
         _ = ctx.cancel.cancelled() => {
-            node_backup_runs_on(service, node_id, backup_uuid);
+            stop_worker_backup(deps, service, node_id, backup_uuid).await;
             return Err(BackupError::Cancelled);
         }
         result = request => result?,
@@ -391,7 +441,7 @@ async fn backup_on_worker(
                 "The cluster WAL-G backup request to the primary's node went unanswered \
                  ({detail}); following the node's backup until it ends"
             );
-            await_worker_backup(
+            let outcome = await_worker_backup(
                 &BACKUP_OUTCOME_WAIT,
                 &ctx.cancel,
                 service,
@@ -406,7 +456,14 @@ async fn backup_on_worker(
                         )
                 },
             )
-            .await?
+            .await;
+            match outcome {
+                Err(BackupError::Cancelled) => {
+                    stop_worker_backup(deps, service, node_id, backup_uuid).await;
+                    return Err(BackupError::Cancelled);
+                }
+                outcome => outcome?,
+            }
         }
         Err(e) => {
             return Err(BackupError::Failed {
@@ -419,6 +476,61 @@ async fn backup_on_worker(
         }
     };
     worker_outcome(service, node_id, result)
+}
+
+/// How long a cancelled backup's stop request may take. The node answers
+/// once it has signalled the backup, before it has ended.
+const STOP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ask the node to stop the cluster backup it runs under `backup_uuid`, for
+/// a cancelled backup. Best effort and bounded: the cancel stands whatever
+/// the node answers, and what became of the run there is logged.
+async fn stop_worker_backup(
+    deps: &PostgresClusterDeps,
+    service: &temps_entities::external_services::Model,
+    node_id: i32,
+    backup_uuid: &str,
+) {
+    use temps_providers::remote_service_client::PostgresWalgBackupCancel;
+    let asked = tokio::time::timeout(
+        STOP_REQUEST_TIMEOUT,
+        deps.external_service_manager
+            .cancel_walg_backup_worker_postgres_cluster(service.id, node_id, backup_uuid),
+    )
+    .await;
+    match asked {
+        Ok(Ok(PostgresWalgBackupCancel::Cancelling)) => info!(
+            service_id = service.id,
+            node_id,
+            backup_uuid,
+            "Cluster WAL-G backup cancelled; the node is stopping it and frees its backup slot              when it has"
+        ),
+        Ok(Ok(PostgresWalgBackupCancel::NotRunning)) => info!(
+            service_id = service.id,
+            node_id,
+            backup_uuid,
+            "Cluster WAL-G backup cancelled; it no longer runs on the node"
+        ),
+        Ok(Ok(PostgresWalgBackupCancel::NotCancellable { reason })) => warn!(
+            service_id = service.id,
+            node_id,
+            backup_uuid,
+            "Cluster WAL-G backup cancelled, but the node cannot stop it ({reason}); it runs to              its end there, and the node takes no other backup of the service until then"
+        ),
+        Ok(Err(error)) => warn!(
+            service_id = service.id,
+            node_id,
+            backup_uuid,
+            "Cluster WAL-G backup cancelled, but the node could not be asked to stop it              ({error}); an agent without the stop endpoint runs it to its end, and takes no              other backup of the service until then"
+        ),
+        Err(_) => warn!(
+            service_id = service.id,
+            node_id,
+            backup_uuid,
+            "Cluster WAL-G backup cancelled, but the node did not answer the stop request              within {} s; it may run to its end there",
+            STOP_REQUEST_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 #[cfg(test)]

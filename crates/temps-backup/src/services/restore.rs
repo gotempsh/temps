@@ -50,6 +50,11 @@ pub enum RestoreError {
     )]
     BackupNotRestorable { backup_id: i32, state: String },
 
+    /// A completed backup that cannot be restored: what it needs is not in
+    /// its repository.
+    #[error("Backup {backup_id} cannot be restored: {reason}")]
+    BackupIncomplete { backup_id: i32, reason: String },
+
     #[error("External service {service_id} not found")]
     ServiceNotFound { service_id: i32 },
 
@@ -895,6 +900,24 @@ impl RestoreService {
             }
         }
 
+        // An HA cluster backup restores to the moment it ended, and only when
+        // the WAL it needs is in its repository: the same checks
+        // `start_restore` enforces.
+        if let Some(backup) = backup_row
+            .as_ref()
+            .filter(|backup| is_cluster_backup(&backup.metadata))
+        {
+            if is_pitr {
+                errors.push(cluster_backup_has_no_pitr(backup.id).to_string());
+            }
+            if let Err(error) = self
+                .require_cluster_backup_wal(backup.id, &backup_location, s3_source_id)
+                .await
+            {
+                errors.push(error.to_string());
+            }
+        }
+
         // Cross-service warning. The binding is decided by service identity
         // (the backup's recorded producer ids), not by name: a service that
         // was deleted and re-created under the same name is a different
@@ -1316,7 +1339,93 @@ impl RestoreService {
             .restore_capabilities(service_config)
             .await
             .map_err(|e| unavailable(format!("its engine could not answer: {e}")))?;
-        Ok((capabilities, identity))
+        Ok((cluster_capabilities(&service, capabilities), identity))
+    }
+
+    /// Admit a restore of PostgreSQL HA cluster backup `backup_id` in
+    /// `mode`: never to a point in time, and only with its WAL.
+    async fn admit_cluster_backup(
+        &self,
+        backup_id: i32,
+        mode: &RestoreRequestMode,
+        location: &str,
+        s3_source_id: i32,
+    ) -> Result<(), RestoreError> {
+        if matches!(mode, RestoreRequestMode::Pitr { .. }) {
+            return Err(cluster_backup_has_no_pitr(backup_id));
+        }
+        self.require_cluster_backup_wal(backup_id, location, s3_source_id)
+            .await
+    }
+
+    /// Refuse a backup of a PostgreSQL HA cluster that cannot be restored:
+    /// its stop sentinel names the WAL the restore replays, and every segment
+    /// of it must be in the repository. Backups taken before Temps pushed
+    /// that WAL along with them have none.
+    async fn require_cluster_backup_wal(
+        &self,
+        backup_id: i32,
+        location: &str,
+        s3_source_id: i32,
+    ) -> Result<(), RestoreError> {
+        let incomplete = |reason: String| RestoreError::BackupIncomplete { backup_id, reason };
+        let Some((repository, snapshot)) =
+            temps_providers::externalsvc::postgres::walg_snapshot(location)
+        else {
+            return Err(incomplete(format!(
+                "it is a PostgreSQL HA cluster backup with no recorded WAL-G snapshot at \
+                 {location}, so the WAL it needs cannot be checked. Take a new backup of the \
+                 cluster."
+            )));
+        };
+        let source = temps_entities::s3_sources::Entity::find_by_id(s3_source_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(RestoreError::S3SourceNotFound { s3_source_id })?;
+        let key_prefix = repository
+            .strip_prefix(&format!("s3://{}/", source.bucket_name))
+            .map(|key| format!("{key}/"))
+            .ok_or_else(|| RestoreError::Validation {
+                message: format!(
+                    "Backup {location} is outside S3 source {s3_source_id}. Select a snapshot \
+                     from the correct S3 source."
+                ),
+            })?;
+        let lookup_error = |source| RestoreError::SnapshotLookupFailed {
+            backup_id: location.to_string(),
+            s3_source_id,
+            source,
+        };
+        let client = crate::engines::v2_common::build_s3_client(
+            &source,
+            &self.encryption_service,
+            "temps-backup",
+        )
+        .map_err(lookup_error)?;
+        let range = crate::engines::walg_wal_range::check_wal_range(
+            &client,
+            &source.bucket_name,
+            &key_prefix,
+            snapshot,
+        )
+        .await;
+        match range {
+            Ok(range) if range.is_complete() => Ok(()),
+            Ok(range) => Err(incomplete(format!(
+                "{}. HA cluster members run without continuous archiving, and this backup was \
+                 taken before Temps pushed the WAL along with it. Take a new backup of the \
+                 cluster.",
+                range.gap(repository)
+            ))),
+            Err(error @ crate::engines::walg_wal_range::WalRangeError::Sentinel { .. })
+            | Err(error @ crate::engines::walg_wal_range::WalRangeError::List { .. }) => {
+                Err(lookup_error(error.into()))
+            }
+            Err(
+                error @ (crate::engines::walg_wal_range::WalRangeError::BackupName { .. }
+                | crate::engines::walg_wal_range::WalRangeError::SentinelFields { .. }),
+            ) => Err(incomplete(error.to_string())),
+        }
     }
 
     /// Validate a restore request, insert a `restore_runs` row, spawn the
@@ -1345,6 +1454,7 @@ impl RestoreService {
             backup_engine_hint,
             s3_source_id,
             backup_started_at,
+            cluster_backup,
         ) = match &selector {
             BackupSelector::Id(id) => {
                 let mut backup = temps_entities::backups::Entity::find_by_id(*id)
@@ -1385,6 +1495,7 @@ impl RestoreService {
                     engine,
                     backup.s3_source_id,
                     Some(backup.started_at),
+                    is_cluster_backup(&backup.metadata),
                 )
             }
             BackupSelector::Location {
@@ -1406,6 +1517,7 @@ impl RestoreService {
                     Some(engine.clone()),
                     *s3_source_id,
                     None,
+                    false,
                 )
             }
         };
@@ -1497,6 +1609,11 @@ impl RestoreService {
                     validate_pitr_recovery_target(recovery_target, backup_started_at)?;
                 }
             }
+        }
+
+        if let (true, Some(backup_id)) = (cluster_backup, resolved_backup_id) {
+            self.admit_cluster_backup(backup_id, &mode, &backup_location, s3_source_id)
+                .await?;
         }
 
         let (target_name, recovery_target_json) = match &mode {
@@ -1856,6 +1973,45 @@ impl RestoreService {
             .one(self.db.as_ref())
             .await?
             .ok_or(RestoreError::ServiceNotFound { service_id: id })
+    }
+}
+
+/// Whether a backup row was taken by the HA cluster engine.
+fn is_cluster_backup(metadata: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()
+        .and_then(|metadata| {
+            metadata
+                .get("engine")
+                .and_then(|engine| engine.as_str())
+                .map(|engine| engine == crate::engines::postgres_cluster::ENGINE_KEY)
+        })
+        .unwrap_or(false)
+}
+
+/// A PostgreSQL HA cluster keeps no continuous WAL archive (pg_auto_failover
+/// runs its members with `archive_mode` off): its backups carry the WAL to
+/// restore to the moment they ended, and no point-in-time recovery is
+/// offered for the cluster.
+fn cluster_capabilities(
+    service: &temps_entities::external_services::Model,
+    mut capabilities: temps_providers::externalsvc::RestoreCapabilities,
+) -> temps_providers::externalsvc::RestoreCapabilities {
+    if service.topology == "cluster" {
+        capabilities.pitr = false;
+        capabilities.earliest_pitr_time = None;
+        capabilities.latest_pitr_time = None;
+    }
+    capabilities
+}
+
+fn cluster_backup_has_no_pitr(backup_id: i32) -> RestoreError {
+    RestoreError::Validation {
+        message: format!(
+            "Backup {backup_id} is a PostgreSQL HA cluster backup. It carries the WAL to restore \
+             to the moment it ended, but the cluster keeps no continuous WAL archive, so it has \
+             no point-in-time recovery. Restore it in place or into a new service."
+        ),
     }
 }
 
@@ -6960,6 +7116,52 @@ mod tests {
         }
     }
 
+    /// A backup the HA cluster engine took is told apart by the engine its
+    /// row records; nothing else is.
+    #[test]
+    fn a_cluster_backup_is_recognised_by_its_engine() {
+        assert!(is_cluster_backup(
+            r#"{"engine":"postgres_cluster","async_runner":true}"#
+        ));
+        assert!(!is_cluster_backup(r#"{"engine":"postgres_walg"}"#));
+        assert!(!is_cluster_backup(r#"{"service_type":"postgres"}"#));
+        assert!(!is_cluster_backup("not json"));
+    }
+
+    /// A cluster keeps no continuous WAL archive: point-in-time recovery is
+    /// never offered for it, whatever its engine answered. A standalone
+    /// service keeps what its engine said.
+    #[test]
+    fn a_cluster_target_offers_no_point_in_time_recovery() {
+        let mut service = crashed_run_service();
+        let engine = temps_providers::externalsvc::RestoreCapabilities {
+            restore_in_place: true,
+            restore_to_new_service: true,
+            pitr: true,
+            earliest_pitr_time: Some(Utc::now()),
+            latest_pitr_time: Some(Utc::now()),
+        };
+        service.topology = "standalone".to_string();
+        assert!(cluster_capabilities(&service, engine.clone()).pitr);
+        service.topology = "cluster".to_string();
+        let capabilities = cluster_capabilities(&service, engine);
+        assert!(!capabilities.pitr);
+        assert_eq!(capabilities.earliest_pitr_time, None);
+        assert_eq!(capabilities.latest_pitr_time, None);
+        assert!(capabilities.restore_in_place && capabilities.restore_to_new_service);
+    }
+
+    #[test]
+    fn a_cluster_backup_pitr_refusal_says_what_to_do_instead() {
+        let message = cluster_backup_has_no_pitr(42).to_string();
+        assert!(message.contains("Backup 42"), "{message}");
+        assert!(message.contains("no point-in-time recovery"), "{message}");
+        assert!(
+            message.contains("in place or into a new service"),
+            "{message}"
+        );
+    }
+
     #[tokio::test]
     async fn run_views_name_their_source_backup_in_one_query() {
         let tracked = temps_entities::restore_runs::Model {
@@ -7117,9 +7319,11 @@ mod tests {
     /// real EncryptionService + real ExternalServiceManager; the manager
     /// creates Docker handles lazily, so no container-side work happens as
     /// long as we don't actually call a method that touches Docker.
+    const TEST_ENCRYPTION_KEY: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     fn build_restore_service(db: Arc<sea_orm::DatabaseConnection>) -> RestoreService {
-        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let enc = Arc::new(EncryptionService::new(key).unwrap());
+        let enc = Arc::new(EncryptionService::new(TEST_ENCRYPTION_KEY).unwrap());
         // Docker connection is lazy for our code paths (no container ops in
         // the validation branches we're exercising).
         let docker = Arc::new(
@@ -7655,6 +7859,100 @@ mod tests {
     /// a physical base and a NEWER logical dump under the SAME service
     /// prefix with different backup uuids, asserting each backup's own uuid
     /// resolves to its own artifact rather than the newer one winning.
+    /// The reported failure: HA cluster backups were completed and offered
+    /// for restore with none of the WAL they need, and every restore of one
+    /// failed on the target. Admission now checks the repository against the
+    /// backup's stop sentinel, refuses with the gap named, and admits the
+    /// backup once its WAL is there.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_backup_without_its_wal_is_refused_before_the_restore_starts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((port, _s3_guard)) = boot_location_test_s3().await else {
+            return Ok(());
+        };
+        let bucket = "cluster-wal-test";
+        let enc = EncryptionService::new(TEST_ENCRYPTION_KEY)?;
+        let mut source = location_test_s3_source(port, bucket);
+        source.access_key_id = enc.encrypt_string(LOCATION_TEST_S3_ACCESS_KEY)?;
+        source.secret_key = enc.encrypt_string(LOCATION_TEST_S3_SECRET_KEY)?;
+        let client = build_s3_client(&S3Credentials {
+            access_key_id: LOCATION_TEST_S3_ACCESS_KEY.to_string(),
+            secret_key: LOCATION_TEST_S3_SECRET_KEY.to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+            endpoint: source.endpoint.clone(),
+            bucket_name: bucket.to_string(),
+            bucket_path: String::new(),
+            force_path_style: true,
+        });
+        client.create_bucket().bucket(bucket).send().await?;
+        let repository = "external_services/postgres/orders-ha/walg";
+        let snapshot = "base_000000010000000000000004";
+        // Started and stopped in segment 4 (the shape a cluster member wrote).
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(format!(
+                "{repository}/basebackups_005/{snapshot}_backup_stop_sentinel.json"
+            ))
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(
+                br#"{"LSN":67108904,"FinishLSN":67109152,"CompressedSize":1}"#,
+            ))
+            .send()
+            .await?;
+        let location = format!(
+            "s3://{bucket}/{repository}/basebackups_005/{snapshot}_backup_stop_sentinel.json"
+        );
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![source.clone()], vec![source]])
+                .into_connection(),
+        );
+        let service = build_restore_service(db);
+
+        let error = service
+            .require_cluster_backup_wal(7, &location, 1)
+            .await
+            .expect_err("a cluster backup without its WAL cannot be restored");
+        match &error {
+            RestoreError::BackupIncomplete {
+                backup_id: 7,
+                reason,
+            } => {
+                assert!(reason.contains(snapshot), "{reason}");
+                assert!(reason.contains("000000010000000000000004"), "{reason}");
+                assert!(reason.contains("Take a new backup"), "{reason}");
+            }
+            other => panic!("expected BackupIncomplete, got {other:?}"),
+        }
+
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(format!("{repository}/wal_005/000000010000000000000004.lz4"))
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"wal"))
+            .send()
+            .await?;
+        service
+            .require_cluster_backup_wal(7, &location, 1)
+            .await
+            .map_err(|error| format!("a backup with its WAL is restorable: {error}"))?;
+
+        // A row with no recorded snapshot cannot be checked: refused, without
+        // reading the store.
+        let error = service
+            .require_cluster_backup_wal(7, &format!("s3://{bucket}/{repository}"), 1)
+            .await
+            .expect_err("an unidentifiable cluster backup cannot be checked");
+        assert!(
+            matches!(&error, RestoreError::BackupIncomplete { reason, .. }
+                if reason.contains("no recorded WAL-G snapshot")),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "docker-tests")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolve_backup_location_from_s3_finds_mariadb_physical_and_logical_backups(
