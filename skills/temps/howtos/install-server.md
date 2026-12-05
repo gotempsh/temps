@@ -270,7 +270,7 @@ packages: `docker.io` from the distribution comes without it.
 | Step 1 said | Do |
 |---|---|
 | `compose` 2.35.0 or newer | Nothing. |
-| `docker=none` | On the server, `curl -fsSL https://get.docker.com -o /root/get-docker.sh`, `sh /root/get-docker.sh`, `systemctl enable --now docker`. It installs Compose too. |
+| `docker=none` | Run the address-pool script below first, then on the server `curl -fsSL https://get.docker.com -o /root/get-docker.sh`, `sh /root/get-docker.sh`, `systemctl enable --now docker`. It installs Compose too. |
 | Docker, but `compose` older or `none` | Keep their Docker, which may run other things, and add only the plugin (Debian and Ubuntu) with the script below. |
 
 ```sh
@@ -298,6 +298,29 @@ apt-get install -y --no-install-recommends docker-compose-plugin $old
 ```
 
 Expect `docker compose version` to show v2.35.0 or newer. Otherwise stop.
+
+**Address pools.** Every sandbox and workspace gets a Docker network, and
+Docker's built-in pools hold only about 31. Before installing Docker
+(`docker=none`), give it room for 1024 networks, so it starts with them and
+never needs a restart. The script never replaces an existing file:
+
+```sh
+set -eu
+mkdir -p /etc/docker
+if [ -e /etc/docker/daemon.json ]; then
+  echo "pools=later /etc/docker/daemon.json exists; temps setup adds the pool to it"
+else
+  printf '%s\n' '{' '  "default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]' '}' > /etc/docker/daemon.json
+  echo "pools=set"
+fi
+```
+
+When Docker was already there, `temps setup` (step 5) adds the pool to its
+`daemon.json`, keeping every other setting and a backup, but does not restart
+Docker, which would stop the user's containers for a moment. After step 6, run
+`<ssh> 'sudo -n temps doctor docker-pools'`. If its line is `WARN`, tell the
+user, and only once they agree that the host's containers may stop for a
+moment, run `<ssh> 'sudo -n temps doctor docker-pools --fix --yes --restart-docker'`.
 
 ## 3. Database
 

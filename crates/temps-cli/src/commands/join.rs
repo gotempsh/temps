@@ -124,6 +124,19 @@ pub struct JoinCommand {
     #[arg(long)]
     pub force: bool,
 
+    /// Restart Docker during the join if that is what applies its new
+    /// address pool. Every container on this machine stops for a moment.
+    /// Without it, Docker is restarted only when it has no containers, or
+    /// after a yes on the terminal
+    #[arg(long, conflicts_with = "skip_docker_address_pools")]
+    pub restart_docker: bool,
+
+    /// Leave Docker's daemon.json alone. By default the join adds an address
+    /// pool (10.204.0.0/14 in /24 networks) when Docker runs on its built-in
+    /// pools, which run out after about 31 networks
+    #[arg(long)]
+    pub skip_docker_address_pools: bool,
+
     /// The control-plane address given on the command line, kept for
     /// `agent.json` after a mesh join replaces `target` with the mesh address.
     #[arg(skip)]
@@ -1007,6 +1020,7 @@ impl JoinCommand {
 
         println!("Joining Temps cluster as '{}'...", node_name);
         self.preflight().await?;
+        self.configure_docker_address_pools().await?;
 
         // Report the container platform at join time so the control plane can
         // schedule correctly from the very first deploy, instead of waiting up
@@ -1136,6 +1150,42 @@ impl JoinCommand {
             self.plane_match = PlaneMatch::Different;
         }
         Ok(())
+    }
+
+    /// Give Docker room for more than its built-in ~31 networks before the
+    /// agent starts creating them (one per sandbox and workspace). Runs
+    /// before the join token is spent. A failure to write `daemon.json` is a
+    /// warning: the worker works without it, only with fewer networks. A
+    /// Docker that does not come back from the restart stops the join.
+    async fn configure_docker_address_pools(&self) -> anyhow::Result<()> {
+        use super::docker_pools::{self, DockerPoolsError, EnsureOptions};
+
+        if self.skip_docker_address_pools || self.mac.is_some() || !cfg!(target_os = "linux") {
+            return Ok(());
+        }
+        // `--pair -` reads the code from stdin after this: never ask there.
+        let interactive = docker_pools::stdin_is_terminal() && self.pair.as_deref() != Some("-");
+        let options = EnsureOptions {
+            restart_requested: self.restart_docker,
+            restart_unasked_when_empty: true,
+            interactive,
+        };
+        let ask = || docker_pools::ask(docker_pools::RESTART_QUESTION);
+        match docker_pools::ensure(options, &ask).await {
+            Ok(ensured) => {
+                println!("{}", ensured.describe());
+                Ok(())
+            }
+            Err(error @ DockerPoolsError::Restart { .. }) => {
+                anyhow::bail!("{error}. The join was stopped before the token was used.")
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: {error}. The join goes on; Docker keeps its current address pools."
+                );
+                Ok(())
+            }
+        }
     }
 
     /// How this machine joins, from the flags: `--pair`, then

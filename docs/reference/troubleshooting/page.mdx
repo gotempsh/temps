@@ -38,13 +38,13 @@ It checks, in order:
 |---------|----------------|
 | Version | Installed version and whether a newer release exists |
 | Data Directory | The data directory exists and is writable, the `encryption_key` and `auth_secret` files are present and valid, the GeoLite2 database and the `logs` directory |
-| Docker | The daemon answers, the host OS and number of running containers, BuildKit support, and the Docker network for workloads (`temps-app-network` by default) |
+| Docker | The daemon answers, the host OS and number of running containers, BuildKit support, the Docker network for workloads (`temps-app-network` by default), and how many networks Docker can still create (its address pools) |
 | Database | TCP reachability, connection, server version, the TimescaleDB extension, and pending migrations |
 | Application | External URL, preview domain, Let's Encrypt contact email, DNS provider, GeoLite2 freshness, Git providers |
 | Multi-node networking | Workers, the control-plane overlay and managed-service DNS (only relevant with worker nodes) |
 | Connectivity | Outbound HTTPS to GitHub, Docker Hub and Let's Encrypt |
 
-Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails.
+Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
 
 ---
 
@@ -497,6 +497,16 @@ PostgreSQL, Redis and the other managed services run as Docker containers on the
 
 If the default port is already taken, Temps picks the next free port. For the status, restart count, OOM flag and exit code of a service, open it in the console or call `GET /api/external-services/{id}/runtime`. For logs, run `bunx @temps-sdk/cli services logs --id <service-id>`.
 
+
+### Docker runs out of networks {{ anchor: true, id: 'docker-address-pools' }}
+
+A sandbox or workspace fails to start with `all predefined address pools have been fully subnetted`, or `temps doctor` warns under **Docker** that Docker uses its built-in address pools. Every sandbox and workspace gets a Docker network of its own, and the built-in pools hold only about 31. Run, on the host:
+
+```bash
+sudo temps doctor docker-pools --fix
+```
+
+It adds `"default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]` (room for 1024 networks) to `/etc/docker/daemon.json`, keeps every other setting and a backup of the file, and leaves an existing `default-address-pools` alone. Docker applies it only when it restarts, which stops every container on the host for a moment, so it asks first; `--restart-docker` restarts without asking. Networks that already exist keep their subnets. See [Docker address pools](/docs/installation#docker-address-pools).
 ---
 
 ## Restores {{ anchor: true, id: 'restores' }}
