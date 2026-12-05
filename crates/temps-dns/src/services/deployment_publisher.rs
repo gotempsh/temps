@@ -873,6 +873,136 @@ mod tests {
     /// subdomain alias next to its two-label name; a managed service holding
     /// the alias's name takes only the alias away; tearing the environment
     /// down releases both.
+    /// Greptile/F-app-3 follow-up, through the registry: a worker whose
+    /// bridge is the control plane's gateway address keeps its `node_id` in
+    /// the stored record, so the worker's own view still answers the name,
+    /// and the control plane's view answers the same address.
+    #[tokio::test]
+    async fn a_worker_bridge_at_the_control_plane_gateway_keeps_its_record_in_the_registry() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(_) => {
+                println!("Docker/DB not available, skipping test");
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("Shop".into()),
+            slug: Set("shop".into()),
+            repo_owner: Set("owner".into()),
+            repo_name: Set("repo".into()),
+            main_branch: Set("main".into()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".into()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            is_deleted: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let env = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".into()),
+            slug: Set("production".into()),
+            host: Set("shop-production.example.test".into()),
+            subdomain: Set("shop-production".into()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let deployment = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(env.id),
+            slug: Set("shop-production-1".into()),
+            state: Set("completed".into()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        let mut current: environments::ActiveModel = env.clone().into();
+        current.current_deployment_id = Set(Some(deployment.id));
+        current.update(db.as_ref()).await.unwrap();
+
+        let mut workers = Vec::new();
+        for (name, cidr) in [("worker-a", "172.20.0.0/24"), ("worker-b", "10.206.0.0/24")] {
+            let node = nodes::ActiveModel {
+                name: Set(name.to_string()),
+                token_hash: Set("unused".to_string()),
+                token_encrypted: Set(None),
+                address: Set("https://127.0.0.1:1".to_string()),
+                private_address: Set("127.0.0.1".to_string()),
+                role: Set("worker".to_string()),
+                status: Set("online".to_string()),
+                labels: Set(serde_json::json!({})),
+                capacity: Set(serde_json::json!({})),
+                dns_resolver_consecutive_failures: Set(0),
+                build_limits: Set(None),
+                public_ingress_enabled: Set(false),
+                public_ingress_unsupported_reasons: Set(serde_json::json!([])),
+                compute_cidr: Set(Some(cidr.to_string())),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+            workers.push(node.id);
+        }
+
+        let registry = Arc::new(DnsRegistry::new(db.clone()));
+        // The control plane's gateway is worker-a's bridge address.
+        let slot: temps_node_dns::OverlayDnsSlot = Arc::new(std::sync::RwLock::new(gateway()));
+        let publisher = DeploymentDnsPublisher::new(db.clone(), registry.clone())
+            .with_control_plane_gateway(slot);
+        assert_eq!(publisher.reconcile_all().await.unwrap(), 1);
+
+        let zone = registry.get_full_zone().await.unwrap().records;
+        let mut stored: Vec<(Option<i32>, Option<String>)> = zone
+            .iter()
+            .filter(|record| record.fqdn == "production.shop.temps.local")
+            .map(|record| (record.node_id, record.target_ip.clone()))
+            .collect();
+        stored.sort();
+        let mut expected = vec![
+            (Some(workers[0]), Some("172.20.0.1".to_string())),
+            (Some(workers[1]), Some("10.206.0.1".to_string())),
+        ];
+        expected.sort();
+        assert_eq!(stored, expected, "no record lost its worker to NULL");
+
+        let worker_a = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[0]));
+        assert_eq!(
+            answers(&worker_a, "production.shop.temps.local"),
+            ["172.20.0.1"]
+        );
+        let worker_b = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[1]));
+        assert_eq!(
+            answers(&worker_b, "production.shop.temps.local"),
+            ["10.206.0.1"]
+        );
+        let control_plane =
+            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
+        assert_eq!(
+            answers(&control_plane, "production.shop.temps.local"),
+            ["172.20.0.1"]
+        );
+    }
+
     #[tokio::test]
     async fn an_environment_publishes_its_subdomain_alias_beside_its_name() {
         use sea_orm::{ActiveModelTrait, Set};
