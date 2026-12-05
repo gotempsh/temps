@@ -257,7 +257,7 @@ mod tests {
             "LOCALHOST",
             "localho.st",
             "localho.st.",
-            "temps-cloud-api-production.localho.st",
+            "api-production.localho.st",
             "App.LocalHo.St",
             "127.0.0.1",
             "[::1]",
