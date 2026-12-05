@@ -298,8 +298,20 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
-fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
-    production_https || host_has_cert
+/// Whether an environment with no `force_https` of its own redirects plain
+/// HTTP to HTTPS: when its host holds a certificate, or on-demand TLS will
+/// issue one for it (`on_demand_https`).
+fn inherited_https_policy(on_demand_https: bool, host_has_cert: bool) -> bool {
+    on_demand_https || host_has_cert
+}
+
+/// `host` from a `Host` header without its port. An IPv6 literal keeps its
+/// brackets; it is never in an on-demand zone anyway.
+fn host_without_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    host.split(':').next().unwrap_or(host)
 }
 
 /// Whether the "production" HTTPS-by-default assumption (no `external_url`

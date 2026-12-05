@@ -98,6 +98,9 @@ impl TempsPlugin for ConfigPlugin {
             // THIS shared singleton (Postgres LISTEN/NOTIFY on `settings_change`).
             // Non-fatal on failure: the 5s cache TTL remains the safety net.
             config_service.start_settings_listener();
+            // Which hostnames a certificate covers, so every address Temps
+            // shows takes the scheme the proxy actually serves it on.
+            config_service.start_certificate_coverage_refresh();
 
             context.register_service(config_service);
 

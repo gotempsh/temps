@@ -841,6 +841,11 @@ pub const DEFAULT_LOCAL_DOMAIN: &str = "localho.st";
 /// proxy's per-request hot path (`request_filter`) never hammers Postgres.
 const SETTINGS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often [`ConfigService::start_certificate_coverage_refresh`] reloads which
+/// hostnames a certificate covers. An issued or removed certificate changes the
+/// scheme of the addresses Temps shows within this long.
+pub const CERTIFICATE_COVERAGE_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallationMode {
     Local,
@@ -1030,6 +1035,18 @@ pub struct ConfigService {
     /// `SETTINGS_CACHE_TTL`.
     settings_cache: tokio::sync::RwLock<SettingsCacheState>,
     expose_platform_identity: std::sync::atomic::AtomicBool,
+    /// Setup's `external_tls` key from the newest settings row read: a reverse
+    /// proxy terminates TLS for every public hostname. Kept outside
+    /// `AppSettings` (see [`ConfigService::external_tls_enabled`]) and read
+    /// from the same row the settings cache loads, so no extra query.
+    external_tls: std::sync::atomic::AtomicBool,
+    /// The hostnames a stored certificate covers, refreshed in the background
+    /// by [`ConfigService::start_certificate_coverage_refresh`] so building an
+    /// address never queries. Empty until the first refresh (and forever in a
+    /// throwaway instance that never starts it): every name is then served
+    /// over HTTP unless on-demand TLS admits it.
+    certified_hosts: std::sync::RwLock<Arc<crate::CertifiedHosts>>,
+    certificate_refresh_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Background task that LISTENs on the Postgres `settings_change` channel and
     /// invalidates `settings_cache` the instant another process writes settings.
     /// The 5s `SETTINGS_CACHE_TTL` remains as a safety net for any missed NOTIFY.
@@ -1111,6 +1128,9 @@ impl ConfigService {
             db,
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
             expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
+            external_tls: std::sync::atomic::AtomicBool::new(false),
+            certified_hosts: std::sync::RwLock::new(Arc::new(crate::CertifiedHosts::default())),
+            certificate_refresh_handle: std::sync::Mutex::new(None),
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
             managed_service_healthchecks: tokio::sync::watch::channel(None).0,
@@ -1630,16 +1650,94 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         Ok(None)
     }
 
-    /// Derive the URL scheme from `external_url` — returns "http" or "https".
-    /// Defaults to "https" when no external_url is configured (production
-    /// assumption) and to the actual scheme otherwise, so HTTP-only sslip.io
-    /// installs emit `http://` links instead of dead `https://` ones.
-    pub async fn get_url_scheme(&self) -> Result<String, ConfigServiceError> {
+    /// The origin (scheme and port) Temps' proxy serves each hostname on:
+    /// generated environment and deployment addresses and custom domains
+    /// alike. See [`crate::PublicOrigins`] for the rule. Reads the cached
+    /// settings; asking it per hostname does no I/O.
+    pub async fn public_origins(&self) -> Result<crate::PublicOrigins, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        Ok(match settings.external_url.as_deref() {
-            Some(url) if url.starts_with("http://") => "http".to_string(),
-            _ => "https".to_string(),
-        })
+        Ok(self.public_origins_for(&settings))
+    }
+
+    /// [`Self::public_origins`] from an already loaded settings snapshot.
+    pub fn public_origins_for(&self, settings: &AppSettings) -> crate::PublicOrigins {
+        if self.external_tls.load(std::sync::atomic::Ordering::Relaxed) {
+            return crate::PublicOrigins::behind_external_tls(settings.external_url.as_deref());
+        }
+        let certified = self
+            .certified_hosts
+            .read()
+            .map(|hosts| Arc::clone(&hosts))
+            .unwrap_or_else(|poisoned| Arc::clone(&poisoned.into_inner()));
+        crate::PublicOrigins::served_by_proxy(
+            self.proxy_port(),
+            self.tls_port(),
+            settings.on_demand_zone().ok(),
+            certified,
+        )
+    }
+
+    /// Port of the proxy's TLS listener, `None` when it has none.
+    pub fn tls_port(&self) -> Option<u16> {
+        self.config
+            .tls_address
+            .as_deref()?
+            .rsplit(':')
+            .next()?
+            .parse::<u16>()
+            .ok()
+    }
+
+    /// Reload which hostnames a stored certificate covers: one query for the
+    /// `domain` of every `domains` row with a certificate and a private key,
+    /// the rows the proxy serves TLS from.
+    pub async fn refresh_certificate_coverage(&self) -> Result<usize, ConfigServiceError> {
+        use temps_entities::domains;
+        let names: Vec<String> = domains::Entity::find()
+            .select_only()
+            .column(domains::Column::Domain)
+            .filter(domains::Column::Certificate.is_not_null())
+            .filter(domains::Column::PrivateKey.is_not_null())
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        let hosts = Arc::new(crate::CertifiedHosts::from_names(&names));
+        let count = hosts.len();
+        match self.certified_hosts.write() {
+            Ok(mut guard) => *guard = hosts,
+            Err(poisoned) => *poisoned.into_inner() = hosts,
+        }
+        Ok(count)
+    }
+
+    /// Keep certificate coverage current: load it now, then every
+    /// [`CERTIFICATE_COVERAGE_REFRESH`]. A failed load keeps the previous
+    /// snapshot. Started once by the plugin singleton, like the settings
+    /// listener; the task is aborted on drop.
+    pub fn start_certificate_coverage_refresh(self: &Arc<Self>) {
+        let Ok(mut handle) = self.certificate_refresh_handle.lock() else {
+            warn!("certificate coverage refresh lock is poisoned; not starting it");
+            return;
+        };
+        if handle.is_some() {
+            return;
+        }
+        let service = Arc::downgrade(self);
+        *handle = Some(tokio::spawn(async move {
+            loop {
+                let Some(this) = service.upgrade() else {
+                    return;
+                };
+                match this.refresh_certificate_coverage().await {
+                    Ok(count) => debug!(count, "refreshed certificate coverage"),
+                    Err(error) => {
+                        warn!(%error, "failed to refresh certificate coverage; keeping the previous snapshot")
+                    }
+                }
+                drop(this);
+                tokio::time::sleep(CERTIFICATE_COVERAGE_REFRESH).await;
+            }
+        }));
     }
 
     /// Why CDN `provider` (`"cloudflare"` or `"bunny"`) cannot be turned on as
@@ -1745,6 +1843,14 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `AppSettings::from_json`). That is the right answer for callers, but
         // not a statement about the operator's build limits, so it must not
         // reach the running build gate and silently reset them.
+        self.external_tls.store(
+            record
+                .as_ref()
+                .and_then(|row| row.data.get("external_tls"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let (settings, decoded) = match record {
             Some(r) => match serde_json::from_value::<AppSettings>(r.data.clone()) {
                 Ok(settings) => (settings, true),
@@ -3894,29 +4000,6 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         let settings = self.get_settings().await?;
         let uses_external_url = settings.external_url.is_some();
 
-        // Determine protocol and port from external_url if set.
-        //
-        // This MUST match how the deployment overview builds the visitable URL
-        // (`temps-deployments::compute_environment_url`/`compute_deployment_url`)
-        // so that uptime monitors check the same endpoint the app actually
-        // serves on. When `external_url` is unset (typical local install), the
-        // app is reachable over HTTP on the proxy listener port (e.g. :8080),
-        // NOT over HTTPS on :443 — defaulting to https here made monitors ping
-        // an unreachable URL and report a false "Major Outage".
-        let (protocol, port) = if let Some(ref external_url) = settings.external_url {
-            if let Ok(parsed) = url::Url::parse(external_url) {
-                (parsed.scheme().to_string(), parsed.port())
-            } else if external_url.starts_with("https://") {
-                ("https".to_string(), None)
-            } else if external_url.starts_with("http://") {
-                ("http".to_string(), None)
-            } else {
-                ("https".to_string(), None)
-            }
-        } else {
-            ("http".to_string(), Some(self.proxy_port()))
-        };
-
         // Use preview_domain if set, otherwise fallback to DEFAULT_LOCAL_DOMAIN
         let preview_domain = if !settings.preview_domain.is_empty() {
             settings.preview_domain.trim_start_matches("*.").to_string()
@@ -3928,19 +4011,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         let hostname =
             PublicHostnameStrategy::Standard.deployment_hostname(&preview_domain, deployment_slug);
 
-        // Construct the URL as [protocol]://{slug}.{preview_domain}[:port]
-        // Only include port if it's non-standard (not 443 for https, not 80 for http)
-        let url = if let Some(port) = port {
-            let is_standard_port =
-                (protocol == "https" && port == 443) || (protocol == "http" && port == 80);
-            if is_standard_port {
-                format!("{}://{}", protocol, hostname)
-            } else {
-                format!("{}://{}:{}", protocol, hostname, port)
-            }
-        } else {
-            format!("{}://{}", protocol, hostname)
-        };
+        // The same origin every other surface shows for this hostname
+        // (`PublicOrigins`), so a monitor checks the endpoint the proxy serves.
+        let url = self.public_origins_for(&settings).origin(&hostname);
 
         Ok((url, uses_external_url))
     }
@@ -3952,6 +4025,11 @@ impl Drop for ConfigService {
             if let Some(handle) = guard.take() {
                 handle.abort();
                 debug!("settings_change listener stopped");
+            }
+        }
+        if let Ok(mut guard) = self.certificate_refresh_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
             }
         }
     }

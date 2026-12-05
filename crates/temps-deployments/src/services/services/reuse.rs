@@ -697,12 +697,10 @@ impl DeploymentService {
                 "{reason}; completed deployment remained selected but route confirmation failed: {route_error}"
             )))?;
             let url = if !completed_environment.host.is_empty() {
-                let scheme = self
-                    .config_service
-                    .get_url_scheme()
-                    .await
-                    .unwrap_or_else(|_| "https".to_string());
-                Some(format!("{}://{}", scheme, completed_environment.host))
+                Some(match self.config_service.public_origins().await {
+                    Ok(origins) => origins.origin(&completed_environment.host),
+                    Err(_) => format!("https://{}", completed_environment.host),
+                })
             } else if !completed_environment.subdomain.is_empty() {
                 self.config_service
                     .get_deployment_url_by_slug(&completed_environment.subdomain)

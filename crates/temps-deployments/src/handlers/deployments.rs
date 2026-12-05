@@ -58,31 +58,6 @@ use temps_core::websocket_origin::validate_websocket_origin;
 // Deployment tokens currently cannot satisfy the read permissions below, but
 // the explicit scope guard preserves isolation if those permissions are ever
 // bridged to project-scoped credentials.
-fn public_url_for_hostname(settings: &AppSettings, hostname: &str, proxy_port: u16) -> String {
-    let (protocol, port) = if let Some(ref external_url) = settings.external_url {
-        if let Ok(parsed) = url::Url::parse(external_url) {
-            (parsed.scheme().to_string(), parsed.port())
-        } else if external_url.starts_with("http://") {
-            ("http".to_string(), None)
-        } else {
-            ("https".to_string(), None)
-        }
-    } else {
-        // Match DeploymentService::compute_environment_url: when no external
-        // URL is configured, the public endpoint is the local HTTP proxy and
-        // its configured listener port, not implicit HTTPS on port 443.
-        ("http".to_string(), Some(proxy_port))
-    };
-
-    let port =
-        port.filter(|p| !((protocol == "https" && *p == 443) || (protocol == "http" && *p == 80)));
-
-    match port {
-        Some(port) => format!("{}://{}:{}", protocol, hostname, port),
-        None => format!("{}://{}", protocol, hostname),
-    }
-}
-
 fn require_container_environment_reveal(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, EnvironmentsRead);
     permission_guard!(auth, SecretsRead);
@@ -96,7 +71,7 @@ fn public_compose_route_urls(
     strategy: PublicHostnameStrategy,
     environment: &str,
     public_ports: &[temps_entities::preset::ComposePublicPort],
-    proxy_port: u16,
+    origins: &temps_config::PublicOrigins,
 ) -> Vec<crate::handlers::types::ServicePublicUrl> {
     let labels = temps_entities::preset::compose_public_route_labels(public_ports);
     public_ports
@@ -116,7 +91,7 @@ fn public_compose_route_urls(
             crate::handlers::types::ServicePublicUrl {
                 service: port.service.clone(),
                 port: port.port,
-                url: public_url_for_hostname(settings, &hostname, proxy_port),
+                url: origins.origin(&hostname),
             }
         })
         .collect()
@@ -129,9 +104,9 @@ fn public_compose_service_urls(
     environment: &str,
     service: &str,
     public_ports: &[temps_entities::preset::ComposePublicPort],
-    proxy_port: u16,
+    origins: &temps_config::PublicOrigins,
 ) -> Vec<crate::handlers::types::ServicePublicUrl> {
-    public_compose_route_urls(settings, strategy, environment, public_ports, proxy_port)
+    public_compose_route_urls(settings, strategy, environment, public_ports, origins)
         .into_iter()
         .filter(|route| route.service == service)
         .collect()
@@ -167,7 +142,9 @@ async fn deployment_responses_with_service_urls(
         .hostname_resolver
         .strategy_for(&context.app_settings.preview_domain)
         .await;
-    let proxy_port = state.config_service.proxy_port();
+    let origins = state
+        .config_service
+        .public_origins_for(&context.app_settings);
     for response in &mut responses {
         if let Some(subdomain) = context.environment_subdomains.get(&response.environment_id) {
             response.environment.service_urls = public_compose_route_urls(
@@ -175,7 +152,7 @@ async fn deployment_responses_with_service_urls(
                 strategy,
                 subdomain,
                 &context.public_ports,
-                proxy_port,
+                &origins,
             );
         }
     }
@@ -1385,7 +1362,9 @@ pub async fn list_containers(
                         &presentation.environment_subdomain,
                         svc,
                         &presentation.public_ports,
-                        state.config_service.proxy_port(),
+                        &state
+                            .config_service
+                            .public_origins_for(&presentation.app_settings),
                     )
                 })
                 .unwrap_or_default();
@@ -2298,7 +2277,9 @@ pub async fn get_container_detail(
                 &presentation.environment_subdomain,
                 svc_name,
                 &presentation.public_ports,
-                state.config_service.proxy_port(),
+                &state
+                    .config_service
+                    .public_origins_for(&presentation.app_settings),
             )
         } else {
             Vec::new()
@@ -3578,11 +3559,22 @@ pub(crate) mod tests {
             environment,
             service,
             public_ports,
-            proxy_port,
+            &local_proxy(proxy_port),
         )
         .into_iter()
         .next()
         .map(|route| route.url)
+    }
+
+    /// A proxy terminating TLS itself, on `proxy_port` for HTTP, with no
+    /// certificate: every hostname is served over HTTP on that port.
+    fn local_proxy(proxy_port: u16) -> temps_config::PublicOrigins {
+        temps_config::PublicOrigins::served_by_proxy(
+            proxy_port,
+            None,
+            None,
+            std::sync::Arc::new(temps_config::CertifiedHosts::default()),
+        )
     }
 
     #[test]
@@ -3605,7 +3597,7 @@ pub(crate) mod tests {
             "browser-production",
             "trawl",
             &ports,
-            8210,
+            &local_proxy(8210),
         );
         assert_eq!(
             urls,
@@ -3613,12 +3605,12 @@ pub(crate) mod tests {
                 crate::handlers::types::ServicePublicUrl {
                     service: "trawl".to_string(),
                     port: 3000,
-                    url: "http://trawl--browser-production.localho.st:3013".to_string(),
+                    url: "http://trawl--browser-production.localho.st:8210".to_string(),
                 },
                 crate::handlers::types::ServicePublicUrl {
                     service: "trawl".to_string(),
                     port: 9222,
-                    url: "http://trawl-9222--browser-production.localho.st:3013".to_string(),
+                    url: "http://trawl-9222--browser-production.localho.st:8210".to_string(),
                 },
             ]
         );
@@ -3654,7 +3646,7 @@ pub(crate) mod tests {
                 8210,
             )
             .as_deref(),
-            Some("http://awesome-compose-nextcloud-postgres-production.localho.st:3013")
+            Some("http://awesome-compose-nextcloud-postgres-production.localho.st:8210")
         );
         assert_eq!(
             public_compose_service_url(
@@ -3666,7 +3658,7 @@ pub(crate) mod tests {
                 8210,
             )
             .as_deref(),
-            Some("http://admin--awesome-compose-nextcloud-postgres-production.localho.st:3013")
+            Some("http://admin--awesome-compose-nextcloud-postgres-production.localho.st:8210")
         );
         assert_eq!(
             public_compose_service_url(

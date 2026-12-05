@@ -181,7 +181,14 @@ impl LoadBalancer {
         // Exactly one of these can be set: `console_force_https` is only
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
-        let production_https = if should_apply_production_https_default(
+        // A host on-demand TLS will issue a certificate for is redirected
+        // before it holds one, so the first HTTPS visit triggers issuance. Any
+        // other host without a certificate stays on HTTP: there is nothing on
+        // the HTTPS side to send it to. This is the same rule the addresses
+        // Temps shows follow (`temps_config::PublicOrigins`), so a link and
+        // the redirect never disagree. A synchronous zone match: no I/O and no
+        // allocation on the request path.
+        let production_https = should_apply_production_https_default(
             self.disable_https_redirect,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain
             // TLS check here would redirect it to itself forever.
@@ -189,20 +196,10 @@ impl LoadBalancer {
             &ctx.path,
             force_https,
             ctx.environment.is_some(),
-        ) {
-            match self.config_service.get_url_scheme().await {
-                Ok(scheme) => scheme != "http",
-                Err(error) => {
-                    warn!(
-                        error = %error,
-                        "Failed to read external URL scheme; enforcing HTTPS"
-                    );
-                    true
-                }
-            }
-        } else {
-            false
-        };
+        ) && self
+            .on_demand_cert_manager
+            .as_ref()
+            .is_some_and(|manager| manager.admits_zone(host_without_port(&ctx.host)));
         let needs_redirect = should_redirect_to_https(
             self.disable_https_redirect,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain

@@ -1289,19 +1289,18 @@ impl MarkDeploymentCompleteJob {
 
         // ── Phase 4: Emit DeploymentSucceeded event ──────────────────────
         // Get deployment URL from environment: prefer custom host, fall back to preview domain.
-        // Use the scheme from external_url so HTTP-only installs (sslip.io quick/local
-        // modes) don't emit dead https:// links for custom-host environments.
+        // The host takes the origin the proxy serves it on (`PublicOrigins`), so an
+        // HTTP-only install never emits a dead https:// link.
         let url = if portless {
             None
         } else if !environment.host.is_empty() {
-            let scheme = if let Some(ref cs) = self.config_service {
-                cs.get_url_scheme()
-                    .await
-                    .unwrap_or_else(|_| "https".to_string())
-            } else {
-                "https".to_string()
-            };
-            Some(format!("{}://{}", scheme, environment.host))
+            match self.config_service {
+                Some(ref cs) => match cs.public_origins().await {
+                    Ok(origins) => Some(origins.origin(&environment.host)),
+                    Err(_) => Some(format!("https://{}", environment.host)),
+                },
+                None => Some(format!("https://{}", environment.host)),
+            }
         } else if !environment.subdomain.is_empty() {
             // No custom host set — construct URL from preview domain
             if let Some(ref config_service) = self.config_service {

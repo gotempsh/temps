@@ -30,7 +30,6 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 axum = { workspace = true }
-http = { workspace = true }
 slug = { workspace = true }
 url = { workspace = true }
 argon2 = { workspace = true }

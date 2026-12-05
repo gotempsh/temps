@@ -406,17 +406,15 @@ impl OnDemandCertManager {
     /// Check 1: `hostname` is a direct (single-label) subdomain of `zone`.
     /// `myapp.<zone>` passes; `<zone>` itself and `deep.sub.<zone>` do not.
     fn is_direct_subdomain_of_zone(&self, hostname: &str) -> bool {
-        let zone = self.config.zone.trim().trim_end_matches('.');
-        if zone.is_empty() {
-            return false;
-        }
-        let zone = zone.to_ascii_lowercase();
-        let suffix = format!(".{}", zone);
-        let Some(label) = hostname.strip_suffix(&suffix) else {
-            return false;
-        };
-        // Exactly one non-empty label before the zone (no nested subdomains).
-        !label.is_empty() && !label.contains('.')
+        temps_config::zone_admits(&self.config.zone, hostname)
+    }
+
+    /// Whether the gate's zone admits `hostname`, so a certificate will be
+    /// issued for it on its first TLS handshake. Only the static zone check:
+    /// the rate limits and backoff decide when, not whether. Allocation-free,
+    /// for the proxy's per-request HTTPS redirect decision.
+    pub fn admits_zone(&self, hostname: &str) -> bool {
+        self.is_direct_subdomain_of_zone(hostname)
     }
 
     /// True iff `hostname` is the configured console host. Used to exempt the
@@ -835,6 +833,23 @@ mod tests {
 
     fn ip() -> Option<IpAddr> {
         Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+    }
+
+    /// The redirect asks the zone alone: it changes no gate state and admits
+    /// exactly the names the gate's first check admits.
+    #[tokio::test]
+    async fn admits_zone_is_the_gate_zone_check_without_side_effects() {
+        let (p, calls) = fake(true);
+        let rt = empty_route_table();
+        let mgr = manager_with("Apps.Example.com", rt, p);
+
+        assert!(mgr.admits_zone("shop.apps.example.com"));
+        assert!(mgr.admits_zone("SHOP.APPS.EXAMPLE.COM"));
+        assert!(!mgr.admits_zone("apps.example.com"));
+        assert!(!mgr.admits_zone("deep.shop.apps.example.com"));
+        assert!(!mgr.admits_zone("shop.localho.st"));
+        assert!(mgr.state_of("shop.apps.example.com").is_none());
+        assert!(calls.lock().unwrap_or_else(|p| p.into_inner()).is_empty());
     }
 
     #[tokio::test]

@@ -190,35 +190,6 @@ pub struct DomainEnvironment {
     pub slug: String,
 }
 
-/// Build a browser-reachable URL for a preview-domain hostname.
-///
-/// `external_url` is the public origin of the Temps instance, so its scheme
-/// and explicit port are authoritative. The hostname itself remains the
-/// environment/custom-domain hostname supplied by the caller.
-fn format_public_url(host: &str, external_url: Option<&str>, proxy_port: u16) -> String {
-    let (protocol, port) = match external_url {
-        Some(origin) => match origin.parse::<http::Uri>() {
-            Ok(uri) => (
-                uri.scheme_str().unwrap_or("https").to_owned(),
-                uri.authority().and_then(http::uri::Authority::port_u16),
-            ),
-            Err(_) if origin.starts_with("http://") => ("http".to_owned(), None),
-            Err(_) => ("https".to_owned(), None),
-        },
-        None => ("http".to_owned(), Some(proxy_port)),
-    };
-    let is_default_port = matches!(
-        (protocol.as_str(), port),
-        ("http", Some(80)) | ("https", Some(443))
-    );
-    let port_suffix = match port {
-        Some(_) if is_default_port => String::new(),
-        Some(port) => format!(":{port}"),
-        None => String::new(),
-    };
-    format!("{protocol}://{host}{port_suffix}")
-}
-
 /// Longest legal hostname, per DNS.
 const MAX_HOSTNAME_LEN: usize = 253;
 /// Longest legal DNS label.
@@ -345,11 +316,9 @@ impl EnvironmentService {
         let domain = PublicHostnameStrategy::Standard
             .environment_hostname(&settings.preview_domain, environment_slug);
 
-        format_public_url(
-            &domain,
-            settings.external_url.as_deref(),
-            self.config_service.proxy_port(),
-        )
+        self.config_service
+            .public_origins_for(&settings)
+            .origin(&domain)
     }
 
     /// Compute the full FQDN for an environment (without protocol)
@@ -364,11 +333,9 @@ impl EnvironmentService {
     /// the input is expected to already be a fully-qualified hostname.
     pub async fn compute_custom_domain_url(&self, domain: &str) -> String {
         let settings = self.config_service.get_settings().await.unwrap_or_default();
-        format_public_url(
-            domain,
-            settings.external_url.as_deref(),
-            self.config_service.proxy_port(),
-        )
+        self.config_service
+            .public_origins_for(&settings)
+            .origin(domain)
     }
 
     /// Serialize every activation of a preview hostname and reject an active
@@ -2230,38 +2197,6 @@ mod tests {
         assert_eq!(
             normalize_target_labels(serde_json::json!({"region": "eu"})),
             Some(serde_json::json!({"region": "eu"}))
-        );
-    }
-
-    #[test]
-    fn public_url_preserves_external_http_scheme_and_non_default_port() {
-        assert_eq!(
-            format_public_url(
-                "app-production.example.test",
-                Some("http://example.test:8240"),
-                8240,
-            ),
-            "http://app-production.example.test:8240"
-        );
-    }
-
-    #[test]
-    fn public_url_preserves_external_https_custom_port() {
-        assert_eq!(
-            format_public_url(
-                "app-production.example.test",
-                Some("https://temps.example.test:8443"),
-                8080,
-            ),
-            "https://app-production.example.test:8443"
-        );
-    }
-
-    #[test]
-    fn public_url_uses_proxy_port_without_external_origin() {
-        assert_eq!(
-            format_public_url("app-production.localho.st", None, 8240),
-            "http://app-production.localho.st:8240"
         );
     }
 

@@ -16,40 +16,16 @@ pub struct ComposePublicUrlContext {
     pub environment_subdomains: HashMap<i32, String>,
 }
 
-pub(super) fn deployment_url_from_settings(
-    settings: &temps_config::AppSettings,
-    proxy_port: u16,
+/// A deployment's address: its hostname under the preview domain, on the
+/// origin the proxy serves that hostname on ([`temps_config::PublicOrigins`]).
+pub(super) fn deployment_url(
+    origins: &temps_config::PublicOrigins,
+    preview_domain: &str,
     deployment_slug: &str,
 ) -> String {
-    let domain = PublicHostnameStrategy::Standard
-        .deployment_hostname(&settings.preview_domain, deployment_slug);
-    let (protocol, port) = if let Some(external_url) = settings.external_url.as_deref() {
-        if let Ok(parsed_url) = url::Url::parse(external_url) {
-            let protocol = match parsed_url.scheme() {
-                "https" => "https",
-                _ => "http",
-            };
-            (protocol, parsed_url.port())
-        } else {
-            let protocol = if external_url.starts_with("https://") {
-                "https"
-            } else {
-                "http"
-            };
-            (protocol, None)
-        }
-    } else {
-        ("http", Some(proxy_port))
-    };
-
-    match port {
-        Some(port)
-            if !((protocol == "https" && port == 443) || (protocol == "http" && port == 80)) =>
-        {
-            format!("{protocol}://{domain}:{port}")
-        }
-        _ => format!("{protocol}://{domain}"),
-    }
+    origins.origin(
+        &PublicHostnameStrategy::Standard.deployment_hostname(preview_domain, deployment_slug),
+    )
 }
 
 /// The links for an environment, best first; callers treat `[0]` as "the"
@@ -62,9 +38,10 @@ pub(super) fn deployment_url_from_settings(
 ///    host such as `*.localho.st`, which resolves to the visitor's own machine,
 ///    so it must never win over a hostname the operator chose.
 ///
-/// Hostnames are served by the same proxy listener as the generated URL, so
-/// they take its scheme and port.
+/// Each hostname takes the origin the proxy serves it on: a custom domain
+/// with a certificate is `https` even when the generated host is not.
 fn environment_links(
+    origins: &temps_config::PublicOrigins,
     generated_url: &str,
     subdomain: &str,
     custom_domains: &[String],
@@ -77,7 +54,7 @@ fn environment_links(
             .filter(|d| !d.eq_ignore_ascii_case(subdomain)),
     );
     for host in chosen {
-        let link = on_listener_of(generated_url, host);
+        let link = link_for(origins, host);
         if !links.iter().any(|l| l.eq_ignore_ascii_case(&link)) {
             links.push(link);
         }
@@ -97,12 +74,12 @@ struct OrderedLinks {
 }
 
 /// Put the primary address first. A custom domain or private address is
-/// served by the same listener as the generated URL, so it takes its scheme
-/// and port; a tunnel host is served by the tunnel, on `https`. Without an
-/// answer from reachability the stored order stays, as before ADR 068.
+/// served by the proxy, on the origin it serves that hostname on; a tunnel
+/// host is served by the tunnel, on `https`. Without an answer from
+/// reachability the stored order stays, as before ADR 068.
 fn primary_first(
     links: Vec<String>,
-    generated_url: &str,
+    origins: &temps_config::PublicOrigins,
     address: Option<&temps_core::environment_address::EnvironmentAddress>,
 ) -> OrderedLinks {
     use temps_core::environment_address::{https_url, AddressKind};
@@ -135,7 +112,7 @@ fn primary_first(
             .iter()
             .find(|link| is_primary(link))
             .cloned()
-            .unwrap_or_else(|| on_listener_of(generated_url, &primary.address)),
+            .unwrap_or_else(|| link_for(origins, &primary.address)),
     };
     let mut domains = vec![url.clone()];
     domains.extend(links.into_iter().filter(|l| !is_primary(l)));
@@ -146,21 +123,13 @@ fn primary_first(
     }
 }
 
-/// `host` as an absolute URL on the same scheme and port as `reference`.
-/// A value that already carries a scheme is kept as is.
-fn on_listener_of(reference: &str, host: &str) -> String {
+/// `host` as an absolute URL on the origin the proxy serves it on. A value
+/// that already carries a scheme is kept as is.
+fn link_for(origins: &temps_config::PublicOrigins, host: &str) -> String {
     if host.contains("://") {
         return host.to_string();
     }
-    let Ok(mut url) = url::Url::parse(reference) else {
-        return format!("https://{host}");
-    };
-    if url.set_host(Some(host)).is_err() {
-        return format!("https://{host}");
-    }
-    url.set_path("");
-    url.set_query(None);
-    url.as_str().trim_end_matches('/').to_string()
+    origins.origin(host)
 }
 
 impl DeploymentService {
@@ -263,6 +232,9 @@ impl DeploymentService {
             return Ok(HashMap::new());
         }
         let addresses = self.environment_addresses.get().and_then(|slot| slot.get());
+        // One settings snapshot for every environment's links.
+        let settings = self.config_service.get_settings().await.unwrap_or_default();
+        let origins = self.config_service.public_origins_for(&settings);
 
         // Fetch all environments with their projects
         let environments = environments::Entity::find()
@@ -311,11 +283,11 @@ impl DeploymentService {
             // (the canonical hostname source). Reconstructing from project_slug
             // and env_slug would produce stale URLs after a subdomain rename,
             // since `environments.subdomain` can be renamed independently.
-            let env_url = self
-                .compute_environment_url(&env.subdomain)
-                .await
-                .unwrap_or_else(|_| format!("http://{}.localhost", env.subdomain));
-            let domains = environment_links(&env_url, &env.subdomain, &custom, &bound);
+            let env_url = origins.origin(
+                &PublicHostnameStrategy::Standard
+                    .environment_hostname(&settings.preview_domain, &env.subdomain),
+            );
+            let domains = environment_links(&origins, &env_url, &env.subdomain, &custom, &bound);
             let address = match &addresses {
                 Some(addresses) if resolve => {
                     match addresses.address(env.project_id, env.id).await {
@@ -333,7 +305,7 @@ impl DeploymentService {
                 Some(addresses) => addresses.cached(env.id),
                 None => None,
             };
-            let ordered = primary_first(domains, &env_url, address.as_ref());
+            let ordered = primary_first(domains, &origins, address.as_ref());
 
             result.insert(
                 env.id,
@@ -357,60 +329,23 @@ impl DeploymentService {
         deployment_slug: &str,
     ) -> anyhow::Result<String> {
         let settings = self.config_service.get_settings().await.unwrap_or_default();
-        Ok(deployment_url_from_settings(
-            &settings,
-            self.config_service.proxy_port(),
+        let origins = self.config_service.public_origins_for(&settings);
+        Ok(deployment_url(
+            &origins,
+            &settings.preview_domain,
             deployment_slug,
         ))
     }
 
+    /// An environment's generated address, on the origin the proxy serves
+    /// it on ([`temps_config::PublicOrigins`]).
     pub async fn compute_environment_url(&self, env_subdomain: &str) -> anyhow::Result<String> {
         let settings = self.config_service.get_settings().await.unwrap_or_default();
-
-        let domain = PublicHostnameStrategy::Standard
-            .environment_hostname(&settings.preview_domain, env_subdomain);
-
-        // Determine protocol and port from external_url if set, otherwise default to http
-        let (protocol, port) = if let Some(ref url) = settings.external_url {
-            if let Ok(parsed_url) = url::Url::parse(url) {
-                let scheme = match parsed_url.scheme() {
-                    "https" => "https",
-                    "http" => "http",
-                    _ => "http",
-                };
-                (scheme, parsed_url.port())
-            } else {
-                // Fallback for malformed URLs - detect protocol from prefix
-                let protocol = if url.starts_with("https://") {
-                    "https"
-                } else {
-                    "http"
-                };
-                (protocol, None)
-            }
-        } else {
-            // No external_url: the public port IS the proxy listener port from
-            // the Rust server config (e.g. :8080 on a local instance). Without
-            // this the URL drops to :80 and is unreachable on a non-standard
-            // port. `proxy_port()` is the single source of truth.
-            ("http", Some(self.config_service.proxy_port()))
-        };
-
-        // Construct the URL with port if present
-        // Only include port if it's non-standard (not 443 for https, not 80 for http)
-        let url = if let Some(port) = port {
-            let is_standard_port =
-                (protocol == "https" && port == 443) || (protocol == "http" && port == 80);
-            if is_standard_port {
-                format!("{}://{}", protocol, domain)
-            } else {
-                format!("{}://{}:{}", protocol, domain, port)
-            }
-        } else {
-            format!("{}://{}", protocol, domain)
-        };
-
-        Ok(url)
+        let origins = self.config_service.public_origins_for(&settings);
+        Ok(origins.origin(
+            &PublicHostnameStrategy::Standard
+                .environment_hostname(&settings.preview_domain, env_subdomain),
+        ))
     }
 
     /// Add a custom domain to a deployment (marks it as not calculated)
@@ -558,9 +493,30 @@ mod environment_link_tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    /// A local proxy on :8080 with no TLS listener: everything is HTTP.
+    fn local() -> temps_config::PublicOrigins {
+        temps_config::PublicOrigins::served_by_proxy(
+            8080,
+            None,
+            None,
+            std::sync::Arc::new(temps_config::CertifiedHosts::default()),
+        )
+    }
+
+    /// A proxy on :80/:443 holding certificates for `certified`.
+    fn with_certificates(certified: &[&str]) -> temps_config::PublicOrigins {
+        temps_config::PublicOrigins::served_by_proxy(
+            80,
+            Some(443),
+            None,
+            std::sync::Arc::new(temps_config::CertifiedHosts::from_names(certified)),
+        )
+    }
+
     #[test]
     fn a_chosen_hostname_wins_over_the_generated_url() {
         let links = environment_links(
+            &local(),
             "http://shop-production.localho.st:8080",
             "shop-production",
             &s(&["shop.example.com"]),
@@ -577,8 +533,9 @@ mod environment_link_tests {
     }
 
     #[test]
-    fn hostnames_take_the_listener_scheme_and_port() {
+    fn a_hostname_with_a_certificate_is_listed_on_https() {
         let links = environment_links(
+            &with_certificates(&["*.apps.example.net", "shop.example.com"]),
             "https://shop-production.apps.example.net",
             "shop-production",
             &[],
@@ -587,10 +544,32 @@ mod environment_link_tests {
         assert_eq!(links[0], "https://shop.example.com");
     }
 
+    /// The reported setup: the preview domain has no certificate, so its
+    /// generated host is served over HTTP, while a custom domain with one is
+    /// still listed on HTTPS rather than taking the generated host's scheme.
+    #[test]
+    fn a_custom_domain_keeps_https_when_the_generated_host_has_none() {
+        let links = environment_links(
+            &with_certificates(&["shop.example.com"]),
+            "http://shop-production.localho.st",
+            "shop-production",
+            &s(&["shop.example.com"]),
+            &[],
+        );
+        assert_eq!(
+            links,
+            s(&[
+                "https://shop.example.com",
+                "http://shop-production.localho.st"
+            ])
+        );
+    }
+
     #[test]
     fn only_the_generated_url_when_nothing_is_bound() {
         // The auto-managed row carries the subdomain, not a hostname.
         let links = environment_links(
+            &local(),
             "https://shop-production.apps.example.net",
             "shop-production",
             &[],
@@ -622,6 +601,7 @@ mod environment_link_tests {
         use temps_core::environment_address::AddressKind;
         let generated = "http://shop-production.localho.st:8080";
         let links = environment_links(
+            &local(),
             generated,
             "shop-production",
             &s(&["shop.example.com", "old.example.com"]),
@@ -629,14 +609,14 @@ mod environment_link_tests {
         );
 
         // No answer from reachability: the stored order, as before.
-        let kept = primary_first(links.clone(), generated, None);
+        let kept = primary_first(links.clone(), &local(), None);
         assert_eq!(kept.domains, links);
         assert_eq!(kept.primary_url, None);
 
         // A reachable custom domain that is not first moves to the front.
         let ordered = primary_first(
             links.clone(),
-            generated,
+            &local(),
             Some(&address(
                 Some(("old.example.com", AddressKind::CustomDomain)),
                 None,
@@ -658,7 +638,7 @@ mod environment_link_tests {
         // A tunnel host is not among the stored links and is served on https.
         let ordered = primary_first(
             links.clone(),
-            generated,
+            &local(),
             Some(&address(
                 Some(("shop-production.example.org", AddressKind::TunnelHost)),
                 None,
@@ -670,6 +650,7 @@ mod environment_link_tests {
         // A bound tunnel host is listed on the listener's http; it is still
         // advertised on https, and only once.
         let bound = environment_links(
+            &local(),
             generated,
             "shop-production",
             &s(&["shop.example.com"]),
@@ -678,7 +659,7 @@ mod environment_link_tests {
         assert!(bound.contains(&"http://shop-production.example.org:8080".to_string()));
         let ordered = primary_first(
             bound.clone(),
-            generated,
+            &local(),
             Some(&address(
                 Some(("shop-production.example.org", AddressKind::TunnelHost)),
                 None,
@@ -697,7 +678,7 @@ mod environment_link_tests {
         // Nobody can reach it: the links stay, the reason is reported.
         let none = primary_first(
             links.clone(),
-            generated,
+            &local(),
             Some(&address(None, Some("only resolves to this computer"))),
         );
         assert_eq!(none.domains, links);
@@ -711,6 +692,7 @@ mod environment_link_tests {
     #[test]
     fn a_domain_listed_in_both_tables_appears_once() {
         let links = environment_links(
+            &with_certificates(&["shop.example.com", "*.apps.example.net"]),
             "https://shop-production.apps.example.net",
             "shop-production",
             &s(&["shop.example.com"]),

@@ -118,8 +118,9 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        deployment_asset_scope, inherited_https_policy, legacy_deployment_asset_scope,
-        should_apply_production_https_default, should_redirect_to_https,
+        deployment_asset_scope, host_without_port, inherited_https_policy,
+        legacy_deployment_asset_scope, should_apply_production_https_default,
+        should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -182,6 +183,20 @@ mod deployment_asset_scope_tests {
         assert!(inherited_https_policy(true, false));
         assert!(!inherited_https_policy(false, false));
         assert!(inherited_https_policy(false, true));
+    }
+
+    #[test]
+    fn host_without_port_keeps_the_name_and_ipv6_brackets() {
+        assert_eq!(
+            host_without_port("shop.apps.example.com:80"),
+            "shop.apps.example.com"
+        );
+        assert_eq!(
+            host_without_port("shop.apps.example.com"),
+            "shop.apps.example.com"
+        );
+        assert_eq!(host_without_port("[::1]:8080"), "[::1]");
+        assert_eq!(host_without_port("[::1]"), "[::1]");
     }
 
     #[test]

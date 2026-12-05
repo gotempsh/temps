@@ -4,7 +4,7 @@
 //! Deployment reads: listings, lookups, captured container logs, jobs,
 //! activity and the row-to-DTO mapping shared by the write paths.
 
-use super::domains::deployment_url_from_settings;
+use super::domains::deployment_url;
 use super::*;
 
 /// A public git repository + branch, returned only for projects whose repo
@@ -98,7 +98,7 @@ impl DeploymentService {
                 "Failed to load application settings for latest deployment media for project IDs {project_ids:?}: {error}"
             ))
         })?;
-        let proxy_port = self.config_service.proxy_port();
+        let origins = self.config_service.public_origins_for(&settings);
         let mut media_by_project = HashMap::with_capacity(rows.len());
         for row in rows {
             let project_id = row.try_get("", "project_id").map_err(|error| {
@@ -142,7 +142,7 @@ impl DeploymentService {
                         "Current deployment media for project {project_id} is missing its deployment slug"
                     ),
                 })?;
-                Some(deployment_url_from_settings(&settings, proxy_port, &slug))
+                Some(deployment_url(&origins, &settings.preview_domain, &slug))
             } else {
                 None
             };
