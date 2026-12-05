@@ -2957,7 +2957,7 @@
           },
           "stopped_sandbox_retention_days": {
             "default": null,
-            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry or an explicit stop). An\nephemeral sandbox cannot be used while stopped, only resumed, so one\nleft stopped keeps its container, volumes and work directory for\nnothing. Workspace sandboxes, AI application workspaces and agent-run\nsandboxes are never destroyed by this. `None` = the built-in default\n([`DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS`]); `0` = never destroy\nstopped sandboxes.",
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry, or a pause through\n`POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`\ndestroys a sandbox at once). A sandbox paused before its idle deadline\nis also kept until that deadline is this many days old, so it can stay\nstopped longer than the period. An ephemeral sandbox cannot be used\nwhile stopped, only resumed, so one left stopped keeps its container,\nvolumes and work directory for nothing. Workspace sandboxes, AI\napplication workspaces and agent-run sandboxes are never destroyed by\nthis. Omitted from a settings save, the stored value is kept; `null`\nmeans the default of 7 days; `0` keeps stopped sandboxes forever.",
             "example": 7,
             "format": "int32",
             "maximum": 3650,
