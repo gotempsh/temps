@@ -105,7 +105,7 @@ import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
-import { isServiceSettling } from '@/lib/service-readiness'
+import { serviceRefetchInterval } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -271,7 +271,7 @@ export function ServiceDetail() {
     }),
     enabled: !!id,
     refetchInterval: (query) =>
-      isServiceSettling(query.state.data?.service?.status) ? 2000 : false,
+      serviceRefetchInterval(query.state.data?.service),
   })
   const parameterRevealScope = `${id}:${location.key}:${service?.service.updated_at ?? 'loading'}`
 

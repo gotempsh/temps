@@ -116,3 +116,18 @@ export function startingProgress(
 export function isServiceSettling(status: string | undefined): boolean {
   return status === 'creating' || status === 'starting'
 }
+
+/**
+ * How often the detail page reads the service record again, or `false` to
+ * stop. Fast while it settles; while a cluster runs, as often as its health,
+ * because its members' container states (an exited member, its recovery)
+ * come with the record and decide the page's "Degraded" verdict.
+ */
+export function serviceRefetchInterval(
+  service: { status?: string; topology?: string } | undefined
+): number | false {
+  if (isServiceSettling(service?.status)) return 2000
+  if (service?.status === 'running' && service.topology === 'cluster')
+    return 5000
+  return false
+}
