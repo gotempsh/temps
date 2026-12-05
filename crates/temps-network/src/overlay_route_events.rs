@@ -224,7 +224,9 @@ async fn forward_events(
     ]);
     let mut backoff = RECONNECT_MIN;
     let mut opened_before = false;
+    let mut failures = FailureStreak::default();
     loop {
+        let opened_at = tokio::time::Instant::now();
         let mut stream = docker.events(Some(EventsOptionsBuilder::new().filters(&filters).build()));
         if opened_before {
             missed.notify_one();
@@ -234,6 +236,7 @@ async fn forward_events(
             match stream.next().await {
                 Some(Ok(event)) => {
                     backoff = RECONNECT_MIN;
+                    failures.succeeded();
                     let Some(container_id) = container_needing_routes(&event) else {
                         continue;
                     };
@@ -246,11 +249,28 @@ async fn forward_events(
                 None => break "the stream ended".to_string(),
             }
         };
-        debug!(
-            reason = %ended,
-            retry_in_ms = backoff.as_millis() as u64,
-            "Docker event stream for overlay routes closed; reopening it"
-        );
+        // A stream that stayed open past the longest backoff was healthy:
+        // its end starts a new streak, so it is reported.
+        if opened_at.elapsed() >= RECONNECT_MAX {
+            failures.succeeded();
+        }
+        let consecutive = failures.failed();
+        if FailureStreak::reports(consecutive) {
+            warn!(
+                reason = %ended,
+                consecutive_failures = consecutive,
+                retry_in_ms = backoff.as_millis() as u64,
+                "Docker event stream for overlay routes closed; a started container waits for \
+                 the periodic route pass (up to 30 s) until it reopens"
+            );
+        } else {
+            debug!(
+                reason = %ended,
+                consecutive_failures = consecutive,
+                retry_in_ms = backoff.as_millis() as u64,
+                "Docker event stream for overlay routes closed again; reopening it"
+            );
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(RECONNECT_MAX);
     }
@@ -266,6 +286,7 @@ pub async fn reconcile(
     missed: Arc<Notify>,
     stats: Arc<RouteEventStats>,
 ) {
+    let mut pass_failures = FailureStreak::default();
     loop {
         // Biased: the periodic pass and a missed-events pass go first, so a
         // steady stream of events can never starve the fallback.
@@ -276,12 +297,14 @@ pub async fn reconcile(
                     return;
                 }
                 let target = targets.borrow_and_update().clone();
-                full_pass(installer.as_ref(), target.as_ref(), "periodic", &stats).await;
+                let pass = FullPass { reason: "periodic", stats: &stats, failures: &mut pass_failures };
+                pass.run(installer.as_ref(), target.as_ref(), &mut events).await;
                 continue;
             }
             () = missed.notified() => {
                 let target = targets.borrow().clone();
-                full_pass(installer.as_ref(), target.as_ref(), "missed events", &stats).await;
+                let pass = FullPass { reason: "missed events", stats: &stats, failures: &mut pass_failures };
+                pass.run(installer.as_ref(), target.as_ref(), &mut events).await;
                 continue;
             }
             first = events.recv() => match first {
@@ -298,7 +321,13 @@ pub async fn reconcile(
             continue;
         };
         if batch.overflowed {
-            full_pass(installer.as_ref(), Some(&target), "event burst", &stats).await;
+            let pass = FullPass {
+                reason: "event burst",
+                stats: &stats,
+                failures: &mut pass_failures,
+            };
+            pass.run(installer.as_ref(), Some(&target), &mut events)
+                .await;
             continue;
         }
         for id in &batch.ids {
@@ -365,31 +394,102 @@ async fn collect_batch(first: String, events: &mut mpsc::Receiver<String>) -> Ba
     batch
 }
 
-async fn full_pass(
-    installer: &dyn RouteInstaller,
-    target: Option<&RouteSweep>,
+/// One full route pass and what it reports to.
+struct FullPass<'a> {
     reason: &'static str,
-    stats: &RouteEventStats,
-) {
-    let Some(target) = target else {
-        return;
-    };
-    stats.full_passes.fetch_add(1, Ordering::Relaxed);
-    match installer.install_all(target).await {
-        Ok(()) => {
-            if reason != "periodic" {
-                info!(
-                    reason,
-                    overlay = %target.overlay_network,
-                    "ran a full overlay route pass instead of per-container installs"
-                );
+    stats: &'a RouteEventStats,
+    failures: &'a mut FailureStreak,
+}
+
+impl FullPass<'_> {
+    /// Install the routes in every container on the overlay. The events
+    /// queued so far are dropped first: their containers have started, so
+    /// the listing that follows includes them, and installing them again
+    /// one by one (or, for a still-full queue, passing again for each)
+    /// would only repeat the work.
+    async fn run(
+        self,
+        installer: &dyn RouteInstaller,
+        target: Option<&RouteSweep>,
+        events: &mut mpsc::Receiver<String>,
+    ) {
+        let Some(target) = target else {
+            return;
+        };
+        let mut covered = 0usize;
+        while events.try_recv().is_ok() {
+            covered += 1;
+        }
+        self.stats.full_passes.fetch_add(1, Ordering::Relaxed);
+        match installer.install_all(target).await {
+            Ok(()) => {
+                let after = self.failures.succeeded();
+                if after > 0 {
+                    info!(
+                        reason = self.reason,
+                        failed_passes = after,
+                        overlay = %target.overlay_network,
+                        "overlay route pass works again"
+                    );
+                } else if self.reason != "periodic" {
+                    info!(
+                        reason = self.reason,
+                        queued_events_covered = covered,
+                        overlay = %target.overlay_network,
+                        "ran a full overlay route pass instead of per-container installs"
+                    );
+                }
+            }
+            Err(error) => {
+                let consecutive = self.failures.failed();
+                if FailureStreak::reports(consecutive) {
+                    warn!(
+                        reason = self.reason,
+                        consecutive_failures = consecutive,
+                        overlay = %target.overlay_network,
+                        %error,
+                        "overlay route pass failed; containers started meanwhile may not reach \
+                         other nodes until a later pass succeeds"
+                    );
+                } else {
+                    debug!(
+                        reason = self.reason,
+                        consecutive_failures = consecutive,
+                        %error,
+                        "overlay route pass failed again"
+                    );
+                }
             }
         }
-        Err(error) => debug!(
-            reason,
-            %error,
-            "overlay route pass failed; retrying on the next tick"
-        ),
+    }
+}
+
+/// Consecutive failures of something retried in a loop, so the first one
+/// and every [`FailureStreak::EVERY`]th after it are reported at `warn`
+/// while the rest stay at `debug`: an outage is visible at normal log
+/// levels without a line per retry.
+#[derive(Debug, Default)]
+struct FailureStreak {
+    consecutive: u32,
+}
+
+impl FailureStreak {
+    const EVERY: u32 = 10;
+
+    /// Count a failure; returns how many in a row, this one included.
+    fn failed(&mut self) -> u32 {
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive
+    }
+
+    /// End the streak; returns how many failures it had.
+    fn succeeded(&mut self) -> u32 {
+        std::mem::take(&mut self.consecutive)
+    }
+
+    /// Whether the `consecutive`th failure is reported at `warn`.
+    fn reports(consecutive: u32) -> bool {
+        consecutive == 1 || consecutive.is_multiple_of(Self::EVERY)
     }
 }
 
@@ -408,6 +508,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         calls: Mutex<Vec<Call>>,
+        /// How long a full pass takes.
+        pass_takes: Duration,
     }
 
     impl Recorder {
@@ -432,6 +534,7 @@ mod tests {
 
         async fn install_all(&self, _target: &RouteSweep) -> Result<(), OverlayRouteError> {
             self.calls.lock().expect("recorder lock").push(Call::All);
+            tokio::time::sleep(self.pass_takes).await;
             Ok(())
         }
     }
@@ -573,15 +676,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_steady_event_stream_does_not_starve_the_periodic_pass() {
         let h = harness().await;
-        // Events keep coming; the tick publishes in between.
+        // Events keep coming; each tick publishes while an event's window
+        // is open, and runs right after that batch.
         for round in 0..3 {
             h.tx.send(format!("c{round}")).await.expect("send");
+            settle().await;
             h.targets.send_replace(Some(target()));
             past_window().await;
         }
-        let calls = h.recorder.calls();
-        assert_eq!(calls.iter().filter(|c| **c == Call::All).count(), 3);
-        assert_eq!(calls.len(), 6, "{calls:?}");
+        let mut expected = Vec::new();
+        for round in 0..3 {
+            expected.push(Call::One(format!("c{round}")));
+            expected.push(Call::All);
+        }
+        assert_eq!(h.recorder.calls(), expected);
         h.task.abort();
     }
 
@@ -634,6 +742,61 @@ mod tests {
         settle().await;
         assert_eq!(h.recorder.calls(), vec![Call::All]);
         h.task.abort();
+    }
+
+    /// A full queue during a slow pass: the events it holds are covered by
+    /// the next pass instead of each forcing one more, and none of them is
+    /// installed again one by one.
+    #[tokio::test(start_paused = true)]
+    async fn events_queued_during_a_slow_pass_are_covered_by_one_more_pass() {
+        let recorder = Arc::new(Recorder {
+            pass_takes: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let (_targets, targets_rx) = watch::channel(Some(target()));
+        let missed = Arc::new(Notify::new());
+        let stats = Arc::new(RouteEventStats::default());
+        let task = tokio::spawn(reconcile(
+            recorder.clone(),
+            rx,
+            targets_rx,
+            missed.clone(),
+            stats.clone(),
+        ));
+        settle().await;
+        missed.notify_one();
+        settle().await;
+        assert_eq!(
+            recorder.calls(),
+            vec![Call::All],
+            "the first pass is running"
+        );
+        // The forwarder keeps going while it runs: 4 queued, 16 dropped.
+        for n in 0..20 {
+            assert!(enqueue(&tx, format!("c{n}"), &missed, &stats));
+        }
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 16);
+        // Both passes finish, then nothing is left to do.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        settle().await;
+        past_window().await;
+        assert_eq!(recorder.calls(), vec![Call::All, Call::All]);
+        assert_eq!(tx.capacity(), 4, "the second pass drained the queue");
+        task.abort();
+    }
+
+    #[test]
+    fn a_failure_streak_warns_on_the_first_failure_and_every_tenth() {
+        let mut streak = FailureStreak::default();
+        let warned: Vec<u32> = (0..25)
+            .map(|_| streak.failed())
+            .filter(|n| FailureStreak::reports(*n))
+            .collect();
+        assert_eq!(warned, vec![1, 10, 20]);
+        assert_eq!(streak.succeeded(), 25);
+        // A new streak warns again at once.
+        assert!(FailureStreak::reports(streak.failed()));
     }
 
     #[tokio::test(start_paused = true)]
