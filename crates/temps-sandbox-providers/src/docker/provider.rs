@@ -266,17 +266,7 @@ impl SandboxProvider for DockerSandboxProvider {
             .any(|network| network.name.as_deref() == Some(network_name))
         {
             self.docker
-                .create_network(bollard::models::NetworkCreateRequest {
-                    name: network_name.to_string(),
-                    driver: Some("bridge".to_string()),
-                    internal: Some(true),
-                    enable_ipv6: Some(false),
-                    labels: Some(HashMap::from([(
-                        "sh.temps.sandbox-data-network".to_string(),
-                        "true".to_string(),
-                    )])),
-                    ..Default::default()
-                })
+                .create_network(sandbox_data_network_request(network_name))
                 .await
                 .map_err(|error| AgentError::SandboxProviderUnavailable {
                     provider: "docker".to_string(),
@@ -559,6 +549,15 @@ impl SandboxProvider for DockerSandboxProvider {
         );
 
         let access_mount = self.close_service_access_for_destroy(handle).await?;
+        // Read before the container goes: afterwards Docker no longer says
+        // which networks it was on. Only a full destroy removes them; a
+        // rebuild or restore under the same id (`purge_volumes == false`)
+        // keeps the sandbox's data network and its services on it.
+        let data_networks = if purge_volumes {
+            self.sandbox_data_networks(handle).await
+        } else {
+            Vec::new()
+        };
         // Stop gracefully (5s timeout), then force remove
         let _ = self
             .docker
@@ -608,6 +607,12 @@ impl SandboxProvider for DockerSandboxProvider {
         let _ = self
             .remove_isolated_sandbox_network(&handle.sandbox_name)
             .await;
+        // Each data network holds a subnet from Docker's finite address
+        // pools. Best effort: one that cannot be removed now is logged and
+        // left for the start-up sweep, and never fails the destroy.
+        for network in &data_networks {
+            self.remove_data_network_if_unused(network).await;
+        }
 
         // Only remove the named home volume when the caller asks for a
         // full purge (session *delete*, or ephemeral agent runs). On a
@@ -1266,7 +1271,16 @@ impl SandboxProvider for DockerSandboxProvider {
                 return Ok(());
             }
         }
-        let errors = self.remove_isolated_sandbox_network(&full_name).await;
+        let mut errors = self.remove_isolated_sandbox_network(&full_name).await;
+        // A create that failed after the sandbox was joined to its services,
+        // or a container removed behind Temps' back, leaves the data network.
+        if let Some(network) = data_network::data_network_for_container(&full_name) {
+            if let DataNetworkRemoval::Failed(reason) =
+                self.remove_data_network_if_unused(&network).await
+            {
+                errors.push(reason);
+            }
+        }
         if errors.is_empty() {
             return Ok(());
         }
