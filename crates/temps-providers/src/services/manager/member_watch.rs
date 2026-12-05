@@ -177,7 +177,7 @@ impl MemberContainerState {
         }
     }
 
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         match self {
             Self::Running => "running".to_string(),
             Self::NotRunning { detail } => detail.clone(),
@@ -238,19 +238,27 @@ pub fn member_watch_decision(
 
 /// A member-restart claim this watch holds on cluster `service_id`.
 ///
-/// Its fence is its own age, not a value stored on the row: unrelated
-/// writes (a health result, a settings save) stamp the row's `updated_at`,
-/// so an equality check on it would lose the claim to them. A claim can
-/// only be taken over once it went [`CLUSTER_CLAIM_STALE_AFTER`] without a
-/// refresh. This watch stops refreshing, starting members and releasing as
-/// soon as its last successful refresh is [`MEMBER_RESTART_CLAIM_SELF_EXPIRY`]
-/// old, well before that, so it never acts on, or releases, a claim that
-/// another action took over after it went stale.
+/// Two fences keep a watch from acting on, or releasing, a claim another
+/// action took over after it went stale (no refresh for
+/// [`CLUSTER_CLAIM_STALE_AFTER`]); neither depends on the row's `updated_at`
+/// staying exactly as written, which health results and settings saves
+/// also stamp:
+///
+/// - In the database, atomically: a refresh or release only matches the
+///   row while `updated_at` is earlier than this claim's last write plus
+///   [`CLUSTER_CLAIM_STALE_AFTER`]. A replacement claim is written only
+///   after this one went stale, so its `updated_at` is never that early.
+/// - Locally: a member is started only while this watch's last refresh is
+///   less than [`MEMBER_RESTART_CLAIM_SELF_EXPIRY`] old. The start itself
+///   is bounded by [`MEMBER_RESTART_TIMEOUT`], so it finishes before the
+///   claim can go stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberRestartClaim {
     pub service_id: i32,
     /// When the claim was last taken or refreshed, read before the write.
     refreshed_at: Instant,
+    /// The `updated_at` this claim last wrote.
+    written_at: chrono::DateTime<Utc>,
 }
 
 impl MemberRestartClaim {
@@ -711,15 +719,18 @@ impl ExternalServiceManager {
         // Members to start, in start order: the monitor first so the data
         // nodes can reach it, as a cluster Start does.
         let mut to_restart: Vec<(&service_members::Model, String)> = Vec::new();
+        // Members found down whose `exited` could not be recorded.
+        let mut unrecorded: Vec<DownMember> = Vec::new();
         for member in &members {
             let observed = self.observe_member_container(member).await;
             match member_watch_decision(&service.status, &member.status, &observed) {
                 MemberWatchDecision::InStep => backoff.observed_running(member.id, Instant::now()),
                 MemberWatchDecision::RecordRunning => {
-                    if self
-                        .record_member_status(member, MEMBER_EXITED_STATUS, "running")
-                        .await
-                    {
+                    if matches!(
+                        self.record_member_status(member, MEMBER_EXITED_STATUS, "running")
+                            .await,
+                        Ok(true)
+                    ) {
                         info!(
                             service_id = service.id,
                             cluster = %service.name,
@@ -735,14 +746,33 @@ impl ExternalServiceManager {
                     backoff.observed_down(member.id);
                     let state = observed.describe();
                     if member.status == "running" {
-                        // A row that no longer says `running` was changed
-                        // since it was read (a Stop recorded it stopped):
-                        // that decision stands, so it is not restarted.
-                        if !self
+                        match self
                             .record_member_status(member, "running", MEMBER_EXITED_STATUS)
                             .await
                         {
-                            continue;
+                            Ok(true) => {}
+                            // A row that no longer says `running` was changed
+                            // since it was read (a Stop recorded it stopped):
+                            // that decision stands, so it is not restarted.
+                            Ok(false) => continue,
+                            // The outage is confirmed, so it is reported; a
+                            // member whose row does not say `exited` is not
+                            // started (the restart only starts those).
+                            Err(error) => {
+                                unrecorded.push(DownMember {
+                                    member_id: member.id,
+                                    container_name: member.container_name.clone(),
+                                    role: member.role.clone(),
+                                    node_id: member.node_id,
+                                    state,
+                                    outcome: MemberRestartOutcome::Skipped {
+                                        reason: format!(
+                                            "its status could not be recorded ({error})"
+                                        ),
+                                    },
+                                });
+                                continue;
+                            }
                         }
                         warn!(
                             service_id = service.id,
@@ -772,9 +802,11 @@ impl ExternalServiceManager {
                 }
             }
         }
-        report.down = self
-            .restart_down_members(service, to_restart, backoff)
-            .await;
+        report.down = unrecorded;
+        report.down.extend(
+            self.restart_down_members(service, to_restart, backoff)
+                .await,
+        );
         report
     }
 
@@ -783,9 +815,9 @@ impl ExternalServiceManager {
     /// so, and say what happened to each.
     ///
     /// The cluster is held with a member-restart claim (see
-    /// [`MemberRestartClaim`]). Before each member the claim is refreshed,
-    /// the member's backoff is checked again and its row is read again, and
-    /// its start is bounded by [`MEMBER_RESTART_TIMEOUT`]. So a start only
+    /// [`MemberRestartClaim`]). Before each member its backoff is checked
+    /// again, its row is read again, then the claim is refreshed, and its
+    /// start is bounded by [`MEMBER_RESTART_TIMEOUT`]. So a start only
     /// ever begins while this watch still holds a claim younger than
     /// [`CLUSTER_CLAIM_STALE_AFTER`], which no Stop, Start or member
     /// removal can take over, and only for a member whose row says
@@ -817,16 +849,17 @@ impl ExternalServiceManager {
         // Hold the cluster like a Start does while starting members, so an
         // operator's Stop cannot run between the check that the cluster is
         // running and the start, and have a member it stopped started again.
-        // `Err` says why no member may be started.
-        let mut claim: Result<MemberRestartClaim, String> = if !any_due {
-            Err("the cluster was not held".to_string())
-        } else {
+        // `held` is released at the end whatever happened; `no_start` says
+        // why no (further) member may be started.
+        let mut held: Option<MemberRestartClaim> = None;
+        let mut no_start: Option<String> = None;
+        if any_due {
             match self
                 .claim_running_cluster_for_member_restart(service.id)
                 .await
             {
-                Ok(Some(claim)) => Ok(claim),
-                Ok(None) => Err("the cluster is no longer running".to_string()),
+                Ok(Some(claim)) => held = Some(claim),
+                Ok(None) => no_start = Some("the cluster is no longer running".to_string()),
                 Err(error) => {
                     warn!(
                         service_id = service.id,
@@ -834,13 +867,13 @@ impl ExternalServiceManager {
                         %error,
                         "Could not hold the cluster to start its stopped members; trying next tick"
                     );
-                    Err(format!("the cluster is unavailable ({error})"))
+                    no_start = Some(format!("the cluster is unavailable ({error})"));
                 }
             }
-        };
+        }
 
         for ((member, state), gate) in to_restart.into_iter().zip(gates) {
-            let outcome = match (gate, &mut claim) {
+            let outcome = match (gate, held.as_mut()) {
                 (RestartGate::Wait { remaining }, _) => {
                     debug!(
                         service_id = service.id,
@@ -852,19 +885,26 @@ impl ExternalServiceManager {
                         retry_in: remaining,
                     }
                 }
-                (RestartGate::Attempt { .. }, Err(reason)) => MemberRestartOutcome::Skipped {
-                    reason: reason.clone(),
+                (RestartGate::Attempt { .. }, _) if no_start.is_some() => {
+                    MemberRestartOutcome::Skipped {
+                        reason: no_start.clone().unwrap_or_default(),
+                    }
+                }
+                (RestartGate::Attempt { .. }, None) => MemberRestartOutcome::Skipped {
+                    reason: "the cluster was not held".to_string(),
                 },
-                (RestartGate::Attempt { .. }, Ok(held)) => {
+                (RestartGate::Attempt { .. }, Some(claim)) => {
                     match self
-                        .restart_member_under_claim(service, member, &state, held, backoff)
+                        .restart_member_under_claim(service, member, &state, claim, backoff)
                         .await
                     {
                         Ok(outcome) => outcome,
-                        // Taken over: no later member may be started either.
+                        // Lost, or not confirmed: no later member may be
+                        // started either. The claim is still released below
+                        // (a no-op if another action took it over).
                         Err(lost) => {
                             let reason = lost.to_string();
-                            claim = Err(reason.clone());
+                            no_start = Some(reason.clone());
                             MemberRestartOutcome::Skipped { reason }
                         }
                     }
@@ -880,8 +920,8 @@ impl ExternalServiceManager {
             });
         }
 
-        if let Ok(held) = &claim {
-            match self.release_member_restart_claim(held).await {
+        if let Some(claim) = &held {
+            match self.release_member_restart_claim(claim).await {
                 Ok(true) => {}
                 Ok(false) => warn!(
                     service_id = service.id,
@@ -921,9 +961,53 @@ impl ExternalServiceManager {
                 })
             }
         };
+        // What the row says now: a Stop that stopped some members and then
+        // failed hands the cluster back as `running` with those members
+        // `stopped`, and a member being removed reads `removing`. Either
+        // decision stands. Read before the claim is refreshed, so nothing
+        // that may stall runs between the refresh and the start.
+        let current = service_members::Entity::find_by_id(member.id)
+            .one(self.db.as_ref())
+            .await;
+        match current {
+            Ok(Some(row)) if row.status == MEMBER_EXITED_STATUS => {}
+            Ok(Some(row)) => {
+                info!(
+                    service_id = service.id,
+                    cluster = %service.name,
+                    member = %member.container_name,
+                    status = %row.status,
+                    "Not starting cluster member: its status changed since it was read"
+                );
+                return Ok(MemberRestartOutcome::Skipped {
+                    reason: format!("the member is now '{}'", row.status),
+                });
+            }
+            Ok(None) => {
+                return Ok(MemberRestartOutcome::Skipped {
+                    reason: "the member was removed".to_string(),
+                })
+            }
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    cluster = %service.name,
+                    member = %member.container_name,
+                    %error,
+                    "Could not read the cluster member again before starting it; trying next tick"
+                );
+                return Ok(MemberRestartOutcome::Skipped {
+                    reason: format!("its current status could not be read ({error})"),
+                });
+            }
+        }
+        // Then refresh the claim (a Stop or removal that ran since the read
+        // above took the cluster from `restarting`, and the refresh finds
+        // nothing to refresh), and start only if the refresh itself did not
+        // take so long that the claim is no longer current.
         match self.refresh_member_restart_claim(claim).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(true) if claim.is_current(Instant::now()) => {}
+            Ok(_) => {
                 info!(
                     service_id = service.id,
                     cluster = %service.name,
@@ -947,45 +1031,9 @@ impl ExternalServiceManager {
                 });
             }
         }
-        // What the row says now that the cluster is held: a Stop that
-        // stopped some members and then failed hands the cluster back as
-        // `running` with those members `stopped`, and a member being removed
-        // reads `removing`. Either decision stands.
-        let current = service_members::Entity::find_by_id(member.id)
-            .one(self.db.as_ref())
-            .await;
-        match current {
-            Ok(Some(row)) if row.status == MEMBER_EXITED_STATUS => Ok(self
-                .restart_member(service, member, state, attempt, backoff)
-                .await),
-            Ok(Some(row)) => {
-                info!(
-                    service_id = service.id,
-                    cluster = %service.name,
-                    member = %member.container_name,
-                    status = %row.status,
-                    "Not starting cluster member: its status changed since it was read"
-                );
-                Ok(MemberRestartOutcome::Skipped {
-                    reason: format!("the member is now '{}'", row.status),
-                })
-            }
-            Ok(None) => Ok(MemberRestartOutcome::Skipped {
-                reason: "the member was removed".to_string(),
-            }),
-            Err(error) => {
-                warn!(
-                    service_id = service.id,
-                    cluster = %service.name,
-                    member = %member.container_name,
-                    %error,
-                    "Could not read the cluster member again before starting it; trying next tick"
-                );
-                Ok(MemberRestartOutcome::Skipped {
-                    reason: format!("its current status could not be read ({error})"),
-                })
-            }
-        }
+        Ok(self
+            .restart_member(service, member, state, attempt, backoff)
+            .await)
     }
 
     /// Start one member while the cluster is held, and record the attempt.
@@ -1023,7 +1071,10 @@ impl ExternalServiceManager {
         let retry_in = backoff.record_attempt(member.id, Instant::now());
         match result {
             Ok(()) => {
-                self.record_member_status(member, MEMBER_EXITED_STATUS, "running")
+                // A failed write is logged; the next watch records it
+                // running from its container.
+                let _ = self
+                    .record_member_status(member, MEMBER_EXITED_STATUS, "running")
                     .await;
                 info!(
                     service_id = service.id,
@@ -1056,13 +1107,14 @@ impl ExternalServiceManager {
 
     /// Move `member`'s row from `from` to `to`, only if it still says
     /// `from`: a Stop or Start that changed it since it was read wins.
-    /// Returns whether the row changed.
+    /// Returns whether the row changed; a failed write is logged and
+    /// returned.
     async fn record_member_status(
         &self,
         member: &service_members::Model,
         from: &str,
         to: &str,
-    ) -> bool {
+    ) -> Result<bool, sea_orm::DbErr> {
         match service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::Status,
@@ -1077,7 +1129,7 @@ impl ExternalServiceManager {
             .exec(self.db.as_ref())
             .await
         {
-            Ok(result) => result.rows_affected > 0,
+            Ok(result) => Ok(result.rows_affected > 0),
             Err(error) => {
                 warn!(
                     service_id = member.service_id,
@@ -1085,7 +1137,7 @@ impl ExternalServiceManager {
                     %error,
                     "Could not record cluster member status '{to}' (was '{from}')"
                 );
-                false
+                Err(error)
             }
         }
     }
@@ -1194,18 +1246,14 @@ impl ExternalServiceManager {
         }
     }
 
-    /// End `claim` on its cluster, only while it is current (see
-    /// [`MemberRestartClaim`]): a claim that may have been taken over after
-    /// it went stale, even by another member restart, is left alone, and
-    /// stale-claim recovery returns the cluster to `running`. Returns
+    /// End `claim` on its cluster, only while the cluster still holds this
+    /// claim (see [`MemberRestartClaim`]): one taken over after it went
+    /// stale, even by another member restart, is left alone. Returns
     /// whether the cluster was released.
     pub(super) async fn release_member_restart_claim(
         &self,
         claim: &MemberRestartClaim,
     ) -> Result<bool, sea_orm::DbErr> {
-        if !claim.is_current(Instant::now()) {
-            return Ok(false);
-        }
         external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
@@ -1217,6 +1265,10 @@ impl ExternalServiceManager {
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
+            .filter(
+                external_services::Column::UpdatedAt
+                    .lt(claim.written_at + CLUSTER_CLAIM_STALE_AFTER),
+            )
             .exec(self.db.as_ref())
             .await
             .map(|result| result.rows_affected > 0)
@@ -1224,8 +1276,8 @@ impl ExternalServiceManager {
 
     /// Refresh `claim` so it stays younger than
     /// [`CLUSTER_CLAIM_STALE_AFTER`], only while it is current and the
-    /// cluster still reads `restarting`. Returns whether this watch still
-    /// holds it.
+    /// cluster still holds it (see [`MemberRestartClaim`]). Returns whether
+    /// this watch still holds it.
     pub(super) async fn refresh_member_restart_claim(
         &self,
         claim: &mut MemberRestartClaim,
@@ -1234,19 +1286,25 @@ impl ExternalServiceManager {
         if !claim.is_current(now) {
             return Ok(false);
         }
+        let written_at = Utc::now();
         let refreshed = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(Utc::now()),
+                sea_orm::sea_query::Expr::value(written_at),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))
+            .filter(
+                external_services::Column::UpdatedAt
+                    .lt(claim.written_at + CLUSTER_CLAIM_STALE_AFTER),
+            )
             .exec(self.db.as_ref())
             .await?
             .rows_affected
             > 0;
         if refreshed {
             claim.refreshed_at = now;
+            claim.written_at = written_at;
         }
         Ok(refreshed)
     }
@@ -1276,6 +1334,7 @@ impl ExternalServiceManager {
             if service.status != "running" {
                 return Ok(None);
             }
+            let written_at = Utc::now();
             external_services::Entity::update_many()
                 .col_expr(
                     external_services::Column::Status,
@@ -1283,7 +1342,7 @@ impl ExternalServiceManager {
                 )
                 .col_expr(
                     external_services::Column::UpdatedAt,
-                    sea_orm::sea_query::Expr::value(Utc::now()),
+                    sea_orm::sea_query::Expr::value(written_at),
                 )
                 .filter(external_services::Column::Id.eq(service_id))
                 .exec(&txn)
@@ -1291,6 +1350,7 @@ impl ExternalServiceManager {
             Ok(Some(MemberRestartClaim {
                 service_id,
                 refreshed_at: claimed_at,
+                written_at,
             }))
         }
         .await;

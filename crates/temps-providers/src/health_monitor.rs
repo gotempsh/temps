@@ -419,11 +419,7 @@ impl ExternalServiceHealthMonitor {
             .map(|s| s.id)
             .collect();
 
-        let watched_clusters: std::collections::HashSet<i32> = services
-            .iter()
-            .filter(|s| s.topology == "cluster" && s.status == "running")
-            .map(|s| s.id)
-            .collect();
+        let watched_clusters = member_watched_clusters(&services);
 
         const MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
         stream::iter(services)
@@ -734,14 +730,7 @@ impl ExternalServiceHealthMonitor {
         {
             return;
         }
-        let active = external_services::ActiveModel {
-            id: Set(service.id),
-            health_status: Set(None),
-            last_health_error: Set(None),
-            consecutive_health_failures: Set(0),
-            ..Default::default()
-        };
-        if let Err(e) = active.update(self.db.as_ref()).await {
+        if let Err(e) = write_cleared_health_verdict(self.db.as_ref(), service.id).await {
             warn!(
                 "Failed to clear health_status on service {} ('{}', status '{}'): {}",
                 service.id, service.name, service.status, e
@@ -1655,6 +1644,50 @@ fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> 
             })
         })
         .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// Clear service `service_id`'s health verdict and failure count.
+///
+/// `update_many`, not a model save: the save stamps `updated_at`, and a
+/// cluster's `starting` claim is judged abandoned by its age, which a
+/// health reset must not extend.
+pub(crate) async fn write_cleared_health_verdict(
+    db: &DatabaseConnection,
+    service_id: i32,
+) -> Result<(), sea_orm::DbErr> {
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::HealthStatus,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::LastHealthError,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            external_services::Column::ConsecutiveHealthFailures,
+            sea_orm::sea_query::Expr::value(0),
+        )
+        .filter(external_services::Column::Id.eq(service_id))
+        .exec(db)
+        .await
+        .map(|_| ())
+}
+
+/// The clusters whose member-watch reports are kept this cycle: running
+/// ones, and ones a member restart holds (`restarting`), whose watch
+/// publishes its report during the cycle for the next one.
+fn member_watched_clusters(
+    services: &[external_services::Model],
+) -> std::collections::HashSet<i32> {
+    services
+        .iter()
+        .filter(|s| {
+            s.topology == "cluster"
+                && matches!(s.status.as_str(), "running" | MEMBER_RESTART_CLAIM_STATUS)
+        })
+        .map(|s| s.id)
+        .collect()
 }
 
 /// Fold what the member watch found into a cluster's probe verdict: a

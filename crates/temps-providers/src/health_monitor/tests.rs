@@ -520,6 +520,28 @@ fn one_member_watch_runs_per_cluster_and_its_report_is_kept() {
     assert_eq!(watches.latest(7), ClusterMemberWatchReport::default());
 }
 
+/// Greptile and CodeRabbit on #2267: a cluster read as `restarting` had its
+/// member report dropped by the end of the same cycle, although its watch
+/// published it during that cycle; the next check then lost the restart.
+#[test]
+fn reports_of_clusters_a_member_restart_holds_are_kept() {
+    let cluster = |id: i32, topology: &str, status: &str| {
+        let mut service = running_service();
+        service.id = id;
+        service.topology = topology.to_string();
+        service.status = status.to_string();
+        service
+    };
+    let watched = member_watched_clusters(&[
+        cluster(1, "cluster", "running"),
+        cluster(2, "cluster", MEMBER_RESTART_CLAIM_STATUS),
+        cluster(3, "cluster", "stopped"),
+        cluster(4, "cluster", "starting"),
+        cluster(5, "standalone", "running"),
+    ]);
+    assert_eq!(watched, std::collections::HashSet::from([1, 2]));
+}
+
 #[test]
 fn a_watch_that_found_nothing_leaves_the_verdict_alone() {
     let (status, message) = with_member_watch(

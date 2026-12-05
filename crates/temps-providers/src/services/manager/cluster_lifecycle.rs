@@ -30,6 +30,17 @@ pub(super) enum MemberStopError {
     /// The container could not be stopped; its row reads as before.
     #[error("member {member_id} could not be stopped: {reason}")]
     Stop { member_id: i32, reason: String },
+    /// Stopping the container failed and what it is doing now could not be
+    /// confirmed: its row stays stopped, which nothing starts on its own.
+    #[error(
+        "member {member_id} could not be confirmed stopped: {reason}; it now reads {observed}, \
+         so its row stays stopped"
+    )]
+    Unconfirmed {
+        member_id: i32,
+        reason: String,
+        observed: String,
+    },
     /// The container could not be stopped, and its row could not be put
     /// back, so it reads `status`, which nothing starts on its own.
     #[error(
@@ -44,6 +55,32 @@ pub(super) enum MemberStopError {
         #[source]
         source: sea_orm::DbErr,
     },
+}
+
+/// What a cluster Stop records for a member, already recorded stopped,
+/// whose container stop returned an error, judged by `observed`, what the
+/// container is doing now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterFailedStop {
+    /// It runs (or is missing, as before the Stop): the stop failed, and
+    /// the row goes back to what it was.
+    Restore,
+    /// It is stopped: the stop took effect despite the error.
+    Stopped,
+    /// Unknown or changing: the row stays stopped, which nothing starts on
+    /// its own, rather than reading running for a container that may not
+    /// run.
+    KeepStopped,
+}
+
+pub(super) fn after_failed_stop(observed: &MemberContainerState) -> AfterFailedStop {
+    match observed {
+        MemberContainerState::Running | MemberContainerState::Missing => AfterFailedStop::Restore,
+        MemberContainerState::NotRunning { .. } => AfterFailedStop::Stopped,
+        MemberContainerState::Transitioning { .. } | MemberContainerState::Unknown { .. } => {
+            AfterFailedStop::KeepStopped
+        }
+    }
 }
 
 impl ExternalServiceManager {
@@ -595,13 +632,18 @@ impl ExternalServiceManager {
         // up: one it could not start (its node's agent was unreachable, say)
         // is recorded `exited`, so the health monitor keeps starting it with
         // backoff instead of leaving it stopped until someone notices.
-        // Written while the claim is held, before the watch can see it.
+        // Written while the claim is held, before the watch can see it. If
+        // it cannot be written, the claim is not released: the Start stays
+        // unfinished, and the health monitor finishes it once the claim is
+        // stale (see `resume_abandoned_cluster_start`).
+        let mut handed_off = true;
         if let Ok(report) = &outcome {
             if action == ClusterLifecycleAction::Start
                 && status == "running"
                 && !report.failed_member_ids.is_empty()
             {
-                self.hand_unstarted_members_to_watch(service_id, &report.failed_member_ids)
+                handed_off = self
+                    .hand_unstarted_members_to_watch(service_id, &report.failed_member_ids)
                     .await;
             }
         }
@@ -623,8 +665,10 @@ impl ExternalServiceManager {
                 _ => {}
             }
         }
-        self.release_cluster_claim(service_id, action, status, error_message)
-            .await?;
+        if handed_off {
+            self.release_cluster_claim(service_id, action, status, error_message)
+                .await?;
+        }
 
         self.spawn_server_tls_pass_after_start(service_id, action, &outcome);
 
@@ -638,10 +682,9 @@ impl ExternalServiceManager {
 
     /// Record the `stopped` members `member_ids` of cluster `service_id`,
     /// which a Start that leaves it running could not start, as `exited`.
-    /// Best-effort: a failed write leaves them `stopped`, as before, and is
-    /// logged.
-    async fn hand_unstarted_members_to_watch(&self, service_id: i32, member_ids: &[i32]) {
-        if let Err(e) = service_members::Entity::update_many()
+    /// Returns whether that was recorded; a failed write is logged.
+    async fn hand_unstarted_members_to_watch(&self, service_id: i32, member_ids: &[i32]) -> bool {
+        match service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::Status,
                 sea_orm::sea_query::Expr::value(MEMBER_EXITED_STATUS),
@@ -656,13 +699,18 @@ impl ExternalServiceManager {
             .exec(self.db.as_ref())
             .await
         {
-            warn!(
-                service_id,
-                ?member_ids,
-                error = %e,
-                "Could not hand the cluster members a Start could not start to the health \
-                 monitor; they stay stopped until the next Start"
-            );
+            Ok(_) => true,
+            Err(e) => {
+                error!(
+                    service_id,
+                    ?member_ids,
+                    error = %e,
+                    "Could not hand the cluster members a Start could not start to the health \
+                     monitor; leaving the Start unfinished so it is finished once its claim \
+                     is stale"
+                );
+                false
+            }
         }
     }
 
@@ -972,6 +1020,20 @@ impl ExternalServiceManager {
         else {
             return Ok(());
         };
+        // The error may hide a stop that took effect (a reply lost after the
+        // node stopped it): judge by what the container is doing now.
+        let observed = self.observe_member_container(member).await;
+        match after_failed_stop(&observed) {
+            AfterFailedStop::Stopped => return Ok(()),
+            AfterFailedStop::KeepStopped => {
+                return Err(MemberStopError::Unconfirmed {
+                    member_id: member.id,
+                    reason,
+                    observed: observed.describe(),
+                })
+            }
+            AfterFailedStop::Restore => {}
+        }
         match self
             .record_cluster_member_status(member.id, &member.status)
             .await
@@ -1083,6 +1145,42 @@ mod tests {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
     use std::sync::Arc;
     use temps_entities::{external_services, service_members};
+
+    /// CodeRabbit on #2267: a member whose container stop failed had its
+    /// row restored to running whatever the container was doing, so one
+    /// that could not be read, or was mid-stop, read running. Only a
+    /// container confirmed running (or missing, as before the Stop) is
+    /// restored; a stopped one stays stopped, and an unconfirmed one keeps
+    /// the stopped row and fails the Stop.
+    #[test]
+    fn a_failed_stop_restores_only_a_member_confirmed_running() {
+        assert_eq!(
+            after_failed_stop(&MemberContainerState::Running),
+            AfterFailedStop::Restore
+        );
+        assert_eq!(
+            after_failed_stop(&MemberContainerState::Missing),
+            AfterFailedStop::Restore
+        );
+        assert_eq!(
+            after_failed_stop(&MemberContainerState::NotRunning {
+                detail: "exited (code 0)".to_string()
+            }),
+            AfterFailedStop::Stopped
+        );
+        assert_eq!(
+            after_failed_stop(&MemberContainerState::Transitioning {
+                state: "removing".to_string()
+            }),
+            AfterFailedStop::KeepStopped
+        );
+        assert_eq!(
+            after_failed_stop(&MemberContainerState::Unknown {
+                reason: "the node agent is unreachable".to_string()
+            }),
+            AfterFailedStop::KeepStopped
+        );
+    }
 
     /// Regression for the `ExternalServiceManager::Clone` fix: background
     /// tasks (create_service's cluster-init task and its retry path) must

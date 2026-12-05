@@ -351,6 +351,7 @@ fn a_member_restart_claim_expires_before_it_can_be_taken_over() {
     let claim = |age: Duration| MemberRestartClaim {
         service_id: 7,
         refreshed_at: now.checked_sub(age).expect("the clock is past it"),
+        written_at: Utc::now(),
     };
     assert!(claim(Duration::ZERO).is_current(now));
     assert!(claim(MEMBER_RESTART_CLAIM_SELF_EXPIRY - Duration::from_secs(1)).is_current(now));
@@ -964,6 +965,7 @@ mod docker {
         first.refreshed_at = Instant::now()
             .checked_sub(MEMBER_RESTART_CLAIM_SELF_EXPIRY + Duration::from_secs(1))
             .expect("the clock is past the self-expiry");
+        first.written_at = Utc::now() - (CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1));
         let stale = hold_cluster(
             &manager,
             service_id,
@@ -1005,6 +1007,43 @@ mod docker {
         assert_eq!(
             manager.get_service(service_id).await.unwrap().status,
             "running"
+        );
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// CodeRabbit on #2267: a claim taken over by another member restart
+    /// looks the same in the row (`restarting`), so the old holder's
+    /// refresh or release would have taken it back. The write is fenced on
+    /// the row: a takeover wrote `updated_at` at least the stale window
+    /// after the old holder's last write, which then matches nothing,
+    /// however current the old holder's own clock says it is.
+    #[tokio::test]
+    async fn a_member_restart_claim_taken_over_in_the_database_is_not_written_back() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("dbfence");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let mut first = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("a running cluster is claimed");
+        // The last write of `first` was a stale window ago; another member
+        // restart has since taken the cluster over and wrote just now.
+        first.written_at = Utc::now() - (CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1));
+        assert!(first.is_current(Instant::now()), "by its own clock");
+        let before = manager.get_service(service_id).await.unwrap().updated_at;
+
+        assert!(!manager
+            .refresh_member_restart_claim(&mut first)
+            .await
+            .unwrap());
+        assert!(!manager.release_member_restart_claim(&first).await.unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, MEMBER_RESTART_CLAIM_STATUS);
+        assert_eq!(
+            service.updated_at, before,
+            "the new holder's claim is untouched"
         );
         manager.stop_role_reconciler(service_id).await;
     }
@@ -1123,6 +1162,122 @@ mod docker {
             ),
             "{report:?}"
         );
+    }
+
+    /// This test's schema refuses to record any member `exited`.
+    async fn refuse_exited_members(manager: &ExternalServiceManager) {
+        use sea_orm::ConnectionTrait;
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_exited_member() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.status = 'exited' THEN \
+                 RAISE EXCEPTION 'test: refusing to record an exited member'; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_exited_member BEFORE UPDATE ON service_members \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_exited_member();",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// CodeRabbit on #2267: a Start that could not record its unstarted
+    /// members `exited` still released the cluster `running`, leaving them
+    /// `stopped`, which nothing retries. The claim is kept instead, so the
+    /// Start is finished once it is stale.
+    #[tokio::test]
+    async fn a_start_that_cannot_hand_members_to_the_watch_stays_unfinished() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("nohandoff");
+        // No container: its start fails.
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "stopped")]).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        refuse_exited_members(&manager).await;
+
+        assert_eq!(manager.recover_abandoned_cluster_claim(&stale).await, None);
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "starting",
+            "the Start is left for stale recovery to finish"
+        );
+        assert_eq!(member_status(&manager, service_id).await, "stopped");
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// CodeRabbit on #2267: a member found down whose `exited` could not be
+    /// recorded was dropped from the report, so the outage went unreported
+    /// that cycle. It is reported, and not started.
+    #[tokio::test]
+    async fn a_down_member_that_cannot_be_recorded_is_still_reported() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("unrecorded");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        refuse_exited_members(&manager).await;
+
+        let backoff = MemberRestartBackoff::default();
+        let service = manager.get_service(service_id).await.unwrap();
+        let report = manager.watch_cluster_members(&service, &backoff).await;
+
+        assert!(
+            matches!(
+                &report.down[..],
+                [DownMember { outcome: MemberRestartOutcome::Skipped { reason }, .. }]
+                    if reason.contains("could not be recorded")
+            ),
+            "{report:?}"
+        );
+        assert!(!is_running(&containers, &container).await);
+        assert_eq!(member_status(&manager, service_id).await, "running");
+    }
+
+    /// CodeRabbit on #2267: resetting a cluster's health verdict stamped
+    /// `updated_at`, extending the age a `starting` claim is judged
+    /// abandoned by. The reset leaves it alone.
+    #[tokio::test]
+    async fn clearing_the_health_verdict_keeps_updated_at() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("verdict");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "stopped")]).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::HealthStatus,
+                sea_orm::sea_query::Expr::value("down"),
+            )
+            .col_expr(
+                external_services::Column::ConsecutiveHealthFailures,
+                sea_orm::sea_query::Expr::value(3),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+
+        crate::health_monitor::write_cleared_health_verdict(manager.db.as_ref(), service_id)
+            .await
+            .unwrap();
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.health_status, None);
+        assert_eq!(service.consecutive_health_failures, 0);
+        assert_eq!(service.updated_at, stale.updated_at);
     }
 
     /// CodeRabbit on #2267: removing a replica did not honour the restart
