@@ -24,7 +24,13 @@
 //!   order, so the raw bytes are compared after canonicalisation. Set
 //!   `TEMPS_UPDATE_GOLDEN=1` to (re)write a fixture.
 //!
+//! [`FaultyDocker`] is the opposite: the real daemon, failing where a test
+//! says.
+//!
 //! Test-only. Nothing in a release binary depends on it.
+
+mod faulty;
+pub use faulty::{FaultyDocker, INJECTED_MESSAGE};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};

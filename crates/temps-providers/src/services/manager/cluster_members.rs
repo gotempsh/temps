@@ -4,6 +4,10 @@
 //! Cluster membership: member queries, primary lookup, and adding, removing and
 //! promoting members.
 
+use super::cluster_provisioning::{
+    cluster_member_fqdn, control_plane_address_for_members, select_member_addressing,
+    MemberAddressing,
+};
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -34,6 +38,65 @@ struct AddMemberPlan {
     /// Where a control-plane member publishes its port for worker members,
     /// in addition to loopback. `None` while the cluster is single-host.
     control_plane_address: Option<std::net::IpAddr>,
+    /// The other members reach this one by its overlay name only, so it
+    /// needs an overlay address and its DNS record.
+    use_overlay_names: bool,
+}
+
+/// Whether a member added to a cluster reaches the others by overlay names,
+/// or why it cannot be added.
+///
+/// What the cluster already uses decides, never the current host layout
+/// (removing a cluster's only worker member does not change how the rest
+/// registered). `registered_hosts` is the `nodehost` the monitor holds for
+/// each data member, `None` when the monitor did not answer:
+/// - members registered under overlay names: the new member must use them
+///   too, so every host involved must support them (`addressing`);
+///   otherwise the add is refused with the reason, since a member on host
+///   addresses cannot resolve the names the others advertise;
+/// - members registered under container names or host addresses: host
+///   addressing, with its reachability checks;
+/// - nothing registered, or the monitor did not answer: overlay names when
+///   the existing members already span hosts with the monitor on the
+///   overlay and every host can, host addressing otherwise.
+///
+/// `addressing` is what the hosts allow for a new cluster (one host needs
+/// nothing); `readiness` whether every host can serve overlay names however
+/// many there are, which a cluster already on overlay names always needs.
+fn add_uses_overlay_names(
+    addressing: &MemberAddressing,
+    readiness: &MemberAddressing,
+    existing_members: &[service_members::Model],
+    registered_hosts: Option<&[String]>,
+) -> Result<bool, String> {
+    let overlay_ready = *addressing == MemberAddressing::OverlayNames;
+    match registered_hosts {
+        Some(hosts) if !hosts.is_empty() => {
+            if !hosts.iter().any(|host| host.ends_with(".temps.local")) {
+                return Ok(false);
+            }
+            match readiness {
+                MemberAddressing::OverlayNames => Ok(true),
+                MemberAddressing::HostAddresses { reason } => Err(format!(
+                    "the cluster's members reach each other by their overlay names, and a \
+                     member added now could not: {reason}"
+                )),
+                MemberAddressing::SingleHost => Err(
+                    "the cluster's members reach each other by their overlay names, and \
+                     whether this host can serve them is unknown"
+                        .to_string(),
+                ),
+            }
+        }
+        _ => {
+            let monitor_on_overlay = existing_members
+                .iter()
+                .any(|m| is_role_monitor(&m.role) && m.compute_ip.is_some());
+            let hosts: std::collections::BTreeSet<Option<i32>> =
+                existing_members.iter().map(|m| m.node_id).collect();
+            Ok(overlay_ready && monitor_on_overlay && hosts.len() > 1)
+        }
+    }
 }
 
 impl ExternalServiceManager {
@@ -579,6 +642,63 @@ impl ExternalServiceManager {
         })
     }
 
+    /// What address should the member being added dial to reach the
+    /// monitor? NOT simply "whatever's in `monitor.hostname`": that
+    /// field only reflects the topology `has_remote_members` decided at
+    /// the *cluster's* creation time (see `resolve_member_hostname`) and
+    /// is never retroactively recomputed — for a cluster created
+    /// all-local it stays the monitor's plain Docker container name
+    /// forever, even after this exact call adds the cluster's first
+    /// remote member. A plain container name only resolves via Docker's
+    /// embedded DNS on the monitor's own host, so trusting it blindly
+    /// here would hand a cross-host member an address it can never
+    /// reach.
+    ///
+    /// Derive reachability from the actual node topology of *this* add
+    /// instead — it can't go stale the way a persisted string can:
+    ///   - monitor is on a remote node: always need its real underlay
+    ///     address, regardless of where the new member lands.
+    ///   - monitor is local but the new member is remote: the new
+    ///     member needs this control-plane host's private IP, not the
+    ///     monitor's container name (unreachable from another host).
+    ///   - both local: same Docker host, so whatever's already
+    ///     persisted (container name, or FQDN if the cluster happens to
+    ///     be DNS-enabled) resolves natively.
+    ///
+    /// Over the overlay it is simply the monitor's overlay name.
+    async fn monitor_address_for_add(
+        &self,
+        service_name: &str,
+        monitor: &service_members::Model,
+        node_id: Option<i32>,
+        use_overlay_names: bool,
+    ) -> Result<String, ExternalServiceError> {
+        let address = if use_overlay_names {
+            cluster_member_fqdn(service_name, monitor.ordinal)
+        } else {
+            match Self::monitor_reachability_for_add(monitor.node_id, node_id) {
+                MonitorReachability::MonitorNode(nid) => {
+                    let node = nodes::Entity::find_by_id(nid)
+                        .one(self.db.as_ref())
+                        .await?
+                        .ok_or(ExternalServiceError::InternalError {
+                            reason: format!("Monitor's node {} not found", nid),
+                        })?;
+                    node.data_address().to_string()
+                }
+                MonitorReachability::LocalControlPlane => self
+                    .control_plane_member_address(service_name)
+                    .await?
+                    .to_string(),
+                MonitorReachability::SameHost => monitor
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| format!("postgres-{}-monitor", service_name)),
+            }
+        };
+        Ok(address)
+    }
+
     /// Validate the add-member request and resolve everything needed by
     /// the background provisioner. Anything that should fail synchronously
     /// (returning a 400 to the user) belongs here.
@@ -675,48 +795,34 @@ impl ExternalServiceManager {
             .await?;
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
-        // What address should the member being added dial to reach the
-        // monitor? NOT simply "whatever's in `monitor.hostname`": that
-        // field only reflects the topology `has_remote_members` decided at
-        // the *cluster's* creation time (see `resolve_member_hostname`) and
-        // is never retroactively recomputed — for a cluster created
-        // all-local it stays the monitor's plain Docker container name
-        // forever, even after this exact call adds the cluster's first
-        // remote member. A plain container name only resolves via Docker's
-        // embedded DNS on the monitor's own host, so trusting it blindly
-        // here would hand a cross-host member an address it can never
-        // reach.
-        //
-        // Derive reachability from the actual node topology of *this* add
-        // instead — it can't go stale the way a persisted string can:
-        //   - monitor is on a remote node: always need its real underlay
-        //     address, regardless of where the new member lands.
-        //   - monitor is local but the new member is remote: the new
-        //     member needs this control-plane host's private IP, not the
-        //     monitor's container name (unreachable from another host).
-        //   - both local: same Docker host, so whatever's already
-        //     persisted (container name, or FQDN if the cluster happens to
-        //     be DNS-enabled) resolves natively.
-        let monitor_hostname: String =
-            match Self::monitor_reachability_for_add(monitor.node_id, node_id) {
-                MonitorReachability::MonitorNode(nid) => {
-                    let node = nodes::Entity::find_by_id(nid)
-                        .one(self.db.as_ref())
-                        .await?
-                        .ok_or(ExternalServiceError::InternalError {
-                            reason: format!("Monitor's node {} not found", nid),
-                        })?;
-                    node.data_address().to_string()
-                }
-                MonitorReachability::LocalControlPlane => self
-                    .control_plane_member_address(&service.name)
-                    .await?
-                    .to_string(),
-                MonitorReachability::SameHost => monitor
-                    .hostname
-                    .clone()
-                    .unwrap_or_else(|| format!("postgres-{}-monitor", service.name)),
-            };
+        let readiness = self.overlay_readiness(&placements).await?;
+        let addressing = select_member_addressing(&placements, readiness.clone());
+        // How the existing members registered, as the monitor holds it.
+        let report = self.cluster_health(&service).await;
+        let registered_hosts: Option<Vec<String>> = report
+            .monitor_error
+            .is_none()
+            .then(|| report.members.iter().map(|m| m.nodehost.clone()).collect());
+        let use_overlay_names = add_uses_overlay_names(
+            &addressing,
+            &readiness,
+            &existing_members,
+            registered_hosts.as_deref(),
+        )
+        .map_err(|reason| ExternalServiceError::ParameterValidationFailed { service_id, reason })?;
+        if let MemberAddressing::HostAddresses { reason } = &addressing {
+            warn!(
+                service_id,
+                cluster = %service.name,
+                reason = %reason,
+                "New cluster member cannot use overlay names; falling back to host addresses, \
+                 which containers may be unable to reach across the mesh"
+            );
+        }
+
+        let monitor_hostname = self
+            .monitor_address_for_add(&service.name, monitor, node_id, use_overlay_names)
+            .await?;
         let monitor_port = monitor
             .port
             .and_then(|port| u16::try_from(port).ok())
@@ -747,10 +853,16 @@ impl ExternalServiceManager {
             existing_members.iter().any(|m| m.node_id.is_some()) || node_id.is_some();
         let has_any_local =
             existing_members.iter().any(|m| m.node_id.is_none()) || node_id.is_none();
-        let control_plane_address: Option<std::net::IpAddr> = if has_any_remote && has_any_local {
-            Some(self.control_plane_member_address(&service.name).await?)
-        } else {
+        let control_plane_address: Option<std::net::IpAddr> = if !(has_any_remote && has_any_local)
+        {
             None
+        } else {
+            // As at creation: over the overlay a host address is only a fallback.
+            control_plane_address_for_members(
+                &service.name,
+                self.control_plane_member_address(&service.name).await,
+                use_overlay_names,
+            )?
         };
 
         // A worker member must be able to reach every control-plane member
@@ -759,7 +871,9 @@ impl ExternalServiceManager {
         // or by a release that only ever published on loopback — is not
         // reachable from a worker, and adding one would just produce a member
         // that never registers. Refuse up front with the reason.
-        if let (Some(address), Some(_)) = (control_plane_address, node_id) {
+        // Over the overlay the host address is not used, so it does not matter.
+        if let (Some(address), Some(_), false) = (control_plane_address, node_id, use_overlay_names)
+        {
             for local in existing_members.iter().filter(|m| m.node_id.is_none()) {
                 let Some(port) = local.port.and_then(|p| u16::try_from(p).ok()) else {
                     continue;
@@ -782,7 +896,9 @@ impl ExternalServiceManager {
             Some(_) => None,
         };
 
-        let hostname: Option<String> = if let Some(nid) = node_id {
+        let hostname: Option<String> = if use_overlay_names {
+            Some(cluster_member_fqdn(&service.name, next_ordinal))
+        } else if let Some(nid) = node_id {
             let node = nodes::Entity::find_by_id(nid)
                 .one(self.db.as_ref())
                 .await?
@@ -858,10 +974,7 @@ impl ExternalServiceManager {
             &cluster_auth,
         );
         let container_name = member_params.container_name.clone();
-        let member_fqdn = format!(
-            "{}-{}.{}.temps.local",
-            service.name, spec.ordinal, service.name
-        );
+        let member_fqdn = cluster_member_fqdn(&service.name, spec.ordinal);
 
         Ok(AddMemberPlan {
             service_id,
@@ -871,6 +984,7 @@ impl ExternalServiceManager {
             member_port,
             member_params,
             control_plane_address: node_id.is_none().then_some(control_plane_address).flatten(),
+            use_overlay_names,
         })
     }
 
@@ -1038,6 +1152,22 @@ impl ExternalServiceManager {
             }
         }
 
+        // Over the overlay the other members reach this one by its name only:
+        // without an overlay address or its record it would never be reached.
+        if plan.use_overlay_names && compute_ip.is_none() {
+            self.abandon_unreachable_member(
+                &plan,
+                member_id,
+                format!(
+                    "cluster member '{}' did not get an address on the cross-node overlay, \
+                     so the other members cannot reach it by its name {}",
+                    plan.container_name, plan.member_fqdn
+                ),
+            )
+            .await;
+            return;
+        }
+
         // Register Tier-2 DNS A record using the same topology-aware
         // selection as initial cluster creation.
         let (record_ip, record_port) = self
@@ -1071,6 +1201,18 @@ impl ExternalServiceManager {
                 )
                 .await
             {
+                if plan.use_overlay_names {
+                    self.abandon_unreachable_member(
+                        &plan,
+                        member_id,
+                        format!(
+                            "could not publish the DNS name {} of cluster member '{}': {}",
+                            plan.member_fqdn, plan.container_name, e
+                        ),
+                    )
+                    .await;
+                    return;
+                }
                 warn!(
                     service_id,
                     member_id,
@@ -1143,6 +1285,35 @@ impl ExternalServiceManager {
             .exec(self.db.as_ref())
             .await?;
         Ok(result.rows_affected > 0)
+    }
+
+    /// Undo an added member the others could never reach by its overlay
+    /// name. Its container starts before its name is published, so it may
+    /// already have registered with the monitor (under its container name),
+    /// and a registered node that never answers can wedge the cluster: the
+    /// container goes first, so nothing registers it again, then the
+    /// registration.
+    async fn abandon_unreachable_member(
+        &self,
+        plan: &AddMemberPlan,
+        member_id: i32,
+        reason: String,
+    ) {
+        self.discard_member_container(plan).await;
+        if let Err(e) = self
+            .drop_node_from_monitor(plan.service_id, &plan.container_name)
+            .await
+        {
+            warn!(
+                service_id = plan.service_id,
+                member_id,
+                node_name = %plan.container_name,
+                error = %e,
+                "Could not drop the abandoned cluster member from the monitor; \
+                 it may stay listed there until removed"
+            );
+        }
+        self.fail_member(member_id, reason).await;
     }
 
     /// Remove the container (and its data volume) that provisioning created

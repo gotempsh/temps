@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { useId, useState } from 'react'
+import { useId } from 'react'
 import { Link } from 'react-router'
 import { Globe, Radio, Unlock } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
-import { Skeleton } from '@/components/ui/skeleton'
 import {
   MAX_WRITE_SERVICES,
   pluginOutboundLabel,
@@ -16,9 +14,10 @@ import {
   pluginWriteAreaValues,
   type PluginGrantsValues,
 } from '@/lib/plugin-grants'
-
-/** A service a plugin's changes can be limited to. */
-export type WriteScopeService = { id: number; name: string }
+import {
+  PluginServicePicker,
+  type PluginServiceList,
+} from './PluginServicePicker'
 
 /**
  * How far a permission to change reaches: which areas of Temps, and in
@@ -28,45 +27,15 @@ export function PluginWriteScopeFields({
   value,
   onChange,
   disabled,
-  services,
-  servicesLoading,
-  servicesFailed,
-  servicesTotal,
-  servicesSearch = '',
-  onServicesSearch,
-  serviceNames = {},
+  ...list
 }: {
   value: PluginGrantsValues
   onChange: (value: PluginGrantsValues) => void
   disabled?: boolean
-  services: WriteScopeService[]
-  servicesLoading?: boolean
-  servicesFailed?: boolean
-  servicesTotal?: number
-  /** What the list of services is narrowed to, by name. */
-  servicesSearch?: string
-  /** Narrow the list, so a service past the first ones can be chosen. */
-  onServicesSearch?: (search: string) => void
-  /** Names of services seen before, for a chosen one the list now hides. */
-  serviceNames?: Record<number, string>
-}) {
+} & PluginServiceList) {
   const id = useId()
   const limited = value.write_project_ids !== null
   const chosen = value.write_project_ids ?? []
-  // The names of the services chosen here, kept for when a search no longer
-  // lists them.
-  const [picked, setPicked] = useState<Record<number, string>>({})
-  // A chosen service that is not among those listed is still shown, so it
-  // can be seen and removed.
-  const listed = [
-    ...services,
-    ...chosen
-      .filter((service) => !services.some((entry) => entry.id === service))
-      .map((service) => ({
-        id: service,
-        name: picked[service] ?? serviceNames[service] ?? `Service #${service}`,
-      })),
-  ]
   return (
     <div className="space-y-4 rounded-lg border p-3">
       <fieldset className="space-y-2" disabled={disabled}>
@@ -140,82 +109,15 @@ export function PluginWriteScopeFields({
             <p className="text-sm text-muted-foreground">
               A plugin limited to some services cannot create new services.
             </p>
-            {onServicesSearch && (
-              <Input
-                type="search"
-                aria-label="Search services"
-                placeholder="Search services"
-                className="w-full sm:w-64"
-                value={servicesSearch}
-                onChange={(event) => onServicesSearch(event.target.value)}
-              />
-            )}
-            {servicesLoading ? (
-              <div
-                role="status"
-                aria-label="Loading services"
-                className="space-y-2"
-              >
-                {[0, 1, 2].map((row) => (
-                  <Skeleton key={row} className="h-5 w-48" />
-                ))}
-              </div>
-            ) : servicesFailed ? (
-              <p role="alert" className="text-sm text-destructive">
-                Services could not be listed, so none can be chosen. Close this
-                dialog and try again.
-              </p>
-            ) : listed.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                {servicesSearch.trim() === ''
-                  ? 'There are no services yet.'
-                  : 'No service has that name.'}
-              </p>
-            ) : (
-              <div className="max-h-48 space-y-2 overflow-y-auto">
-                {listed.map((service) => (
-                  <div key={service.id} className="flex items-center gap-3">
-                    <Checkbox
-                      id={`${id}-service-${service.id}`}
-                      checked={chosen.includes(service.id)}
-                      disabled={disabled}
-                      onCheckedChange={(next) => {
-                        if (next === true)
-                          setPicked((names) => ({
-                            ...names,
-                            [service.id]: service.name,
-                          }))
-                        onChange({
-                          ...value,
-                          write_project_ids:
-                            next === true
-                              ? [
-                                  ...chosen.filter(
-                                    (entry) => entry !== service.id
-                                  ),
-                                  service.id,
-                                ]
-                              : chosen.filter((entry) => entry !== service.id),
-                        })
-                      }}
-                    />
-                    <Label
-                      htmlFor={`${id}-service-${service.id}`}
-                      className="min-w-0 [overflow-wrap:anywhere]"
-                    >
-                      {service.name}
-                    </Label>
-                  </div>
-                ))}
-              </div>
-            )}
-            {(servicesTotal ?? 0) > services.length && (
-              <p className="text-xs text-muted-foreground">
-                Showing the first {services.length} of {servicesTotal} services.
-                {onServicesSearch && ' Search to find the others.'} At most{' '}
-                {MAX_WRITE_SERVICES} can be chosen.
-              </p>
-            )}
+            <PluginServicePicker
+              chosen={chosen}
+              onChange={(next) =>
+                onChange({ ...value, write_project_ids: next })
+              }
+              max={MAX_WRITE_SERVICES}
+              disabled={disabled}
+              {...list}
+            />
           </div>
         )}
       </fieldset>

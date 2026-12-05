@@ -13909,12 +13909,15 @@ export const getMonitorOptions = (options: Options<GetMonitorData>) => queryOpti
 });
 
 /**
- * Update a monitor's name, check interval or check path
+ * Update a monitor's name, check interval, check path or accepted statuses
  *
  * Fields left out keep their stored value; at least one is required. The
  * monitor keeps its ID and uptime history. `check_interval_seconds` is
  * clamped like on create (minimum 30). Changing `check_path` discards probe
- * results still in flight for the old path.
+ * results still in flight for the old path. `accepted_statuses` takes codes,
+ * classes and ranges (`401`, `2xx`, `200-299`); an empty list goes back to
+ * the default, any response below 500. A monitor of a target outside Temps
+ * refuses it: use `check.expected_status`.
  */
 export const updateMonitorMutation = (options?: Partial<Options<UpdateMonitorData>>): UseMutationOptions<UpdateMonitorResponse, DefaultError, Options<UpdateMonitorData>> => {
     const mutationOptions: UseMutationOptions<UpdateMonitorResponse, DefaultError, Options<UpdateMonitorData>> = {
@@ -26700,6 +26703,11 @@ export const revenueListIntegrationsOptions = (options: Options<RevenueListInteg
 /**
  * Create a new revenue integration. Response contains the generated
  * webhook path that the user must paste into their provider's dashboard.
+ *
+ * Providers issue the signing secret only once an endpoint with that URL
+ * exists, so `signing_secret` may be left out and set afterwards with
+ * `update-secret`. Repeating a create without a secret while the integration
+ * is still waiting for one returns it (200) instead of failing.
  */
 export const revenueCreateIntegrationMutation = (options?: Partial<Options<RevenueCreateIntegrationData>>): UseMutationOptions<RevenueCreateIntegrationResponse, DefaultError, Options<RevenueCreateIntegrationData>> => {
     const mutationOptions: UseMutationOptions<RevenueCreateIntegrationResponse, DefaultError, Options<RevenueCreateIntegrationData>> = {
@@ -26811,8 +26819,9 @@ export const revenueRotateTokenMutation = (options?: Partial<Options<RevenueRota
 };
 
 /**
- * Replace the stored signing secret without rotating the webhook URL.
- * Use this after rotating the secret in the provider's dashboard.
+ * Set the signing secret without rotating the webhook URL: the first one of
+ * an integration created without it, or a replacement after rotating it in
+ * the provider's dashboard.
  */
 export const revenueUpdateSecretMutation = (options?: Partial<Options<RevenueUpdateSecretData>>): UseMutationOptions<RevenueUpdateSecretResponse, DefaultError, Options<RevenueUpdateSecretData>> => {
     const mutationOptions: UseMutationOptions<RevenueUpdateSecretResponse, DefaultError, Options<RevenueUpdateSecretData>> = {

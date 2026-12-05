@@ -195,6 +195,22 @@ pub struct UptimeMonitorIpBlock {
     pub message: String,
 }
 
+/// Whether `message` is what [`UptimeMonitorIpBlock::message`] says: the check
+/// was refused with 403 by an IP access list.
+pub fn is_monitor_ip_block_message(message: &str) -> bool {
+    [
+        IpAccessPolicyScope::Project,
+        IpAccessPolicyScope::Environment,
+    ]
+    .iter()
+    .any(|scope| {
+        message.starts_with(&format!(
+            "Blocked by this {}'s IP access list: ",
+            scope.noun()
+        ))
+    })
+}
+
 fn join(values: &[String]) -> String {
     match values {
         [] => String::new(),

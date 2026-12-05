@@ -12,4 +12,7 @@ pub use analytics::{
 };
 pub use import::{ImportOutcome, ImportRowError, RevenueImportService};
 pub use ingestion::{IngestOutcome, RevenueIngestionService};
-pub use integration::{CreateIntegrationInput, IntegrationView, RevenueIntegrationService};
+pub use integration::{
+    CreateIntegrationInput, CreateIntegrationOutcome, IntegrationView, RevenueIntegrationService,
+    SigningSecretUpdate, STATUS_AWAITING_SECRET,
+};

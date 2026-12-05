@@ -345,7 +345,7 @@ pub fn dispatch_with_request_policy_gate(
 /// Several dependencies (e.g. `temps-domains`, lettre, tonic, and reqwest
 /// clients built with `use_rustls_tls()`) construct rustls clients and expect
 /// a default `CryptoProvider` to be present. The provider is the workspace's
-/// (`temps_core::tls_provider`, ADR-125), which prefers the X25519MLKEM768
+/// (`temps_core::tls_provider`, ADR-126), which prefers the X25519MLKEM768
 /// hybrid key exchange and still accepts classical-only peers. Installing it
 /// again changes nothing, so every entry point may call this.
 pub fn install_crypto_provider() {
@@ -1136,11 +1136,11 @@ mod crypto_provider_tests {
     /// process default, like lettre, bollard, tonic, tungstenite and
     /// instant-acme. With the provider `temps` installs at startup, such a
     /// request offers the post-quantum hybrid first and the classical groups
-    /// after it (ADR-125).
+    /// after it (ADR-126).
     ///
     /// A reqwest client built without `use_rustls_tls()` does not go through
     /// rustls at all: it uses the platform's TLS library, which this provider
-    /// does not configure (ADR-125, D8).
+    /// does not configure (ADR-126, D8).
     #[tokio::test]
     async fn outbound_https_over_rustls_offers_the_hybrid_first_and_the_classical_groups_after_it()
     {
@@ -1174,7 +1174,7 @@ mod crypto_provider_tests {
     /// that is the OpenSSL compiled into the binary, the same one the public
     /// listener uses, and its default group list also starts with the
     /// hybrid. Elsewhere it is the operating system's library, which Temps
-    /// does not configure, so only Linux is asserted (ADR-125, D8).
+    /// does not configure, so only Linux is asserted (ADR-126, D8).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn outbound_https_over_the_bundled_openssl_offers_the_hybrid_first_and_the_classical_groups_after_it(

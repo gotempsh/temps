@@ -20,6 +20,7 @@ mod build_admission;
 pub mod build_handler;
 pub mod compose_handlers;
 pub mod connectors;
+mod control_plane_answer;
 pub mod dns_report;
 pub mod edge;
 pub mod edge_cache;

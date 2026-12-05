@@ -6,12 +6,21 @@ import { client, setupClient, getErrorMessage } from "../../lib/api-client.js";
 import { PluginCommandError, pluginName } from "./grants.js";
 
 // Plugin APIs intentionally use local interfaces, outside the canonical core SDK.
+/** A platform permission a plugin asks to read with, and what for. */
+export interface ApiPermissionRequest {
+  permission: string;
+  reason: string;
+}
+
 /** What a build asks for compared with the build that was approved. */
 export interface AccessDifference {
   version_from?: string | null;
   version_to: string;
   added_permissions: string[];
   removed_permissions: string[];
+  /** Absent from a Temps that predates them. */
+  added_api_permissions?: ApiPermissionRequest[];
+  removed_api_permissions?: string[];
   added_capabilities: string[];
   added_public_paths: string[];
   added_events: string[];

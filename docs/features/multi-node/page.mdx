@@ -109,11 +109,27 @@ Direct mode is the simplest option when nodes can reach each other over a privat
 
 Go to **Settings > Worker Nodes** in the Temps dashboard and click **Generate Join Token**. The token is shown once — copy and save it securely. The control plane only stores a SHA-256 hash.
 
-**2. Install Temps on the worker machine:**
+**2. Install the control plane's version of Temps on the worker machine:**
+
+A worker must run the same release as the control plane. Run `temps --version`
+on the control plane and take the tag it starts with (`temps v0.1.0-beta.67
+(abc1234) built …` is `v0.1.0-beta.67`), then install that exact release on the
+worker:
 
 ```bash
-curl -fsSL https://temps.sh/install.sh | bash
+curl -fsSL https://temps.sh/install.sh | bash -s -- <control-plane-tag>
 ```
+
+The install command shown in **Settings > Worker Nodes** already pins it. A
+plain `curl -fsSL https://temps.sh/install.sh | bash` installs the newest
+**stable** release, which can be far older than a control plane installed from
+the beta channel.
+
+A control plane built from source between releases reports the last tag
+joined to its commit, with no space between them (`temps v0.1.0-beta.67-abc1234
+built …`). That build is not a published release and the installer cannot
+fetch it: build the worker from the same commit, or copy the control plane's
+`temps` binary to the worker (same OS and CPU architecture), instead.
 
 **3. Join the cluster:**
 
@@ -175,6 +191,7 @@ Requirements:
 - Nodes run Linux with kernel WireGuard (5.6 or newer).
 - Every link needs one end the other can dial on the mesh port (UDP `51820` by default): open it inbound on that end in your provider's firewall. WireGuard is symmetric, so a control plane behind NAT (a laptop, a home server) works as long as the workers accept UDP `51820`.
 - Workers reach the control plane over the mesh on TCP `51820` too (the node API, on the control plane's mesh address only). Pick another port with `bunx @temps-sdk/cli nodes mesh enable --node-api-port <port>`.
+- A host firewall with a DROP policy (ufw, firewalld) must let traffic in on the mesh interface, on every node: Temps only accepts the mesh traffic it needs in its own nftables table, and another table's DROP still drops it. With ufw, run `sudo ufw allow in on temps-wg0`. Otherwise the tunnel and heartbeats look healthy but the control plane cannot reach the worker's agent; the **Agent API** check in the mesh status says so.
 
 There are two ways to join a worker, depending on which side can reach the other.
 

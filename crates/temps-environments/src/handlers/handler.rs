@@ -2932,7 +2932,12 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/projects/{project_id}/env-vars/resolved/{key}/value",
             get(get_resolved_environment_variable_value),
         )
-        // Secrets (file-mounted values at /run/secrets/<KEY>)
+        .merge(temps_auth::never_for_plugins(secret_routes(), "Secrets"))
+}
+
+/// Secrets (file-mounted values at `/run/secrets/<KEY>`).
+fn secret_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/projects/{project_id}/secrets",
             get(list_project_secrets).post(create_project_secret),
@@ -4048,6 +4053,44 @@ mod tests {
                 .await
                 .unwrap();
             (status, headers, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        /// A plugin granted every read permission still learns nothing about
+        /// the secrets of a project, while its variables stay readable.
+        #[tokio::test]
+        async fn secrets_are_never_read_by_a_plugin() {
+            for (uri, refused) in [
+                ("/projects/7/secrets", true),
+                ("/projects/7/secrets/3", true),
+                ("/projects/7/env-vars", false),
+            ] {
+                let (plugin, delegation) = test_auth_context(temps_auth::Role::Admin)
+                    .delegated_to_plugin(
+                        Permission::all(),
+                        Permission::all()
+                            .into_iter()
+                            .map(|permission| (permission, temps_auth::GrantedProjects::All)),
+                    );
+                let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                request.extensions_mut().insert(plugin);
+                let response = app(
+                    untouchable_db(),
+                    Arc::new(RecordingAuditLogger::default()),
+                    None,
+                )
+                .oneshot(request)
+                .await
+                .unwrap();
+                assert_eq!(response.status() == StatusCode::FORBIDDEN, refused, "{uri}");
+                assert_eq!(
+                    matches!(
+                        delegation.last_denial(),
+                        Some(temps_auth::DelegationDenial::NeverDelegable(_))
+                    ),
+                    refused,
+                    "{uri}"
+                );
+            }
         }
 
         /// A deleted (or never created) project's variables are a 404 naming

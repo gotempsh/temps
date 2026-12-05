@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-01
+> Generated on: 2026-12-04
 
 ## Installation
 
@@ -2546,6 +2546,7 @@ Manage external services (databases, caches, storage)
 - `remove` (`rm`) - Remove a service
 - `start` - Start a stopped service
 - `stop` - Stop a running service
+- `retry` - Retry creating a cluster service whose creation failed
 - `types` - List available service types
 - `projects` - List projects linked to a service
 - `update` - Update a service
@@ -2645,6 +2646,17 @@ Stop a running service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID | - | Yes |
+
+### `services retry`
+
+Retry creating a cluster service whose creation failed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Service ID | - | Yes |
+| `--member <role[@node]>` | Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable) | `` | No |
 
 ### `services types`
 
@@ -3836,6 +3848,7 @@ Create a new monitor for a project
 | `-i, --interval <seconds>` | Check interval in seconds (60, 300, 600, 900, 1800) | - | No |
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
+| `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -5128,7 +5141,7 @@ Inspect or replace a plugin's host API permissions and AI limits
 **Subcommands:**
 
 - `get` - Show what a plugin asks for, what it is allowed, and what it can reach
-- `set` - Replace all host grants; --clear revokes all permissions immediately
+- `set` - Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 #### `plugin grants get <name>`
 
@@ -5136,18 +5149,20 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 #### `plugin grants set <name>`
 
-Replace all host grants; --clear revokes all permissions immediately
+Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
+| `--api <permissions...>` | Complete list of platform permissions to read with, each for every service or for some: vulnerability_scans:read=7,9. Omitted: as they are | - | No |
+| `--limit <permissions...>` | Complete list of host permissions limited to some services: deployments_read=7,9. Omitted: as they are | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
 | `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
 | `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
-| `--clear` | Revoke all host permissions | - | No |
+| `--clear` | Revoke everything the plugin was granted | - | No |
 
 ### `plugin services`
 

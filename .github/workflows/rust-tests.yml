@@ -221,7 +221,9 @@ jobs:
           python3 .github/scripts/test-ci-disk-guard.py
 
       - name: Test musl build cache pruning
-        run: python3 .github/scripts/test-prune-cargo-build-cache.py
+        run: |
+          python3 .github/scripts/test-prune-cargo-build-cache.py
+          python3 .github/scripts/test-prune-superseded-caches.py
 
       - name: Verify pinned agent SDK and daemon build inputs
         run: python3 tools/sandbox-runtime/test_build_inputs.py
@@ -416,8 +418,16 @@ jobs:
     # bump) on top of that, and pull requests never save the cache, so every
     # push pays it again. One such run needed 93.5 minutes and was cancelled
     # by the old 100 minute ceiling in the same second cargo finished, before
-    # the artifact upload. 130 leaves room for that case.
-    timeout-minutes: 130
+    # the artifact upload.
+    #
+    # With no cache at all, a build reached only temps-cli, the last crate,
+    # after 116 minutes: four of the five such builds on `main` in November
+    # and December 2026 ran into a 130 minute ceiling. GitHub cancels a job at
+    # its ceiling, so it never saved the cache and the next run started from
+    # nothing too. The build step therefore has its own, lower ceiling
+    # (`timeout-minutes` below): reaching it fails the job instead, and leaves
+    # time to save what was compiled. This one covers setup and both saves.
+    timeout-minutes: 250
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -534,7 +544,10 @@ jobs:
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
+          # First what a failed build of this same lockfile left behind: it was
+          # built on top of the newest complete entry, if there was one.
           restore-keys: |
+            temps-musl-partial-${{ hashFiles('Cargo.lock', 'Dockerfile') }}-
             temps-musl-fast-
 
       # Build the CAPTCHA from source before embedding it in the application.
@@ -557,9 +570,11 @@ jobs:
       # the prune step below keys on.
       - name: Build temps binary in toolchain container
         if: steps.binary-source.outputs.reused-from == ''
+        id: musl-build
+        timeout-minutes: 200
         run: |
           mkdir -p ci-build-cache/target ci-build-cache/cargo-registry ci-prebuilt
-          docker run --rm \
+          docker run --rm --name temps-musl-build \
             --volume "$PWD":/build --workdir /build \
             --volume "$PWD/ci-build-cache/target":/build/target \
             --volume "$PWD/ci-build-cache/cargo-registry":/usr/local/cargo/registry \
@@ -630,6 +645,29 @@ jobs:
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
+
+      # A build that fails or runs out of time must not leave the next run to
+      # start from nothing. Cargo recompiles whatever was interrupted, so the
+      # directory is usable as it is, but the container outlives the step that
+      # timed out and still writes to it, and its files belong to root. Skipped
+      # when the job is cancelled: GitHub allows too little time to save then.
+      - name: Stop the unfinished build
+        id: musl-partial
+        if: steps.binary-source.outputs.reused-from == '' && failure() && steps.musl-build.outcome == 'failure' && github.ref == 'refs/heads/main' && steps.musl-cache.outputs.cache-hit != 'true'
+        run: |
+          docker rm --force temps-musl-build >/dev/null 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" ci-build-cache
+          echo "::warning::The musl build did not finish; saving what it compiled for the next run."
+
+      # A key of its own per run: an entry is never replaced, and the complete
+      # key has to stay free for the build that finishes.
+      # prune-superseded-caches.py deletes it once there is something newer.
+      - name: Save the unfinished build for the next run
+        if: steps.binary-source.outputs.reused-from == '' && failure() && steps.musl-partial.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ci-build-cache
+          key: temps-musl-partial-${{ hashFiles('Cargo.lock', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload temps binary
         uses: actions/upload-artifact@v7
@@ -1250,6 +1288,40 @@ jobs:
         env:
           CARGO_INCREMENTAL: 0
           INTEGRATION_SUITE: ${{ needs.changes.outputs.integration }}
+
+      # Every other run of these tests is without root, where the ones below
+      # return early: what the deployment scratch sweep refuses on a path of
+      # another owner, and with mounts in the way (a mount namespace of their
+      # own). They run here as root, from the test binary the step above
+      # built, so nothing is compiled again; a step in this job rather than a
+      # job of its own, which would build the crate again on another runner.
+      # TEMPS_TEST_REQUIRE_ROOT makes one that still lacks root fail instead
+      # of passing without testing anything, and the count catches a test
+      # that was renamed or removed.
+      - name: Run the scratch tests that need root
+        run: |
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temps_deployments"
+            and .target.kind == ["lib"] and .profile.test and .executable != null) | .executable' \
+            cargo-messages-default.json)
+          if [ "$(printf '%s\n' "$binary" | grep -c .)" != 1 ] || [ ! -x "$binary" ]; then
+            echo "::error::Expected one temps-deployments lib test binary, found: '$binary'"
+            exit 1
+          fi
+          tests=(
+            scratch::tests::a_root_of_another_user_is_refused
+            scratch::sweep::guard::tests::another_owner_at_any_level_is_refused
+            scratch::sweep::guard::tests::a_mount_anywhere_is_refused
+            scratch::sweep::guard::tests::a_mount_made_while_it_is_removed_is_not_entered
+            scratch::sweep::guard::tests::a_tmp_that_is_its_own_filesystem_is_accepted_and_a_bind_mount_is_not
+            scratch::sweep::guard::tests::a_job_removes_its_directory_but_nothing_mounted_in_it
+          )
+          cd crates/temps-deployments
+          sudo env TEMPS_TEST_REQUIRE_ROOT=1 "$binary" --exact --test-threads=1 --nocapture "${tests[@]}" \
+            | tee "$RUNNER_TEMP/scratch-root-tests.log"
+          grep -q "^test result: ok. ${#tests[@]} passed; 0 failed" "$RUNNER_TEMP/scratch-root-tests.log" || {
+            echo "::error::Expected all ${#tests[@]} scratch tests that need root to run and pass"
+            exit 1
+          }
 
       # The archive above builds every target, the `temps` binary included,
       # with the feature set the whole workspace resolves to. Building it on

@@ -155,7 +155,10 @@ impl TempsPlugin for AuthPlugin {
         let auth_routes = handlers::configure_routes()
             .merge(crate::oidc_handler::configure_oidc_routes())
             .with_state(auth_state);
-        Some(PluginRoutes::new(auth_routes))
+        Some(PluginRoutes::new(temps_authz::never_for_plugins(
+            auth_routes,
+            "Sign-in, sessions and accounts",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

@@ -133,13 +133,15 @@ impl AdminGateConfig {
         if self.allowed_hosts.is_empty() {
             return true;
         }
-        match host {
-            Some(h) => {
-                let h = h.split(':').next().unwrap_or(h).to_lowercase();
-                self.allowed_hosts.iter().any(|allowed| allowed == &h)
-            }
-            None => false,
-        }
+        host.is_some_and(|host| self.names_host(host))
+    }
+
+    /// Whether `host` is one of the hostnames the operator lists for the
+    /// console. Unlike [`would_allow`](Self::would_allow), an empty list
+    /// names none.
+    pub fn names_host(&self, host: &str) -> bool {
+        let host = host.split(':').next().unwrap_or(host).to_lowercase();
+        self.allowed_hosts.iter().any(|allowed| allowed == &host)
     }
 }
 
@@ -209,6 +211,21 @@ mod tests {
         let net = parse_cidr("10.0.0.1").unwrap();
         assert!(net.contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(!net.contains(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    }
+
+    #[test]
+    fn only_a_listed_host_is_named() {
+        let gate = AdminGateConfig::from_parts(
+            &[],
+            &["Admin.example.com".into()],
+            false,
+            AdminGateSource::Db,
+        )
+        .unwrap();
+        assert!(gate.names_host("admin.EXAMPLE.com:8443"));
+        assert!(!gate.names_host("other.example.com"));
+        let open = AdminGateConfig::from_env(&[], &[], false).unwrap();
+        assert!(!open.names_host("admin.example.com"));
     }
 
     #[test]

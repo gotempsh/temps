@@ -39,6 +39,15 @@ impl DynamicPluginRouter {
         Router::new().fallback(move |request: Request| {
             let router_ref = router_ref.clone();
             async move {
+                // One plugin never calls another: its own answer would be
+                // given to a call the platform authorised for something else.
+                let delegated = request
+                    .extensions()
+                    .get::<temps_auth::context::AuthContext>()
+                    .is_some_and(temps_auth::context::AuthContext::is_plugin_delegated);
+                if delegated {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
                 let router = router_ref.read().await.clone();
                 router.oneshot(request).await.into_response()
             }
@@ -192,7 +201,10 @@ impl TempsPlugin for ExternalPluginsPlugin {
 
         let combined_router = listing_router.merge(dynamic.router());
 
-        Some(PluginRoutes::new(combined_router))
+        Some(PluginRoutes::new(temps_auth::never_for_plugins(
+            combined_router,
+            "Plugins and what they were granted",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

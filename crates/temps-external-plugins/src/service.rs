@@ -136,14 +136,23 @@ impl ExternalPluginsService {
             .await
     }
 
+    /// An administrator's change of a plugin's grants. One that could give
+    /// the plugin more to read must say which revision it was decided on; see
+    /// [`crate::grants::PluginGrantConfig::needs_revision`].
     pub async fn update_plugin_grants_for_actor(
         &self,
         name: &str,
         actor_id: &str,
         config: crate::grants::PluginGrantConfig,
+        expected_revision: Option<&str>,
     ) -> Result<crate::grants::PluginGrants, crate::grants::GrantError> {
+        if expected_revision.is_none() && config.needs_revision() {
+            return Err(crate::grants::GrantError::RevisionRequired {
+                plugin_name: name.to_string(),
+            });
+        }
         crate::grants::PluginGrantService::new(self.db.clone())
-            .update_for_actor(name, actor_id, config)
+            .update_for_actor(name, actor_id, config, expected_revision)
             .await
     }
 

@@ -527,8 +527,16 @@ impl ComposeExecutor {
         cmd.args(["compose", "-p", project_name]);
         Self::append_compose_input_args(&mut cmd, project_dir, compose_file);
 
-        cmd.args(["up", "-d", "--remove-orphans", "--force-recreate"])
-            .current_dir(project_dir);
+        // Anonymous volumes are renewed, as they are after `docker compose
+        // down`: they belong to the image, which may have changed.
+        cmd.args([
+            "up",
+            "-d",
+            "--remove-orphans",
+            "--force-recreate",
+            "--renew-anon-volumes",
+        ])
+        .current_dir(project_dir);
 
         // Set PWD so compose files using ${PWD} resolve correctly
         cmd.env("PWD", project_dir.to_string_lossy().to_string());

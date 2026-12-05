@@ -14,6 +14,7 @@ mod env_migration;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
+mod unrouted_hosts;
 
 pub use env_migration::{
     decide_env_setting_migration, decide_secret_env_migration, record_env_setting_persisted,
@@ -26,6 +27,7 @@ pub use otel_backup::{
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
+pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
 /// All fields have sensible defaults for easy onboarding
@@ -52,6 +54,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub public_ingress_url: Option<String>,
     pub preview_domain: String,
+    /// What a hostname under `preview_domain` that no application uses
+    /// answers: a 404, or the console for the hosts listed here.
+    #[serde(default)]
+    pub unrouted_hosts: UnroutedHostSettings,
     /// Label of a new environment's generated hostname under `preview_domain`,
     /// from `{project}` and `{env}` (ADR 058 D9). `None` means
     /// [`temps_core::public_hostname::DEFAULT_ENVIRONMENT_LABEL_TEMPLATE`]. Applies to
@@ -2541,6 +2547,7 @@ impl Default for AppSettings {
             internal_url: None,
             public_ingress_url: None,
             preview_domain: DEFAULT_LOCAL_DOMAIN.to_string(),
+            unrouted_hosts: UnroutedHostSettings::default(),
             environment_hostname_template: None,
             production_hostname_template: None,
             edge_target: None,
@@ -3042,8 +3049,9 @@ impl AppSettings {
 
     /// True when `host` is a name under the application (preview) domain
     /// that only an application could own: strictly below the domain, and
-    /// not the console, public ingress host or apex. Such a host that routes
-    /// to nothing must not fall through to the console.
+    /// not the console, internal or public ingress host or apex. Such a host
+    /// that routes to nothing must not fall through to the console (see
+    /// [`AppSettings::blocks_unrouted_host`]).
     ///
     /// Bare IPs, the apex and hosts outside the domain are never application
     /// hosts, so first access by IP and the setup wizard keep the console.
@@ -3061,6 +3069,7 @@ impl AppSettings {
         !preview.is_empty()
             && host != preview
             && temps_core::route_policy::is_at_or_below(&host, &preview)
+            && self.internal_hostname().as_deref() != Some(host.as_str())
     }
 }
 

@@ -660,7 +660,11 @@ verify_signature "$tarball" "$temps_uri" "$temps_tag" "$asset_name"
 
 info "Extracting temps..."
 
-tar -xzf "$tarball" -C "$bin_dir" temps ||
+# Never keep the archive's owner: as root, tar would otherwise restore the
+# release build user's uid (one that may not exist here, or may later be
+# given to another account) on a binary root runs, and
+# `temps agent service install` rightly refuses such a binary.
+tar --no-same-owner -xzf "$tarball" -C "$bin_dir" temps ||
     error "Failed to extract temps"
 
 # Linux tarballs also carry two guest agents that `temps firecracker setup` and
@@ -674,7 +678,7 @@ tar -xzf "$tarball" -C "$bin_dir" temps ||
 if archive_members=$(tar -tzf "$tarball"); then
     for agent in temps-vm-agent temps-pty-agent; do
         if grep -qE "^(\./)?${agent}\$" <<<"$archive_members"; then
-            if tar -xzf "$tarball" -C "$bin_dir" "$agent"; then
+            if tar --no-same-owner -xzf "$tarball" -C "$bin_dir" "$agent"; then
                 chmod +x "$bin_dir/$agent" ||
                     warning "Failed to set permissions on $agent"
             elif [ "$agent" = temps-vm-agent ]; then

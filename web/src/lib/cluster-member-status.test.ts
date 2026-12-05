@@ -1,0 +1,231 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { expect, test } from 'bun:test'
+
+import type {
+  ClusterHealthReportResponse,
+  ClusterMemberHealthResponse,
+} from '@/api/client'
+
+import { describeClusterMember } from './cluster-member-status'
+
+const monitor = {
+  role: 'monitor',
+  status: 'running',
+  container_name: 'postgres-orders-monitor',
+  live_state: null,
+  ordinal: 0,
+}
+const dataNode = (ordinal: number, status = 'running') => ({
+  role: 'replica',
+  status,
+  container_name: `postgres-orders-${ordinal}`,
+  live_state: null,
+  ordinal,
+})
+
+function nodeHealth(
+  nodename: string,
+  overrides: Partial<ClusterMemberHealthResponse> = {}
+): ClusterMemberHealthResponse {
+  return {
+    candidate_priority: 50,
+    goal_state: 'secondary',
+    health: 1,
+    nodehost: nodename,
+    nodename,
+    nodeport: 6011,
+    replication_quorum: true,
+    reported_state: 'secondary',
+    seconds_since_report: 2,
+    ...overrides,
+  }
+}
+
+function report(
+  members: ClusterMemberHealthResponse[],
+  monitorError?: string
+): ClusterHealthReportResponse {
+  return {
+    checked_at: '2026-12-04T13:50:00Z',
+    members,
+    monitor_error: monitorError ?? null,
+    monitor_response_ms: 3,
+    protection: { state: 'not_protected', detail: 'Not protected' },
+  }
+}
+
+test('a running container the monitor has never heard of is not registered, with no role', () => {
+  const view = describeClusterMember(dataNode(1), { report: report([]) })
+  expect(view.status.label).toBe('Not registered')
+  expect(view.status.variant).toBe('destructive')
+  expect(view.status.title).toContain('has not registered')
+  expect(view.role.label).toBe('unknown role')
+  expect(view.registered).toBe(false)
+  expect(view.isPrimary).toBe(false)
+})
+
+test('a registered member shows the role and health the monitor reports', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', { reported_state: 'primary' }),
+      nodeHealth('postgres-orders-2', { reported_state: 'catchingup' }),
+    ]),
+  }
+  const primary = describeClusterMember(dataNode(1), health)
+  expect(primary.role.label).toBe('primary')
+  expect(primary.status.label).toBe('Healthy')
+  expect(primary.isPrimary).toBe(true)
+  expect(primary.registered).toBe(true)
+
+  const standby = describeClusterMember(dataNode(2), health)
+  expect(standby.role.label).toBe('replica')
+  expect(standby.status.label).toBe('Degraded')
+  expect(standby.isPrimary).toBe(false)
+})
+
+test('a member of an older cluster, registered as node-{ordinal}, is recognised', () => {
+  const view = describeClusterMember(dataNode(2), {
+    report: report([nodeHealth('node-2', { reported_state: 'secondary' })]),
+  })
+  expect(view.registered).toBe(true)
+  expect(view.role.label).toBe('replica')
+  expect(view.status.label).toBe('Healthy')
+
+  const other = describeClusterMember(dataNode(1), {
+    report: report([nodeHealth('node-2')]),
+  })
+  expect(other.registered).toBe(false)
+})
+
+test('a registered member the monitor stopped hearing from is unreachable', () => {
+  const view = describeClusterMember(dataNode(1), {
+    report: report([
+      nodeHealth('postgres-orders-1', { seconds_since_report: 120 }),
+    ]),
+  })
+  expect(view.status.label).toBe('Unreachable')
+  expect(view.status.variant).toBe('destructive')
+})
+
+test('when the monitor does not answer, a member is unknown rather than a replica', () => {
+  const health = { report: report([], 'connection refused') }
+  const view = describeClusterMember(dataNode(1), health)
+  expect(view.role.label).toBe('unknown role')
+  expect(view.status.label).toBe('Unknown')
+  expect(view.status.title).toContain('connection refused')
+  expect(view.registered).toBeUndefined()
+
+  const monitorView = describeClusterMember(monitor, health)
+  expect(monitorView.role.label).toBe('monitor')
+  expect(monitorView.status.label).toBe('Unreachable')
+})
+
+test('a failed refetch after a good report shows unknown, not the stale report', () => {
+  const stale = report([nodeHealth('postgres-orders-1')])
+  const view = describeClusterMember(dataNode(1), {
+    report: stale,
+    failed: true,
+  })
+  expect(view.status.label).toBe('Unknown')
+  expect(view.role.label).toBe('unknown role')
+  expect(view.registered).toBeUndefined()
+
+  const empty = describeClusterMember(dataNode(2), {
+    report: report([]),
+    failed: true,
+  })
+  expect(empty.status.label).toBe('Unknown')
+
+  const stopped = describeClusterMember(dataNode(1, 'failed'), {
+    report: stale,
+    failed: true,
+  })
+  expect(stopped.status.label).toBe('failed')
+
+  const monitorView = describeClusterMember(monitor, {
+    report: report([]),
+    failed: true,
+  })
+  expect(monitorView.status.label).toBe('Unknown')
+})
+
+test('a failed health request is unknown, not running', () => {
+  const view = describeClusterMember(dataNode(1), { failed: true })
+  expect(view.status.label).toBe('Unknown')
+  expect(view.role.label).toBe('unknown role')
+})
+
+test('a container that is not running shows its own state', () => {
+  const view = describeClusterMember(dataNode(1, 'creating'), {
+    report: report([]),
+  })
+  expect(view.status.label).toBe('creating')
+  expect(view.status.variant).toBe('outline')
+
+  const failed = describeClusterMember(dataNode(1, 'failed'), {
+    report: report([nodeHealth('postgres-orders-1')]),
+  })
+  expect(failed.status.label).toBe('failed')
+  expect(failed.status.variant).toBe('destructive')
+})
+
+test('before the monitor is asked, the live state on the member is used', () => {
+  const view = describeClusterMember(
+    { ...dataNode(1), live_state: 'primary' },
+    {}
+  )
+  expect(view.role.label).toBe('primary')
+  expect(view.isPrimary).toBe(true)
+  expect(view.status.label).toBe('running')
+
+  const unknown = describeClusterMember(dataNode(2), {})
+  expect(unknown.role.label).toBe('unknown role')
+})
+
+test('a reachable monitor shows the monitor as running', () => {
+  const view = describeClusterMember(monitor, { report: report([]) })
+  expect(view.role.label).toBe('monitor')
+  expect(view.status.label).toBe('running')
+})
+
+test('only a member a current answer says is not the primary can be removed', () => {
+  const fresh = report([
+    nodeHealth('postgres-orders-1', { reported_state: 'primary' }),
+    nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+  ])
+  expect(
+    describeClusterMember(dataNode(1), { report: fresh }).confirmedNotPrimary
+  ).toBe(false)
+  expect(
+    describeClusterMember(dataNode(2), { report: fresh }).confirmedNotPrimary
+  ).toBe(true)
+  // The monitor answered without it: never registered, so not the primary.
+  expect(
+    describeClusterMember(dataNode(3), { report: fresh }).confirmedNotPrimary
+  ).toBe(true)
+
+  // Unknown: the refetch failed, the monitor does not answer, or nothing
+  // is known yet.
+  expect(
+    describeClusterMember(dataNode(2), { report: fresh, failed: true })
+      .confirmedNotPrimary
+  ).toBe(false)
+  expect(
+    describeClusterMember(dataNode(2), {
+      report: report([], 'connection refused'),
+    }).confirmedNotPrimary
+  ).toBe(false)
+  expect(describeClusterMember(dataNode(2), {}).confirmedNotPrimary).toBe(false)
+
+  // Before the monitor is asked, the live state decides.
+  expect(
+    describeClusterMember({ ...dataNode(2), live_state: 'secondary' }, {})
+      .confirmedNotPrimary
+  ).toBe(true)
+  expect(
+    describeClusterMember({ ...dataNode(1), live_state: 'primary' }, {})
+      .confirmedNotPrimary
+  ).toBe(false)
+})

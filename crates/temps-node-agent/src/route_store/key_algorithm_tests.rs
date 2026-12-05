@@ -6,7 +6,7 @@
 use super::{decrypt_certified_key, PublicIngressCertBundle};
 
 /// The control plane validates an uploaded certificate with the same
-/// provider (ADR-125), which accepts P-521 keys. An edge node has to be
+/// provider (ADR-126), which accepts P-521 keys. An edge node has to be
 /// able to serve whatever the control plane accepted and synced to it.
 #[test]
 fn certificate_bundle_with_a_p521_key_is_served() {

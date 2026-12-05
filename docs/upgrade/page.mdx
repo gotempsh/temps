@@ -28,6 +28,39 @@ Challenge solver assets use neutral paths and module names, but retain required
 copyright and license notices. The setting removes routine response branding;
 it does not guarantee that the platform cannot be identified.
 
+## Docker Compose paths mounted from the repository
+
+Earlier versions mounted a Compose path that is in the repository, such as
+`./config:/etc/app`, from the deployment checkout, which is deleted when the
+deployment ends. After upgrading, **redeploy the Compose environments** named in
+the startup warnings ("mounts the checkout of an earlier deployment"): the
+redeploy stores their volumes outside the checkout. Until then, a restart of
+those containers fails or gives them an empty directory. Nothing is redeployed
+or deleted for you.
+
+Back up, and expect two things:
+
+- **A redeploy may be refused until you copy files.** If a container can still
+  write to an earlier checkout that has files in it (on a worker, always when a
+  writable path is in the repository), Temps does not copy them for you. The
+  deployment fails while the running stack keeps serving, and its failure reason
+  has the exact commands: stop the containers, copy as root, deploy again. Do
+  not copy while they run: a copy of a database that is being written can be
+  unusable.
+- **A writable directory with both configuration and data stops following the
+  repository** once the application has written to it, or once you copied it.
+  Mount configuration with `:ro` from its own path, and keep data in a named
+  volume or a path that is not in the repository.
+
+See [Docker Compose volumes](https://github.com/gotempsh/temps/blob/main/docs/features/compose-volumes.md).
+
+If you go back to an earlier version afterwards, redeploying with it mounts
+read-only paths from the checkout again. Writable directories keep their stored
+data but no longer follow the repository, and a stack that mounts a writable
+single file from the repository fails to deploy.
+
+---
+
 ## Before you upgrade
 
 Check what you are running:

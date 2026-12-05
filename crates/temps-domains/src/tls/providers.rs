@@ -48,7 +48,7 @@ pub fn build_http_client_for_test(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, 
 /// CryptoProvider". The server binary already installs one at startup
 /// (`temps-cli`), so this only bites in standalone test/library contexts.
 ///
-/// The provider is the workspace's (`temps_core::tls_provider`, ADR-125), and
+/// The provider is the workspace's (`temps_core::tls_provider`, ADR-126), and
 /// installing it is idempotent, mirroring the lazy install in
 /// `temps-providers-postgres` and `temps-cli`.
 fn ensure_crypto_provider_installed() {

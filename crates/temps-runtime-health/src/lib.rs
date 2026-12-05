@@ -45,6 +45,44 @@ pub enum Probe {
     Tcp {},
 }
 
+/// `health.status` when nobody chose one: the default, and what the console
+/// stored without asking. It cannot be told apart from a deliberate 200.
+const UNSET_HTTP_STATUS: u16 = 200;
+
+/// The one status an HTTP probe insists on, or `None` when any answer below
+/// 500 is healthy: no status was chosen, or the stored one is not a 2xx, which
+/// [`Assignment`] validation refuses. Decided here, when a status is sent,
+/// compared or described, so saved revisions and the wire format do not change.
+pub fn exact_http_status(expected_status: u16) -> Option<u16> {
+    (expected_status != UNSET_HTTP_STATUS && (200..300).contains(&expected_status))
+        .then_some(expected_status)
+}
+
+impl Probe {
+    /// The probe as sent to a node. A status no node accepts becomes the one
+    /// meaning "not chosen", so the replica is checked instead of refused.
+    pub fn for_node(self) -> Self {
+        match self {
+            Self::Http {
+                path,
+                expected_status,
+            } => Self::Http {
+                path,
+                expected_status: exact_http_status(expected_status).unwrap_or(UNSET_HTTP_STATUS),
+            },
+            other => other,
+        }
+    }
+}
+
+fn http_status_is_healthy(expected_status: u16, status: u16) -> bool {
+    match exact_http_status(expected_status) {
+        Some(exact) => status == exact,
+        // A probe never follows a redirect, and a 4xx came from a live server.
+        None => (200..500).contains(&status),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
@@ -394,6 +432,13 @@ mod docker_tests {
                 Probe::Http {
                     path: "/missing".into(),
                     expected_status: 200,
+                },
+                HealthState::Healthy,
+            ),
+            (
+                Probe::Http {
+                    path: "/missing".into(),
+                    expected_status: 204,
                 },
                 HealthState::Unhealthy,
             ),

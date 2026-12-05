@@ -160,6 +160,9 @@ impl LoadBalancer {
                     response.remove_header(temps_core::gate::GATE_HEADER);
                 }
                 self.protect_probe_response(session, &mut response)?;
+                if self.gated_host_has_no_backend(&hostname) {
+                    self.mark_response_source(session, &mut response, ResponseSource::NoBackend)?;
+                }
                 session
                     .write_response_header(Box::new(response), body.is_none())
                     .await?;
@@ -170,5 +173,14 @@ impl LoadBalancer {
                 Ok(Flow::Answered)
             }
         }
+    }
+
+    /// Whether the route table knows that nothing is running behind a
+    /// signed-in host. The gate answers before any route does. A sleeping
+    /// environment is not among them: its first visitor wakes it.
+    fn gated_host_has_no_backend(&self, hostname: &str) -> bool {
+        self.route_table
+            .as_deref()
+            .is_some_and(|routes| routes.get_unavailable_route(hostname).is_some())
     }
 }

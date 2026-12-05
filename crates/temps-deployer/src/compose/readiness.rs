@@ -15,8 +15,8 @@ use super::diagnostics::{
 };
 use super::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor, ComposePortBinding,
-    ComposeServiceResult, COMPOSE_READY_POLL_INTERVAL, ELEVATED_PERMISSIONS_SETTINGS_PATH,
-    PORT_PROBE_CONNECT_TIMEOUT,
+    ComposeServiceResult, PreviousStack, COMPOSE_READY_POLL_INTERVAL,
+    ELEVATED_PERMISSIONS_SETTINGS_PATH, PORT_PROBE_CONNECT_TIMEOUT,
 };
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
@@ -548,6 +548,7 @@ impl ComposeExecutor {
                     containers: Vec::new(),
                     cleanup_containers: Vec::new(),
                     retention_error: Some(discovery_error),
+                    previous_stack: PreviousStack::Replaced,
                 };
             }
         };
@@ -573,6 +574,7 @@ impl ComposeExecutor {
                     containers: Vec::new(),
                     cleanup_containers: Vec::new(),
                     retention_error: Some(retention_error),
+                    previous_stack: PreviousStack::Replaced,
                 };
             }
         }
@@ -597,6 +599,7 @@ impl ComposeExecutor {
                     containers: Vec::new(),
                     cleanup_containers: containers.clone(),
                     retention_error: Some(retention_error),
+                    previous_stack: PreviousStack::Replaced,
                 };
             }
         }
@@ -606,6 +609,7 @@ impl ComposeExecutor {
             containers,
             cleanup_containers: Vec::new(),
             retention_error: None,
+            previous_stack: PreviousStack::Replaced,
         }
     }
 

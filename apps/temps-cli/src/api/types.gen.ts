@@ -2882,6 +2882,11 @@ export type AppSettings = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 /**
@@ -3101,6 +3106,11 @@ export type AppSettingsResponse = {
      * Inbound proxy IP addresses/CIDRs trusted for forwarded client IP headers.
      */
     trusted_proxy_cidrs: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers, and the hostnames that still reach Temps.
+     */
+    unrouted_hosts: UnroutedHostSettings;
 };
 
 export type AppStartWorkflowRunResponse = {
@@ -9644,10 +9654,7 @@ export type CreateIntegrationBody = {
      * Registered provider name, e.g. "stripe".
      */
     provider: string;
-    /**
-     * Signing secret from the provider's dashboard.
-     */
-    signing_secret: SecretString;
+    signing_secret?: SecretString | null;
 };
 
 export type CreateInternalAccessGrantRequest = {
@@ -9837,6 +9844,12 @@ export type CreateMetricAlertRequest = {
 };
 
 export type CreateMonitorRequest = {
+    /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Omitted or empty means
+     * the default, any response below 500.
+     */
+    accepted_statuses?: Array<string> | null;
     /**
      * How often to probe, in seconds. Defaults to 60 when omitted.
      *
@@ -11171,6 +11184,12 @@ export type CrossProjectTraceResponse = {
 
 export type CurrentStatusResponse = {
     avg_response_time_ms?: number | null;
+    /**
+     * Status of the latest check: "operational", "degraded",
+     * "partial_outage", "major_outage" or "no_address". "unknown" when there
+     * is no check, or when the latest one could not verify the application;
+     * `last_check_message` then says why.
+     */
     current_status: string;
     /**
      * Seconds of the window covered by a non-operational check result.
@@ -11178,6 +11197,15 @@ export type CurrentStatusResponse = {
     downtime_seconds: number;
     ip_access_block?: UptimeMonitorIpBlock | null;
     last_check_at?: string | null;
+    /**
+     * The status code the application answered the latest check with.
+     */
+    last_check_http_status?: number | null;
+    /**
+     * Why the latest check has its status, for every status. `null` when
+     * there is nothing to say, such as a 200.
+     */
+    last_check_message?: string | null;
     monitor_id: number;
     /**
      * Seconds of the window covered by a check result.
@@ -12314,7 +12342,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -21798,11 +21826,20 @@ export type InstantiationTarget = {
 export type IntegrationResponse = {
     config?: ProviderConfig | null;
     created_at: string;
+    /**
+     * Whether a signing secret is stored. The secret itself is never
+     * returned.
+     */
     has_secret: boolean;
     id: number;
     last_event_at?: string | null;
     project_id: number;
     provider: string;
+    /**
+     * `awaiting_secret` (created without a signing secret; every delivery
+     * is refused until one is set), `pending` (no event received yet),
+     * `active` or `disabled`.
+     */
     status: string;
     /**
      * Relative path the UI can display and copy. The frontend builds
@@ -24719,6 +24756,12 @@ export type MonitorLocationResults = {
 };
 
 export type MonitorResponse = {
+    /**
+     * Status codes an environment monitor counts as healthy. Empty means the
+     * default, any response below 500; always empty for a monitor of a
+     * target outside Temps, which has `check.expected_status`.
+     */
+    accepted_statuses: Array<string>;
     check?: MonitorCheckView | null;
     check_interval_seconds: number;
     /**
@@ -29858,7 +29901,8 @@ export type ProjectMonitorHealth = {
      * (monitors exist but the environment has no deployment to check yet),
      * "no_address" (nobody can reach the environment yet), "not_applicable"
      * (it runs a background worker with no port, so there is no uptime check
-     * to run), or "no_monitors"
+     * to run), "unknown" (the latest check of every checked monitor could not
+     * verify the application, so it is neither up nor down), or "no_monitors"
      */
     status: string;
 };
@@ -41395,6 +41439,27 @@ export type UnpricedModelReport = {
 };
 
 /**
+ * What the proxy does with a hostname under the application (preview) domain
+ * that routes to nothing.
+ */
+export type UnroutedHostSettings = {
+    /**
+     * Further hostnames under the application domain that keep reaching
+     * Temps while `block` is on, e.g. an extra address workers use. Exact
+     * names, without scheme or port.
+     */
+    allowed_hosts?: Array<string>;
+    /**
+     * Answer 404 on such a hostname instead of serving the Temps console
+     * and API on it. Temps' own hostnames (the console, internal and public
+     * ingress URLs, the domain's apex and the admin gate's allowed hosts)
+     * are never blocked. Takes effect once the external URL is set: until
+     * then any of these names may be the console's.
+     */
+    block?: boolean;
+};
+
+/**
  * A feature from the source platform that cannot be migrated
  */
 export type UnsupportedFeature = {
@@ -42600,6 +42665,14 @@ export type UpdateMetricAlertRequest = {
  */
 export type UpdateMonitorRequest = {
     /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Replaces the stored
+     * list; an empty list goes back to the default, any response below 500.
+     * Only for an environment monitor: a monitor of a target outside Temps
+     * sets `check.expected_status`.
+     */
+    accepted_statuses?: Array<string> | null;
+    /**
      * How often to probe, in seconds. **Clamped, not rejected**, exactly
      * like on create: values below 30 are stored as 30 and non-positive
      * values as 60, and the response reports the stored value.
@@ -43074,7 +43147,8 @@ export type UpdateSavedSearchRequest = {
 export type UpdateSecretBody = {
     /**
      * New signing secret from the provider's dashboard. Encrypted at
-     * rest; never returned in any API response.
+     * rest; never returned in any API response. Surrounding whitespace is
+     * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
 };
@@ -43533,6 +43607,10 @@ export type UpsertSecretRequest = {
 
 export type UptimeDataPoint = {
     error_message?: string | null;
+    /**
+     * The status code the application answered with, when it did.
+     */
+    http_status?: number | null;
     response_time_ms?: number | null;
     status: string;
     timestamp: string;
@@ -46077,6 +46155,11 @@ export type AppSettingsWritable = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 export type CiExecutorSettingsWritable = {
@@ -99286,12 +99369,16 @@ export type RevenueCreateIntegrationErrors = {
      */
     400: unknown;
     /**
-     * Already connected
+     * Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`
      */
     409: unknown;
 };
 
 export type RevenueCreateIntegrationResponses = {
+    /**
+     * Already waiting for its signing secret; nothing changed
+     */
+    200: IntegrationResponse;
     201: IntegrationResponse;
 };
 

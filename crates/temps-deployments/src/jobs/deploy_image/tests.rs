@@ -3464,6 +3464,184 @@ async fn ensure_image_on_remote_uses_save_and_stream_for_local_build() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Save {
+    Succeeds,
+    Fails,
+    Hangs,
+}
+
+/// Writes an archive, reports where, and then ends as told.
+struct SavingImageBuilder {
+    save: Save,
+    saved_to: tokio::sync::mpsc::Sender<PathBuf>,
+}
+
+#[async_trait]
+impl temps_deployer::ImageBuilder for SavingImageBuilder {
+    async fn build_image(
+        &self,
+        _request: temps_deployer::BuildRequest,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn build_image_with_callback(
+        &self,
+        _request: temps_deployer::BuildRequestWithCallback,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn import_image(
+        &self,
+        _image_path: PathBuf,
+        _tag: &str,
+    ) -> Result<String, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn save_image(
+        &self,
+        image_name: &str,
+        output_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        write_saved_image_archive(output_path, image_name, "blobs/sha256/local")
+            .map_err(temps_deployer::BuilderError::IoError)?;
+        self.saved_to.send(output_path.to_path_buf()).await.unwrap();
+        match self.save {
+            Save::Succeeds => Ok(()),
+            Save::Fails => Err(temps_deployer::BuilderError::Other(
+                "daemon went away".to_string(),
+            )),
+            Save::Hangs => std::future::pending().await,
+        }
+    }
+
+    async fn extract_from_image(
+        &self,
+        _image_name: &str,
+        _source_path: &str,
+        _destination_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn list_images(&self) -> Result<Vec<String>, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn remove_image(&self, _image_name: &str) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn inspect_image(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::ImageInfo, temps_deployer::BuilderError> {
+        Err(temps_deployer::BuilderError::ImageNotFound(
+            image_name.to_string(),
+        ))
+    }
+
+    fn get_native_platform(&self) -> String {
+        "linux/amd64".to_string()
+    }
+}
+
+/// The archive of an image can be several gigabytes: it is written to disk
+/// under the data directory, and goes however the transfer ends.
+#[tokio::test]
+async fn the_archive_of_a_transferred_image_never_outlives_the_transfer() {
+    for save in [Save::Succeeds, Save::Fails, Save::Hangs] {
+        let agent_url = spawn_sequenced_agent(1, |_| {
+            (
+                "200 OK",
+                r#"{"success":true,"data":"sha256:imported"}"#.to_string(),
+            )
+        })
+        .await;
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                agent_url,
+                "token".to_string(),
+                "worker-1".to_string(),
+            )
+            .unwrap()
+            .with_platform(Some("linux/amd64".to_string())),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let (saved_to, mut saved) = tokio::sync::mpsc::channel(1);
+        let mut job = job_with_target(Arc::new(TrackingMockContainerDeployer::new()))
+            .with_config_service(config_service_in(data.path()));
+        job.image_builder = Some(Arc::new(SavingImageBuilder { save, saved_to }));
+        let context = crate::test_utils::create_test_context("wf-transfer".to_string(), 1, 1, 1);
+
+        let transfer = tokio::spawn(async move {
+            job.transfer_image_via_import("myapp:latest", None, &remote, "worker-1", &context)
+                .await
+        });
+        let archive = saved.recv().await.expect("the image was saved");
+
+        let scratch = data
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(crate::scratch::SCRATCH_DIR_NAME);
+        assert!(archive.starts_with(&scratch), "{}", archive.display());
+        if save == Save::Hangs {
+            transfer.abort();
+        }
+        match (save, transfer.await) {
+            (Save::Succeeds, Ok(Ok(()))) | (Save::Fails, Ok(Err(_))) => {}
+            (Save::Hangs, Err(error)) if error.is_cancelled() => {}
+            (_, other) => panic!("{save:?}: {other:?}"),
+        }
+        let left = || std::fs::read_dir(&scratch).unwrap().count();
+        for _ in 0..200 {
+            if left() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(left(), 0, "{save:?}");
+    }
+}
+
+fn config_service_in(data_dir: &std::path::Path) -> Arc<temps_config::ConfigService> {
+    let server_config = Arc::new(temps_config::ServerConfig {
+        address: "127.0.0.1:3000".to_string(),
+        database_url: "postgres://test".to_string(),
+        tls_address: None,
+        console_address: "127.0.0.1:0".to_string(),
+        console_admin_address: None,
+        console_ingress_address: None,
+        admin_allowed_ips: Vec::new(),
+        admin_allowed_hosts: Vec::new(),
+        admin_trust_forwarded_for: false,
+        docker_extra_networks: Vec::new(),
+        data_dir: data_dir.to_path_buf(),
+        auth_secret: "test-secret".to_string(),
+        encryption_key: "test-key".to_string(),
+        api_base_url: "/api".to_string(),
+        postgres_max_connections: None,
+        postgres_min_connections: None,
+        postgres_connect_timeout_secs: None,
+        postgres_acquire_timeout_secs: None,
+        postgres_idle_timeout_secs: None,
+        postgres_max_lifetime_secs: None,
+        clickhouse_url: None,
+        clickhouse_database: None,
+        clickhouse_user: None,
+        clickhouse_password: None,
+    });
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+    Arc::new(temps_config::ConfigService::new(
+        server_config,
+        Arc::new(db),
+    ))
+}
+
 const UPLOADED_IMAGE: &str = "temps.internal/project-1/environment-2/upload-0f3c9a:immutable";
 const REGISTRY_IMAGE: &str = "ghcr.io/example-org/app:v1";
 

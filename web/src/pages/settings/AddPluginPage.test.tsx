@@ -143,7 +143,7 @@ test('switching to a service keeps the image, and adding ends on its permissions
   fireEvent.click(submit)
   await waitFor(() =>
     expect(view.getByTestId('where').textContent).toBe(
-      '/settings/plugins?tab=running {"addedPlugin":"reports"}'
+      '/settings/plugins/reports/permissions null'
     )
   )
 })

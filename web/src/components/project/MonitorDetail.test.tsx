@@ -209,6 +209,181 @@ test('the timeline says what each hour found, successful checks included', async
   })
   expect(degraded.querySelector('[data-tone="operational"]')).toBeNull()
   // The legend names what a check found, as the columns split.
-  for (const label of ['Successful', 'Degraded', 'Failed', 'No checks'])
+  for (const label of ['Successful', 'Degraded', 'Failed', 'Not verified'])
     expect(screen.getAllByText(label).length).toBeGreaterThan(0)
+})
+
+const ENVIRONMENT_MONITOR = {
+  id: 5,
+  project_id: 17,
+  name: 'Production',
+  monitor_type: 'web',
+  monitor_url: 'https://app.example.test/api/health',
+  check_interval_seconds: 60,
+  created_at: '2026-01-01T00:00:00Z',
+  is_active: true,
+  is_managed: true,
+}
+
+/** The monitor page, with the settings writes it sent. */
+function showMonitor(options: {
+  accepted?: string[]
+  status: Record<string, unknown>
+  monitor?: Record<string, unknown>
+}) {
+  const saved: string[][] = []
+  let accepted = options.accepted ?? []
+  const monitor = () =>
+    jsonResponse({
+      ...ENVIRONMENT_MONITOR,
+      accepted_statuses: accepted,
+      ...options.monitor,
+    })
+  mockApi({
+    'GET /monitors/5': monitor,
+    'PATCH /monitors/5': async (request: Request) => {
+      const body = (await request.json()) as { accepted_statuses: string[] }
+      saved.push(body.accepted_statuses)
+      accepted = body.accepted_statuses
+      return monitor()
+    },
+    'GET /monitors/5/current-status': () =>
+      jsonResponse({ uptime_percentage: 99.92, ...options.status }),
+    'GET /monitors/5/bucketed': () => jsonResponse({ buckets: [] }),
+  })
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={['/monitors/5']}>
+        <Routes>
+          <Route
+            path="/monitors/:monitorId"
+            element={
+              <MonitorDetail
+                project={{ id: 17, slug: 'demo' } as ProjectResponse}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  return saved
+}
+
+test('a healthy application that answers a 401 reads operational, with the code', async () => {
+  showMonitor({
+    status: {
+      current_status: 'operational',
+      last_check_message: 'Returning HTTP 401',
+      last_check_http_status: 401,
+      avg_response_time_ms: 0.4,
+    },
+  })
+  const heading = await screen.findByText('Operational')
+  expect(heading.textContent).toBe('Operational, returning HTTP 401')
+  // Once, not again as the reason.
+  expect(screen.queryByText('Returning HTTP 401')).toBeNull()
+  expect(screen.queryByRole('button', { name: /^Accept HTTP/ })).toBeNull()
+  // A loopback answer faster than a millisecond is not "0ms".
+  expect(screen.getByText('<1 ms')).toBeTruthy()
+})
+
+test('every other status says why, and no answer has no response time', async () => {
+  for (const [status, label, message] of [
+    ['degraded', 'Degraded', 'HTTP 404, expected 200'],
+    ['major_outage', 'Major outage', 'Connection refused'],
+    ['unknown', 'Unverified', 'Temps answered HTTP 403 itself'],
+  ]) {
+    showMonitor({
+      status: { current_status: status, last_check_message: message },
+    })
+    await screen.findByText(label)
+    expect(screen.getByText(message)).toBeTruthy()
+    expect(screen.queryByText('0ms')).toBeNull()
+    cleanup()
+  }
+})
+
+test('a code the monitor does not accept is accepted from the monitor page', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  const saved = showMonitor({
+    accepted: ['200'],
+    status: {
+      current_status: 'degraded',
+      last_check_message: 'HTTP 404, expected 200',
+      last_check_http_status: 404,
+    },
+  })
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Accept HTTP 404' })
+  )
+  await waitFor(() => expect(saved).toEqual([['200', '404']]))
+  // The settings show what was saved, and the offer is gone.
+  await waitFor(() =>
+    expect(
+      (screen.getByLabelText('Status codes') as HTMLInputElement).value
+    ).toBe('200, 404')
+  )
+  expect(screen.queryByRole('button', { name: 'Accept HTTP 404' })).toBeNull()
+  success.mockRestore()
+})
+
+test('accepting only 200 is a choice on the monitor page, not the default', async () => {
+  const success = spyOn(toast, 'success').mockImplementation(() => 'id')
+  const saved = showMonitor({ status: { current_status: 'operational' } })
+  const byDefault = await screen.findByRole('radio', {
+    name: 'Any response below 500 (default)',
+  })
+  expect(byDefault.getAttribute('aria-checked')).toBe('true')
+  const save = screen.getByRole('button', { name: 'Save status codes' })
+  expect((save as HTMLButtonElement).disabled).toBe(true)
+
+  fireEvent.click(screen.getByRole('radio', { name: 'Only 200' }))
+  fireEvent.click(save)
+  await waitFor(() => expect(saved).toEqual([['200']]))
+  success.mockRestore()
+})
+
+test('a custom list is validated and warns about server errors', async () => {
+  const saved = showMonitor({ status: { current_status: 'operational' } })
+  fireEvent.click(await screen.findByRole('radio', { name: 'Custom' }))
+  const input = await screen.findByLabelText('Status codes')
+  const save = screen.getByRole('button', { name: 'Save status codes' })
+
+  fireEvent.change(input, { target: { value: '200, teapot' } })
+  fireEvent.click(save)
+  await screen.findByText(/“teapot” is not a code/)
+  expect(saved).toEqual([])
+  expect(screen.queryByText('This list accepts server errors')).toBeNull()
+
+  fireEvent.change(input, { target: { value: '200-299, 503' } })
+  await screen.findByText('This list accepts server errors')
+  fireEvent.click(save)
+  await waitFor(() => expect(saved).toEqual([['200-299', '503']]))
+})
+
+test('a monitor of a target outside Temps keeps its own expected status', async () => {
+  showMonitor({
+    status: {
+      current_status: 'degraded',
+      last_check_http_status: 404,
+      last_check_message: 'HTTP 404, expected 2xx or 3xx',
+    },
+    monitor: {
+      accepted_statuses: [],
+      check_kind: 'http',
+      check: {
+        target: 'https://example.com/',
+        spec: { kind: 'http', method: 'GET', expected_status: [] },
+        header_names: [],
+      },
+    },
+  })
+  await screen.findByText('HTTP 404, expected 2xx or 3xx')
+  expect(screen.queryByText('Healthy status codes')).toBeNull()
+  expect(screen.queryByRole('button', { name: /^Accept HTTP/ })).toBeNull()
 })

@@ -6,8 +6,11 @@ import {
   type MemberProgressInput,
 } from '@/lib/cluster-member-progress'
 import { linkedResourceCopy } from '@/lib/service-link-copy'
+import { describeClusterMember } from '@/lib/cluster-member-status'
+import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
   deleteServiceMutation,
+  getClusterHealthOptions,
   getClusterHealthQueryKey,
   getProjectsOptions,
   getRestoredDatabasesQueryKey,
@@ -212,17 +215,6 @@ function isStoppable(status: string): boolean {
   return status === 'running' || status === 'starting'
 }
 
-function memberDisplayRole(member: {
-  role: string
-  live_state?: string | null
-}): string {
-  if (member.role === 'monitor') return 'monitor'
-  const live = member.live_state
-  if (live === 'primary' || live === 'single') return 'primary'
-  if (live) return 'replica'
-  return member.role
-}
-
 export function ServiceDetail() {
   const { id } = useParams<{ id: string }>()
   const location = useLocation()
@@ -291,6 +283,21 @@ export function ServiceDetail() {
   // Query for PostgreSQL major-version upgrades. Only relevant for postgres
   // services; harmless for others (the query is enabled conditionally below).
   const isPostgres = service?.service?.service_type === 'postgres'
+  // The Cluster members card reads each member's state from the monitor,
+  // not just its container. Same query (and cache entry) as the Cluster
+  // health panel below, so it is fetched once.
+  const isPostgresCluster =
+    isPostgres && service?.service?.topology === 'cluster'
+  const clusterHealthQuery = useQuery({
+    ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
+    enabled: !!id && isPostgresCluster,
+    refetchInterval: 5000,
+    staleTime: 0,
+  })
+  const clusterHealth = {
+    report: clusterHealthQuery.data,
+    failed: clusterHealthQuery.isError,
+  }
   const { data: pgUpgrades } = useQuery({
     queryKey: ['pg-upgrades', id],
     queryFn: () => listPgUpgrades(parseInt(id!)),
@@ -1240,19 +1247,25 @@ export function ServiceDetail() {
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
-                        const isLivePrimary =
-                          memberDisplayRole(member) === 'primary'
+                        const presentation = describeClusterMember(
+                          member,
+                          clusterHealth
+                        )
+                        const isLivePrimary = presentation.isPrimary
+                        // Remove: only a member a current answer says is
+                        // not the primary; an unknown role keeps it.
                         const removable =
                           member.role !== 'monitor' &&
-                          !isLivePrimary &&
+                          presentation.confirmedNotPrimary &&
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
-                        // Promote: any running data member that isn't
-                        // already the primary or the monitor. Backend
-                        // re-validates so this is purely UI courtesy.
+                        // Promote: a running data member the monitor
+                        // confirms is registered, and not already the
+                        // primary. Backend re-validates.
                         const promotable =
                           member.role !== 'monitor' &&
                           !isLivePrimary &&
+                          presentation.registered === true &&
                           member.status === 'running' &&
                           service.service.status === 'running'
                         return (
@@ -1272,14 +1285,11 @@ export function ServiceDetail() {
                                     {member.container_name}
                                   </span>
                                   <Badge
-                                    variant={
-                                      memberDisplayRole(member) === 'primary'
-                                        ? 'default'
-                                        : 'secondary'
-                                    }
+                                    variant={presentation.role.variant}
                                     className="capitalize text-xs"
+                                    title={presentation.role.title}
                                   >
-                                    {memberDisplayRole(member)}
+                                    {presentation.role.label}
                                   </Badge>
                                 </div>
                                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1298,21 +1308,14 @@ export function ServiceDetail() {
                             </div>
                             <div className="flex items-center gap-2 flex-shrink-0">
                               <Badge
-                                variant={
-                                  member.status === 'running'
-                                    ? 'default'
-                                    : member.status === 'failed'
-                                      ? 'destructive'
-                                      : member.status === 'creating'
-                                        ? 'outline'
-                                        : 'secondary'
-                                }
+                                variant={presentation.status.variant}
                                 className="capitalize"
+                                title={presentation.status.title}
                               >
                                 {member.status === 'creating' && (
                                   <Loader2 className="h-3 w-3 animate-spin mr-1" />
                                 )}
-                                {member.status}
+                                {presentation.status.label}
                               </Badge>
                               {promotable && (
                                 <Button
@@ -1897,7 +1900,7 @@ export function ServiceDetail() {
                                   value={
                                     isSensitive
                                       ? (revealedValue ?? '')
-                                      : String(value)
+                                      : formatParameterValue(value)
                                   }
                                   minimal
                                   className="h-8 w-8 shrink-0"

@@ -14,8 +14,41 @@ function newestFirst(a: Record<string, unknown>, b: Record<string, unknown>) {
   const width = Math.max(l.length, r.length);
   return r.padEnd(width, "0").localeCompare(l.padEnd(width, "0"));
 }
+/** The answer to one read of the platform's API. */
+export interface ApiFixture {
+  /** The permission the endpoint needs, such as `vulnerability_scans:read`. */
+  permission: string;
+  /** The endpoint, without `/api`. */
+  path: string;
+  status: number;
+  body: unknown;
+}
+function apiFixtures(value: unknown): ApiFixture[] {
+  if (
+    !Array.isArray(value) ||
+    value.length > 1000 ||
+    value.some(
+      (entry) =>
+        !record(entry) ||
+        typeof entry.permission !== "string" ||
+        typeof entry.path !== "string" ||
+        !entry.path.startsWith("/") ||
+        !("body" in entry),
+    )
+  )
+    throw new DevError(
+      "Fixture api must be a list of { permission, path, body }, at most 1,000.",
+    );
+  return value.map((entry) => ({
+    permission: entry.permission,
+    path: entry.path,
+    status: integer(entry.status ?? 200, "api.status", 200, 599),
+    body: entry.body,
+  }));
+}
 export interface Fixtures {
   version: 1;
+  api: ApiFixture[];
   projects: Record<string, unknown>[];
   environments: Record<string, unknown>[];
   deployments: Record<string, unknown>[];
@@ -149,6 +182,7 @@ export function parseFixtures(value: unknown = {}): Fixtures {
     );
   return {
     version: 1,
+    api: apiFixtures(value.api ?? []),
     projects: p,
     environments: e,
     deployments: d,
@@ -183,6 +217,8 @@ export class MockHost {
     readonly actorId: string,
     permissionList: PluginHostPermission[],
     readonly fixtures = parseFixtures(),
+    /** The platform permissions the manifest asks for, all granted here. */
+    readonly apiPermissions: string[] = [],
   ) {
     this.permissions = grants(permissionList);
   }
@@ -190,6 +226,9 @@ export class MockHost {
     return {
       actor: { id: this.actorId, name: this.name, active: true },
       permissions: this.permissions,
+      api_permissions: this.apiPermissions.map((permission) => ({
+        permission,
+      })),
       ai: {
         configured: this.fixtures.ai.mode !== "unconfigured",
         reason:
@@ -208,6 +247,7 @@ export class MockHost {
     params: Record<string, unknown>,
   ): Promise<unknown> {
     if (method === "get_host_capabilities") return this.capabilities();
+    if (method === "api_call") return this.readApi(params);
     const needed: Record<string, PluginHostPermission> = {
       get_project: "projects_read",
       list_projects: "projects_read",
@@ -268,6 +308,29 @@ export class MockHost {
     return [...rows]
       .sort(newestFirst)
       .slice(0, Math.min(integer(params.limit ?? 20, "limit", 0), 100));
+  }
+  /** A read of the platform's API, answered from the fixtures. */
+  private readApi(params: Record<string, unknown>) {
+    if (params.method !== "GET")
+      throw new DevError(
+        "Only reads of the platform's API are simulated. No request was sent to a real host.",
+        "method_not_found",
+      );
+    const fixture = this.fixtures.api.find(
+      (entry) => entry.path === params.path,
+    );
+    if (!fixture)
+      throw new DevError(
+        `No api fixture answers ${String(params.path)}. Add { permission, path, body } to api in --fixtures; no request was sent to a real host.`,
+        "not_found",
+      );
+    if (!this.apiPermissions.includes(fixture.permission))
+      throw new DevError(
+        `Plugin ${this.name} does not request '${fixture.permission}' in its manifest.`,
+        "permission_denied",
+        "not_requested",
+      );
+    return { status: fixture.status, body: JSON.stringify(fixture.body) };
   }
   private async generate(params: Record<string, unknown>) {
     const ai = this.fixtures.ai;

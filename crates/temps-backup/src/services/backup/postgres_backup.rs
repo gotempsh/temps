@@ -1053,8 +1053,10 @@ mod tests {
             .await
             .expect("RustFS did not become healthy");
 
-        // Start PostgreSQL database with migrations
-        let test_db = TestDatabase::with_migrations()
+        // Start PostgreSQL with migrations, on a server of its own: a full
+        // backup dumps every database of the server, and on the one the tests
+        // share another test may drop its database during the dump.
+        let test_db = TestDatabase::new_isolated()
             .await
             .expect("Failed to create test database");
 

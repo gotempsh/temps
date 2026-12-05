@@ -12,11 +12,17 @@ impl LoadBalancer {
     /// 404 instead of falling through to the console.
     ///
     /// Only names an application could own are refused (see
-    /// `AppSettings::is_application_host`): the console and public ingress
-    /// hosts, the domain's apex, bare IPs and every other host keep reaching
-    /// the console, so first access by IP and the setup wizard still work.
+    /// `AppSettings::blocks_unrouted_host`): the console, internal and public
+    /// ingress hosts, the domain's apex, bare IPs, every other host and the
+    /// hosts the operator allows (in the `unrouted_hosts` setting or the
+    /// admin gate) keep reaching the console, so first access by IP and the
+    /// setup wizard still work. Nothing is refused until the external URL is
+    /// set, and the operator can turn the check off.
     /// Public ingest paths under `/api/_temps` work from any host, as for the
-    /// admin gate. Runs only for console fall-throughs: the route lookup is in
+    /// admin gate. So do the calls workers make (`is_worker_api_path`): a
+    /// worker keeps the address it joined with, and a 404 there would cut it
+    /// off from the control plane. Those calls still meet the admin gate and
+    /// their own token checks. Runs only for console fall-throughs: the route lookup is in
     /// memory and the settings read is cached.
     pub(super) async fn unrouted_application_host_stage(
         &self,
@@ -26,6 +32,7 @@ impl LoadBalancer {
         if ctx.private_route.is_some()
             || ctx.preview_route.is_some()
             || ctx.path.starts_with(ROUTE_PREFIX_TEMPS)
+            || crate::services::is_worker_api_path(&ctx.path)
             || self.is_public_ingress_request(&ctx.host)
             || self.upstream_resolver.has_route_for_host(&ctx.host).await
         {
@@ -44,7 +51,14 @@ impl LoadBalancer {
                 return Ok(Flow::Continue);
             }
         };
-        if !settings.is_application_host(&ctx.host) {
+        // A host the admin gate lists is the operator's own name for the
+        // console; the gate still decides who may reach it there.
+        if !settings.blocks_unrouted_host(&ctx.host)
+            || self
+                .admin_gate
+                .as_ref()
+                .is_some_and(|gate| gate.current().names_host(&ctx.host))
+        {
             return Ok(Flow::Continue);
         }
         debug!(
@@ -65,6 +79,7 @@ impl LoadBalancer {
         routing_status: &str,
     ) -> Result<Flow> {
         let mut response = ResponseHeader::build(StatusCode::NOT_FOUND, None)?;
+        self.mark_response_source(session, &mut response, ResponseSource::NoRoute)?;
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("X-Request-ID", &ctx.request_id)?;
         response.insert_header("Content-Type", "text/html; charset=utf-8")?;

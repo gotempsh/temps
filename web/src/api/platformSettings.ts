@@ -9,6 +9,7 @@ import type {
   AppSettingsResponse,
   LetsEncryptSettings,
   ScreenshotSettings,
+  UnroutedHostSettings,
 } from '@/api/client/types.gen'
 
 /**
@@ -247,6 +248,8 @@ export interface PlatformSettings extends AppSettingsResponse {
   public_ingress_url?: string | null
   letsencrypt: LetsEncryptSettings
   preview_domain: string
+  /** What an unused hostname under the preview domain answers. */
+  unrouted_hosts: UnroutedHostSettings
   /** Public address synced DNS records point at (IP → A/AAAA, else CNAME). */
   edge_target?: string | null
   cloudflare_new_projects: boolean
@@ -393,6 +396,7 @@ export function buildPlatformSettingsUpdateBody(
       public_ingress_url: updated.public_ingress_url ?? null,
       letsencrypt: updated.letsencrypt,
       preview_domain: updated.preview_domain,
+      unrouted_hosts: updated.unrouted_hosts,
       edge_target: updated.edge_target,
       cloudflare_new_projects: updated.cloudflare_new_projects,
       bunny_new_projects: updated.bunny_new_projects,

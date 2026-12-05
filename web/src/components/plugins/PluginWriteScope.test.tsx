@@ -69,6 +69,15 @@ test('a chosen service that is not on the list is still shown so it can be remov
   expect(markup).toContain('Service #42')
 })
 
+test('a chosen service stays visible and can be removed while the list fails', () => {
+  const failed = scope(writing({ write_project_ids: [7] }), {
+    servicesFailed: true,
+  })
+  expect(failed).toContain('Services could not be listed')
+  expect(failed).toContain('storefront')
+  expect(failed).not.toContain('reports')
+})
+
 test('loading, failing and a long list each explain themselves', () => {
   const limited = writing({ write_project_ids: [] })
   expect(scope(limited, { servicesLoading: true })).toContain(

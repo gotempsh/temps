@@ -47,7 +47,7 @@ export interface ProjectHealthInput {
 
 /** The slice of `ProjectMonitorHealth` this indicator reads. */
 export interface ProjectMonitorHealthInput {
-  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `not_applicable` | `no_monitors` */
+  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `not_applicable` | `unknown` | `no_monitors` */
   status: string
   runtime_status?: string | null
   runtime_reason?: string | null
@@ -181,7 +181,9 @@ function monitorIndicator(
           'Production runs a background worker with no port, so there is no uptime check to run.',
       }
     default:
-      // 'no_monitors', or a status this build does not know about.
+      // 'no_monitors', 'unknown' (no monitor could verify the application, so
+      // its traffic is the better answer), or a status this build does not
+      // know about.
       return null
   }
 }
@@ -233,6 +235,13 @@ export function projectHealthIndicator({
   // Zero requests is a real, reportable state — not a missing one. The backend
   // labels it "unknown" because it cannot compute an error rate from nothing.
   if (health.total_requests === 0) {
+    if (monitor?.status === 'unknown')
+      return {
+        tone: 'idle',
+        label: 'Unverified',
+        detail:
+          'The production uptime monitor could not check the application. Open Monitors to see why.',
+      }
     return {
       tone: 'idle',
       label: 'No traffic',

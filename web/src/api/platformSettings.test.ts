@@ -37,6 +37,18 @@ describe('buildPlatformSettingsUpdateBody', () => {
     )
   })
 
+  test('round-trips the unrouted host setting on unrelated saves', () => {
+    const unrouted_hosts = {
+      block: false,
+      allowed_hosts: ['workers.apps.example.com'],
+    }
+    const body = buildPlatformSettingsUpdateBody({
+      unrouted_hosts,
+    } as PlatformSettings)
+
+    expect(body.unrouted_hosts).toEqual(unrouted_hosts)
+  })
+
   test('round-trips the loopback JA4 header on unrelated saves', () => {
     const body = buildPlatformSettingsUpdateBody({
       loopback_ja4_header: 'x-ja4',

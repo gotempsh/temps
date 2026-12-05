@@ -330,7 +330,7 @@ instant-acme = "0.8.5"
 rcgen = { version = "0.14.8", features = ["x509-parser"] }
 # RUSTSEC-2026-0285: reject TLS 1.3 handshake messages across key changes.
 #
-# Crypto provider (ADR-125): Temps uses `aws_lc_rs`, taken from
+# Crypto provider (ADR-126): Temps uses `aws_lc_rs`, taken from
 # `temps_core::tls_provider`, never named at a call site.
 # `prefer-post-quantum` puts the X25519MLKEM768 hybrid first in that
 # provider's key exchange groups, so a connection uses it whenever the peer

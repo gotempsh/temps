@@ -830,7 +830,7 @@ mod tests {
     }
 
     /// A node and the node API, both on this release, exchange keys with the
-    /// post-quantum hybrid (ADR-125).
+    /// post-quantum hybrid (ADR-126).
     #[tokio::test]
     async fn a_node_and_the_node_api_agree_on_the_hybrid_key_exchange() {
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();
@@ -894,6 +894,11 @@ mod tests {
             "/api/internal/nodes/7/routes/snapshot",
             "/api/internal/nodes/7/routes/ack",
             "/api/internal/nodes/7/acme-challenge",
+            "/api/internal/nodes/7/ingress/connectors",
+            "/api/internal/nodes/7/ingress/status",
+            "/api/internal/nodes/7/ingress/prewarm/5",
+            "/api/internal/nodes/7/public-ingress/key",
+            "/api/internal/nodes/7/public-ingress/report",
             "/api/internal/nodes/7/network-policy",
             "/api/internal/nodes/7/egress-records",
             "/api/internal/nodes/7/dns/changes",
@@ -906,6 +911,8 @@ mod tests {
             "/api/internal/nodes/7/instances/3000000000/env",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
+            // The proxy lets these through on an unused application hostname.
+            assert!(temps_proxy::is_worker_api_path(allowed), "{allowed}");
         }
         for denied in [
             // ADR-102: removed; a worker only receives scoped credentials.

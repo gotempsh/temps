@@ -231,3 +231,47 @@ test("deployment ordering compares instants across offsets and fractional precis
     expect(() => parseFixtures({ deployments: [{ ...defaults.deployments[0], created_at }] })).toThrow("RFC3339");
   }
 });
+
+test("reads of the platform's API answer from fixtures, for what the manifest asks for", async () => {
+  const fixtures = parseFixtures({
+    api: [
+      {
+        permission: "vulnerability_scans:read",
+        path: "/projects/1/vulnerability-scans",
+        body: { data: [], total: 0 },
+      },
+    ],
+  });
+  const read = (host: MockHost, path: string, method = "GET") =>
+    host.call("api_call", { method, path, actor: "local-preview" });
+  const path = "/projects/1/vulnerability-scans";
+  const asking = new MockHost("example", "actor", [], fixtures, [
+    "vulnerability_scans:read",
+  ]);
+  expect(await read(asking, path)).toEqual({
+    status: 200,
+    body: '{"data":[],"total":0}',
+  });
+  expect(asking.capabilities().api_permissions).toEqual([
+    { permission: "vulnerability_scans:read" },
+  ]);
+  await expect(read(asking, "/projects/2/vulnerability-scans")).rejects.toThrow(
+    /No api fixture/,
+  );
+  await expect(read(asking, path, "POST")).rejects.toThrow(/Only reads/);
+  await expect(
+    read(new MockHost("example", "actor", [], fixtures), path),
+  ).rejects.toMatchObject({
+    code: "permission_denied",
+    reason: "not_requested",
+  });
+  expect(() => parseFixtures({ api: [{ path: "x" }] })).toThrow(/Fixture api/);
+});
+
+test("a request without a reason is accepted, as the platform accepts it", () => {
+  const asked = { name: "hello", version: "1.0.0", events: [], health_path: "/health", host_permissions: [] };
+  expect(manifest({ ...asked, api_permissions: [{ permission: "emails:read" }] }).api_permissions)
+    .toEqual([{ permission: "emails:read", reason: "" }]);
+  expect(() => manifest({ ...asked, api_permissions: [{ permission: "emails:read", reason: 7 }] }))
+    .toThrow(/invalid api_permissions/);
+});

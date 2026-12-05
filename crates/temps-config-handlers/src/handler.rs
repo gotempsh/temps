@@ -33,6 +33,7 @@ use temps_config::RateLimitSettings;
 use temps_config::RequestTimeoutSettings;
 use temps_config::ScreenshotSettings;
 use temps_config::SecurityHeadersSettings;
+use temps_config::UnroutedHostSettings;
 use temps_config::MAX_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR;
 use temps_config::MIN_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR;
 use temps_config::{
@@ -230,6 +231,33 @@ struct PlatformIdentityExposureUpdatedAudit {
 impl AuditOperation for PlatformIdentityExposureUpdatedAudit {
     fn operation_type(&self) -> String {
         "PLATFORM_IDENTITY_EXPOSURE_UPDATED".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// `UNROUTED_HOSTS_UPDATED`: which names under the application domain may
+/// reach the console and API changed, with both sides.
+#[derive(Debug, Clone, serde::Serialize)]
+struct UnroutedHostsUpdatedAudit {
+    context: AuditContext,
+    previous: UnroutedHostSettings,
+    new: UnroutedHostSettings,
+}
+
+impl AuditOperation for UnroutedHostsUpdatedAudit {
+    fn operation_type(&self) -> String {
+        "UNROUTED_HOSTS_UPDATED".to_string()
     }
     fn user_id(&self) -> Option<i32> {
         Some(self.context.user_id)
@@ -528,6 +556,9 @@ pub struct AppSettingsResponse {
     /// `GET /settings/public-ingress` for the effective value.
     pub public_ingress_url: Option<String>,
     pub preview_domain: String,
+    /// What a hostname under `preview_domain` that no application uses
+    /// answers, and the hostnames that still reach Temps.
+    pub unrouted_hosts: UnroutedHostSettings,
     /// Public edge target that synced DNS records point at (IP → A/AAAA, else CNAME).
     pub edge_target: Option<String>,
     /// Applies Cloudflare delivery only to future projects.
@@ -1230,6 +1261,7 @@ impl From<AppSettings> for AppSettingsResponse {
             internal_url: settings.internal_url,
             public_ingress_url: settings.public_ingress_url,
             preview_domain: settings.preview_domain,
+            unrouted_hosts: settings.unrouted_hosts,
             edge_target: settings.edge_target,
             cloudflare_new_projects: settings.cloudflare_new_projects,
             bunny_new_projects: settings.bunny_new_projects,
@@ -1576,6 +1608,18 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
         .route("/settings/update/check", post(check_for_update))
         .route("/settings/disk-status", get(get_disk_status))
         .route("/v1/platform/feature-maturity", get(get_feature_maturity))
+        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
+        .route("/settings/routes/refresh", post(refresh_route_table))
+        .route("/settings/public-ingress", get(get_public_ingress_status))
+        .merge(temps_auth::never_for_plugins(
+            token_routes(),
+            "Tokens that let a machine join",
+        ))
+}
+
+/// The tokens a machine joins the cluster with.
+fn token_routes() -> Router<Arc<SettingsState>> {
+    Router::new()
         .route("/settings/join-token/generate", post(generate_join_token))
         .route("/settings/join-token", delete(revoke_join_token))
         .route("/settings/join-token/status", get(get_join_token_status))
@@ -1587,9 +1631,6 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
             "/settings/enrollment-tokens/{id}",
             delete(revoke_enrollment_token),
         )
-        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
-        .route("/settings/routes/refresh", post(refresh_route_table))
-        .route("/settings/public-ingress", get(get_public_ingress_status))
 }
 
 /// Return the build-time compatibility promise for every user-facing feature.
@@ -4071,6 +4112,14 @@ async fn update_settings(
     settings.loopback_ja4_header =
         validate_loopback_ja4_header(settings.loopback_ja4_header.as_deref())?;
 
+    settings.unrouted_hosts.normalize().map_err(|error| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Settings Configuration")
+            .detail(format!("unrouted_hosts.allowed_hosts: {error}"))
+            .value("field", "unrouted_hosts.allowed_hosts")
+            .build()
+    })?;
+
     let next_expose_platform_identity = settings.expose_platform_identity();
     let next_trust_loopback_forwarded_ip = settings.trust_loopback_forwarded_ip();
     let previous_clickhouse_compression = stored_settings.clickhouse.compression;
@@ -4234,6 +4283,29 @@ async fn update_settings(
                         "Failed to create the platform response identity audit log: {}",
                         e
                     );
+                }
+            }
+            if saved.unrouted_hosts != saved.previous_unrouted_hosts {
+                info!(
+                    block = saved.unrouted_hosts.block,
+                    allowed_hosts = ?saved.unrouted_hosts.allowed_hosts,
+                    "Unrouted application host setting changed"
+                );
+                let unrouted_hosts_audit = UnroutedHostsUpdatedAudit {
+                    context: AuditContext {
+                        user_id: auth.user_id(),
+                        ip_address: Some(metadata.ip_address.clone()),
+                        user_agent: metadata.user_agent.clone(),
+                    },
+                    previous: saved.previous_unrouted_hosts,
+                    new: saved.unrouted_hosts,
+                };
+                if let Err(e) = app_state
+                    .audit_service
+                    .create_audit_log(&unrouted_hosts_audit)
+                    .await
+                {
+                    error!("Failed to create the unrouted hosts audit log: {}", e);
                 }
             }
             if next_trust_loopback_forwarded_ip != previous_trust_loopback_forwarded_ip
@@ -7845,6 +7917,42 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A plugin granted every read permission still learns nothing about the
+    /// tokens a machine joins with, while an administrator does.
+    #[tokio::test]
+    async fn join_and_enrollment_tokens_are_never_read_by_a_plugin() {
+        use tower::ServiceExt;
+        for uri in ["/settings/join-token/status", "/settings/enrollment-tokens"] {
+            let admin = guard_principal(temps_auth::Role::Admin);
+            let everything = || temps_auth::permissions::Permission::all();
+            let (plugin, delegation) = admin.delegated_to_plugin(
+                everything(),
+                everything()
+                    .into_iter()
+                    .map(|permission| (permission, temps_auth::GrantedProjects::All)),
+            );
+            for (auth, refused) in [(admin, false), (plugin, true)] {
+                let request = axum::http::Request::builder()
+                    .uri(uri)
+                    .extension(auth)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = unauthenticated_settings_router()
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status() == StatusCode::FORBIDDEN, refused, "{uri}");
+            }
+            assert!(
+                matches!(
+                    delegation.last_denial(),
+                    Some(temps_auth::DelegationDenial::NeverDelegable(_))
+                ),
+                "{uri}"
+            );
+        }
+    }
+
     /// #2081: admin A reads the settings, admin B saves a change, then A
     /// saves what it read with another field changed. A's save is refused
     /// with a 409 naming both revisions instead of reverting B's change.
@@ -8097,6 +8205,98 @@ mod tests {
                 && payload["previous_enabled"] == false
                 && payload["new_enabled"] == true
         }));
+    }
+
+    #[tokio::test]
+    async fn unrouted_host_settings_validate_authorize_and_audit() {
+        use tower::ServiceExt;
+        for (role, payload, expected) in [
+            (
+                temps_auth::Role::Reader,
+                r#"{"unrouted_hosts":{"block":false}}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                temps_auth::Role::Admin,
+                r#"{"unrouted_hosts":{"allowed_hosts":["https://a.example.com"]}}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                temps_auth::Role::Admin,
+                r#"{"unrouted_hosts":{"allowed_hosts":["Workers.Apps.Example.com."]}}"#,
+                StatusCode::OK,
+            ),
+        ] {
+            let now = chrono::Utc::now();
+            let row = temps_entities::settings::Model {
+                id: 1,
+                data: AppSettings::default().to_json(),
+                created_at: now,
+                updated_at: now,
+            };
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+                    .append_query_results(vec![vec![row]; 8])
+                    .append_exec_results([sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let audit = Arc::new(IdentityAudit::default());
+            let state = settings_test_state(db, audit.clone());
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(role))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".into(),
+                    user_agent: "test".into(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".into(),
+                    scheme: "http".into(),
+                    host: "localhost".into(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(payload))
+                .unwrap();
+            let response = configure_routes()
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+            let audited = audit.0.lock().unwrap().iter().any(|(event, payload)| {
+                let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+                event == "UNROUTED_HOSTS_UPDATED"
+                    && data["previous"]["allowed_hosts"] == serde_json::json!([])
+                    && data["new"]["allowed_hosts"]
+                        == serde_json::json!(["workers.apps.example.com"])
+                    && data["new"]["block"] == true
+            });
+            assert_eq!(audited, expected == StatusCode::OK);
+            if expected == StatusCode::OK {
+                let saved = state.config_service.get_settings().await.unwrap();
+                assert_eq!(
+                    saved.unrouted_hosts.allowed_hosts,
+                    ["workers.apps.example.com"]
+                );
+                assert!(saved.unrouted_hosts.block, "an omitted field is kept");
+            } else if expected == StatusCode::BAD_REQUEST {
+                let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(problem["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://a.example.com"));
+            }
+        }
     }
 
     #[tokio::test]

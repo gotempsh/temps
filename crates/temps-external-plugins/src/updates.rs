@@ -17,7 +17,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use temps_plugin_protocol::channel::PluginHostPermission;
-use temps_plugin_protocol::{PluginCapability, PluginManifest};
+use temps_plugin_protocol::{ApiPermissionRequest, PluginCapability, PluginManifest};
 use thiserror::Error;
 use utoipa::ToSchema;
 
@@ -48,6 +48,12 @@ pub struct AccessDifference {
     pub added_permissions: Vec<PluginHostPermission>,
     /// Permissions the update no longer asks for.
     pub removed_permissions: Vec<PluginHostPermission>,
+    /// Platform permissions the update newly asks to read with, and why.
+    /// Approving the update does not grant them.
+    pub added_api_permissions: Vec<ApiPermissionRequest>,
+    /// Platform permissions the update no longer asks for. They are taken
+    /// away when it is approved.
+    pub removed_api_permissions: Vec<String>,
     /// Classes of delegated API calls the update newly intends to make.
     pub added_capabilities: Vec<PluginCapability>,
     /// Routes the update newly serves without a Temps session.
@@ -84,6 +90,31 @@ impl AccessDifference {
         let removed_permissions = approved
             .map(|manifest| added(Some(&update.host_permissions), &manifest.host_permissions))
             .unwrap_or_default();
+        // By name: a new reason for the same permission is nothing more.
+        let api_names = |manifest: &PluginManifest| {
+            manifest
+                .api_permissions
+                .iter()
+                .map(|request| request.permission.clone())
+                .collect::<Vec<_>>()
+        };
+        let names_before = approved.map(api_names);
+        let names_after = api_names(update);
+        let new_names = added(names_before.as_deref(), &names_after)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        let mut shown = std::collections::HashSet::new();
+        let added_api_permissions = update
+            .api_permissions
+            .iter()
+            .filter(|request| {
+                new_names.contains(&request.permission) && shown.insert(&request.permission)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let removed_api_permissions = names_before
+            .map(|before| added(Some(&names_after), &before))
+            .unwrap_or_default();
         let added_capabilities = added(
             approved.map(|manifest| manifest.capabilities.as_slice()),
             &update.capabilities,
@@ -97,6 +128,7 @@ impl AccessDifference {
             &update.events,
         );
         let asks_for_more = !(added_permissions.is_empty()
+            && added_api_permissions.is_empty()
             && added_capabilities.is_empty()
             && added_public_paths.is_empty()
             && added_events.is_empty());
@@ -105,6 +137,8 @@ impl AccessDifference {
             version_to: update.version.clone(),
             added_permissions,
             removed_permissions,
+            added_api_permissions,
+            removed_api_permissions,
             added_capabilities,
             added_public_paths,
             added_events,
@@ -383,6 +417,53 @@ mod tests {
             [PluginHostPermission::EventsRead]
         );
         assert!(!difference.asks_for_more);
+    }
+
+    #[test]
+    fn a_platform_permission_is_compared_by_name_and_keeps_its_reason() {
+        let asks = |version: &str, asked: &[(&str, &str)]| {
+            let mut manifest = manifest(version);
+            manifest.api_permissions = asked
+                .iter()
+                .map(|(permission, reason)| ApiPermissionRequest {
+                    permission: (*permission).into(),
+                    reason: (*reason).into(),
+                })
+                .collect();
+            manifest
+        };
+        let approved = asks("1.0.0", &[("emails:read", "Counts bounces")]);
+
+        let more = asks(
+            "1.1.0",
+            &[
+                ("emails:read", "Counts bounces"),
+                ("vulnerability_scans:read", "Lists open findings"),
+                ("vulnerability_scans:read", "Again"),
+            ],
+        );
+        let difference = AccessDifference::between(Some(&approved), &more);
+        assert_eq!(
+            difference.added_api_permissions,
+            [ApiPermissionRequest {
+                permission: "vulnerability_scans:read".into(),
+                reason: "Lists open findings".into(),
+            }]
+        );
+        assert!(difference.asks_for_more);
+
+        let less = AccessDifference::between(Some(&more), &approved);
+        assert_eq!(less.removed_api_permissions, ["vulnerability_scans:read"]);
+        assert!(!less.asks_for_more);
+
+        // Another reason for the same permission gives it nothing more.
+        let reworded = asks("1.0.1", &[("emails:read", "Counts deliveries")]);
+        assert!(!AccessDifference::between(Some(&approved), &reworded).asks_for_more);
+        // Yet it is another manifest, so it is reviewed as one.
+        assert_ne!(
+            review_id("build-1", &approved).expect("review"),
+            review_id("build-1", &reworded).expect("review")
+        );
     }
 
     #[test]

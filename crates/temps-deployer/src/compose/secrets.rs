@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::{ComposeError, ComposeExecutor, CONTAINER_SECRETS_DIR};
+use super::{ComposeError, ComposeExecutor, PreviousStack, CONTAINER_SECRETS_DIR};
 use tracing::warn;
 use yaml_serde::Value as YamlValue;
 use yaml_serde::{Mapping, Value};
@@ -435,16 +435,35 @@ impl ComposeExecutor {
         }
     }
 
-    /// Remove only one not-yet-promoted secret generation. This is used when
-    /// preparation fails or is cancelled while the previous stack is still
-    /// serving; deleting the whole project directory would invalidate the
-    /// bind mounts of that live stack.
+    /// Give up a candidate generation that will not start. When the previous
+    /// stack was stopped for it, that is started again first.
+    pub async fn discard_generation(
+        &self,
+        project_name: &str,
+        generation: &str,
+    ) -> Result<PreviousStack, ComposeError> {
+        let previous = self.restore_previous_stack(project_name, generation).await;
+        match self
+            .cleanup_secret_generation(project_name, generation)
+            .await
+        {
+            Ok(()) => Ok(previous),
+            Err(error) => Err(error.with_previous_stack(&previous)),
+        }
+    }
+
+    /// Remove only one not-yet-promoted secret generation, and the repository
+    /// files copied for it. This is used when preparation fails or is
+    /// cancelled while the previous stack is still serving; deleting the whole
+    /// project directory would invalidate the bind mounts of that live stack.
     pub async fn cleanup_secret_generation(
         &self,
         project_name: &str,
         generation: &str,
     ) -> Result<(), ComposeError> {
         Self::validate_service_dir_name(generation)?;
+        self.discard_file_generation_or_defer(project_name, generation)
+            .await;
         let dir = self.secret_generation_dir(project_name, generation);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),

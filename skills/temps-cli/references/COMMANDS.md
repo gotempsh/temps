@@ -5035,6 +5035,7 @@ Manage external services (databases, caches, storage)
 - `remove` (`rm`) - Remove a service
 - `start` - Start a stopped service
 - `stop` - Stop a running service
+- `retry` - Retry creating a cluster service whose creation failed
 - `types` - List available service types
 - `projects` - List projects linked to a service
 - `update` - Update a service
@@ -5179,6 +5180,17 @@ Stop a running service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID | - | Yes |
+
+### `services retry`
+
+Retry creating a cluster service whose creation failed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Service ID | - | Yes |
+| `--member <role[@node]>` | Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable) | `` | No |
 
 ### `services types`
 
@@ -7889,7 +7901,7 @@ Manage uptime monitors for status pages
 - `status` - Get current status — all monitors for a project, or a single monitor by ID
 - `history` - Get monitor uptime history
 - `get-health` - Get monitor-based health summaries for multiple projects in a single query
-- `update` - Update a monitor's name, check interval or check path
+- `update` - Update a monitor's name, check interval, check path or healthy status codes
 - `get-bucketed-status` - Get bucketed status data for a monitor using TimescaleDB
 - `crons` - Crons commands
 - `http-checks` - Http checks commands
@@ -7919,6 +7931,7 @@ Create a new monitor for a project
 | `-i, --interval <seconds>` | Check interval in seconds (60, 300, 600, 900, 1800) | - | No |
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
+| `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -8051,7 +8064,7 @@ Get monitor-based health summaries for multiple projects in a single query
 
 ### `monitors update`
 
-Update a monitor's name, check interval or check path
+Update a monitor's name, check interval, check path or healthy status codes
 
 **Usage:** `monitors update <monitor-id> [options]`
 
@@ -8059,6 +8072,7 @@ Update a monitor's name, check interval or check path
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--accepted-statuses <value>` | Status code, class or range counted as healthy, e.g. 200, 2xx or 200-299 (replaces the list). Back to any response below 500: --set accepted_statuses=[] (repeatable) | - | No |
 | `--check-interval-seconds <n>` | How often to probe, in seconds. **Clamped, not rejected**, exactly like on create: values below 30 are... | - | No |
 | `--check-path <value>` | Path probed on the monitored environment; must start with '/' | - | No |
 | `--name <value>` | Display name; 1 to 255 characters after trimming | - | No |
@@ -21123,6 +21137,7 @@ Manage revenue integrations and import historical data
 
 **Subcommands:**
 
+- `connect` - Connect a payment provider: get its webhook URL and events, then save the signing secret
 - `import` - Import historical revenue data from a CSV export
 - `recent-events` - Recent ingested events for the activity feed
 - `list-integrations` - List revenue integrations for a project
@@ -21132,7 +21147,7 @@ Manage revenue integrations and import historical data
 - `import-invoices-csv` - Import a Stripe invoices CSV export
 - `import-subscriptions-csv` - Import a Stripe subscriptions CSV export
 - `rotate-token` - Rotate the webhook path token
-- `update-secret` - Replace the stored signing secret without rotating the webhook URL
+- `update-secret` - Set or replace the signing secret without rotating the webhook URL
 - `metrics-customers` - New + churned customers per bucket
 - `metrics-mrr` - Bucketed MRR timeseries for the revenue chart
 - `metrics-summary` - Current MRR / ARR / churn / ARPU for a project, in one currency
@@ -21140,6 +21155,18 @@ Manage revenue integrations and import historical data
 - `metrics-global-mrr` - Org-wide MRR total, summed across every project in the install
 - `metrics-global-summary` - Org-wide revenue summary: MRR, paid cash (30d + all-time), refunds, active subscriptions/customers, and..
 - `list-providers` - List registered providers (what the UI needs to render the "Connect" dropdown + its wizard instructions)
+
+### `revenue connect`
+
+Connect a payment provider: get its webhook URL and events, then save the signing secret
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--provider <name>` | Provider name, e.g. stripe (default: the only one available) | - | No |
+| `--json` | Output the integration, its webhook URL and events as JSON; never asks for the secret | - | No |
 
 ### `revenue import`
 
@@ -21212,8 +21239,8 @@ Create a new revenue integration
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--provider <value>` | Registered provider name, e.g. "stripe" [required] | - | No |
-| `--signing-secret-stdin` | Signing secret from the provider's dashboard [required] (read from stdin) | - | No |
-| `--signing-secret-file <path>` | Signing secret from the provider's dashboard [required] (read from a file) | - | No |
+| `--signing-secret-stdin` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from stdin) | - | No |
+| `--signing-secret-file <path>` | Signing secret from the provider's dashboard; leave it out to get the webhook URL first and set it with update-secret (read from a file) | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -21293,7 +21320,7 @@ Rotate the webhook path token
 
 ### `revenue update-secret`
 
-Replace the stored signing secret without rotating the webhook URL
+Set or replace the signing secret without rotating the webhook URL
 
 **Usage:** `revenue update-secret <integration-id> [options]`
 
@@ -24913,7 +24940,7 @@ Inspect or replace a plugin's host API permissions and AI limits
 **Subcommands:**
 
 - `get` - Show what a plugin asks for, what it is allowed, and what it can reach
-- `set` - Replace all host grants; --clear revokes all permissions immediately
+- `set` - Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 #### `plugin grants get`
 
@@ -24923,7 +24950,7 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 #### `plugin grants set`
 
-Replace all host grants; --clear revokes all permissions immediately
+Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
@@ -24934,11 +24961,13 @@ Replace all host grants; --clear revokes all permissions immediately
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
+| `--api <permissions...>` | Complete list of platform permissions to read with, each for every service or for some: vulnerability_scans:read=7,9. Omitted: as they are | - | No |
+| `--limit <permissions...>` | Complete list of host permissions limited to some services: deployments_read=7,9. Omitted: as they are | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
 | `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
 | `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
-| `--clear` | Revoke all host permissions | - | No |
+| `--clear` | Revoke everything the plugin was granted | - | No |
 
 ### `plugin services`
 

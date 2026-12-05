@@ -29,7 +29,7 @@ extracting or executing the binary:
 tag=v0.1.0
 archive=temps-linux-amd64.tar.gz
 identity="https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$tag"
-gh release download "$tag" --repo gotempsh/temps \
+gh release download "$tag" --repo gotempsh/temps --skip-existing \
   --pattern "$archive" --pattern "$archive.sigstore.json" \
   --pattern temps-sbom.spdx.json
 cosign verify-blob --bundle "$archive.sigstore.json" \
@@ -327,39 +327,68 @@ brew upgrade temps
 <CodeGroup>
 
 ```bash {{ title: 'Linux AMD64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-amd64.tar.gz
-tar -xzf temps-linux-amd64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-linux-amd64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'Linux ARM64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-arm64.tar.gz
-tar -xzf temps-linux-arm64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-linux-arm64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'macOS Intel' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-amd64.tar.gz
-tar -xzf temps-darwin-amd64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-darwin-amd64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'macOS Apple Silicon' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-arm64.tar.gz
-tar -xzf temps-darwin-arm64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-darwin-arm64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 </CodeGroup>
 
-`releases/latest` is the newest stable release. To install a specific release,
-replace `latest/download` with `download/<tag>` (for example
-`download/v0.1.0`), and [verify the archive](#verify-release-downloads) before
-extracting it.
+Set `TAG` to the release you want. Each sequence checks the archive's
+signature with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+before extracting it and stops if the check fails; see
+[Verify release downloads](#verify-release-downloads) for what is checked and
+for the SBOM and provenance attestations. A worker node must run the same
+release as its control plane: `temps --version` there prints its tag first,
+for example `temps v0.1.0-beta.67 (abc1234) built …` is `v0.1.0-beta.67`. Avoid
+`releases/latest/download/...`: it only ever serves the newest **stable**
+release, which can be far older than a beta or release-candidate control plane.
 
 ### Build from Source
 

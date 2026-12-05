@@ -69,6 +69,7 @@ impl DockerRuntime {
             }
         }
         Self {
+            scratch_dir: None,
             docker: handle,
             use_buildkit,
             network_name,
@@ -87,6 +88,14 @@ impl DockerRuntime {
             daemon_is_local: docker_host_is_local(docker_host.as_deref()),
             daemon_platform: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Write build contexts in `directory`, created when first needed. A
+    /// context holds the whole checkout, and the OS temp directory is RAM on
+    /// many distributions.
+    pub fn with_scratch_dir(mut self, directory: std::path::PathBuf) -> Self {
+        self.scratch_dir = Some(directory);
+        self
     }
 
     /// Extract the Docker client for operations returning `Result<_, DeployerError>`.

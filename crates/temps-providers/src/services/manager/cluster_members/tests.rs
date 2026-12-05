@@ -104,7 +104,92 @@ fn local_member_plan(container_name: &str) -> AddMemberPlan {
             resource_limits: Default::default(),
         },
         control_plane_address: None,
+        use_overlay_names: false,
     }
+}
+
+/// How a member is added follows how the cluster's members registered, not
+/// the hosts they happen to be on now.
+#[test]
+fn a_member_is_added_the_way_the_cluster_registered() {
+    let member = |role: &str, node_id: Option<i32>, overlay: bool| {
+        let mut model = service_member_model(1, 7, role);
+        model.node_id = node_id;
+        model.compute_ip = overlay.then(|| "10.202.255.2".to_string());
+        model
+    };
+    let one_host = [
+        member("monitor", None, true),
+        member("replica", None, true),
+        member("replica", None, true),
+    ];
+    let across_hosts = [
+        member("monitor", None, true),
+        member("replica", Some(3), true),
+        member("replica", Some(4), true),
+    ];
+    let overlay = MemberAddressing::OverlayNames;
+    let single = MemberAddressing::SingleHost;
+    let not_ready = MemberAddressing::HostAddresses {
+        reason: "node 'worker-2' has no cluster DNS resolver running".to_string(),
+    };
+    let names = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+    let by_overlay = names(&[
+        "orders-db-1.orders-db.temps.local",
+        "orders-db-2.orders-db.temps.local",
+    ]);
+    let by_container = names(&["postgres-orders-db-1", "postgres-orders-db-2"]);
+
+    // Registered by overlay names: kept even once every member is back on
+    // one host (its only worker member was removed).
+    assert_eq!(
+        add_uses_overlay_names(&single, &overlay, &one_host, Some(&by_overlay)),
+        Ok(true)
+    );
+    // ...and refused, with the reason, when the new member's host cannot.
+    let refused = add_uses_overlay_names(&not_ready, &not_ready, &across_hosts, Some(&by_overlay))
+        .expect_err("a member that cannot resolve the overlay names");
+    assert!(
+        refused.contains("no cluster DNS resolver running"),
+        "{refused}"
+    );
+    // Back on one host, that host must still serve the overlay names.
+    let refused = add_uses_overlay_names(&single, &not_ready, &one_host, Some(&by_overlay))
+        .expect_err("a single host without its resolver");
+    assert!(
+        refused.contains("no cluster DNS resolver running"),
+        "{refused}"
+    );
+    let refused = add_uses_overlay_names(&single, &single, &one_host, Some(&by_overlay))
+        .expect_err("overlay readiness unknown");
+    assert!(refused.contains("overlay names"), "{refused}");
+
+    // Registered under container names (created on one host): host
+    // addressing, with its reachability check, even across hosts now.
+    assert_eq!(
+        add_uses_overlay_names(&overlay, &overlay, &across_hosts, Some(&by_container)),
+        Ok(false)
+    );
+
+    // The monitor did not answer: judged from the members.
+    assert_eq!(
+        add_uses_overlay_names(&overlay, &overlay, &across_hosts, None),
+        Ok(true)
+    );
+    assert_eq!(
+        add_uses_overlay_names(&single, &overlay, &one_host, None),
+        Ok(false)
+    );
+    assert_eq!(
+        add_uses_overlay_names(&not_ready, &not_ready, &across_hosts, None),
+        Ok(false)
+    );
+    let mut monitor_off_overlay = across_hosts.clone();
+    monitor_off_overlay[0].compute_ip = None;
+    assert_eq!(
+        add_uses_overlay_names(&overlay, &overlay, &monitor_off_overlay, Some(&[])),
+        Ok(false)
+    );
 }
 
 /// #1385: the provisioning task claims each irreversible step on the

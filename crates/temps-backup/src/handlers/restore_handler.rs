@@ -433,7 +433,7 @@ async fn filter_accessible_restore_runs(
     )
     .await?;
 
-    let caller_is_admin = auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin);
+    let caller_is_admin = auth.bypasses_project_membership();
     let project_aware = auth.project_id().is_some() || app_state.project_access_checker.is_some();
 
     Ok(runs

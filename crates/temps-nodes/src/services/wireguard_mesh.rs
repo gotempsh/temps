@@ -12,6 +12,8 @@
 //! restart.
 
 use std::sync::Arc;
+
+use futures::StreamExt;
 use std::time::SystemTime;
 
 use sea_orm::DatabaseConnection;
@@ -19,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use temps_config::ConfigService;
 use temps_core::node_address::is_private_node_address;
 use temps_entities::nodes;
-use temps_network::mesh::{MeshError, MeshPeerStatus, MeshSettings, LIVE_HANDSHAKE};
+use temps_network::mesh::{
+    MeshError, MeshPeerStatus, MeshSettings, LIVE_HANDSHAKE, MESH_INTERFACE,
+};
 use temps_network::mesh_links::{self as ml, Hub, LinkState, Member};
 use utoipa::ToSchema;
 
@@ -349,18 +353,54 @@ impl WireguardMeshService {
         } else {
             (None, Vec::new())
         };
-        let nodes = self
-            .node_service
-            .list_all()
-            .await?
-            .into_iter()
+        let all_nodes = self.node_service.list_all().await?;
+        let connections: Vec<WireguardMeshNodeConnection> = all_nodes
+            .iter()
             .map(|node| {
                 let peer = peers.as_ref().and_then(|peers| {
                     node.mesh_wg_public_key
                         .as_deref()
                         .and_then(|key| peers.iter().find(|peer| peer.public_key == key))
                 });
-                let connection = node_connection(state, &node, peer, peers.is_some(), now);
+                node_connection(state, node, peer, peers.is_some(), now)
+            })
+            .collect();
+        // The handshake and the heartbeat (node to control plane) can both be
+        // fine while a host firewall on the node drops this server's
+        // connections to its agent, so dial the agent the way every
+        // operation does. Only over a live tunnel: otherwise the handshake
+        // check already says what is wrong.
+        // At most AGENT_PROBE_CONCURRENCY at once, in node order: a large
+        // fleet costs time (bounded by the timeout per batch), not sockets.
+        let targets: Vec<Option<String>> = all_nodes
+            .iter()
+            .zip(&connections)
+            .map(|(node, connection)| {
+                (*connection == WireguardMeshNodeConnection::Connected)
+                    .then(|| agent_probe_target(&node.agent_endpoint().dial_url))
+                    .flatten()
+            })
+            .collect();
+        let agent_probes: Vec<Option<(String, Result<(), AgentProbeFailure>)>> =
+            futures::stream::iter(targets)
+                .map(|target| async move {
+                    let target = target?;
+                    let result = probe_agent_api(&target).await;
+                    Some((target, result))
+                })
+                .buffered(AGENT_PROBE_CONCURRENCY)
+                .collect()
+                .await;
+        let nodes = all_nodes
+            .into_iter()
+            .zip(connections)
+            .zip(agent_probes)
+            .map(|((node, connection), agent_probe)| {
+                let peer = peers.as_ref().and_then(|peers| {
+                    node.mesh_wg_public_key
+                        .as_deref()
+                        .and_then(|key| peers.iter().find(|peer| peer.public_key == key))
+                });
                 let mut checks = node_checks(
                     connection,
                     &node,
@@ -371,6 +411,9 @@ impl WireguardMeshService {
                     handshake_error.as_deref(),
                     now,
                 );
+                if let Some((target, result)) = agent_probe {
+                    checks.push(agent_api_check(&node.name, &target, result));
+                }
                 checks.extend(links_check(node.id, &links, hub.as_ref()));
                 WireguardMeshNodeStatus {
                     node_id: node.id,
@@ -725,6 +768,101 @@ fn node_checks(
     checks
 }
 
+/// How long the status waits for a node's agent to accept a connection. A
+/// dropped SYN never answers; this bounds the status call, not the agent.
+const AGENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How many agents one status request dials at a time.
+const AGENT_PROBE_CONCURRENCY: usize = 8;
+
+/// Why this server could not open a connection to a node's agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentProbeFailure {
+    /// Nothing answered: something drops the packets.
+    TimedOut,
+    /// The host answered and refused: nothing listens on the port.
+    Refused,
+    Other(String),
+}
+
+/// `host:port` of an agent URL (`https://10.201.0.9:3100`), or `None` when
+/// it names no port to dial.
+fn agent_probe_target(dial_url: &str) -> Option<String> {
+    let rest = dial_url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| dial_url.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() || port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+        return None;
+    }
+    Some(authority.to_string())
+}
+
+async fn probe_agent_api(target: &str) -> Result<(), AgentProbeFailure> {
+    match tokio::time::timeout(AGENT_PROBE_TIMEOUT, tokio::net::TcpStream::connect(target)).await {
+        Err(_) => Err(AgentProbeFailure::TimedOut),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Err(AgentProbeFailure::Refused)
+        }
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Err(AgentProbeFailure::TimedOut)
+        }
+        Ok(Err(error)) => Err(AgentProbeFailure::Other(error.to_string())),
+    }
+}
+
+/// Whether this server reaches `name`'s agent API at `target`.
+fn agent_api_check(
+    name: &str,
+    target: &str,
+    result: Result<(), AgentProbeFailure>,
+) -> WireguardMeshCheck {
+    let (status, detail, fix) = match result {
+        Ok(()) => (
+            WireguardMeshCheckStatus::Pass,
+            format!("this server reaches it at {target}"),
+            None,
+        ),
+        Err(AgentProbeFailure::TimedOut) => (
+            WireguardMeshCheckStatus::Fail,
+            format!(
+                "no connection to {target} within {secs} s over a live tunnel; while this \
+                 lasts nothing can be created on or changed on {name}",
+                secs = AGENT_PROBE_TIMEOUT.as_secs()
+            ),
+            Some(format!(
+                "Connections to the agent go from this server to {name}, the opposite way \
+                 to its heartbeats, so a filter on that path drops them while the node looks \
+                 healthy. The mesh's own rules accept them; a host firewall on {name} with a \
+                 DROP policy (ufw, firewalld) is the usual cause. If one runs there, allow \
+                 inbound traffic on the mesh interface, for example \
+                 `sudo ufw allow in on {MESH_INTERFACE}`, then check again."
+            )),
+        ),
+        Err(AgentProbeFailure::Refused) => (
+            WireguardMeshCheckStatus::Fail,
+            format!("{name} refused the connection to {target}: nothing listens there"),
+            Some(format!(
+                "Make sure `temps agent` runs on {name} and listens on its mesh address."
+            )),
+        ),
+        Err(AgentProbeFailure::Other(error)) => (
+            WireguardMeshCheckStatus::Warn,
+            format!("could not connect to {target}: {error}"),
+            None,
+        ),
+    };
+    WireguardMeshCheck {
+        label: "Agent API".to_string(),
+        status,
+        detail,
+        fix,
+    }
+}
+
 fn describe_age(age: std::time::Duration) -> String {
     let secs = age.as_secs();
     if secs < 120 {
@@ -1050,6 +1188,69 @@ mod tests {
         assert!(
             checks.iter().all(|check| check.status == Pass),
             "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn agent_api_check_names_the_host_firewall_when_connections_get_no_answer() {
+        let dropped = agent_api_check(
+            "worker-2",
+            "10.201.0.9:3100",
+            Err(AgentProbeFailure::TimedOut),
+        );
+        assert_eq!(dropped.label, "Agent API");
+        assert_eq!(dropped.status, WireguardMeshCheckStatus::Fail);
+        assert!(
+            dropped.detail.contains("10.201.0.9:3100"),
+            "{}",
+            dropped.detail
+        );
+        let fix = dropped.fix.expect("a fix");
+        assert!(fix.contains("sudo ufw allow in on temps-wg0"), "{fix}");
+        assert!(fix.contains("worker-2"), "{fix}");
+
+        let refused = agent_api_check(
+            "worker-2",
+            "10.201.0.9:3100",
+            Err(AgentProbeFailure::Refused),
+        );
+        assert_eq!(refused.status, WireguardMeshCheckStatus::Fail);
+        assert!(refused
+            .fix
+            .unwrap()
+            .contains("`temps agent` runs on worker-2"));
+
+        let ok = agent_api_check("worker-2", "10.201.0.9:3100", Ok(()));
+        assert_eq!(ok.status, WireguardMeshCheckStatus::Pass);
+        assert!(ok.fix.is_none());
+    }
+
+    #[test]
+    fn agent_probe_target_takes_host_and_port_from_the_agent_url() {
+        assert_eq!(
+            agent_probe_target("https://10.201.0.9:3100").as_deref(),
+            Some("10.201.0.9:3100")
+        );
+        assert_eq!(
+            agent_probe_target("https://node.example.internal:3100/").as_deref(),
+            Some("node.example.internal:3100")
+        );
+        assert_eq!(agent_probe_target("https://10.201.0.9"), None);
+        assert_eq!(agent_probe_target("https://10.201.0.9:0"), None);
+        assert_eq!(agent_probe_target("10.201.0.9:3100"), None);
+    }
+
+    #[tokio::test]
+    async fn probe_agent_api_tells_a_listening_agent_from_a_closed_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let open = listener.local_addr().expect("addr").to_string();
+        assert_eq!(probe_agent_api(&open).await, Ok(()));
+        drop(listener);
+        assert_eq!(
+            probe_agent_api(&open).await,
+            Err(AgentProbeFailure::Refused)
         );
     }
 

@@ -65,6 +65,7 @@ export {
   HEADER_USER_ROLE,
   HEADER_REQUEST_ID,
   HEADER_AUTH_SIGNATURE,
+  HEADER_ACTOR_TOKEN,
   PLUGIN_CHANNEL_PATH,
 } from "./protocol.js";
 
@@ -86,6 +87,10 @@ export {
 
 // Types
 export type {
+  ApiAnswer,
+  ApiPermissionGrant,
+  ApiPermissionRequest,
+  DenialReason,
   PluginHostPermission,
   PluginActor,
   PluginHostCapabilities,

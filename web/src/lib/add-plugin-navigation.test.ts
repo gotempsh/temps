@@ -3,10 +3,10 @@
 
 import { expect, test } from 'bun:test'
 import {
-  addedPlugin,
-  addedPluginState,
   offeredImage,
   offeredImageState,
+  pluginPermissionsUrl,
+  pluginUpdateUrl,
 } from './add-plugin-navigation'
 
 test('the image a listing offers reaches the add page', () => {
@@ -18,11 +18,16 @@ test('the image a listing offers reaches the add page', () => {
   })
 })
 
-test('the plugin that was added reaches the list', () => {
-  expect(addedPlugin(addedPluginState('reports'))).toBe('reports')
+test('each plugin has a page for its permissions and one for its update', () => {
+  expect(pluginPermissionsUrl('reports')).toBe(
+    '/settings/plugins/reports/permissions'
+  )
+  expect(pluginUpdateUrl('reports')).toBe('/settings/plugins/reports/update')
+  // A name that is none cannot lead to another page.
+  expect(pluginUpdateUrl('../x')).toBe('/settings/plugins/..%2Fx/update')
 })
 
-test('any other state is neither', () => {
+test('any other state is none', () => {
   for (const state of [
     null,
     undefined,
@@ -30,10 +35,7 @@ test('any other state is neither', () => {
     {},
     { pluginImage: 'x' },
     { pluginImage: { image: 1 } },
-    { addedPlugin: '' },
-    { addedPlugin: 1 },
   ]) {
     expect(offeredImage(state)).toBeUndefined()
-    expect(addedPlugin(state)).toBeNull()
   }
 })

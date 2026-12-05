@@ -3,7 +3,7 @@
 
 import type { Command } from 'commander'
 import { registerNodesAdminCommands } from './admin.js'
-import { requireAuth } from '../../config/store.js'
+import { getApiUrl, requireAuth } from '../../config/store.js'
 import { setupClient, getErrorMessage } from '../../lib/api-client.js'
 import {
   nodeCapabilityGet,
@@ -98,12 +98,46 @@ export function describeConnection(connection: WireguardMeshNodeConnection): str
   }
 }
 
+/**
+ * The URL a node should join at: the configured external URL, but over
+ * HTTPS when this CLI reached the same host over HTTPS. A quick install
+ * stores `http://` while its console is served over HTTPS, and a join over
+ * plain HTTP would send the join token across the internet in clear text.
+ */
+export function joinUrlFor(
+  configured: string | null | undefined,
+  reachedUrl?: string
+): string | null {
+  const url = configured?.trim()
+  if (!url) return null
+  if (!reachedUrl) return url
+  try {
+    const join = new URL(url)
+    const reached = new URL(reachedUrl)
+    if (
+      join.protocol === 'http:' &&
+      reached.protocol === 'https:' &&
+      join.hostname === reached.hostname
+    ) {
+      join.protocol = 'https:'
+      // The HTTPS port is the one that answered, not the HTTP one
+      // (`:8080` behind HTTPS on 443, or HTTPS on `:8443`); the path stays.
+      join.port = reached.port
+      return join.toString().replace(/\/$/, '')
+    }
+  } catch {
+    // Not a URL: show it as configured.
+  }
+  return url
+}
+
 /** The `temps join` command for a node, over the internet or a private network. */
 export function joinCommand(
   mesh: Pick<WireguardMeshStatusResponse, 'join_url'>,
-  overInternet: boolean
+  overInternet: boolean,
+  reachedUrl?: string
 ): string {
-  const url = mesh.join_url ?? '<control-plane-url>'
+  const url = joinUrlFor(mesh.join_url, reachedUrl) ?? '<control-plane-url>'
   const address = overInternet ? '<worker-public-ip>' : '<worker-private-ip>'
   return `temps join ${url} <join-token> --private-address ${address}`
 }
@@ -937,7 +971,7 @@ function printMesh(mesh: WireguardMeshStatusResponse): void {
 
   newline()
   console.log(`  ${colors.muted('Join a node over the internet (it must reach this control plane):')}`)
-  console.log(`    ${joinCommand(mesh, true)}`)
+  console.log(`    ${joinCommand(mesh, true, getApiUrl())}`)
   console.log(`  ${colors.muted('Or pair a node this control plane can reach:')}`)
   console.log('    bunx @temps-sdk/cli nodes pair create --address <node-public-ip>')
   if (!mesh.join_url) {

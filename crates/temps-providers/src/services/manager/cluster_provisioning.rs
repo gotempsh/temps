@@ -37,7 +37,182 @@ fn member_container_ready(running: bool, health: Option<&str>) -> bool {
     }
 }
 
+/// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
+/// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
+/// The host address control-plane members publish on for members on
+/// workers, from `lookup` (`control_plane_member_address`). Members that
+/// reach each other by overlay names only fall back to it, so without one
+/// they are not published on a host address rather than refused; with host
+/// addressing it is required and its error stands.
+pub(super) fn control_plane_address_for_members(
+    cluster_name: &str,
+    lookup: Result<std::net::IpAddr, ExternalServiceError>,
+    overlay_names: bool,
+) -> Result<Option<std::net::IpAddr>, ExternalServiceError> {
+    match lookup {
+        Ok(address) => Ok(Some(address)),
+        Err(error) if overlay_names => {
+            debug!(
+                cluster = cluster_name,
+                %error,
+                "Not publishing control-plane cluster members on a host address; \
+                 members use their overlay names"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
+    format!("{service_name}-{ordinal}.{service_name}.temps.local")
+}
+
+/// How the members of a cluster address each other in pg_auto_failover
+/// (the monitor URI the data nodes dial, and the `--hostname` every member
+/// registers under, which the monitor and the other members dial back).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MemberAddressing {
+    /// Every member is on one host: container names resolve through
+    /// Docker's embedded DNS (or the host address, for a single worker).
+    SingleHost,
+    /// Members on different hosts use their `*.temps.local` names, which
+    /// every node's resolver answers with the member's overlay IP. Traffic
+    /// stays on the overlay, container to container.
+    OverlayNames,
+    /// Members on different hosts use their hosts' addresses (the worker's
+    /// private address, the control plane's private or mesh address),
+    /// because the overlay names cannot be relied on. `reason` says why.
+    HostAddresses { reason: String },
+}
+
+/// Decide how the members of a cluster placed on `placements` address each
+/// other, given `readiness`, the hosts' [`overlay_readiness_of`].
+///
+/// A cluster that spans hosts uses the members' overlay names whenever every
+/// host involved reports its overlay up and its resolver running. The host
+/// addresses are a fallback only: a container's new connection to another
+/// host's private or mesh address leaves through that host's forward path,
+/// which the WireGuard mesh lockdown drops (it lets only replies out of the
+/// tunnel). That is how a cluster with a control-plane monitor and two worker
+/// data nodes ran three healthy containers while the monitor never saw a
+/// single data node register.
+pub(super) fn select_member_addressing(
+    placements: &[Option<i32>],
+    readiness: MemberAddressing,
+) -> MemberAddressing {
+    if spans_one_host(placements) {
+        MemberAddressing::SingleHost
+    } else {
+        readiness
+    }
+}
+
+/// Every member in `placements` is on the same host.
+fn spans_one_host(placements: &[Option<i32>]) -> bool {
+    placements.iter().collect::<BTreeSet<_>>().len() <= 1
+}
+
+/// Whether every host in `placements` can serve overlay names, however many
+/// hosts there are: `OverlayNames`, or `HostAddresses` naming what is
+/// missing. `nodes` holds the rows of the worker nodes in `placements`. Never `SingleHost`. A cluster whose members registered by
+/// overlay names needs this even when all of them are on one host now.
+pub(super) fn overlay_readiness_of(
+    placements: &[Option<i32>],
+    nodes: &[nodes::Model],
+    control_plane_overlay_ready: bool,
+    control_plane_resolver_running: bool,
+) -> MemberAddressing {
+    let hosts: BTreeSet<Option<i32>> = placements.iter().copied().collect();
+    let mut missing: Vec<String> = Vec::new();
+    for host in &hosts {
+        match host {
+            None => {
+                if !control_plane_overlay_ready {
+                    missing.push("the control plane's overlay is not ready".to_string());
+                }
+                if !control_plane_resolver_running {
+                    missing.push(
+                        "the control plane's cluster DNS resolver is not running".to_string(),
+                    );
+                }
+            }
+            Some(node_id) => match nodes.iter().find(|node| node.id == *node_id) {
+                None => missing.push(format!("node {node_id} has no record")),
+                Some(node) => {
+                    if node.overlay_status.as_deref() != Some("ready") {
+                        missing.push(format!(
+                            "node '{}' has not reported its overlay ready (status: {})",
+                            node.name,
+                            node.overlay_status.as_deref().unwrap_or("never reported")
+                        ));
+                    }
+                    if node.dns_resolver_running != Some(true) {
+                        missing.push(format!(
+                            "node '{}' has not reported its DNS resolver running",
+                            node.name
+                        ));
+                    }
+                }
+            },
+        }
+    }
+    if missing.is_empty() {
+        MemberAddressing::OverlayNames
+    } else {
+        MemberAddressing::HostAddresses {
+            reason: missing.join("; "),
+        }
+    }
+}
+
 impl ExternalServiceManager {
+    /// How the members placed on `placements` address each other; see
+    /// [`select_member_addressing`]. Reads the worker nodes involved in one
+    /// query, the control plane's overlay state, and whether this process's
+    /// cluster DNS resolver is up.
+    pub(super) async fn member_addressing(
+        &self,
+        placements: &[Option<i32>],
+    ) -> Result<MemberAddressing, ExternalServiceError> {
+        if spans_one_host(placements) {
+            return Ok(MemberAddressing::SingleHost);
+        }
+        self.overlay_readiness(placements).await
+    }
+
+    /// [`overlay_readiness_of`] for `placements`, read from the nodes, the
+    /// control plane's network row and its resolver.
+    pub(super) async fn overlay_readiness(
+        &self,
+        placements: &[Option<i32>],
+    ) -> Result<MemberAddressing, ExternalServiceError> {
+        let hosts: BTreeSet<Option<i32>> = placements.iter().copied().collect();
+        let node_ids: Vec<i32> = hosts.iter().flatten().copied().collect();
+        let worker_nodes = if node_ids.is_empty() {
+            Vec::new()
+        } else {
+            nodes::Entity::find()
+                .filter(nodes::Column::Id.is_in(node_ids))
+                .all(self.db.as_ref())
+                .await?
+        };
+        let control_plane_overlay_ready = if hosts.contains(&None) {
+            temps_entities::network_config::Entity::find_by_id(1)
+                .one(self.db.as_ref())
+                .await?
+                .is_some_and(|cfg| cfg.control_plane_overlay_ready)
+        } else {
+            false
+        };
+        Ok(overlay_readiness_of(
+            placements,
+            &worker_nodes,
+            control_plane_overlay_ready,
+            self.cluster_dns_servers().is_some(),
+        ))
+    }
+
     /// The address control-plane members of a cluster that also has worker
     /// members advertise to those workers, and publish their ports on.
     ///
@@ -363,17 +538,40 @@ impl ExternalServiceManager {
         // from another host's Docker network — and must publish their port
         // on that IP, not only on loopback.
         let has_remote_members = member_requests.iter().any(|m| m.node_id.is_some());
+        let placements: Vec<Option<i32>> = member_requests.iter().map(|m| m.node_id).collect();
+        let addressing = self.member_addressing(&placements).await?;
         let control_plane_address: Option<std::net::IpAddr> =
-            if Self::cluster_spans_control_plane_and_workers(member_requests) {
-                Some(self.control_plane_member_address(&service.name).await?)
-            } else {
+            if !Self::cluster_spans_control_plane_and_workers(member_requests) {
                 None
+            } else {
+                control_plane_address_for_members(
+                    &service.name,
+                    self.control_plane_member_address(&service.name).await,
+                    addressing == MemberAddressing::OverlayNames,
+                )?
             };
         let local_private_ip = control_plane_address.map(|ip| ip.to_string());
+        match &addressing {
+            MemberAddressing::OverlayNames => info!(
+                service_id,
+                cluster = %service.name,
+                "Cluster spans hosts: members address each other by their overlay names"
+            ),
+            MemberAddressing::HostAddresses { reason } => warn!(
+                service_id,
+                cluster = %service.name,
+                reason = %reason,
+                "Cluster spans hosts but members cannot use their overlay names; falling back \
+                 to host addresses, which containers may be unable to reach across the mesh"
+            ),
+            MemberAddressing::SingleHost => {}
+        }
 
         let mut member_specs = Vec::new();
         for (i, member) in member_requests.iter().enumerate() {
-            let hostname: Option<String> = if let Some(node_id) = member.node_id {
+            let hostname: Option<String> = if addressing == MemberAddressing::OverlayNames {
+                Some(cluster_member_fqdn(&service.name, i as i32))
+            } else if let Some(node_id) = member.node_id {
                 // Look up the node's private address for inter-member communication
                 let node = nodes::Entity::find_by_id(node_id)
                     .one(self.db.as_ref())
@@ -494,6 +692,9 @@ impl ExternalServiceManager {
             node_id: Option<i32>,
         }
         let mut created_members: Vec<CreatedMember> = Vec::new();
+        // Members whose DNS records were published, removed again on rollback
+        // so a name never outlives the container it points at.
+        let mut published_dns_members: Vec<i32> = Vec::new();
         // The member being worked on, so a failure is recorded on its row.
         let mut current_member_id: Option<i32> = None;
 
@@ -655,6 +856,119 @@ impl ExternalServiceManager {
                     node_id: spec.node_id,
                 });
 
+                // Compute the FQDN for this member (ADR-011). Registered in the
+                // internal DNS registry below regardless of topology — cheap,
+                // and useful the moment an operator later flips
+                // `AppSettings.cluster_dns.enabled` on. Registered before the
+                // monitor's readiness wait: with overlay addressing the
+                // monitor's own `--hostname` is this name, which it resolves
+                // while it initialises.
+                let member_fqdn = cluster_member_fqdn(&service.name, spec.ordinal);
+
+                // What we actually persist as `service_members.hostname` --
+                // and therefore what `build_cluster_env_vars_for_resource`
+                // puts in the multi-host `POSTGRES_URL` every linked app
+                // gets -- must be something a *client container* can
+                // actually resolve today, not just something registered in
+                // a DNS zone. See `resolve_member_hostname`'s doc comment
+                // for the full reasoning (FQDN only once the cluster spans
+                // hosts; plain container name otherwise).
+                let member_hostname = Self::resolve_member_hostname(
+                    has_remote_members,
+                    &member_fqdn,
+                    &result.container_name,
+                );
+
+                // Register the per-member A record (ADR-011, Tier 2).
+                self.claim_provisioning_step(
+                    member_model.id,
+                    member_provisioning_step::REGISTERING_DNS,
+                )
+                .await?;
+                //
+                // Local members are directly reachable from application
+                // containers on `temps-app-network`; their loopback-only host
+                // port is intentionally *not* reachable through the node's
+                // underlay address. Remote members still prefer their overlay
+                // IP and otherwise use the underlay/host-port fallback.
+                // Members that reach each other by overlay names need this one
+                // on the overlay: any other address is unreachable from the
+                // other hosts' containers.
+                if addressing == MemberAddressing::OverlayNames && compute_ip.is_none() {
+                    return Err(ExternalServiceError::InitializationFailed {
+                        id: service_id,
+                        reason: format!(
+                            "cluster member '{}' did not get an address on the cross-node \
+                             overlay, so members on other hosts cannot reach it by its name {}",
+                            result.container_name, member_fqdn
+                        ),
+                    });
+                }
+                let (record_ip, record_port) = self
+                    .resolve_member_dns_endpoint(
+                        spec.node_id,
+                        compute_ip.as_deref(),
+                        &result.container_name,
+                        host_port,
+                        member_port,
+                    )
+                    .await
+                    .map(|(ip, port)| (Some(ip), port))
+                    .unwrap_or((None, member_port as i32));
+
+                if let Some(ip) = record_ip {
+                    let draft = temps_dns::EndpointDraft {
+                        fqdn: member_fqdn.clone(),
+                        record_type: temps_dns::InternalRecordType::A,
+                        target_ip: Some(ip.clone()),
+                        target_port: Some(record_port),
+                        ttl: 30,
+                        owner_kind: temps_dns::InternalOwnerKind::ServiceMember,
+                        owner_id: member_model.id as i64,
+                        node_id: spec.node_id,
+                    };
+                    if let Err(e) = self
+                        .dns_registry
+                        .replace_endpoints_for_owner(
+                            temps_dns::InternalOwnerKind::ServiceMember,
+                            member_model.id as i64,
+                            &[draft],
+                        )
+                        .await
+                    {
+                        // Over the overlay the other members find this one by
+                        // its name only, so without the record it is
+                        // unreachable: fail it rather than mark it running.
+                        if addressing == MemberAddressing::OverlayNames {
+                            return Err(ExternalServiceError::InitializationFailed {
+                                id: service_id,
+                                reason: format!(
+                                    "could not publish the DNS name {} of cluster member '{}': {}",
+                                    member_fqdn, result.container_name, e
+                                ),
+                            });
+                        }
+                        warn!(
+                            service_id,
+                            member_id = member_model.id,
+                            fqdn = %member_fqdn,
+                            ip = %ip,
+                            error = %e,
+                            "Failed to register DNS record for cluster member"
+                        );
+                    } else {
+                        published_dns_members.push(member_model.id);
+                        info!(
+                            service_id,
+                            member_id = member_model.id,
+                            fqdn = %member_fqdn,
+                            ip = %ip,
+                            port = record_port,
+                            "Registered DNS A record for cluster member"
+                        );
+                    }
+                }
+
                 // Wait for the member to be healthy before proceeding to the next
                 // This is important: monitor must be healthy before data nodes register
                 if is_role_monitor(&spec.role) {
@@ -682,29 +996,6 @@ impl ExternalServiceManager {
                     })?;
                 }
 
-                // Compute the FQDN for this member (ADR-011). Registered in the
-                // internal DNS registry below regardless of topology — cheap,
-                // and useful the moment an operator later flips
-                // `AppSettings.cluster_dns.enabled` on.
-                let member_fqdn = format!(
-                    "{}-{}.{}.temps.local",
-                    service.name, spec.ordinal, service.name
-                );
-
-                // What we actually persist as `service_members.hostname` --
-                // and therefore what `build_cluster_env_vars_for_resource`
-                // puts in the multi-host `POSTGRES_URL` every linked app
-                // gets -- must be something a *client container* can
-                // actually resolve today, not just something registered in
-                // a DNS zone. See `resolve_member_hostname`'s doc comment
-                // for the full reasoning (FQDN only once the cluster spans
-                // hosts; plain container name otherwise).
-                let member_hostname = Self::resolve_member_hostname(
-                    has_remote_members,
-                    &member_fqdn,
-                    &result.container_name,
-                );
-
                 // Update member record with container info and "running" status,
                 // plus the resolvable hostname and overlay IP (if any).
                 let member_id = member_model.id;
@@ -712,71 +1003,10 @@ impl ExternalServiceManager {
                 member_update.container_id = Set(Some(container_id));
                 member_update.port = Set(host_port);
                 member_update.status = Set("running".to_string());
-                member_update.provisioning_step =
-                    Set(Some(member_provisioning_step::REGISTERING_DNS.to_string()));
                 member_update.hostname = Set(Some(member_hostname));
                 member_update.compute_ip = Set(compute_ip.clone());
                 member_update.updated_at = Set(Utc::now());
                 member_update.update(self.db.as_ref()).await?;
-
-                // Register the per-member A record (ADR-011, Tier 2).
-                //
-                // Local members are directly reachable from application
-                // containers on `temps-app-network`; their loopback-only host
-                // port is intentionally *not* reachable through the node's
-                // underlay address. Remote members still prefer their overlay
-                // IP and otherwise use the underlay/host-port fallback.
-                let (record_ip, record_port) = self
-                    .resolve_member_dns_endpoint(
-                        spec.node_id,
-                        compute_ip.as_deref(),
-                        &result.container_name,
-                        host_port,
-                        member_port,
-                    )
-                    .await
-                    .map(|(ip, port)| (Some(ip), port))
-                    .unwrap_or((None, member_port as i32));
-
-                if let Some(ip) = record_ip {
-                    let draft = temps_dns::EndpointDraft {
-                        fqdn: member_fqdn.clone(),
-                        record_type: temps_dns::InternalRecordType::A,
-                        target_ip: Some(ip.clone()),
-                        target_port: Some(record_port),
-                        ttl: 30,
-                        owner_kind: temps_dns::InternalOwnerKind::ServiceMember,
-                        owner_id: member_id as i64,
-                        node_id: spec.node_id,
-                    };
-                    if let Err(e) = self
-                        .dns_registry
-                        .replace_endpoints_for_owner(
-                            temps_dns::InternalOwnerKind::ServiceMember,
-                            member_id as i64,
-                            &[draft],
-                        )
-                        .await
-                    {
-                        warn!(
-                            service_id,
-                            member_id,
-                            fqdn = %member_fqdn,
-                            ip = %ip,
-                            error = %e,
-                            "Failed to register DNS record for cluster member"
-                        );
-                    } else {
-                        info!(
-                            service_id,
-                            member_id,
-                            fqdn = %member_fqdn,
-                            ip = %ip,
-                            port = record_port,
-                            "Registered DNS A record for cluster member"
-                        );
-                    }
-                }
                 self.claim_provisioning_step(member_id, member_provisioning_step::DONE)
                     .await?;
             }
@@ -813,6 +1043,24 @@ impl ExternalServiceManager {
                         member_id,
                         "Failed to record the cluster member's provisioning error: {}",
                         db_err
+                    );
+                }
+            }
+
+            for member_id in &published_dns_members {
+                if let Err(dns_err) = self
+                    .dns_registry
+                    .delete_by_owner(
+                        temps_dns::InternalOwnerKind::ServiceMember,
+                        *member_id as i64,
+                    )
+                    .await
+                {
+                    warn!(
+                        service_id,
+                        member_id,
+                        error = %dns_err,
+                        "Rollback: failed to delete the cluster member's DNS record"
                     );
                 }
             }

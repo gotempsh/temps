@@ -408,6 +408,9 @@ mod public_repo_tests {
             .repo_name(test_case.repo_name.to_string())
             .git_provider_connection_id(0)
             .branch_ref(test_case.branch.to_string())
+            .scratch_root(temps_deployments::scratch::DeploymentScratchRoot::new(
+                &std::env::temp_dir(),
+            ))
             .build(git_manager)
             .map_err(|e| format!("Failed to create download job: {}", e))?;
 
