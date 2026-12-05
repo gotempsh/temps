@@ -985,13 +985,14 @@ async fn run(
                     .map(|alloc| alloc.node_id.clone())
                     .unwrap_or_default();
                 if let Some((built, _)) = &manager {
-                    let built_names = built.config().overlay_names();
-                    if built_names != names {
-                        renamed_from = Some(PreviousOverlay {
-                            node_id: node_id.clone(),
-                            names: built_names,
-                            peer_subnets: applied_peer_subnets.clone(),
-                        });
+                    if let Some(previous) = retire_renamed_overlay(
+                        built.config().overlay_names(),
+                        &names,
+                        &node_id,
+                        &applied_peer_subnets,
+                        &route_sweep_tx,
+                    ) {
+                        renamed_from = Some(previous);
                         manager = None;
                         bootstrapped = None;
                     }
@@ -1196,6 +1197,34 @@ impl PreviousOverlay {
                 .collect(),
         })
     }
+}
+
+/// The overlay this node built runs under other names than the snapshot's
+/// (ADR 059): what the sync loop must release before building the renamed
+/// one, or `None` when the names match.
+///
+/// The published route target is withdrawn first. It installs routes
+/// through the overlay being retired, so the route reconciler drops any
+/// work it is doing with it, and a container that starts on the old network
+/// meanwhile gets no routes through it. `apply` publishes the replacement
+/// once the renamed overlay is up; until then, and if building it fails,
+/// there is none.
+fn retire_renamed_overlay(
+    built: OverlayNames,
+    names: &OverlayNames,
+    node_id: &str,
+    applied_peer_subnets: &[Ipv4Net],
+    route_sweep: &tokio::sync::watch::Sender<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<PreviousOverlay> {
+    if &built == names {
+        return None;
+    }
+    route_sweep.send_replace(None);
+    Some(PreviousOverlay {
+        node_id: node_id.to_string(),
+        names: built,
+        peer_subnets: applied_peer_subnets.to_vec(),
+    })
 }
 
 /// Make room for a renamed overlay (ADR 059): release the previous overlay's
@@ -3499,6 +3528,46 @@ mod tests {
             ..snapshot
         };
         assert_eq!(PreviousOverlay::from_snapshot(&unallocated), None);
+    }
+
+    /// A renamed overlay withdraws the route target before the old one is
+    /// released, so no route work continues through it; an unchanged name
+    /// keeps the target (a poll failure that leaves the overlay intact
+    /// must not stop route repairs).
+    #[test]
+    fn retiring_a_renamed_overlay_withdraws_its_route_target() {
+        let old = OverlayNames::new("temps0").unwrap();
+        let renamed = OverlayNames::new("temps1").unwrap();
+        let subnets = vec![Ipv4Net::from_str("172.20.6.0/24").unwrap()];
+        let target = crate::stranded_start::RouteSweep {
+            overlay_network: old.docker_network.clone(),
+            bridge_gateway: "172.20.5.1".into(),
+            peers: Vec::new(),
+        };
+        let (route_sweep, routes) = tokio::sync::watch::channel(Some(target.clone()));
+
+        assert_eq!(
+            retire_renamed_overlay(old.clone(), &old, "node-42", &subnets, &route_sweep),
+            None
+        );
+        assert_eq!(*routes.borrow(), Some(target));
+
+        let previous =
+            retire_renamed_overlay(old.clone(), &renamed, "node-42", &subnets, &route_sweep)
+                .unwrap();
+        assert_eq!(
+            previous,
+            PreviousOverlay {
+                node_id: "node-42".into(),
+                names: old,
+                peer_subnets: subnets,
+            }
+        );
+        assert_eq!(
+            *routes.borrow(),
+            None,
+            "no route work through the old overlay"
+        );
     }
 
     // ADR-024: cluster_dns_enabled must default to false when the field is
