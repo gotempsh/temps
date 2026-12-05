@@ -275,11 +275,10 @@ impl GcpProvider {
     fn sign_rs256(&self, message: &str, private_key_pem: &str) -> Result<Vec<u8>, DnsError> {
         use rsa::pkcs1v15::SigningKey;
         use rsa::pkcs8::DecodePrivateKey;
+        use rsa::sha2::Sha256;
         use rsa::signature::{SignatureEncoding, Signer};
-        use rsa::RsaPrivateKey;
-        use sha2_010::Sha256;
 
-        let private_key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
+        let private_key = rsa::PrivateKey::from_pkcs8_pem(private_key_pem)
             .map_err(|e| DnsError::InvalidCredentials(format!("Invalid private key: {}", e)))?;
 
         let signing_key = SigningKey::<Sha256>::new_unprefixed(private_key);
