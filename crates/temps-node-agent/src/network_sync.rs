@@ -2147,8 +2147,12 @@ pub struct InternalProxyTarget {
     pub address: std::net::SocketAddr,
 }
 
-/// `Ok(None)` when the snapshot has no overlay allocation yet (cluster
-/// networking off, or the agent has not synced): there is no bridge to call.
+/// `Ok(None)` when there is nothing to call: the snapshot has no overlay
+/// allocation yet (cluster networking off, or the agent has not synced), or
+/// cluster DNS is off. Without cluster DNS no internal name resolves and the
+/// agent does not open the proxy's port in the host firewall, so a probe would
+/// fail on a default-drop host and advise opening a port for a feature that is
+/// off.
 pub fn internal_proxy_target(config: &AgentConfig) -> Result<Option<InternalProxyTarget>, String> {
     let path = snapshot_path(config);
     let snapshot =
@@ -2159,6 +2163,9 @@ pub fn internal_proxy_target(config: &AgentConfig) -> Result<Option<InternalProx
 fn internal_proxy_target_of(
     snapshot: &WirePeerListResponse,
 ) -> Result<Option<InternalProxyTarget>, String> {
+    if !snapshot.cluster_dns_enabled {
+        return Ok(None);
+    }
     let Some(alloc) = snapshot.alloc.as_ref() else {
         return Ok(None);
     };
@@ -3441,6 +3448,12 @@ mod tests {
                 address: "172.20.5.1:80".parse().unwrap(),
             }))
         );
+
+        // Cluster DNS off: no name resolves and the port is not opened, so
+        // there is nothing to probe (and no port to advise opening).
+        snapshot.cluster_dns_enabled = false;
+        assert_eq!(internal_proxy_target_of(&snapshot), Ok(None));
+        snapshot.cluster_dns_enabled = true;
 
         alloc.bridge_address = "not-an-address".into();
         snapshot.alloc = Some(alloc);
