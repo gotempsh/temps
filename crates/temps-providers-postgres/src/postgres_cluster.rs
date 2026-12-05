@@ -521,9 +521,16 @@ fi"#;
 /// psql (`:'var'`) and `format()` (`%I` / `%L`), never spliced as text, so
 /// any user-chosen password is safe. `password_encryption` is pinned so
 /// the stored password is always a SCRAM verifier.
+///
+/// `app_password` is read by psql itself from `POSTGRES_PASSWORD` (the
+/// fixed backquoted `printenv` below), not passed as `-v app_password=...`:
+/// a process's arguments are readable by every process in the container
+/// through `/proc/<pid>/cmdline`, its environment is not. Backquote
+/// expansion in `\set` works in every psql version (`\getenv` needs 15+).
 macro_rules! app_user_sql {
     () => {
-        r#"SET password_encryption = 'scram-sha-256';
+        r#"\set app_password `printenv POSTGRES_PASSWORD`
+SET password_encryption = 'scram-sha-256';
 SELECT format('CREATE ROLE %I LOGIN SUPERUSER', :'app_user')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_user')\gexec
 SELECT format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', :'app_user', :'app_password')\gexec
@@ -568,24 +575,31 @@ pub const SUPERUSER_APPLY_FAILED_EXIT: i64 = 5;
 /// neither break nor extend the SQL. The file is made readable to the
 /// `postgres` user `gosu` drops to (it is created 600 root:root), and psql's
 /// output is discarded because an error can echo the statement.
+///
+/// Every psql call is bounded (`connect_timeout`, `lock_timeout`,
+/// `statement_timeout` through `PGCONNECT_TIMEOUT` / `PGOPTIONS`), so a
+/// statement queued behind a lock on `pg_authid` fails instead of stalling
+/// the entrypoint loop or the control plane's repair; the next attempt
+/// retries it.
 const NODE_APP_USER_APPLY_FN: &str = concat!(
     r#"temps_apply_app_user() {
   local IN_RECOVERY SQL_FILE STATUS=0
-  IN_RECOVERY=$(gosu postgres psql -X -At -p "$NODE_PORT" -d postgres -c 'SELECT pg_is_in_recovery()' 2>/dev/null || true)
+  local PG_BOUNDS='-c lock_timeout=10s -c statement_timeout=30s'
+  IN_RECOVERY=$(PGCONNECT_TIMEOUT=10 PGOPTIONS="$PG_BOUNDS" gosu postgres psql -X -At -p "$NODE_PORT" -d postgres -c 'SELECT pg_is_in_recovery()' 2>/dev/null || true)
   case "$IN_RECOVERY" in
     f) ;;
     t) return 3 ;;
     *) return 4 ;;
   esac
   SQL_FILE=$(mktemp /tmp/temps-app-user-XXXXXX.sql) || return 5
-  cat > "$SQL_FILE" <<'SQL_EOF'
+  cat > "$SQL_FILE" <<'SQL_EOF' || { rm -f "$SQL_FILE"; return 5; }
 "#,
     app_user_sql!(),
     r#"
 SQL_EOF
-  chmod 644 "$SQL_FILE"
-  gosu postgres psql -X -q -p "$NODE_PORT" -d postgres -v ON_ERROR_STOP=1 \
-    -v app_user="$POSTGRES_USER" -v app_password="$POSTGRES_PASSWORD" -v app_db="$POSTGRES_DB" \
+  chmod 644 "$SQL_FILE" || { rm -f "$SQL_FILE"; return 5; }
+  PGCONNECT_TIMEOUT=10 PGOPTIONS="$PG_BOUNDS" gosu postgres psql -X -q -p "$NODE_PORT" -d postgres -v ON_ERROR_STOP=1 \
+    -v app_user="$POSTGRES_USER" -v app_db="$POSTGRES_DB" \
     -f "$SQL_FILE" >/dev/null 2>&1 || STATUS=5
   rm -f "$SQL_FILE"
   return "$STATUS"
@@ -2815,9 +2829,14 @@ host app_db app_user 10.0.0.0/8 md5
         for spliced in ["${POSTGRES_PASSWORD}", "${POSTGRES_USER}", "${POSTGRES_DB}"] {
             assert!(!script.contains(spliced), "{spliced} spliced into SQL");
         }
-        assert!(script.contains(
-            "-v app_user=\"$POSTGRES_USER\" -v app_password=\"$POSTGRES_PASSWORD\" -v app_db=\"$POSTGRES_DB\""
-        ));
+        assert!(script.contains("-v app_user=\"$POSTGRES_USER\" -v app_db=\"$POSTGRES_DB\""));
+        // The password never reaches psql's argv (world-readable through
+        // /proc/<pid>/cmdline): psql reads it from its own environment.
+        assert!(
+            !script.contains("app_password="),
+            "password passed as an argument"
+        );
+        assert!(APP_USER_SQL.starts_with("\\set app_password `printenv POSTGRES_PASSWORD`\n"));
         // Values are quoted by psql and format(), never by hand.
         assert!(APP_USER_SQL.contains(
             "format('ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L', :'app_user', :'app_password')"
@@ -2921,10 +2940,17 @@ case " $* " in
     if [ "$n" -le $((DOWN_PROBES + STANDBY_PROBES)) ]; then echo t; else echo f; fi
     ;;
   *" -f "*)
+    printf '%s' "$PGOPTIONS" > "$STATE/pgoptions"
+    printf '%s\n' "$@" > "$STATE/argv"
     while [ $# -gt 0 ]; do
       case "$1" in
-        app_password=*) printf '%s' "${1#app_password=}" > "$STATE/password" ;;
-        -f) grep -q "ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L" "$2" || exit 9 ;;
+        -f)
+          grep -q "ALTER ROLE %I WITH LOGIN SUPERUSER PASSWORD %L" "$2" || exit 9
+          # What psql's `\set app_password `printenv ...`` resolves to.
+          if grep -qxF '\set app_password `printenv POSTGRES_PASSWORD`' "$2"; then
+            printenv POSTGRES_PASSWORD | tr -d '\n' > "$STATE/password"
+          fi
+          ;;
       esac
       shift
     done
@@ -2946,7 +2972,15 @@ exit 0
         probes: u32,
         applied: u32,
         password_seen: String,
+        pgoptions: String,
+        psql_argv: String,
     }
+
+    /// A script run that has not finished by now never will (a regression
+    /// that never applies, with `sleep` stubbed, spins); the slow-start test
+    /// finishes in well under a second.
+    #[cfg(unix)]
+    const APP_USER_SCRIPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// Run `script` with [`FAKE_APP_USER_GOSU`], `sleep` stubbed and
     /// `mktemp` confined to a scratch directory (which must be empty again
@@ -2980,9 +3014,17 @@ exit 0
                 scratch.display()
             ),
         );
-        let output = std::process::Command::new("bash")
+        use std::os::unix::process::CommandExt;
+        let stdout_path = dir.path().join("stdout");
+        let stderr_path = dir.path().join("stderr");
+        let mut child = std::process::Command::new("bash")
             .arg("-c")
             .arg(script)
+            // Own process group, so a run that overstays its deadline can
+            // be killed with its background loop.
+            .process_group(0)
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("STATE", &state)
             .env("DOWN_PROBES", down_probes.to_string())
@@ -2992,18 +3034,38 @@ exit 0
             .env("POSTGRES_USER", "app")
             .env("POSTGRES_PASSWORD", APP_USER_TEST_PASSWORD)
             .env("POSTGRES_DB", "appdb")
-            .output()
+            .spawn()
             .ok()?;
+        let deadline = std::time::Instant::now() + APP_USER_SCRIPT_DEADLINE;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
+                let _ = child.wait();
+                panic!(
+                    "app-user script still running after {}s; stderr:\n{}",
+                    APP_USER_SCRIPT_DEADLINE.as_secs(),
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let leftovers: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
         assert!(leftovers.is_empty(), "SQL file left behind: {leftovers:?}");
         let read = |name: &str| std::fs::read_to_string(state.join(name)).unwrap_or_default();
         Some(AppUserRun {
-            status: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status: status.code(),
+            stdout: std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+            stderr: std::fs::read_to_string(&stderr_path).unwrap_or_default(),
             probes: read("probes").trim().parse().unwrap_or(0),
             applied: read("applied").lines().count() as u32,
             password_seen: read("password"),
+            pgoptions: read("pgoptions"),
+            psql_argv: read("argv"),
         })
     }
 
@@ -3080,6 +3142,13 @@ exit 0
         assert_eq!(primary.status, Some(0), "stderr: {}", primary.stderr);
         assert_eq!((primary.probes, primary.applied), (1, 1));
         assert_eq!(primary.password_seen, APP_USER_TEST_PASSWORD);
+        // Bounded: a lock on pg_authid cannot stall the repair forever.
+        assert!(
+            primary.pgoptions.contains("lock_timeout=10s")
+                && primary.pgoptions.contains("statement_timeout=30s"),
+            "{}",
+            primary.pgoptions
+        );
 
         let standby = run_app_user_script(&script, 0, 5, false).unwrap();
         assert_eq!(standby.status, Some(SUPERUSER_APPLY_STANDBY_EXIT as i32));
@@ -3102,6 +3171,17 @@ exit 0
             refused.stderr
         );
 
+        // psql got the password from its environment, not its arguments.
+        assert!(
+            primary.psql_argv.contains("app_user=app"),
+            "{}",
+            primary.psql_argv
+        );
+        assert!(
+            !primary.psql_argv.contains(APP_USER_TEST_PASSWORD),
+            "{}",
+            primary.psql_argv
+        );
         for run in [&primary, &standby, &down, &refused] {
             assert!(
                 !run.stderr.contains(APP_USER_TEST_PASSWORD),

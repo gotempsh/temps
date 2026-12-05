@@ -383,10 +383,17 @@ impl ExternalServiceManager {
         // apps also need the managed superuser to log in on the primary;
         // check that, re-apply the password when it is refused (bounded
         // backoff), and report the cluster degraded until it works.
-        let superuser = if matches!(status, HealthProbeStatus::Down) {
+        // The primary comes from the monitor rows just read, so the check
+        // costs one login. No unique healthy primary: skip it this cycle
+        // (the member states above already explain why).
+        let primary = if matches!(status, HealthProbeStatus::Down) {
             None
         } else {
-            self.heal_cluster_superuser(service).await
+            super::cluster_superuser::primary_from_monitor_states(&states, &members)
+        };
+        let superuser = match primary {
+            Some(primary) => self.heal_cluster_superuser(service, primary).await,
+            None => None,
         };
         let (status, error_message) = with_superuser_verdict(status, error_message, superuser);
         ClusterProbeResult {

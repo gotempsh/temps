@@ -64,6 +64,12 @@ pub(crate) const CLUSTER_SUPERUSER_GATE: SuperuserGatePolicy = SuperuserGatePoli
 /// gate or a health check.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound on one repair (`docker exec` of the repair command). The command
+/// bounds its own psql calls (10 s connect, 10 s lock wait, 30 s per
+/// statement); this also covers an exec that never returns, so a repair can
+/// neither outlive the gate's deadline nor stall a health-check cycle.
+const REPAIR_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// The managed superuser's stored credentials. `Debug` never shows the
 /// password.
 #[derive(Clone, PartialEq, Eq)]
@@ -216,6 +222,7 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     policy: SuperuserGatePolicy,
 ) -> Result<(), Box<ClusterSuperuserError>> {
     let started = Instant::now();
+    let deadline_at = started + policy.deadline;
     let mut last_repair_at: Option<Instant> = None;
     let mut repairs = 0u32;
     let mut last_repair_error: Option<String> = None;
@@ -236,7 +243,10 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
                 return Ok(());
             }
             SuperuserProbe::Rejected { member, reason } => {
-                let due = last_repair_at.is_none_or(|at| at.elapsed() >= policy.repair_interval);
+                // No repair is started once the deadline has passed: the
+                // gate fails with what it has instead of outliving it.
+                let due = Instant::now() < deadline_at
+                    && last_repair_at.is_none_or(|at| at.elapsed() >= policy.repair_interval);
                 if due {
                     warn!(
                         service_id = subject.service_id,
@@ -303,6 +313,44 @@ pub(crate) async fn wait_for_superuser_login<C: SuperuserCredentials>(
     }
 }
 
+/// What a cluster build does when the managed superuser still cannot log
+/// in at the gate's deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuperuserGate {
+    /// Fail the build: the cluster is marked `failed` with the gate's
+    /// message, and Retry rebuilds it. For a new cluster and a Retry.
+    Required,
+    /// Warn and mark the cluster running anyway. For the rebuild after a
+    /// restore: its primary carries the restored data, a long WAL replay
+    /// can outlast the deadline, and a failed cluster invites a Retry that
+    /// rebuilds members on empty volumes. The health check then reports the
+    /// cluster degraded and keeps re-applying the password.
+    BestEffort,
+}
+
+impl SuperuserGate {
+    /// Apply this policy to the gate's result.
+    pub(crate) fn verdict(
+        self,
+        service_id: i32,
+        gate: Result<(), ExternalServiceError>,
+    ) -> Result<(), ExternalServiceError> {
+        match (self, gate) {
+            (_, Ok(())) => Ok(()),
+            (Self::Required, Err(e)) => Err(e),
+            (Self::BestEffort, Err(e)) => {
+                warn!(
+                    service_id,
+                    error = %e,
+                    "The restored cluster is marked running although its managed superuser \
+                     cannot log in yet; the health check keeps re-applying the stored password"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Bounded exponential backoff between self-heal repairs of one cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RepairBackoff {
@@ -344,9 +392,17 @@ impl RepairBackoff {
 /// Self-heal state per cluster service id. Process-wide, like the readiness
 /// watches: several manager instances can exist in one process. Holds one
 /// small entry per cluster whose credentials are currently refused, removed
-/// as soon as they work again.
+/// as soon as they work again, and pruned once stale (see
+/// [`REPAIR_BACKOFF_STALE_AFTER`]), so a cluster deleted while broken does
+/// not leave its entry behind for the life of the process.
 static REPAIR_BACKOFF: LazyLock<Mutex<HashMap<i32, RepairBackoff>>> =
     LazyLock::new(Default::default);
+
+/// An entry whose next attempt is this far in the past belongs to a cluster
+/// that is no longer checked (deleted, or no longer running): a checked
+/// cluster with a refused login re-reserves within one health-check cycle
+/// of `next_at`. Dropping a live entry early only means one earlier repair.
+const REPAIR_BACKOFF_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 fn repair_backoff() -> std::sync::MutexGuard<'static, HashMap<i32, RepairBackoff>> {
     // Plain values only: a panic elsewhere cannot leave the map
@@ -354,6 +410,28 @@ fn repair_backoff() -> std::sync::MutexGuard<'static, HashMap<i32, RepairBackoff
     REPAIR_BACKOFF
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reserve the next repair of `service_id` at `now`, under the caller's lock
+/// and before the repair is awaited, so two checks racing on one cluster
+/// cannot both repair it or overwrite each other's backoff. `Ok` is the
+/// state recorded for this attempt (a repair that does not help leaves it
+/// in place); `Err` is how long until a repair is due. Prunes stale entries.
+fn reserve_repair(
+    backoff: &mut HashMap<i32, RepairBackoff>,
+    service_id: i32,
+    now: Instant,
+) -> Result<RepairBackoff, Duration> {
+    backoff.retain(|_, state| {
+        now.saturating_duration_since(state.next_at) < REPAIR_BACKOFF_STALE_AFTER
+    });
+    let state = backoff.get(&service_id).copied();
+    if !RepairBackoff::due(state.as_ref(), now) {
+        return Err(state.map_or(Duration::ZERO, |s| s.next_at.saturating_duration_since(now)));
+    }
+    let next = RepairBackoff::after_attempt(state.as_ref(), now);
+    backoff.insert(service_id, next);
+    Ok(next)
 }
 
 /// What one self-heal pass found.
@@ -386,20 +464,21 @@ pub(crate) async fn self_heal_superuser<C: SuperuserCredentials>(
         SuperuserProbe::Rejected { member, reason } => (member, reason),
     };
 
-    let now = Instant::now();
-    let state = repair_backoff().get(&service_id).copied();
-    if !RepairBackoff::due(state.as_ref(), now) {
-        let wait = state.map_or(Duration::ZERO, |s| s.next_at.saturating_duration_since(now));
-        return SelfHealOutcome::Refused {
-            message: format!(
-                "Apps cannot log in: primary member '{member}' refuses the managed superuser \
-                 '{username}' ({reason}). Temps re-applies the stored password automatically; \
-                 next attempt in {}s.",
-                wait.as_secs()
-            ),
-            member,
-        };
-    }
+    let reserved = reserve_repair(&mut repair_backoff(), service_id, Instant::now());
+    let next = match reserved {
+        Ok(next) => next,
+        Err(wait) => {
+            return SelfHealOutcome::Refused {
+                message: format!(
+                    "Apps cannot log in: primary member '{member}' refuses the managed superuser \
+                     '{username}' ({reason}). Temps re-applies the stored password automatically; \
+                     next attempt in {}s.",
+                    wait.as_secs()
+                ),
+                member,
+            };
+        }
+    };
 
     warn!(
         service_id,
@@ -426,8 +505,6 @@ pub(crate) async fn self_heal_superuser<C: SuperuserCredentials>(
         return SelfHealOutcome::Repaired { member };
     }
 
-    let next = RepairBackoff::after_attempt(state.as_ref(), Instant::now());
-    repair_backoff().insert(service_id, next);
     let detail = match repair {
         Ok(()) => "the repair ran but the login is still refused".to_string(),
         Err(e) => e.to_string(),
@@ -467,11 +544,49 @@ fn classify_login_failure(member: String, message: String) -> SuperuserProbe {
     }
 }
 
+/// The cluster's primary according to monitor rows a health probe already
+/// read: the one healthy node reporting a writable primary state, resolved
+/// to its running data member. `None` when that is not unique (failover in
+/// progress, stale reports), and then the self-heal skips this cycle rather
+/// than guess.
+pub(super) fn primary_from_monitor_states(
+    states: &[ClusterNodeState],
+    members: &[ServiceMemberInfo],
+) -> Option<ServiceMemberInfo> {
+    let mut writers = states.iter().filter(|node| {
+        node.health == 1 && live_state_is_writable_primary(Some(node.state.as_str()))
+    });
+    let writer = writers.next()?;
+    if writers.next().is_some() {
+        return None;
+    }
+    trusted_primary_member(members, &writer.name).cloned()
+}
+
+/// [`classify_login_failure`] on the driver's raw message, then redact what
+/// the outcome keeps. Redacting first could erase the very words a refusal
+/// is recognised by when the password is one of them (`password`).
+fn classify_login_error(login: &StoredSuperuser, member: String, raw: &str) -> SuperuserProbe {
+    match classify_login_failure(member, raw.to_string()) {
+        SuperuserProbe::Rejected { member, reason } => SuperuserProbe::Rejected {
+            member,
+            reason: login.redact(&reason),
+        },
+        SuperuserProbe::Unavailable { reason } => SuperuserProbe::Unavailable {
+            reason: login.redact(&reason),
+        },
+        authenticated @ SuperuserProbe::Authenticated { .. } => authenticated,
+    }
+}
+
 /// [`SuperuserCredentials`] for a real cluster, through the manager.
 pub(crate) struct ManagedClusterSuperuser<'a> {
     manager: &'a ExternalServiceManager,
     service_id: i32,
     login: StoredSuperuser,
+    /// The primary, when the caller already asked the monitor (the health
+    /// probe has). `None`: look it up on every probe.
+    known_primary: Option<ServiceMemberInfo>,
 }
 
 impl<'a> ManagedClusterSuperuser<'a> {
@@ -486,8 +601,15 @@ impl<'a> ManagedClusterSuperuser<'a> {
                 manager,
                 service_id,
                 login,
+                known_primary: None,
             }),
         )
+    }
+
+    /// Log in on `primary` instead of asking the monitor again.
+    pub fn with_primary(mut self, primary: ServiceMemberInfo) -> Self {
+        self.known_primary = Some(primary);
+        self
     }
 
     pub fn username(&self) -> &str {
@@ -497,11 +619,15 @@ impl<'a> ManagedClusterSuperuser<'a> {
 
 impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
     async fn probe(&self) -> SuperuserProbe {
-        let primary = match self
-            .manager
-            .get_cluster_primary_member(self.service_id)
-            .await
-        {
+        let lookup = match &self.known_primary {
+            Some(primary) => Ok(Some(primary.clone())),
+            None => {
+                self.manager
+                    .get_cluster_primary_member(self.service_id)
+                    .await
+            }
+        };
+        let primary = match lookup {
             Ok(Some(primary)) => primary,
             Ok(None) => {
                 return SuperuserProbe::Unavailable {
@@ -526,31 +652,46 @@ impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
                 }
             }
         };
-        let login = tokio::time::timeout(
-            LOGIN_TIMEOUT,
-            temps_providers_postgres::query::connect_with_private_tls_ladder(
+        // Log in and ask the session whether it is writable, in one bound:
+        // a failover between the monitor's answer and this dial can land on
+        // the former primary, now a standby, which accepts the same login
+        // read-only. That must not count as the primary accepting it.
+        let login = tokio::time::timeout(LOGIN_TIMEOUT, async {
+            let client = temps_providers_postgres::query::connect_with_private_tls_ladder(
                 &host,
                 port,
                 &self.login.username,
                 &self.login.password,
                 &self.login.database,
-            ),
-        )
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let in_recovery = client
+                .query_one("SELECT pg_is_in_recovery()", &[])
+                .await
+                .map(|row| row.get::<_, bool>(0));
+            Ok::<_, String>(in_recovery)
+        })
         .await;
+        let member = primary.container_name;
         match login {
-            Ok(Ok(client)) => {
-                drop(client);
-                SuperuserProbe::Authenticated {
-                    member: primary.container_name,
-                }
-            }
-            Ok(Err(e)) => {
-                classify_login_failure(primary.container_name, self.login.redact(&e.to_string()))
-            }
+            Ok(Ok(Ok(false))) => SuperuserProbe::Authenticated { member },
+            Ok(Ok(Ok(true))) => SuperuserProbe::Unavailable {
+                reason: format!(
+                    "member '{member}' accepted the login but is a standby (a failover is in \
+                     progress)"
+                ),
+            },
+            Ok(Ok(Err(e))) => SuperuserProbe::Unavailable {
+                reason: self.login.redact(&format!(
+                    "member '{member}' accepted the login but could not say whether it is the \
+                     primary: {e}"
+                )),
+            },
+            Ok(Err(raw)) => classify_login_error(&self.login, member, &raw),
             Err(_) => SuperuserProbe::Unavailable {
                 reason: format!(
-                    "login on primary member '{}' at {host}:{port} timed out after {}s",
-                    primary.container_name,
+                    "login on primary member '{member}' at {host}:{port} timed out after {}s",
                     LOGIN_TIMEOUT.as_secs()
                 ),
             },
@@ -577,9 +718,9 @@ impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
                     self.service_id
                 ))
             })?;
-        let (exit_code, _stdout, stderr) = self
-            .manager
-            .exec_in_member_with_env(
+        let exec = tokio::time::timeout(
+            REPAIR_TIMEOUT,
+            self.manager.exec_in_member_with_env(
                 target,
                 PostgresClusterService::superuser_repair_command(),
                 None,
@@ -588,9 +729,17 @@ impl SuperuserCredentials for ManagedClusterSuperuser<'_> {
                     &self.login.password,
                     &self.login.database,
                 ),
-            )
-            .await
-            .map_err(|e| unreachable(self.login.redact(&e.to_string())))?;
+            ),
+        )
+        .await
+        .map_err(|_| {
+            unreachable(format!(
+                "the repair command did not finish within {}s",
+                REPAIR_TIMEOUT.as_secs()
+            ))
+        })?;
+        let (exit_code, _stdout, stderr) =
+            exec.map_err(|e| unreachable(self.login.redact(&e.to_string())))?;
         if exit_code == 0 {
             return Ok(());
         }
@@ -652,12 +801,17 @@ impl ExternalServiceManager {
 
     /// Self-heal pass for a running cluster, from its health check. Returns
     /// the message to report when apps still cannot log in.
+    ///
+    /// `primary` is the member the probe's own monitor query named, so this
+    /// adds one login per check and nothing else (no second monitor query,
+    /// no replication report).
     pub(super) async fn heal_cluster_superuser(
         &self,
         service: &temps_entities::external_services::Model,
+        primary: ServiceMemberInfo,
     ) -> Option<String> {
         let credentials = match ManagedClusterSuperuser::load(self, service.id).await {
-            Ok(Some(credentials)) => credentials,
+            Ok(Some(credentials)) => credentials.with_primary(primary),
             Ok(None) => return None,
             Err(e) => {
                 warn!(
@@ -825,8 +979,9 @@ mod tests {
                 "missing {expected:?}: {message}"
             );
         }
-        // Repaired every 30s during the 120s window, bounded.
-        assert_eq!(cluster.repairs(), 5);
+        // Repaired every 30s within the 120s window (at 0, 30, 60 and 90s),
+        // and never once the deadline has passed.
+        assert_eq!(cluster.repairs(), 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -933,6 +1088,163 @@ mod tests {
         assert_eq!(*waits.last().unwrap(), REPAIR_BACKOFF_MAX);
         assert!(RepairBackoff::due(None, now));
         assert!(!RepairBackoff::due(state.as_ref(), now));
+    }
+
+    /// Two checks racing on one cluster (the background health loop and an
+    /// on-demand check): the first reserves the repair before awaiting it,
+    /// so the second sees it is not due instead of repairing too.
+    #[test]
+    fn a_repair_is_reserved_before_it_runs_so_racing_checks_do_not_repeat_it() {
+        let mut backoff = HashMap::new();
+        let now = Instant::now();
+        let first = reserve_repair(&mut backoff, 1, now).expect("first check repairs");
+        assert_eq!(first.attempts, 1);
+        assert_eq!(
+            reserve_repair(&mut backoff, 1, now),
+            Err(REPAIR_BACKOFF_BASE),
+            "the racing check waits for the reserved attempt"
+        );
+        assert_eq!(backoff[&1], first, "the reservation is not overwritten");
+        // Once due, the next reservation doubles the wait.
+        let second = reserve_repair(&mut backoff, 1, now + REPAIR_BACKOFF_BASE).unwrap();
+        assert_eq!(second.attempts, 2);
+        assert_eq!(
+            second.next_at,
+            now + REPAIR_BACKOFF_BASE + REPAIR_BACKOFF_BASE * 2
+        );
+    }
+
+    /// A cluster deleted while its login was refused is never checked
+    /// again; its entry is pruned by the next reservation instead of living
+    /// for the life of the process. A cluster still being checked keeps its
+    /// entry.
+    #[test]
+    fn stale_backoff_entries_are_pruned() {
+        let mut backoff = HashMap::new();
+        let now = Instant::now();
+        reserve_repair(&mut backoff, 1, now).unwrap();
+        let later = now + REPAIR_BACKOFF_BASE + REPAIR_BACKOFF_STALE_AFTER;
+        reserve_repair(&mut backoff, 2, later - Duration::from_secs(1)).unwrap();
+        assert!(backoff.contains_key(&1), "not stale yet");
+        reserve_repair(&mut backoff, 3, later).unwrap();
+        assert!(!backoff.contains_key(&1), "stale entry pruned");
+        assert!(backoff.contains_key(&2) && backoff.contains_key(&3));
+    }
+
+    fn data_member(name: &str, status: &str) -> ServiceMemberInfo {
+        ServiceMemberInfo {
+            id: 1,
+            role: "replica".to_string(),
+            node_id: None,
+            container_name: name.to_string(),
+            hostname: None,
+            port: Some(5432),
+            status: status.to_string(),
+            ordinal: 1,
+            compute_ip: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            live_state: None,
+        }
+    }
+
+    fn node(name: &str, state: &str, health: i32) -> ClusterNodeState {
+        ClusterNodeState {
+            name: name.to_string(),
+            state: state.to_string(),
+            health,
+        }
+    }
+
+    /// The health probe hands the self-heal the primary from the monitor
+    /// rows it already read, so the check adds one login and nothing else;
+    /// when the rows do not name one healthy writer it skips the cycle.
+    #[test]
+    fn the_health_probe_names_the_primary_from_its_own_monitor_rows() {
+        let members = [
+            data_member("pg-1", "running"),
+            data_member("pg-2", "running"),
+        ];
+        let primary = primary_from_monitor_states(
+            &[node("pg-1", "secondary", 1), node("pg-2", "primary", 1)],
+            &members,
+        )
+        .expect("one healthy primary");
+        assert_eq!(primary.container_name, "pg-2");
+
+        for (states, why) in [
+            (
+                vec![node("pg-1", "primary", 0), node("pg-2", "secondary", 1)],
+                "unhealthy writer",
+            ),
+            (
+                vec![node("pg-1", "primary", 1), node("pg-2", "wait_primary", 1)],
+                "two writers",
+            ),
+            (
+                vec![node("pg-1", "secondary", 1), node("pg-2", "catchingup", 1)],
+                "no writer",
+            ),
+            (vec![node("pg-9", "primary", 1)], "writer is not a member"),
+        ] {
+            assert!(
+                primary_from_monitor_states(&states, &members).is_none(),
+                "{why}"
+            );
+        }
+        let stopped = [data_member("pg-1", "stopped")];
+        assert!(
+            primary_from_monitor_states(&[node("pg-1", "primary", 1)], &stopped).is_none(),
+            "a member that is not running is not trusted"
+        );
+    }
+
+    /// A new cluster fails at the gate; a restored one is kept (its data
+    /// must not be put at risk by a Retry) and left to the self-heal.
+    #[test]
+    fn the_gate_fails_a_new_cluster_but_not_a_restored_one() {
+        let refused = || {
+            Err(ExternalServiceError::InitializationFailed {
+                id: 7,
+                reason: "primary member 'pg-1' still refuses the managed superuser".into(),
+            })
+        };
+        let error = SuperuserGate::Required
+            .verdict(7, refused())
+            .expect_err("a new cluster fails");
+        assert!(error.to_string().contains("still refuses"), "{error}");
+        assert!(SuperuserGate::BestEffort.verdict(7, refused()).is_ok());
+        assert!(SuperuserGate::Required.verdict(7, Ok(())).is_ok());
+    }
+
+    /// A password that is one of the words a refusal is recognised by
+    /// still classifies as a refusal (so the gate repairs it), and the kept
+    /// reason is redacted.
+    #[test]
+    fn a_refusal_is_recognised_before_the_password_is_redacted() {
+        let login = StoredSuperuser {
+            username: "postgres".into(),
+            password: "password".into(),
+            database: "postgres".into(),
+        };
+        let probe = classify_login_error(
+            &login,
+            "pg-1".into(),
+            "db error: FATAL: password authentication failed for user \"postgres\"",
+        );
+        match probe {
+            SuperuserProbe::Rejected { member, reason } => {
+                assert_eq!(member, "pg-1");
+                assert!(!reason.contains("password"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let unavailable =
+            classify_login_error(&login, "pg-1".into(), "connection refused: password");
+        assert!(
+            matches!(&unavailable, SuperuserProbe::Unavailable { reason } if !reason.contains("password")),
+            "{unavailable:?}"
+        );
     }
 
     #[test]
