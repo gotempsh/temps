@@ -335,9 +335,22 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 30;
 // Stay below PostgreSQL's stock `max_connections` (100), with room to spare.
 const _: () = assert!(DEFAULT_MAX_CONNECTIONS < 100);
 /// Default lower bound of the server's pool (`TEMPS_DB_MIN_CONNECTIONS`).
-pub const DEFAULT_MIN_CONNECTIONS: u32 = 5;
+///
+/// An idle server needs one or two connections at a time; each one kept open
+/// costs memory here and a backend process in PostgreSQL.
+pub const DEFAULT_MIN_CONNECTIONS: u32 = 2;
 const DEFAULT_ACQUIRE_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+/// How long a pooled connection lives before it is closed on release.
+///
+/// sqlx hands idle connections out first in, first out, so once a burst has
+/// opened connections, periodic background work keeps every one of them in
+/// use and none ever reaches the idle timeout: the pool stays at its
+/// high-water mark, and each connection keeps the statement and type caches
+/// it has filled. Closing connections after a few minutes lets the pool settle
+/// back to the connections the load needs, at the cost of one reconnect per
+/// connection every few minutes.
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// Size and timeouts of the server's connection pool, read from `TEMPS_DB_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +405,7 @@ fn pool_options(settings: &PoolSettings) -> PgPoolOptions {
         .min_connections(settings.min_connections)
         .acquire_timeout(Duration::from_secs(settings.acquire_timeout_secs))
         .idle_timeout(Duration::from_secs(settings.idle_timeout_secs))
+        .max_lifetime(MAX_CONNECTION_LIFETIME)
         .after_release(|connection, _metadata| {
             Box::pin(async move {
                 connection.shrink_buffers();
@@ -847,11 +861,19 @@ mod tests {
             settings(&[]),
             PoolSettings {
                 max_connections: 30,
-                min_connections: 5,
+                min_connections: 2,
                 acquire_timeout_secs: 30,
                 idle_timeout_secs: 600,
             }
         );
+    }
+
+    #[test]
+    fn pooled_connections_are_recycled_after_a_few_minutes() {
+        let options = pool_options(&settings(&[]));
+        assert_eq!(options.get_max_lifetime(), Some(MAX_CONNECTION_LIFETIME));
+        assert!(MAX_CONNECTION_LIFETIME <= Duration::from_secs(10 * 60));
+        assert_eq!(options.get_min_connections(), 2);
     }
 
     #[test]
@@ -884,10 +906,10 @@ mod tests {
 
     #[test]
     fn the_minimum_never_exceeds_the_maximum() {
-        // A small maximum on its own must not leave the default minimum (5)
+        // A small maximum on its own must not leave the default minimum (2)
         // above it.
-        let parsed = settings(&[("TEMPS_DB_MAX_CONNECTIONS", "3")]);
-        assert_eq!((parsed.max_connections, parsed.min_connections), (3, 3));
+        let parsed = settings(&[("TEMPS_DB_MAX_CONNECTIONS", "1")]);
+        assert_eq!((parsed.max_connections, parsed.min_connections), (1, 1));
         let parsed = settings(&[
             ("TEMPS_DB_MAX_CONNECTIONS", "4"),
             ("TEMPS_DB_MIN_CONNECTIONS", "9"),
