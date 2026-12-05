@@ -1341,4 +1341,58 @@ mod docker {
         }
         manager.stop_role_reconciler(service_id).await;
     }
+
+    /// Greptile on #2267: a check that found the member in a state Docker is
+    /// changing (or could not read it) kept its stable window open, so a
+    /// running check, ten minutes of such checks and another running check
+    /// forgot every attempt of a member that kept crashing. Such a check
+    /// leaves the row alone but restarts the window.
+    #[tokio::test]
+    async fn an_unconfirmed_check_restarts_the_stable_window() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("paused");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let container = format!("postgres-{name}-0");
+        exited_container(&mut containers, &container).await;
+        containers
+            .docker
+            .start_container(
+                &container,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .expect("start the member container");
+        containers
+            .docker
+            .pause_container(&container)
+            .await
+            .expect("pause the member container");
+        let member = only_member(&manager, service_id).await;
+
+        let backoff = MemberRestartBackoff::default();
+        let now = Instant::now();
+        let ago = |minutes: u64| {
+            now.checked_sub(Duration::from_secs(minutes * 60))
+                .expect("the clock is past it")
+        };
+        backoff.record_attempt(member.id, ago(20));
+        // Seen running nine minutes ago: one minute short of stable.
+        backoff.observed_running(member.id, ago(9));
+
+        let service = manager.get_service(service_id).await.unwrap();
+        let report = manager.watch_cluster_members(&service, &backoff).await;
+        assert_eq!(report, ClusterMemberWatchReport::default());
+        assert_eq!(member_status(&manager, service_id).await, "running");
+
+        // Running again two minutes later: without the paused check in
+        // between it would count as eleven minutes up and be forgotten.
+        backoff.observed_running(member.id, now + Duration::from_secs(120));
+        assert_eq!(backoff.len(), 1);
+        assert_eq!(
+            backoff.gate(member.id, now + Duration::from_secs(120)),
+            RestartGate::Attempt { attempt: 2 }
+        );
+    }
 }

@@ -417,7 +417,10 @@ impl MemberRestartBackoff {
         }
     }
 
-    /// `member_id` was seen not running: whatever uptime it had is over.
+    /// A check of `member_id` did not confirm it running (it was down,
+    /// Docker was restarting it, or it could not be read): whatever uptime
+    /// it had is no longer proven, so the stable window starts again at the
+    /// next check that finds it running.
     pub fn observed_down(&self, member_id: i32) {
         if let Some(entry) = self.lock().get_mut(&member_id) {
             entry.running_since = None;
@@ -755,6 +758,11 @@ impl ExternalServiceManager {
                     to_restart.push((member, state));
                 }
                 MemberWatchDecision::LeaveAlone => {
+                    // Only the members of a running cluster recorded
+                    // `running` or `exited` are read, so this is a state
+                    // Docker is changing or one that could not be read:
+                    // the row is left alone, but uptime is not proven.
+                    backoff.observed_down(member.id);
                     debug!(
                         service_id = service.id,
                         member = %member.container_name,
