@@ -73,7 +73,6 @@ http-body-util = { workspace = true }
 cron = { workspace = true }
 flate2 = { workspace = true }
 zip = { workspace = true }
-rand = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
