@@ -147,12 +147,13 @@ pub enum DockerPoolsError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("dockerd rejects {path} ({output}); {after}", after = rejected_after(.restored))]
+    #[error("dockerd rejects {path} ({output}); {after}", after = rejected_after(.pending))]
     Rejected {
         path: PathBuf,
         output: String,
-        /// This run had written the file and put the previous one back.
-        restored: bool,
+        /// The file already held the pool, waiting for a restart (otherwise
+        /// it is this run's candidate, and `path` was never changed).
+        pending: bool,
     },
     #[error(
         "the Docker daemon configuration {path} is a symbolic link; Temps does not edit through \
@@ -184,11 +185,11 @@ pub enum DockerPoolsError {
     },
 }
 
-fn rejected_after(restored: &bool) -> &'static str {
-    if *restored {
-        "the previous file was put back and Docker was not restarted"
-    } else {
+fn rejected_after(pending: &bool) -> &'static str {
+    if *pending {
         "Docker was not restarted. Fix the file before Docker next restarts, or it will not start"
+    } else {
+        "the pool was not added, the file was not changed and Docker was not restarted"
     }
 }
 
@@ -325,15 +326,101 @@ pub enum WriteOutcome {
     },
 }
 
-/// Add [`TEMPS_POOL`] to the `daemon.json` at `path`, creating it (and its
-/// directory) when missing. An existing file is first copied to
-/// `<name>.temps-backup-<UTC time>` beside it, and the new one replaces it
-/// atomically with the same permissions, only if the file still holds what
-/// was read (another writer's change is never overwritten), so a failure at
-/// any point leaves the previous file in place. Invalid JSON is refused
-/// without writing, and so is a symbolic link: replacing it would turn a
+/// The new `daemon.json`, written beside the live one but not in its place
+/// yet, so dockerd can check it first.
+#[derive(Debug)]
+pub struct Candidate {
+    /// The file it is meant to replace.
+    path: PathBuf,
+    /// Where it is written: `.<name>.temps-tmp-<pid>-<nanos>` beside `path`.
+    file: PathBuf,
+    /// What `path` held when it was read (`None`: it did not exist).
+    original: Option<String>,
+    contents: String,
+}
+
+impl Candidate {
+    /// The candidate file, to validate.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Remove the candidate; `path` is left as it was.
+    pub fn discard(self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+
+    /// Back the live file up and rename the candidate over it, only if it
+    /// still holds what was read (another writer's change is never
+    /// overwritten), so a failure at any point leaves the previous file in
+    /// place. Keeps the live file's permissions (0644 for a new file).
+    pub fn commit(self) -> Result<WriteOutcome, DockerPoolsError> {
+        let result = self.swap_in();
+        if !matches!(result, Ok(WriteOutcome::Written { .. })) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+        result
+    }
+
+    fn swap_in(&self) -> Result<WriteOutcome, DockerPoolsError> {
+        let path = self.path.as_path();
+        let write_error = |source| DockerPoolsError::Write {
+            path: path.to_path_buf(),
+            source,
+        };
+        let backup = match &self.original {
+            Some(original) => {
+                let backup = backup_path(path, chrono::Utc::now());
+                let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+                create_exclusive(&backup, original.as_bytes(), permissions).map_err(|source| {
+                    DockerPoolsError::Backup {
+                        path: path.to_path_buf(),
+                        backup: backup.clone(),
+                        source,
+                    }
+                })?;
+                Some(backup)
+            }
+            None => None,
+        };
+        let swapped = match holds(path, self.original.as_deref()) {
+            Ok(true) => std::fs::rename(&self.file, path).map_err(write_error),
+            Ok(false) => Err(DockerPoolsError::Conflict {
+                path: path.to_path_buf(),
+            }),
+            Err(source) => Err(write_error(source)),
+        };
+        if let Err(error) = swapped {
+            // Nothing was replaced, so the copy of the old file is not needed.
+            if let Some(backup) = &backup {
+                let _ = std::fs::remove_file(backup);
+            }
+            return Err(error);
+        }
+        Ok(WriteOutcome::Written {
+            backup,
+            contents: self.contents.clone(),
+        })
+    }
+}
+
+/// What [`prepare_pool`] found.
+#[derive(Debug)]
+pub enum Prepared {
+    /// The file already sets `default-address-pools`.
+    AlreadySet,
+    /// The file sets it to an empty list.
+    SetEmpty,
+    /// The file with the pool added, ready to be checked and put in place.
+    Candidate(Candidate),
+}
+
+/// Read the `daemon.json` at `path` and write the file with [`TEMPS_POOL`]
+/// added as a [`Candidate`] beside it (creating the directory when needed),
+/// with the live file's permissions; `path` itself is not touched. Invalid
+/// JSON is refused, and so is a symbolic link: replacing it would turn a
 /// managed file into a copy that no longer follows it.
-pub fn write_pool(path: &Path) -> Result<WriteOutcome, DockerPoolsError> {
+pub fn prepare_pool(path: &Path) -> Result<Prepared, DockerPoolsError> {
     if path
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
@@ -342,9 +429,9 @@ pub fn write_pool(path: &Path) -> Result<WriteOutcome, DockerPoolsError> {
             path: path.to_path_buf(),
         });
     }
-    let (contents, existed) = match std::fs::read_to_string(path) {
-        Ok(contents) => (contents, true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+    let original = match std::fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(source) => {
             return Err(DockerPoolsError::Read {
                 path: path.to_path_buf(),
@@ -352,42 +439,70 @@ pub fn write_pool(path: &Path) -> Result<WriteOutcome, DockerPoolsError> {
             })
         }
     };
-    let merged = match merge_pool(path, &contents)? {
-        Merge::AlreadySet => return Ok(WriteOutcome::AlreadySet),
-        Merge::SetEmpty => return Ok(WriteOutcome::SetEmpty),
+    let contents = match merge_pool(path, original.as_deref().unwrap_or_default())? {
+        Merge::AlreadySet => return Ok(Prepared::AlreadySet),
+        Merge::SetEmpty => return Ok(Prepared::SetEmpty),
         Merge::Updated(merged) => merged,
     };
     let write_error = |source| DockerPoolsError::Write {
         path: path.to_path_buf(),
         source,
     };
-    let backup = if existed {
-        let backup = backup_path(path, chrono::Utc::now());
-        let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
-        create_exclusive(&backup, contents.as_bytes(), permissions).map_err(|source| {
-            DockerPoolsError::Backup {
-                path: path.to_path_buf(),
-                backup: backup.clone(),
-                source,
-            }
-        })?;
-        Some(backup)
-    } else {
+    if original.is_none() {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(write_error)?;
         }
-        None
-    };
-    let expected = existed.then_some(contents.as_str());
-    if !replace_file(path, expected, merged.as_bytes()).map_err(write_error)? {
-        return Err(DockerPoolsError::Conflict {
-            path: path.to_path_buf(),
-        });
     }
-    Ok(WriteOutcome::Written {
-        backup,
-        contents: merged,
-    })
+    let file = temporary_path(path);
+    let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    create_exclusive(&file, contents.as_bytes(), permissions).map_err(write_error)?;
+    Ok(Prepared::Candidate(Candidate {
+        path: path.to_path_buf(),
+        file,
+        original,
+        contents,
+    }))
+}
+
+/// Add [`TEMPS_POOL`] to the `daemon.json` at `path`, creating it when
+/// missing, without asking dockerd first: [`prepare_pool`], then
+/// [`Candidate::commit`].
+pub fn write_pool(path: &Path) -> Result<WriteOutcome, DockerPoolsError> {
+    match prepare_pool(path)? {
+        Prepared::AlreadySet => Ok(WriteOutcome::AlreadySet),
+        Prepared::SetEmpty => Ok(WriteOutcome::SetEmpty),
+        Prepared::Candidate(candidate) => candidate.commit(),
+    }
+}
+
+/// Add [`TEMPS_POOL`] to the `daemon.json` at `path` only once `validate`
+/// accepts the new file, checked beside it before it replaces the live one,
+/// so the file Docker reads is never one it would refuse. A file that
+/// already sets the pool (waiting for a restart) is validated as it is. A
+/// rejection leaves `path` exactly as it was.
+pub async fn stage_pool(
+    path: &Path,
+    validate: impl AsyncFnOnce(&Path) -> Validation,
+) -> Result<WriteOutcome, DockerPoolsError> {
+    let rejected = |output, pending| DockerPoolsError::Rejected {
+        path: path.to_path_buf(),
+        output,
+        pending,
+    };
+    match prepare_pool(path)? {
+        Prepared::SetEmpty => Ok(WriteOutcome::SetEmpty),
+        Prepared::AlreadySet => match validate(path).await {
+            Validation::Rejected(output) => Err(rejected(output, true)),
+            Validation::Accepted | Validation::Unavailable => Ok(WriteOutcome::AlreadySet),
+        },
+        Prepared::Candidate(candidate) => match validate(candidate.file()).await {
+            Validation::Rejected(output) => {
+                candidate.discard();
+                Err(rejected(output, false))
+            }
+            Validation::Accepted | Validation::Unavailable => candidate.commit(),
+        },
+    }
 }
 
 /// `<path>.temps-backup-<YYYYMMDDTHHMMSSZ>`.
@@ -417,16 +532,7 @@ fn holds(path: &Path, expected: Option<&str>) -> std::io::Result<bool> {
 /// when `path` still holds `expected` (`None`: still does not exist) right
 /// before the rename; `Ok(false)` when it changed, with nothing replaced.
 fn replace_file(path: &Path, expected: Option<&str>, bytes: &[u8]) -> std::io::Result<bool> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "daemon.json".to_string());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let temporary =
-        path.with_file_name(format!(".{name}.temps-tmp-{}-{nanos}", std::process::id()));
+    let temporary = temporary_path(path);
     let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
     create_exclusive(&temporary, bytes, permissions)?;
     let result = match holds(path, expected) {
@@ -438,6 +544,20 @@ fn replace_file(path: &Path, expected: Option<&str>, bytes: &[u8]) -> std::io::R
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// A fresh name beside `path` for a file that will be renamed over it:
+/// `.<name>.temps-tmp-<pid>-<nanos>`.
+fn temporary_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "daemon.json".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    path.with_file_name(format!(".{name}.temps-tmp-{}-{nanos}", std::process::id()))
 }
 
 /// Create `path` with `bytes`, flushed to disk, failing if anything already
@@ -538,6 +658,30 @@ pub fn config_file_from_args(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// The `daemon.json` a `dockerd` started with `args` reads: its
+/// `--config-file`, resolved against its own working directory (`cwd`, read
+/// only when needed) when relative, as dockerd does; else
+/// [`DEFAULT_DAEMON_JSON`]. Temps' own working directory never counts.
+pub fn daemon_config(
+    args: &[String],
+    cwd: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    match config_file_from_args(args) {
+        None => Ok(PathBuf::from(DEFAULT_DAEMON_JSON)),
+        Some(path) if path.is_absolute() => Ok(path),
+        Some(path) => {
+            let cwd = cwd().map_err(|reason| {
+                format!(
+                    "dockerd reads the relative --config-file {}, and its working directory \
+                     cannot be read: {reason}",
+                    path.display()
+                )
+            })?;
+            Ok(cwd.join(path))
+        }
+    }
+}
+
 /// The Docker daemon systemd runs as `docker.service`: the one
 /// `systemctl restart docker` restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,10 +708,10 @@ impl SystemDaemon {
             .map_err(|error| format!("cannot resolve the socket {}: {error}", socket.display()))?;
         let table = std::fs::read_to_string("/proc/net/unix")
             .map_err(|error| format!("cannot read /proc/net/unix: {error}"))?;
-        let inodes = listening_inodes(&table, |path| {
+        let listeners = listening_inodes(&table, |path| {
             std::fs::canonicalize(path).is_ok_and(|path| path == wanted)
         });
-        if inodes.is_empty() {
+        if listeners.is_empty() {
             return Ok(false);
         }
         let fds = std::fs::read_dir(format!("/proc/{}/fd", self.pid)).map_err(|error| {
@@ -576,12 +720,34 @@ impl SystemDaemon {
                 self.pid
             )
         })?;
-        Ok(fds.flatten().any(|fd| {
+        let held = fds.flatten().filter_map(|fd| {
             std::fs::read_link(fd.path())
                 .ok()
                 .and_then(|link| socket_inode(&link.to_string_lossy()))
-                .is_some_and(|inode| inodes.contains(&inode))
-        }))
+        });
+        holds_the_listener(socket, &listeners, held)
+    }
+}
+
+/// Whether a daemon holding the socket inodes `held` is the one listening
+/// at `socket`, given the `listeners` `/proc/net/unix` records at that path.
+/// More than one listener means a socket was unlinked and the path bound
+/// again: the table cannot tell which one the path reaches now, so this
+/// fails rather than guess, and nothing is changed or restarted.
+pub fn holds_the_listener(
+    socket: &Path,
+    listeners: &[u64],
+    held: impl IntoIterator<Item = u64>,
+) -> Result<bool, String> {
+    match listeners {
+        [] => Ok(false),
+        [listener] => Ok(held.into_iter().any(|inode| inode == *listener)),
+        _ => Err(format!(
+            "{} listening sockets are recorded at {} (one was unlinked and the path bound \
+             again), so which daemon answers there cannot be told",
+            listeners.len(),
+            socket.display()
+        )),
     }
 }
 
@@ -649,20 +815,10 @@ pub async fn system_daemon() -> Result<SystemDaemon, String> {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
-    let config = match config_file_from_args(&args) {
-        None => PathBuf::from(DEFAULT_DAEMON_JSON),
-        Some(path) if path.is_absolute() => path,
-        Some(path) => {
-            let cwd = std::fs::read_link(proc_dir.join("cwd")).map_err(|error| {
-                format!(
-                    "dockerd ({pid}) reads the relative --config-file {}, and its working \
-                     directory cannot be read: {error}",
-                    path.display()
-                )
-            })?;
-            cwd.join(path)
-        }
-    };
+    let config = daemon_config(&args, || {
+        std::fs::read_link(proc_dir.join("cwd"))
+            .map_err(|error| format!("dockerd ({pid}): {error}"))
+    })?;
     Ok(SystemDaemon {
         pid,
         exe: std::fs::read_link(proc_dir.join("exe")).ok(),
@@ -728,14 +884,14 @@ pub fn validation_args(daemon_args: &[String], config: &Path) -> Vec<String> {
 }
 
 /// Ask the service's own `dockerd`, with its own flags, whether it would
-/// start with `daemon.config`.
-async fn validate(daemon: &SystemDaemon) -> Validation {
+/// start with `config` as its configuration file.
+async fn validate(daemon: &SystemDaemon, config: &Path) -> Validation {
     let program = daemon
         .exe
         .clone()
         .unwrap_or_else(|| PathBuf::from("dockerd"));
     let run = tokio::process::Command::new(program)
-        .args(validation_args(&daemon.args, &daemon.config))
+        .args(validation_args(&daemon.args, config))
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(VALIDATE_TIMEOUT, run).await {
@@ -1166,7 +1322,11 @@ pub async fn ensure(
         Err(reason) => return Ok(Ensured::Skipped(reason)),
     }
     let path = daemon.config.clone();
-    let (written, contents) = match write_pool(&path)? {
+    // Checked by the service's own dockerd, with its flags, before it is put
+    // in place, and so is a pool already written but not applied: Docker is
+    // never restarted onto, nor left with, a file it would refuse.
+    let staged = stage_pool(&path, async |file: &Path| validate(&daemon, file).await).await?;
+    let (written, contents) = match staged {
         WriteOutcome::AlreadySet => (None, None),
         WriteOutcome::SetEmpty => {
             return Ok(Ensured::Skipped(format!(
@@ -1176,21 +1336,6 @@ pub async fn ensure(
         }
         WriteOutcome::Written { backup, contents } => (Some(backup), Some(contents)),
     };
-    // Validated whether or not this run wrote it: Docker is never restarted
-    // onto a file its own dockerd, with the service's flags, refuses.
-    match validate(&daemon).await {
-        Validation::Accepted | Validation::Unavailable => {}
-        Validation::Rejected(output) => {
-            if let (Some(backup), Some(contents)) = (&written, &contents) {
-                restore(&path, backup.as_deref(), contents)?;
-            }
-            return Err(DockerPoolsError::Rejected {
-                path,
-                output,
-                restored: written.is_some(),
-            });
-        }
-    }
     let mut choice = restart_choice(
         options.restart_requested,
         state.containers,
@@ -1198,11 +1343,10 @@ pub async fn ensure(
         options.interactive,
     );
     if choice == RestartChoice::NoContainers {
-        // Counted again right before the restart: one may have started since.
-        let now = inspect(&docker)
-            .await
-            .ok()
-            .and_then(|state| state.containers);
+        // Counted again right before the restart, straight from Docker's
+        // info: one may have been created since. (One created after this
+        // is still stopped; only asking would rule that out.)
+        let now = container_count(&docker).await;
         if now != Some(0) {
             choice = restart_choice(false, now, false, options.interactive);
         }
@@ -1241,6 +1385,16 @@ pub async fn ensure(
         written,
         reason: choice,
     })
+}
+
+/// Docker's count of containers (running or not), `None` when it does not
+/// answer in time.
+async fn container_count(docker: &bollard::Docker) -> Option<i64> {
+    tokio::time::timeout(API_TIMEOUT, docker.info())
+        .await
+        .ok()?
+        .ok()?
+        .containers
 }
 
 /// `systemctl restart docker`, then wait until Docker answers (and, with
