@@ -200,7 +200,10 @@ impl GroupWorkflowService {
         let mut resolved = Vec::new();
         for _ in 0..AUTO_RESOLVE_MAX_BATCHES_PER_PROJECT {
             // The outer conditions are evaluated again on the locked row, so
-            // a group an event touched meanwhile is left unresolved.
+            // a group an event touched meanwhile is left unresolved. The
+            // project's setting is read again too: the sweep listed the
+            // windows before it started, and one turned off or lengthened
+            // since must not resolve anything under the old window.
             let ids = self
                 .db
                 .query_all(Statement::from_sql_and_values(
@@ -214,6 +217,9 @@ impl GroupWorkflowService {
                                         ORDER BY g.last_seen LIMIT $3 FOR UPDATE SKIP LOCKED) \
                              AND status = 'unresolved' \
                              AND last_seen < NOW() - make_interval(hours => $2::int) \
+                             AND EXISTS (SELECT 1 FROM error_project_settings s \
+                                         WHERE s.project_id = $1 \
+                                           AND s.auto_resolve_after_hours = $2::int) \
                            RETURNING id, project_id) \
                          INSERT INTO error_group_activity \
                            (project_id, error_group_id, kind, actor_user_id, details) \

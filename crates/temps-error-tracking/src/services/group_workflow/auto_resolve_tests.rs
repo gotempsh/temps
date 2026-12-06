@@ -242,6 +242,53 @@ async fn a_reopen_guards_the_group_before_its_activity_entry_is_written() {
     assert_eq!(resolved, vec![(project, single), (project, bulk)]);
 }
 
+/// The sweep lists every project's window before it starts. A project whose
+/// setting was turned off or lengthened since is not resolved under the
+/// window the sweep listed.
+#[tokio::test]
+async fn a_sweep_uses_the_setting_in_force_when_it_reaches_the_project() {
+    let test_db = test_db!("auto-resolve setting changed mid-sweep");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let idle = group_idle_for(db.as_ref(), project, 48).await;
+    let service = GroupWorkflowService::new(db.clone());
+    service
+        .set_auto_resolve(project, Some(24))
+        .await
+        .expect("turn on");
+
+    // The sweep listed 24 hours; the window was lengthened, then turned off.
+    service
+        .set_auto_resolve(project, Some(72))
+        .await
+        .expect("lengthen");
+    assert!(service
+        .auto_resolve_project(project, 24)
+        .await
+        .expect("pass")
+        .is_empty());
+    service.set_auto_resolve(project, None).await.expect("off");
+    assert!(service
+        .auto_resolve_project(project, 24)
+        .await
+        .expect("pass")
+        .is_empty());
+    assert_eq!(status_of(db.as_ref(), idle).await, "unresolved");
+
+    // Under the setting in force, the group is resolved.
+    service
+        .set_auto_resolve(project, Some(24))
+        .await
+        .expect("on again");
+    assert_eq!(
+        service
+            .auto_resolve_project(project, 24)
+            .await
+            .expect("pass"),
+        vec![idle]
+    );
+}
+
 #[tokio::test]
 async fn a_new_event_reopens_an_auto_resolved_group_as_a_regression() {
     let test_db = test_db!("auto-resolve regression");
