@@ -90,6 +90,7 @@ import { jobStatus } from '@/api/client/sdk.gen'
 import type { ExecResponse, SandboxEvent } from '@/api/client/types.gen'
 import {
   canViewNodes,
+  canWriteSandbox,
   isSandboxExpired,
   hasPreviewPassword,
   isWorkspace,
@@ -1071,6 +1072,7 @@ export default function SandboxDetail() {
                       hasPassword={hasPreviewPassword(sandbox)}
                       running={running}
                       destroyed={destroyed}
+                      canWrite={canWriteSandbox(sandbox)}
                       configured={Boolean(sandbox.preview_url_template)}
                     />
                     {Boolean(sandbox.preview_url_template) && (

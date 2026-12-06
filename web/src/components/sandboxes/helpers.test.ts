@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   canManageSandboxPlacement,
   canViewNodes,
+  canWriteSandbox,
   hasPreviewPassword,
   isSandboxExpired,
   toSandboxView,
@@ -107,5 +108,41 @@ describe('toSandboxView', () => {
     expect(view.shared).toBe(true)
     expect(hasPreviewPassword(view)).toBe(true)
     expect(toSandboxView({ ...inner, access: undefined }).shared).toBe(false)
+  })
+
+  test('keeps the actions the caller may perform', () => {
+    const inner = {
+      id: 'sbx_test',
+      name: 'test',
+      status: 'running',
+      createdAt: 0,
+      timeout: 1000,
+      cwd: '/workspace',
+      preview_url_template: '',
+      preview_access: 'password',
+      preview_allowed_cidrs: [],
+      egress_policy: { mode: 'internet', rules: [] },
+      access: { shared: true, actions: ['read'] },
+    } as unknown as Parameters<typeof toSandboxView>[0]
+    expect(toSandboxView(inner).actions).toEqual(['read'])
+    expect(canWriteSandbox(toSandboxView(inner))).toBe(false)
+  })
+})
+
+describe('canWriteSandbox', () => {
+  test('a project viewer of a shared workspace cannot write', () => {
+    expect(canWriteSandbox(sandbox({ shared: true, actions: ['read'] }))).toBe(
+      false
+    )
+  })
+
+  test('a deployer or the creator can write', () => {
+    expect(
+      canWriteSandbox(sandbox({ shared: true, actions: ['read', 'write'] }))
+    ).toBe(true)
+  })
+
+  test('a response without actions leaves the decision to the server', () => {
+    expect(canWriteSandbox(sandbox())).toBe(true)
   })
 })

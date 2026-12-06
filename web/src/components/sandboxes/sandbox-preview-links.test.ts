@@ -48,6 +48,7 @@ describe('previewLinkBlockedReason', () => {
     hasPassword: true,
     destroyed: false,
     running: true,
+    canWrite: true,
   }
   test('is null when a link can be created', () => {
     expect(previewLinkBlockedReason(ok)).toBeNull()
@@ -65,6 +66,14 @@ describe('previewLinkBlockedReason', () => {
     expect(previewLinkBlockedReason({ ...ok, configured: false })).toContain(
       'not configured'
     )
+  })
+  test('a viewer without write access is told why, not handed a form', () => {
+    const reason = previewLinkBlockedReason({ ...ok, canWrite: false })
+    expect(reason).toContain('write access')
+    // The role, not a missing password, is what blocks a viewer.
+    expect(
+      previewLinkBlockedReason({ ...ok, canWrite: false, hasPassword: false })
+    ).toBe(reason)
   })
 })
 

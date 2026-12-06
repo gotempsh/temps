@@ -64,6 +64,8 @@ interface SandboxPreviewLinksCardProps {
   hasPassword: boolean
   running: boolean
   destroyed: boolean
+  /** The caller may change this sandbox; minting a link needs it. */
+  canWrite: boolean
   /** Preview URLs are configured on this install. */
   configured: boolean
   /** Port worth offering as a starting point. */
@@ -82,6 +84,7 @@ export function SandboxPreviewLinksCard({
   hasPassword,
   running,
   destroyed,
+  canWrite,
   configured,
   suggestedPort,
 }: SandboxPreviewLinksCardProps) {
@@ -91,6 +94,7 @@ export function SandboxPreviewLinksCard({
     hasPassword,
     destroyed,
     running,
+    canWrite,
   })
 
   const form = useForm<PreviewLinkFormValues>({
@@ -155,7 +159,7 @@ export function SandboxPreviewLinksCard({
                   </Link>
                 </>
               )}
-              {configured && !hasPassword && !destroyed && (
+              {configured && canWrite && !hasPassword && !destroyed && (
                 <>
                   {' '}
                   <a

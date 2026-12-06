@@ -17,6 +17,7 @@ const READY = {
   hasPassword: true,
   running: true,
   destroyed: false,
+  canWrite: true,
   configured: true,
 }
 
@@ -70,6 +71,20 @@ test('without a preview password it explains and links to the fix', () => {
   expect(view.getByText(/Set a preview password first/)).toBeTruthy()
   const fix = view.getByRole('link', { name: 'Go to preview access' })
   expect(fix.getAttribute('href')).toBe('#sandbox-preview-access')
+  expect(
+    (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
+      .disabled
+  ).toBe(true)
+  api.restore()
+})
+
+test('a project viewer sees why they cannot share, with the form disabled', () => {
+  const api = mockApi({})
+  const view = renderCard({ canWrite: false })
+
+  expect(view.getByText(/needs write access/)).toBeTruthy()
+  // Nothing to fix on the preview access card: the role is what blocks.
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
   expect(
     (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
       .disabled
