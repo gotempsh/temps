@@ -205,6 +205,24 @@ pub(crate) fn control_plane_s3_endpoint(
     format!("{scheme}://{host}:{host_port}")
 }
 
+/// Where a service's backups upload from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupUploadContainer {
+    pub container: String,
+    /// `None`: the control plane.
+    pub node_id: Option<i32>,
+}
+
+impl BackupUploadContainer {
+    /// A cluster member's container, on the node its own row places it.
+    fn of_member(member: crate::services::ServiceMemberInfo) -> Self {
+        Self {
+            container: member.container_name,
+            node_id: host_of(member.node_id),
+        }
+    }
+}
+
 /// The result of a connection probe run inside a service's container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceContainerProbe {
@@ -388,26 +406,48 @@ impl ExternalServiceManager {
         ))
     }
 
-    /// Try one TCP connection to `endpoint` from inside the container of
-    /// service `service_id`, on its own node: where that service's backup
-    /// clients connect from. Bounded by [`CONNECT_PROBE_TIMEOUT_SECS`].
+    /// The container service `service_id`'s backups upload from, and its
+    /// node (`None`: the control plane): the service's own container, or,
+    /// for a cluster, its current primary member's, which is where the
+    /// cluster's WAL-G backup runs.
+    pub async fn backup_upload_container(
+        &self,
+        service_id: i32,
+    ) -> Result<BackupUploadContainer, ExternalServiceError> {
+        let service = self.get_service(service_id).await?;
+        if service.topology == "cluster" {
+            let primary = self
+                .get_cluster_primary_member(service_id)
+                .await?
+                .ok_or_else(|| ExternalServiceError::InternalError {
+                    reason: format!(
+                        "cluster service {service_id} ('{}') has no primary member to back up \
+                         from",
+                        service.name
+                    ),
+                })?;
+            return Ok(BackupUploadContainer::of_member(primary));
+        }
+        let (container, _internal_port, _host_port) =
+            self.get_service_effective_address(service_id).await?;
+        Ok(BackupUploadContainer {
+            container,
+            node_id: host_of(service.node_id),
+        })
+    }
+
+    /// Try one TCP connection to `endpoint` from inside the container
+    /// service `service_id`'s backups upload from
+    /// ([`Self::backup_upload_container`]), on its own node. Bounded by
+    /// [`CONNECT_PROBE_TIMEOUT_SECS`].
     pub async fn probe_from_service_container(
         &self,
         service_id: i32,
         endpoint: &str,
     ) -> Result<ServiceContainerProbe, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
-        if service.topology == "cluster" {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "service '{}' is a cluster; its members run on several nodes, so there is no \
-                     single container to check the connection from",
-                    service.name
-                ),
-            });
-        }
-        let node_id = host_of(service.node_id);
+        let BackupUploadContainer { container, node_id } =
+            self.backup_upload_container(service_id).await?;
         if node_id.is_none() && !self.local_workloads_enabled {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
@@ -418,8 +458,6 @@ impl ExternalServiceManager {
                 ),
             });
         }
-        let (container, _internal_port, _host_port) =
-            self.get_service_effective_address(service_id).await?;
         // A loopback endpoint names this host, not the container: the backup
         // resolves it to the store's address on the container's network before
         // it runs WAL-G there, so the check must dial the same address.
@@ -706,6 +744,43 @@ mod tests {
         assert_eq!(
             control_plane_s3_endpoint(Some("fd00::3"), "9100", true),
             "https://[fd00::3]:9100"
+        );
+    }
+
+    /// A cluster's connection test used to be refused ("no single container
+    /// to check the connection from"). It runs from the primary member's
+    /// container, on the node that member runs on, where the cluster's WAL-G
+    /// backup runs.
+    #[test]
+    fn a_cluster_uploads_from_its_primary_members_container_on_its_node() {
+        let member = |node_id| crate::services::ServiceMemberInfo {
+            id: 2,
+            role: "replica".to_string(),
+            node_id,
+            container_name: "postgres-orders-ha-2".to_string(),
+            hostname: None,
+            port: Some(6012),
+            status: "running".to_string(),
+            ordinal: 2,
+            compute_ip: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            live_state: Some("primary".to_string()),
+        };
+        assert_eq!(
+            BackupUploadContainer::of_member(member(Some(7))),
+            BackupUploadContainer {
+                container: "postgres-orders-ha-2".to_string(),
+                node_id: Some(7),
+            }
+        );
+        assert_eq!(BackupUploadContainer::of_member(member(None)).node_id, None);
+        assert_eq!(
+            BackupUploadContainer::of_member(member(Some(
+                ExternalServiceManager::CONTROL_PLANE_NODE_ID
+            )))
+            .node_id,
+            None
         );
     }
 

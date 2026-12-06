@@ -938,8 +938,9 @@ impl BackupService {
     /// `service_id` run: the credentials and bucket from the control plane,
     /// as [`Self::test_s3_source_connection`] does, and a TCP connection to
     /// the endpoint WAL-G uses from inside the service's container, on its
-    /// own node. A store reachable from the control plane can still be out of
-    /// reach of a worker's containers. Other engines upload from the control
+    /// own node (a cluster's current primary member's). A store reachable
+    /// from the control plane can still be out of reach of a worker's
+    /// containers. Other engines upload from the control
     /// plane, which the plain test already checks, so they are refused.
     pub async fn test_s3_source_connection_from_service(
         &self,
@@ -954,9 +955,16 @@ impl BackupService {
             .map_err(|error| service_lookup_error(service_id, error))?;
         require_container_upload(&service)?;
         let control_plane = self.test_s3_source_connection(id).await;
+        // A cluster's backups upload from its primary member, on that
+        // member's node.
+        let upload = self
+            .external_service_manager
+            .backup_upload_container(service_id)
+            .await
+            .map_err(|error| service_lookup_error(service_id, error))?;
         let reach = self
             .external_service_manager
-            .container_s3_endpoint(&source, service.node_id)
+            .container_s3_endpoint(&source, upload.node_id)
             .await
             .map_err(|error| service_lookup_error(service_id, error))?;
         let service_endpoint = reach
