@@ -35,3 +35,27 @@ export function matchShortId<
   const wanted = shortId.toUpperCase()
   return groups.find((g) => g.short_id?.toUpperCase() === wanted) ?? null
 }
+
+/** What a shortcut lookup found: the record, nothing, or a failure. */
+export type LookupOutcome<T> =
+  | { kind: 'found'; value: T }
+  | { kind: 'missing' }
+  | { kind: 'failed'; status?: number }
+
+/**
+ * Read a generated-SDK result for a shortcut lookup. The SDK returns an
+ * error instead of throwing, so a refusal (403) or a server failure (500)
+ * must not read as "not found": only a 404, or a successful answer that
+ * names nothing, is missing.
+ */
+export function lookupOutcome<D, T>(
+  result: { data?: D; error?: unknown; response?: { status: number } },
+  pick: (data: D) => T | null | undefined
+): LookupOutcome<T> {
+  const status = result.response?.status
+  if (result.error !== undefined || result.data === undefined) {
+    return status === 404 ? { kind: 'missing' } : { kind: 'failed', status }
+  }
+  const value = pick(result.data)
+  return value == null ? { kind: 'missing' } : { kind: 'found', value }
+}

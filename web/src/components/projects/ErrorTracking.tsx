@@ -8,6 +8,7 @@ import { getErrorEventBySdkId, listErrorGroups } from '@/api/client/sdk.gen'
 import {
   matchShortId,
   parseSearchShortcut,
+  lookupOutcome,
 } from '@/components/error-tracking/search-shortcut'
 import {
   resolveReleaseFields,
@@ -446,28 +447,43 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     if (!shortcut || jumping) return
     setJumping(true)
     try {
+      const failed = (status?: number) =>
+        toast.error(
+          status === 403
+            ? 'You do not have access to look that ID up in this project.'
+            : 'Could not look that ID up. Try again.'
+        )
       if (shortcut.kind === 'event') {
-        const { data } = await getErrorEventBySdkId({
-          path: { project_id: project.id, event_id: shortcut.eventId },
-        })
-        if (data) {
+        const found = lookupOutcome(
+          await getErrorEventBySdkId({
+            path: { project_id: project.id, event_id: shortcut.eventId },
+          }),
+          (data) => data
+        )
+        if (found.kind === 'found') {
           navigate(
-            `/projects/${project.slug}/errors/${data.group.id}/event/${data.event.id}`
+            `/projects/${project.slug}/errors/${found.value.group.id}/event/${found.value.event.id}`
           )
-        } else {
+        } else if (found.kind === 'missing') {
           toast.error(`No event ${shortcut.eventId} in this project`)
+        } else {
+          failed(found.status)
         }
         return
       }
-      const { data } = await listErrorGroups({
-        path: { project_id: project.id },
-        query: { search: shortcut.value, page_size: 5 },
-      })
-      const group = data ? matchShortId(data.data, shortcut.value) : null
-      if (group) {
-        navigate(`/projects/${project.slug}/errors/${group.id}`)
-      } else {
+      const found = lookupOutcome(
+        await listErrorGroups({
+          path: { project_id: project.id },
+          query: { search: shortcut.value, page_size: 5 },
+        }),
+        (data) => matchShortId(data.data, shortcut.value)
+      )
+      if (found.kind === 'found') {
+        navigate(`/projects/${project.slug}/errors/${found.value.id}`)
+      } else if (found.kind === 'missing') {
         toast.error(`No error group ${shortcut.value} in this project`)
+      } else {
+        failed(found.status)
       }
     } catch {
       toast.error('Could not look that ID up. Try again.')

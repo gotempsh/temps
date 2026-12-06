@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { matchShortId, parseSearchShortcut } from './search-shortcut'
+import {
+  lookupOutcome,
+  matchShortId,
+  parseSearchShortcut,
+} from './search-shortcut'
 
 describe('parseSearchShortcut', () => {
   test('a 32-hex event ID, with or without dashes, opens the event', () => {
@@ -47,5 +51,46 @@ describe('matchShortId', () => {
     expect(matchShortId(groups, 'shop-12')?.id).toBe(12)
     expect(matchShortId(groups, 'SHOP-1')?.id).toBe(1)
     expect(matchShortId(groups, 'SHOP-2')).toBeNull()
+  })
+})
+
+describe('lookupOutcome', () => {
+  const pick = (data: { id: number } | null) => data
+
+  test('a found record opens it', () => {
+    expect(
+      lookupOutcome({ data: { id: 7 }, response: { status: 200 } }, pick)
+    ).toEqual({ kind: 'found', value: { id: 7 } })
+  })
+
+  test('a 404, or an answer naming nothing, is missing', () => {
+    expect(
+      lookupOutcome(
+        { error: { title: 'Not Found' }, response: { status: 404 } },
+        pick
+      )
+    ).toEqual({ kind: 'missing' })
+    expect(
+      lookupOutcome({ data: null, response: { status: 200 } }, pick)
+    ).toEqual({ kind: 'missing' })
+  })
+
+  test('a refusal or a server failure is a failure, never missing', () => {
+    expect(
+      lookupOutcome(
+        { error: { title: 'Forbidden' }, response: { status: 403 } },
+        pick
+      )
+    ).toEqual({ kind: 'failed', status: 403 })
+    expect(
+      lookupOutcome(
+        { error: { title: 'Internal' }, response: { status: 500 } },
+        pick
+      )
+    ).toEqual({ kind: 'failed', status: 500 })
+    expect(lookupOutcome({}, pick)).toEqual({
+      kind: 'failed',
+      status: undefined,
+    })
   })
 })
