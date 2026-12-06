@@ -82750,7 +82750,7 @@
             "type": "integer"
           },
           "database_available": {
-            "description": "Whether the digester can reach the database. Ingest answers 503 while\nit cannot.",
+            "description": "Whether the digester can reach the database. While it cannot, ingest\nkeeps accepting events into the spool, up to its caps, and they are\nstored once the database is back.",
             "type": "boolean"
           },
           "dead_letter_dropped": {
@@ -82779,11 +82779,6 @@
           },
           "inflight_bytes": {
             "description": "Bytes of appends waiting for their fsync.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "rejected_database": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -82852,7 +82847,6 @@
           "rejected_saturated",
           "rejected_spool_full",
           "rejected_disk_low",
-          "rejected_database",
           "rejected_write_failed",
           "written_events",
           "duplicate_events",

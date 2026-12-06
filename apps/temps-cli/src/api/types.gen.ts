@@ -39010,8 +39010,9 @@ export type SpoolStatus = {
     accepted_events: number;
     accepted_records: number;
     /**
-     * Whether the digester can reach the database. Ingest answers 503 while
-     * it cannot.
+     * Whether the digester can reach the database. While it cannot, ingest
+     * keeps accepting events into the spool, up to its caps, and they are
+     * stored once the database is back.
      */
     database_available: boolean;
     dead_letter_dropped: number;
@@ -39027,7 +39028,6 @@ export type SpoolStatus = {
      * Bytes of appends waiting for their fsync.
      */
     inflight_bytes: number;
-    rejected_database: number;
     rejected_disk_low: number;
     rejected_saturated: number;
     rejected_spool_full: number;
