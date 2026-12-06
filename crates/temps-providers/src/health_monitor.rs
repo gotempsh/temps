@@ -482,6 +482,8 @@ impl ExternalServiceHealthMonitor {
             && service.topology == "cluster"
         {
             self.spawn_member_watch(service);
+            // Before the probe, so it sees the cluster after the drop.
+            self.sweep_lost_members(service).await;
             self.member_watches.latest(service.id)
         } else {
             ClusterMemberWatchReport::default()
@@ -1396,6 +1398,63 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
+    /// Drop the members of cluster `service` lost with their node from its
+    /// monitor, so the remaining members can elect a primary (F-ha-11), and
+    /// raise an alarm for each (F-ha-12): the cluster now runs with fewer
+    /// data members than configured. A member that could not be dropped
+    /// raises one too, as it still blocks every failover; the alarm cooldown
+    /// keeps the retry on every check from repeating it.
+    async fn sweep_lost_members(&self, service: &external_services::Model) {
+        match self.manager.drop_lost_cluster_members(service).await {
+            Ok(sweep) => {
+                if let Some(error) = &sweep.monitor_error {
+                    debug!(
+                        service_id = service.id,
+                        error = %error,
+                        "A cluster member's node is lost, but the monitor could not be read to \
+                         drop it; retrying on the next check"
+                    );
+                }
+                for lost in &sweep.dropped {
+                    self.send_member_lost_alert(service, lost, None).await;
+                }
+                for (lost, error) in &sweep.failed {
+                    self.send_member_lost_alert(service, lost, Some(error))
+                        .await;
+                }
+            }
+            Err(error) => warn!(
+                service_id = service.id,
+                error = %error,
+                "Could not check the cluster for members lost with their node"
+            ),
+        }
+    }
+
+    async fn send_member_lost_alert(
+        &self,
+        service: &external_services::Model,
+        lost: &crate::services::LostClusterMember,
+        drop_error: Option<&str>,
+    ) {
+        let project_id = self.resolve_project_id(service.id).await;
+        let request = member_lost_alarm(service, project_id, lost, drop_error);
+        match self.alarm_service.fire_alarm(request).await {
+            Ok(_) => info!(
+                service_id = service.id,
+                member = %lost.container_name,
+                dropped = drop_error.is_none(),
+                "Raised the cluster-member-lost alarm"
+            ),
+            Err(error) => error!(
+                service_id = service.id,
+                member = %lost.container_name,
+                error = %error,
+                "Failed to raise the cluster-member-lost alarm"
+            ),
+        }
+    }
+
     async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
         let project_id = self.resolve_project_id(service.id).await;
         if let Err(e) = self
@@ -1773,6 +1832,53 @@ fn s3_credentials_from_source(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     })
+}
+
+/// The alarm for a member of cluster `service` lost with its node: dropped
+/// from the monitor when `drop_error` is `None`, still in it otherwise.
+pub(crate) fn member_lost_alarm(
+    service: &external_services::Model,
+    project_id: Option<i32>,
+    lost: &crate::services::LostClusterMember,
+    drop_error: Option<&str>,
+) -> FireAlarmRequest {
+    let outcome = match drop_error {
+        None => "Temps dropped it from the cluster's failover monitor so the remaining members \
+                 can elect a primary. The cluster now runs with one data member fewer than \
+                 configured: remove the lost member and add a replica on another node to \
+                 restore its redundancy."
+            .to_string(),
+        Some(error) => format!(
+            "Temps could not drop it from the cluster's failover monitor ({error}), so no other \
+             member can be promoted while it is listed. Temps retries on every health check; \
+             removing the member from the service retries the drop with --force."
+        ),
+    };
+    FireAlarmRequest {
+        project_id,
+        environment_id: None,
+        deployment_id: None,
+        container_id: None,
+        service_id: Some(service.id),
+        alarm_type: AlarmType::ClusterMemberLost,
+        severity: AlarmSeverity::Critical,
+        title: format!(
+            "Cluster member lost: {} ({})",
+            lost.container_name, service.name
+        ),
+        message: format!(
+            "Data member '{}' of cluster '{}' was lost with node {}: the node has been offline \
+             past the failover grace period. {outcome}",
+            lost.container_name, service.name, lost.node_id
+        ),
+        metadata: Some(serde_json::json!({
+            "service_name": service.name,
+            "member_id": lost.member_id,
+            "member": lost.container_name,
+            "node_id": lost.node_id,
+            "dropped_from_monitor": drop_error.is_none(),
+        })),
+    }
 }
 
 #[cfg(test)]

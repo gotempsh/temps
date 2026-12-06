@@ -67,6 +67,11 @@ pub enum AlarmType {
     /// A monitored external service (database, cache, object storage) failed
     /// its health check.
     ExternalServiceDown,
+    /// A data member of a PostgreSQL HA cluster was lost with its node (the
+    /// node went offline and outlasted the failover grace period). The
+    /// cluster runs with fewer members than configured until the member is
+    /// removed and replaced.
+    ClusterMemberLost,
     /// A scheduled or manual backup reached a terminal `failed` state. Closed
     /// once a later backup of the same thing completes.
     BackupFailed,
@@ -143,6 +148,7 @@ impl AlarmType {
             Self::NodeMetricThreshold => "node_metric_threshold",
             Self::OtelRateLimited => "otel_rate_limited",
             Self::ExternalServiceDown => "external_service_down",
+            Self::ClusterMemberLost => "cluster_member_lost",
             Self::BackupFailed => "backup_failed",
             Self::TlsRenewalFailed => "tls_renewal_failed",
             Self::TlsCertExpiring => "tls_cert_expiring",
@@ -197,6 +203,7 @@ impl AlarmType {
             "node_metric_threshold" => Some(Self::NodeMetricThreshold),
             "otel_rate_limited" => Some(Self::OtelRateLimited),
             "external_service_down" => Some(Self::ExternalServiceDown),
+            "cluster_member_lost" => Some(Self::ClusterMemberLost),
             "backup_failed" => Some(Self::BackupFailed),
             "tls_renewal_failed" => Some(Self::TlsRenewalFailed),
             "tls_cert_expiring" => Some(Self::TlsCertExpiring),
@@ -2079,6 +2086,7 @@ mod tests {
             AlarmType::DnsQueryFailures,
             AlarmType::DnsInternalProxyDown,
             AlarmType::ControlPlaneUnreachable,
+            AlarmType::ClusterMemberLost,
         ];
 
         for t in &types {

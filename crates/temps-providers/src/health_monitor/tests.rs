@@ -688,3 +688,71 @@ fn binlog_uploads_treat_an_unset_path_style_as_every_other_client_does() {
     let creds = s3_credentials_from_source(&encryption, &source).unwrap();
     assert!(!creds.force_path_style);
 }
+
+fn lost_member() -> crate::services::LostClusterMember {
+    crate::services::LostClusterMember {
+        member_id: 12,
+        container_name: "postgres-orders-1".to_string(),
+        node_id: 4,
+        monitor_name: "postgres-orders-1".to_string(),
+    }
+}
+
+/// A member dropped from the monitor raises a critical alarm on the service
+/// that names it, its node, and what restores the redundancy.
+#[test]
+fn a_dropped_lost_member_raises_a_critical_service_alarm() {
+    let service = running_service();
+    let request = member_lost_alarm(&service, Some(9), &lost_member(), None);
+
+    assert_eq!(request.alarm_type, AlarmType::ClusterMemberLost);
+    assert_eq!(request.severity, AlarmSeverity::Critical);
+    assert_eq!(request.service_id, Some(service.id));
+    assert_eq!(request.project_id, Some(9));
+    assert!(
+        request.title.contains("postgres-orders-1"),
+        "{}",
+        request.title
+    );
+    assert!(request.message.contains("node 4"), "{}", request.message);
+    assert!(
+        request.message.contains("add a replica on another node"),
+        "{}",
+        request.message
+    );
+    let metadata = request.metadata.expect("the alarm carries its member");
+    assert_eq!(metadata["member_id"], 12);
+    assert_eq!(metadata["dropped_from_monitor"], true);
+}
+
+/// A member that could not be dropped still blocks failover: the alarm says
+/// so and carries why, rather than claiming the drop happened.
+#[test]
+fn a_lost_member_that_could_not_be_dropped_says_failover_is_blocked() {
+    let service = running_service();
+    let request = member_lost_alarm(
+        &service,
+        None,
+        &lost_member(),
+        Some("monitor container is not running"),
+    );
+
+    assert_eq!(request.severity, AlarmSeverity::Critical);
+    assert!(
+        request.message.contains("could not drop it"),
+        "{}",
+        request.message
+    );
+    assert!(
+        request.message.contains("monitor container is not running"),
+        "{}",
+        request.message
+    );
+    assert!(
+        !request.message.contains("Temps dropped it"),
+        "{}",
+        request.message
+    );
+    let metadata = request.metadata.expect("the alarm carries its member");
+    assert_eq!(metadata["dropped_from_monitor"], false);
+}

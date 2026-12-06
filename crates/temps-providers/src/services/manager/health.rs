@@ -22,17 +22,56 @@ const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
-fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownDataMember> {
+/// A member on a node in `lost_nodes` is down whatever its row says: the
+/// row keeps the last status its node reported.
+fn down_data_members(
+    members: &[ServiceMemberInfo],
+    lost_nodes: &std::collections::HashSet<i32>,
+) -> Vec<DownDataMember> {
     members
         .iter()
-        .filter(|m| {
-            is_role_data_member(&m.role) && DOWN_MEMBER_STATUSES.contains(&m.status.as_str())
-        })
-        .map(|m| DownDataMember {
-            container_name: m.container_name.clone(),
-            provisioning_failed: m.status == "failed",
+        .filter(|m| is_role_data_member(&m.role))
+        .filter_map(|m| {
+            let lost = m.node_id.is_some_and(|id| lost_nodes.contains(&id));
+            (lost || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| DownDataMember {
+                container_name: m.container_name.clone(),
+                provisioning_failed: !lost && m.status == "failed",
+                lost,
+            })
         })
         .collect()
+}
+
+/// A cluster whose members include one lost with its node is at best
+/// degraded (F-ha-12): once dropped from the monitor it no longer shows in
+/// the monitor's states, which may all read healthy.
+fn with_lost_members(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    lost: &[String],
+    data_members: usize,
+) -> (HealthProbeStatus, Option<String>) {
+    if lost.is_empty() {
+        return (status, error_message);
+    }
+    let note = format!(
+        "Degraded: {} of {} data members lost with their node ({}); remove {} and add a \
+         replica on another node",
+        lost.len(),
+        data_members.max(lost.len()),
+        lost.join(", "),
+        if lost.len() == 1 { "it" } else { "them" }
+    );
+    match status {
+        HealthProbeStatus::Operational => (HealthProbeStatus::Degraded, Some(note)),
+        other => (
+            other,
+            Some(match error_message {
+                Some(message) => format!("{note}. {message}"),
+                None => note,
+            }),
+        ),
+    }
 }
 
 fn format_pg_error<E: std::error::Error>(err: &E) -> String {
@@ -228,6 +267,41 @@ impl ExternalServiceManager {
         }))
     }
 
+    /// [`with_lost_members`] for cluster `service_id`: one nodes query when
+    /// members run on workers. A failed read leaves the verdict as it is.
+    async fn with_lost_members_verdict(
+        &self,
+        service_id: i32,
+        members: &[ServiceMemberInfo],
+        status: HealthProbeStatus,
+        error_message: Option<String>,
+    ) -> (HealthProbeStatus, Option<String>) {
+        let data: Vec<&ServiceMemberInfo> = members
+            .iter()
+            .filter(|m| is_role_data_member(&m.role))
+            .collect();
+        let lost_nodes = match self
+            .confirmed_lost_nodes(data.iter().filter_map(|m| m.node_id))
+            .await
+        {
+            Ok(lost) => lost,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    error = %e,
+                    "Could not read the nodes of the cluster's members"
+                );
+                return (status, error_message);
+            }
+        };
+        let lost: Vec<String> = data
+            .iter()
+            .filter(|m| m.node_id.is_some_and(|id| lost_nodes.contains(&id)))
+            .map(|m| m.container_name.clone())
+            .collect();
+        with_lost_members(status, error_message, &lost, data.len())
+    }
+
     /// Health-probe a cluster service by fanning out to:
     ///   1. The pg_auto_failover monitor (proves the cluster's control plane
     ///      is alive and we can read state from it).
@@ -243,8 +317,11 @@ impl ExternalServiceManager {
     /// Aggregation rules:
     /// - Monitor reachable + every reported data node in a healthy state
     ///   → `Operational`.
-    /// - Monitor reachable + at least one data node not healthy
-    ///   → `Degraded` (with per-member states listed).
+    /// - Monitor reachable + at least one data node not healthy, or a data
+    ///   member lost with its node → `Degraded` (with per-member states
+    ///   listed).
+    /// - Monitor reachable + no reachable node in a writable state, and no
+    ///   failover in flight → `Down`: every linked app's writes fail.
     /// - Monitor unreachable → `Down` (with full error chain).
     /// - No monitor row at all → `Down` ("no monitor in cluster").
     pub async fn probe_cluster(&self, service: &external_services::Model) -> ClusterProbeResult {
@@ -398,6 +475,9 @@ impl ExternalServiceManager {
             .collect();
 
         let (status, error_message) = classify_cluster_states(service.id, &states);
+        let (status, error_message) = self
+            .with_lost_members_verdict(service.id, &members, status, error_message)
+            .await;
 
         // The monitor only proves the cluster's members are alive. Linked
         // apps also need the managed superuser to log in on the primary;
@@ -466,7 +546,27 @@ impl ExternalServiceManager {
             .filter(|m| is_role_data_member(&m.role))
             .count()
             .saturating_sub(1);
-        let down_members = down_data_members(&members);
+        let lost_nodes = match self
+            .confirmed_lost_nodes(
+                members
+                    .iter()
+                    .filter(|m| is_role_data_member(&m.role))
+                    .filter_map(|m| m.node_id),
+            )
+            .await
+        {
+            Ok(lost) => lost,
+            Err(e) => {
+                warn!(
+                    service_id = service.id,
+                    error = %e,
+                    "Could not read the nodes of the cluster's members; members lost with \
+                     their node are not reported"
+                );
+                std::collections::HashSet::new()
+            }
+        };
+        let down_members = down_data_members(&members, &lost_nodes);
         let monitor = match members.iter().find(|m| is_role_monitor(&m.role)) {
             Some(m) => m,
             None => {
@@ -845,6 +945,62 @@ mod tests {
     use crate::services::test_support::*;
 
     #[test]
+    fn a_member_on_a_lost_node_is_down_and_lost_whatever_its_row_says() {
+        let mut on_lost = service_member_info(2, "app-ha-1", "replica", "running");
+        on_lost.node_id = Some(11);
+        let mut elsewhere = service_member_info(3, "app-ha-2", "replica", "running");
+        elsewhere.node_id = Some(12);
+        let down = super::down_data_members(
+            &[on_lost, elsewhere],
+            &std::collections::HashSet::from([11]),
+        );
+        assert_eq!(
+            down,
+            vec![crate::services::types::DownDataMember {
+                container_name: "app-ha-1".to_string(),
+                provisioning_failed: false,
+                lost: true,
+            }]
+        );
+    }
+
+    /// F-ha-12: a cluster whose monitor reads healthy after the lost member
+    /// was dropped is still degraded, and an outage keeps its status with
+    /// the lost member named first.
+    #[test]
+    fn a_lost_member_degrades_the_health_verdict() {
+        let lost = vec!["app-ha-1".to_string()];
+        let (status, message) =
+            super::with_lost_members(HealthProbeStatus::Operational, None, &lost, 2);
+        assert!(matches!(status, HealthProbeStatus::Degraded));
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "Degraded: 1 of 2 data members lost with their node (app-ha-1); remove it and \
+                 add a replica on another node"
+            )
+        );
+
+        let (status, message) = super::with_lost_members(
+            HealthProbeStatus::Down,
+            Some("Cluster has no leader".to_string()),
+            &lost,
+            2,
+        );
+        assert!(matches!(status, HealthProbeStatus::Down));
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Degraded: 1 of 2") && m.ends_with("no leader")),
+            "{message:?}"
+        );
+
+        let (status, message) =
+            super::with_lost_members(HealthProbeStatus::Operational, None, &[], 2);
+        assert!(matches!(status, HealthProbeStatus::Operational) && message.is_none());
+    }
+
+    #[test]
     fn a_stopped_or_exited_data_member_is_down_and_the_monitor_never_counts() {
         let members = vec![
             service_member_info(1, "app-ha-monitor", "monitor", "exited"),
@@ -857,9 +1013,10 @@ mod tests {
         let down = |name: &str, provisioning_failed| crate::services::types::DownDataMember {
             container_name: name.to_string(),
             provisioning_failed,
+            lost: false,
         };
         assert_eq!(
-            super::down_data_members(&members),
+            super::down_data_members(&members, &std::collections::HashSet::new()),
             vec![
                 down("app-ha-2", false),
                 down("app-ha-3", false),

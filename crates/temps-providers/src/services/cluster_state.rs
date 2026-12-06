@@ -226,9 +226,11 @@ pub(crate) fn classify_cluster_states(
     // `wait_primary` and `single` are writable, so treating those as
     // leaderless would cry wolf on a cluster that is merely unprotected.
     if !has_writer {
+        // Only a node the monitor still reaches can be failing over: a dead
+        // node's last state stays whatever it was, forever.
         let failing_over = states
             .iter()
-            .any(|n| cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
+            .any(|n| n.health != 0 && cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
 
         // A failover in flight passes through `prepare_promotion` /
         // `stop_replication` / `demoted` for a few seconds. Saying "no leader,
@@ -253,7 +255,14 @@ pub(crate) fn classify_cluster_states(
                 service_id
             )
         };
-        return (HealthProbeStatus::Degraded, Some(message));
+        // No writable primary is an outage for every linked app, not a
+        // degradation (F-ui-4); only a failover in flight is given time.
+        let status = if failing_over {
+            HealthProbeStatus::Degraded
+        } else {
+            HealthProbeStatus::Down
+        };
+        return (status, Some(message));
     }
 
     if unhealthy.is_empty() {
@@ -911,7 +920,11 @@ mod tests {
         );
         let msg = msg.expect("a dead cluster must not be silent");
 
-        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert_eq!(
+            status,
+            HealthProbeStatus::Down,
+            "no writable primary is an outage"
+        );
         assert!(msg.contains("no leader"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // The operator needs to see it is a reachability problem, not an
@@ -957,7 +970,7 @@ mod tests {
         );
         let msg = msg.expect("must explain itself");
 
-        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert_eq!(status, HealthProbeStatus::Down);
         assert!(msg.contains("no leader"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // Actionable: names the endpoint and the service it applies to.
@@ -1015,6 +1028,36 @@ mod tests {
                 "{transient} must not be reported as permanently broken, got: {msg}"
             );
         }
+    }
+
+    /// F-ha-11's stuck cluster: the lost members still read `primary` and
+    /// `demoted`-bound, the survivor waits in `report_lsn`. The dead nodes'
+    /// stale states are not a failover in progress: it is an outage.
+    #[test]
+    fn test_dead_nodes_stale_states_are_not_a_failover_in_progress() {
+        let (status, msg) = classify_cluster_states(
+            3,
+            &st_h(&[
+                ("node-1", "primary", 0),
+                ("node-2", "draining", 0),
+                ("node-3", "report_lsn", 1),
+            ]),
+        );
+        let msg = msg.expect("must explain itself");
+        assert_eq!(status, HealthProbeStatus::Down, "got: {msg}");
+        assert!(!msg.contains("Failover in progress"), "got: {msg}");
+
+        // The same states with the draining node still reachable: a real
+        // failover, given time.
+        let (status, _) = classify_cluster_states(
+            3,
+            &st_h(&[
+                ("node-1", "primary", 0),
+                ("node-2", "draining", 1),
+                ("node-3", "report_lsn", 1),
+            ]),
+        );
+        assert_eq!(status, HealthProbeStatus::Degraded);
     }
 
     /// A healthy pair stays quiet — no warning fatigue.
