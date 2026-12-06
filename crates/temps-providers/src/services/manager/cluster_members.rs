@@ -1914,21 +1914,25 @@ impl ExternalServiceManager {
         }
 
         // 3. Delete the service_members row, unless its container is still
-        //    there. A container that could not be removed keeps the member
-        //    as being removed, for a retry; one on a lost node keeps it too,
-        //    and is removed when the node comes back
-        //    (`finish_member_removals_on_recovered_nodes`). Either way the
-        //    member is out of the cluster and its DNS record goes.
-        let keep_row = match &container {
-            MemberContainer::Gone | MemberContainer::NoLocalDaemon => None,
-            MemberContainer::Orphaned => Some(None),
-            MemberContainer::NotRemoved(reason) => Some(Some(reason.clone())),
+        //    there on a worker that refused or did not answer: that keeps
+        //    the member as being removed, for a retry. A container on a lost
+        //    node is recorded on its own (`orphaned_service_containers`) in
+        //    the same transaction as the row's delete, and removed when the
+        //    node comes back (`remove_orphaned_containers_on_recovered_nodes`):
+        //    the member is finished, so the dead node can be deleted.
+        let incomplete = match &container {
+            MemberContainer::Gone | MemberContainer::NoLocalDaemon => {
+                service_members::Entity::delete_by_id(member_id)
+                    .exec(self.db.as_ref())
+                    .await?;
+                None
+            }
+            MemberContainer::Orphaned => {
+                self.delete_member_recording_its_container(&member).await?;
+                None
+            }
+            MemberContainer::NotRemoved(reason) => Some(reason.clone()),
         };
-        if keep_row.is_none() {
-            service_members::Entity::delete_by_id(member_id)
-                .exec(self.db.as_ref())
-                .await?;
-        }
 
         // 4. Drop the Tier-2 DNS record (best-effort — same policy as
         //    delete_service: a stuck DNS plane shouldn't block removal).
@@ -1948,7 +1952,7 @@ impl ExternalServiceManager {
             );
         }
 
-        if let Some(Some(reason)) = keep_row {
+        if let Some(reason) = incomplete {
             return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
                 service_id,
                 member_id,

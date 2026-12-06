@@ -1,66 +1,126 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Finishing cluster member removals that had to stop short (F-ha-15).
+//! Finishing what cluster member removals left behind (F-ha-15).
 //!
-//! A removal keeps its member as `removing` when the member's container is
-//! still there: on a lost node, which nothing can reach (the removal
-//! succeeds and reports the container as orphaned), or on a worker that
-//! refused or did not answer (the removal answers 409 for a retry). The
-//! member is out of the cluster either way. Once its node heartbeats
-//! again, the node health check retries the removal, which removes the
-//! container and its data volume and then the row, so a node that comes
-//! back does not keep running a member Temps no longer tracks.
+//! A removal that cannot reach the member's container on a lost node
+//! finishes the member anyway (its row goes, so the dead node can be
+//! deleted) and records the container in `orphaned_service_containers`,
+//! keyed by node and container name. A removal whose worker refused or did
+//! not answer keeps the member as `removing` and answers 409 for a retry.
+//!
+//! [`ExternalServiceManager::finish_member_removals_on_recovered_nodes`]
+//! runs both down once the node heartbeats again: it removes the recorded
+//! containers (and their data volumes), and retries the kept removals, so a
+//! node that comes back does not keep running a member Temps no longer
+//! tracks. Deleting the node drops its records instead. The node health
+//! loop runs it as its own task, never inline with failover detection.
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use temps_entities::{nodes, service_members};
+use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+};
+use temps_entities::{nodes, orphaned_service_containers, service_members};
 use tracing::{info, warn};
 
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
 
-/// How long a member kept as being removed waits before it is retried. A
-/// removal in flight marks its member when it holds it (`updated_at`), so
-/// it is never raced, and a retry that fails waits as long again.
+/// How long a kept removal or a recorded container waits before it is
+/// tried again. A removal in flight marks its member when it holds it
+/// (`updated_at`), so it is never raced, and a try that fails waits as
+/// long again.
 pub const PENDING_REMOVAL_RETRY_AFTER_SECS: i64 = 120;
 
-/// How many kept removals one pass retries; each is bounded on its own, so
-/// a pass stays bounded too.
+/// How many kept removals, and how many recorded containers, one pass
+/// tries; each is bounded on its own, so a pass stays bounded too.
 pub const PENDING_REMOVALS_PER_PASS: u64 = 5;
 
-/// What one pass over the kept removals did.
+/// What one pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FinishedMemberRemovals {
-    /// Removals finished: the member's container and row are gone.
+    /// Kept removals finished: the member's container and row are gone.
     pub finished: u64,
-    /// Removals still short, by member id, with why; retried later.
+    /// Recorded containers removed from nodes that came back.
+    pub containers_removed: u64,
+    /// What is still left, as `(member or record id, why)`; tried later.
     pub still_pending: Vec<(i32, String)>,
 }
 
+/// The nodes that are back: not offline, no failover stamp, and a
+/// heartbeat within [`LOST_NODE_RECOVERY_HEARTBEAT_SECS`] of `now`.
+fn recovered_nodes(now: DateTime<Utc>) -> sea_orm::sea_query::SelectStatement {
+    sea_orm::sea_query::Query::select()
+        .column(nodes::Column::Id)
+        .from(nodes::Entity)
+        .and_where(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
+        .and_where(nodes::Column::FailoverAt.is_null())
+        .and_where(
+            nodes::Column::LastHeartbeat
+                .gte(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)),
+        )
+        .to_owned()
+}
+
 impl ExternalServiceManager {
-    /// The data members kept as being removed whose node is back (not
-    /// offline, no failover stamp, a heartbeat within
-    /// [`LOST_NODE_RECOVERY_HEARTBEAT_SECS`]), untouched for
-    /// [`PENDING_REMOVAL_RETRY_AFTER_SECS`], oldest first, at most
+    /// Delete removed `member`'s row and record its container, on a lost
+    /// node, in one transaction: the member is finished, and its container
+    /// is removed once the node comes back. A container recorded before
+    /// under the same name on that node is recorded afresh.
+    pub(crate) async fn delete_member_recording_its_container(
+        &self,
+        member: &service_members::Model,
+    ) -> Result<(), ExternalServiceError> {
+        let Some(node_id) = member.node_id else {
+            service_members::Entity::delete_by_id(member.id)
+                .exec(self.db.as_ref())
+                .await?;
+            return Ok(());
+        };
+        let txn = self.db.begin().await?;
+        orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
+            node_id: Set(node_id),
+            container_name: Set(member.container_name.clone()),
+            service_id: Set(Some(member.service_id)),
+            attempts: Set(0),
+            last_error: Set(None),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::columns([
+                orphaned_service_containers::Column::NodeId,
+                orphaned_service_containers::Column::ContainerName,
+            ])
+            .update_columns([
+                orphaned_service_containers::Column::ServiceId,
+                orphaned_service_containers::Column::Attempts,
+                orphaned_service_containers::Column::LastError,
+                orphaned_service_containers::Column::UpdatedAt,
+            ])
+            .to_owned(),
+        )
+        .exec(&txn)
+        .await?;
+        service_members::Entity::delete_by_id(member.id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    /// The data members kept as being removed whose node is back, untouched
+    /// for [`PENDING_REMOVAL_RETRY_AFTER_SECS`], oldest first, at most
     /// [`PENDING_REMOVALS_PER_PASS`].
     pub(crate) async fn pending_member_removals(
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<service_members::Model>, ExternalServiceError> {
-        let recovered_nodes = sea_orm::sea_query::Query::select()
-            .column(nodes::Column::Id)
-            .from(nodes::Entity)
-            .and_where(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
-            .and_where(nodes::Column::FailoverAt.is_null())
-            .and_where(
-                nodes::Column::LastHeartbeat
-                    .gte(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)),
-            )
-            .to_owned();
         Ok(service_members::Entity::find()
             .filter(service_members::Column::Status.eq(MEMBER_REMOVING_STATUS))
-            .filter(service_members::Column::NodeId.in_subquery(recovered_nodes))
+            .filter(service_members::Column::NodeId.in_subquery(recovered_nodes(now)))
             .filter(
                 service_members::Column::UpdatedAt
                     .lt(now - chrono::Duration::seconds(PENDING_REMOVAL_RETRY_AFTER_SECS)),
@@ -71,19 +131,113 @@ impl ExternalServiceManager {
             .await?)
     }
 
-    /// Retry the removals kept short whose node is back (see the module
-    /// docs). Each retry is the operator's own removal finishing: it was
-    /// admitted when they asked for it.
+    /// The recorded containers on nodes that are back, untried for
+    /// [`PENDING_REMOVAL_RETRY_AFTER_SECS`], oldest first, at most
+    /// [`PENDING_REMOVALS_PER_PASS`].
+    pub(crate) async fn pending_orphaned_containers(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<orphaned_service_containers::Model>, ExternalServiceError> {
+        Ok(orphaned_service_containers::Entity::find()
+            .filter(orphaned_service_containers::Column::NodeId.in_subquery(recovered_nodes(now)))
+            .filter(
+                orphaned_service_containers::Column::UpdatedAt
+                    .lt(now - chrono::Duration::seconds(PENDING_REMOVAL_RETRY_AFTER_SECS)),
+            )
+            .order_by_asc(orphaned_service_containers::Column::UpdatedAt)
+            .limit(PENDING_REMOVALS_PER_PASS)
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Remove recorded container `orphan` from its node, now back. A member
+    /// Temps tracks under that name on that node owns it now (the name was
+    /// reused after the removal): it is left alone and the record dropped.
+    async fn remove_orphaned_container(
+        &self,
+        orphan: &orphaned_service_containers::Model,
+    ) -> Result<(), String> {
+        let reused = service_members::Entity::find()
+            .filter(service_members::Column::NodeId.eq(orphan.node_id))
+            .filter(service_members::Column::ContainerName.eq(orphan.container_name.clone()))
+            .one(self.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if !reused {
+            super::cluster_members::within(
+                super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
+                "removing the orphaned container on its node",
+                async {
+                    self.get_remote_client(orphan.node_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .remove_service(&orphan.container_name)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await?;
+        }
+        orphaned_service_containers::Entity::delete_by_id(orphan.id)
+            .exec(self.db.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Finish what removals left behind on nodes that are back (see the
+    /// module docs). Each step is the operator's own removal finishing: it
+    /// was admitted when they asked for it.
     pub async fn finish_member_removals_on_recovered_nodes(
         &self,
     ) -> Result<FinishedMemberRemovals, ExternalServiceError> {
         let mut outcome = FinishedMemberRemovals::default();
-        for member in self.pending_member_removals(Utc::now()).await? {
+        let now = Utc::now();
+        for orphan in self.pending_orphaned_containers(now).await? {
+            match self.remove_orphaned_container(&orphan).await {
+                Ok(()) => {
+                    info!(
+                        node_id = orphan.node_id,
+                        container = %orphan.container_name,
+                        service_id = ?orphan.service_id,
+                        "Removed a removed member's container from its node, now back"
+                    );
+                    outcome.containers_removed += 1;
+                }
+                Err(reason) => {
+                    warn!(
+                        node_id = orphan.node_id,
+                        container = %orphan.container_name,
+                        error = %reason,
+                        "Could not remove an orphaned container from its node; retrying later"
+                    );
+                    orphaned_service_containers::Entity::update_many()
+                        .col_expr(
+                            orphaned_service_containers::Column::Attempts,
+                            Expr::col(orphaned_service_containers::Column::Attempts).add(1),
+                        )
+                        .col_expr(
+                            orphaned_service_containers::Column::LastError,
+                            Expr::value(Some(reason.clone())),
+                        )
+                        .col_expr(
+                            orphaned_service_containers::Column::UpdatedAt,
+                            Expr::value(Utc::now()),
+                        )
+                        .filter(orphaned_service_containers::Column::Id.eq(orphan.id))
+                        .exec(self.db.as_ref())
+                        .await?;
+                    outcome.still_pending.push((orphan.id, reason));
+                }
+            }
+        }
+        for member in self.pending_member_removals(now).await? {
             match self
                 .remove_cluster_member(member.service_id, member.id)
                 .await
             {
-                Ok(removal) if removal.orphaned_container.is_none() => {
+                Ok(_) => {
                     info!(
                         service_id = member.service_id,
                         member_id = member.id,
@@ -92,10 +246,6 @@ impl ExternalServiceManager {
                     );
                     outcome.finished += 1;
                 }
-                Ok(_) => outcome.still_pending.push((
-                    member.id,
-                    "its node is lost again; its container is still there".to_string(),
-                )),
                 Err(error) => {
                     warn!(
                         service_id = member.service_id,

@@ -78,6 +78,8 @@ testcontainers = { workspace = true }
 flate2 = { workspace = true }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 temps-migrations = { path = "../temps-migrations" }
+# A node whose removed member left an orphaned container can be deleted.
+temps-nodes = { path = "../temps-nodes" }
 # Router-level 401 tests (`ServiceExt::oneshot`).
 tower = { workspace = true }
 

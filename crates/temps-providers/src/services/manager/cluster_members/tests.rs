@@ -1420,18 +1420,64 @@ async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
         .await
         .expect("a member lost with its host is removed");
     // F-ha-15: its container could not be reached, so it is reported and
-    // the member is kept as being removed, out of the cluster, until its
-    // node comes back and the removal finishes.
+    // recorded for when its node comes back; the member itself is finished.
     let orphan = removal
         .orphaned_container
         .expect("the container on the lost node is reported");
     assert_eq!(orphan.node_id, 4343);
-    let kept = service_members::Entity::find_by_id(lost_id)
+    assert!(service_members::Entity::find_by_id(lost_id)
         .one(manager.db.as_ref())
         .await
         .unwrap()
-        .expect("kept until its container is removed");
-    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+        .is_none());
+    let recorded = temps_entities::orphaned_service_containers::Entity::find()
+        .all(manager.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].node_id, 4343);
+    assert_eq!(recorded[0].container_name, orphan.container_name);
+    assert_eq!(recorded[0].service_id, Some(service_id));
+}
+
+/// Greptile on #2306: removing the member of a node that is gone for good
+/// must not leave that node undeletable. The member's row goes, and its
+/// container is recorded on its own, so deleting the node succeeds and
+/// drops the record with it.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_lost_node_can_be_deleted_once_its_member_is_removed() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.clone();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db.as_ref(), "rm-delnode", 2, 4347).await;
+    let nodes_service = temps_nodes::services::node_service::NodeService::new(db.clone());
+    assert!(
+        nodes_service.remove(4347).await.is_err(),
+        "a node a member still references is refused"
+    );
+
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("the lost node's member is removed");
+    nodes_service
+        .remove(4347)
+        .await
+        .expect("the lost node is deleted once its member is gone");
+    assert!(nodes::Entity::find_by_id(4347)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        temps_entities::orphaned_service_containers::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .is_empty(),
+        "the container went with the node"
+    );
 }
 
 /// A manager on a pool of `connections` connections to `test_db`.
@@ -1487,47 +1533,50 @@ async fn a_member_is_removed_on_a_pool_of_one_connection() {
         started.elapsed()
     );
     assert!(removal.orphaned_container.is_some());
-    let kept = service_members::Entity::find_by_id(lost_id)
+    assert!(service_members::Entity::find_by_id(lost_id)
         .one(manager.db.as_ref())
         .await
         .unwrap()
-        .expect("kept until its node is back");
-    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+        .is_none());
 }
 
-/// F-ha-15: a removal kept short (its container on a node that could not
-/// be reached) is retried once that node heartbeats again, and not before:
-/// not while the node is offline or still failed over, nor right after a
-/// removal touched it. A retry that still cannot reach the container keeps
-/// the member as being removed.
+/// F-ha-15: a container a removal left on a lost node is removed once the
+/// node heartbeats again, and not before: not while it is offline or still
+/// failed over, nor right after it was recorded or tried. A try that cannot
+/// reach it keeps the record and says why. A member Temps tracks under the
+/// same name on that node now owns the name: its container is left alone.
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
-async fn a_kept_removal_is_retried_once_its_node_is_back() {
+async fn an_orphaned_container_is_removed_once_its_node_is_back() {
+    use temps_entities::orphaned_service_containers;
     let (manager, _test_db) = setup_test_manager_or_skip!();
     let db = manager.db.as_ref();
     let (service_id, lost_id) =
         insert_cluster_with_a_member_on_a_gone_host(db, "rm-return", 2, 4346).await;
+    let container = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .container_name;
     manager
         .remove_cluster_member(service_id, lost_id)
         .await
-        .expect("removed, its container reported orphaned");
+        .expect("removed, its container recorded");
     let later = Utc::now() + chrono::Duration::minutes(10);
     let pending = |now| {
         let manager = manager.clone();
         async move {
             manager
-                .pending_member_removals(now)
+                .pending_orphaned_containers(now)
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|m| m.id)
+                .map(|o| o.container_name)
                 .collect::<Vec<_>>()
         }
     };
-    assert!(
-        !pending(later).await.contains(&lost_id),
-        "its node is still offline"
-    );
+    assert!(pending(later).await.is_empty(), "its node is still offline");
 
     // The node comes back: heartbeats, the failover stamp cleared.
     let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
@@ -1541,23 +1590,24 @@ async fn a_kept_removal_is_retried_once_its_node_is_back() {
     node.last_heartbeat = sea_orm::Set(Some(later));
     node.update(db).await.unwrap();
     assert!(
-        !pending(Utc::now()).await.contains(&lost_id),
-        "a removal just touched it"
+        pending(Utc::now()).await.is_empty(),
+        "just recorded: not before the retry delay"
     );
-    assert_eq!(pending(later).await, vec![lost_id]);
+    assert_eq!(pending(later).await, vec![container.clone()]);
 
-    // The retry runs (neither the monitor nor the node's agent answers
-    // here): the member stays as being removed, for the next pass.
-    // Raw, as saving the model stamps `updated_at` with now.
-    service_members::Entity::update_many()
-        .col_expr(
-            service_members::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::minutes(10)),
-        )
-        .filter(service_members::Column::Id.eq(lost_id))
-        .exec(db)
-        .await
-        .unwrap();
+    // Tried now: its agent does not answer here, so the record stays,
+    // with the attempt and why.
+    let backdate = || async {
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::minutes(10)),
+            )
+            .exec(db)
+            .await
+            .unwrap();
+    };
+    backdate().await;
     let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
         .one(db)
         .await
@@ -1570,19 +1620,38 @@ async fn a_kept_removal_is_retried_once_its_node_is_back() {
         .finish_member_removals_on_recovered_nodes()
         .await
         .expect("the pass runs");
-    assert_eq!(outcome.finished, 0);
+    assert_eq!(outcome.containers_removed, 0, "{outcome:?}");
     assert_eq!(outcome.still_pending.len(), 1, "{outcome:?}");
-    assert_eq!(outcome.still_pending[0].0, lost_id);
-    assert!(
-        outcome.still_pending[0].1.contains("kept as being removed"),
-        "{outcome:?}"
-    );
-    let kept = service_members::Entity::find_by_id(lost_id)
+    let record = orphaned_service_containers::Entity::find()
         .one(db)
         .await
         .unwrap()
         .expect("kept for the next pass");
-    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+    assert_eq!(record.attempts, 1);
+    assert!(record.last_error.is_some());
+
+    // A member now tracked under that name on that node owns it: the record
+    // is dropped without touching the container.
+    let reused = insert_test_member(db, service_id, "replica", 9, &container).await;
+    let mut reused: service_members::ActiveModel = service_members::Entity::find_by_id(reused)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    reused.node_id = sea_orm::Set(Some(4346));
+    reused.update(db).await.unwrap();
+    backdate().await;
+    let outcome = manager
+        .finish_member_removals_on_recovered_nodes()
+        .await
+        .expect("the pass runs");
+    assert_eq!(outcome.containers_removed, 1, "{outcome:?}");
+    assert!(orphaned_service_containers::Entity::find()
+        .all(db)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// F-ha-15: a step of a removal that does not answer gives up at its bound

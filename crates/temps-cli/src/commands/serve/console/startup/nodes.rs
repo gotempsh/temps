@@ -260,6 +260,18 @@ pub(super) fn start_node_control(
         debug!("Failed-over replica return started (every 60s)");
     }
 
+    // Finish what cluster member removals left on nodes that were lost,
+    // once they are back: the orphaned containers and the removals kept
+    // for a retry. Its own task, never inline with the health check above:
+    // each step can take its bounded tens of seconds, and offline detection
+    // and failover must not wait on them.
+    if let Some(external_services) =
+        service_context.get_service::<temps_providers::ExternalServiceManager>()
+    {
+        spawn_member_removal_cleanup(external_services, std::time::Duration::from_secs(60));
+        debug!("Cluster member removal cleanup started (every 60s)");
+    }
+
     // Remove containers of superseded deployments that their deploy could
     // not remove because the node was down, now that it is back: Docker's
     // restart policy starts them again, and nothing else would remove them
@@ -299,8 +311,6 @@ pub(super) fn start_node_control(
 ///   running once their node sends heartbeats again. The replica return task
 ///   waits for this on each node (see `failed_over_replicas_on_recovered_nodes`):
 ///   its recovery redeploys read the running cluster members;
-/// - finish the cluster member removals that stopped short because the
-///   member's node could not be reached, once that node is back;
 /// - mark the managed services of nodes failed over before this process
 ///   started, until that succeeds once (`reconciled`);
 /// - mark the managed services of drained nodes that stopped sending
@@ -319,15 +329,6 @@ async fn track_lost_node_services(
             "Node health check: restored {} managed service(s) or cluster member(s) of recovered \
              node(s)",
             restored
-        );
-    }
-    // Removals that stopped short because the member's node could not be
-    // reached finish once it is back: its container and volume go too.
-    let finished = finish_member_removals_on_recovered_nodes(external_services).await;
-    if finished > 0 {
-        tracing::info!(
-            "Node health check: finished removing {} cluster member(s) whose node came back",
-            finished
         );
     }
     if !*reconciled {

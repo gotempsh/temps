@@ -450,27 +450,109 @@ pub async fn restore_services_on_recovered_nodes(services: &ExternalServiceManag
     }
 }
 
-/// Finish the cluster member removals that stopped short because the
-/// member's container could not be reached, once its node heartbeats again
-/// (see [`ExternalServiceManager::finish_member_removals_on_recovered_nodes`]).
-/// Returns how many finished.
-pub async fn finish_member_removals_on_recovered_nodes(services: &ExternalServiceManager) -> u64 {
-    match services.finish_member_removals_on_recovered_nodes().await {
-        Ok(outcome) => outcome.finished,
-        Err(e) => {
-            tracing::error!(
-                "Failed to look up the cluster member removals left for recovered nodes; retrying \
-                 next health check: {}",
-                e
-            );
-            0
+/// Run `pass` every `every`, one pass at a time, on its own task: the
+/// next tick waits for the pass in flight, so passes never overlap, and the
+/// caller never waits on any of them.
+pub fn spawn_serial_pass<F, Fut>(
+    every: std::time::Duration,
+    mut pass: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            pass().await;
         }
-    }
+    })
+}
+
+/// Finish what cluster member removals left on nodes that came back (see
+/// [`ExternalServiceManager::finish_member_removals_on_recovered_nodes`]),
+/// every `every`, on its own task ([`spawn_serial_pass`]): its steps take
+/// bounded tens of seconds each, and the node health loop that detects
+/// offline workers and fails them over never waits on them.
+pub fn spawn_member_removal_cleanup(
+    services: std::sync::Arc<ExternalServiceManager>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    spawn_serial_pass(every, move || {
+        let services = services.clone();
+        async move {
+            match services.finish_member_removals_on_recovered_nodes().await {
+                Ok(outcome) => {
+                    if outcome.finished + outcome.containers_removed > 0 {
+                        tracing::info!(
+                            finished = outcome.finished,
+                            containers_removed = outcome.containers_removed,
+                            "Finished cluster member removals on nodes that came back"
+                        );
+                    }
+                }
+                Err(e) => tracing::error!(
+                    "Failed to look up the cluster member removals left on recovered nodes; \
+                     retrying next pass: {}",
+                    e
+                ),
+            }
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Greptile on #2306: the removal cleanup runs on its own task, so a
+    /// slow pass never delays the caller (the node health loop that detects
+    /// offline workers and fails them over), and passes never overlap.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_cleanup_pass_never_delays_the_caller_nor_overlaps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let running = Arc::new(AtomicUsize::new(0));
+        let most_at_once = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (r, m, p) = (running.clone(), most_at_once.clone(), passes.clone());
+        let task = spawn_serial_pass(Duration::from_secs(60), move || {
+            let (r, m, p) = (r.clone(), m.clone(), p.clone());
+            async move {
+                let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(now, Ordering::SeqCst);
+                p.fetch_add(1, Ordering::SeqCst);
+                // Far longer than the interval: five members at 20s and more.
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                r.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+
+        // The caller's detection passes, every 10s, run on time while the
+        // cleanup is stuck in its first pass.
+        let started = tokio::time::Instant::now();
+        let mut detections = 0;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            detections += 1;
+        }
+        assert_eq!(detections, 12);
+        assert_eq!(started.elapsed(), Duration::from_secs(120));
+        assert_eq!(passes.load(Ordering::SeqCst), 1, "still in its first pass");
+
+        tokio::time::sleep(Duration::from_secs(1_000)).await;
+        assert!(passes.load(Ordering::SeqCst) > 1);
+        assert_eq!(
+            most_at_once.load(Ordering::SeqCst),
+            1,
+            "passes never overlap"
+        );
+        task.abort();
+    }
 
     fn standalone() -> ServiceOnLostNode {
         ServiceOnLostNode {
