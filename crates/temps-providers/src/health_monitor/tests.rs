@@ -714,7 +714,7 @@ async fn a_health_result_is_dropped_when_the_counter_changed_since_it_was_read()
             }])
             .into_connection(),
     );
-    let stored = write_health_result(db.as_ref(), 7, 0, &probe_result(1))
+    let stored = write_health_result(db.as_ref(), 7, 0, "unavailable", &probe_result(1))
         .await
         .expect("write runs");
     assert!(!stored, "the restore's counter is kept");
@@ -733,6 +733,10 @@ async fn a_health_result_is_dropped_when_the_counter_changed_since_it_was_read()
         filter.contains("\"consecutive_health_failures\" = $"),
         "compare-and-set on the counter read: {sql}"
     );
+    assert!(
+        filter.contains("\"status\" = $") && sql.contains("unavailable"),
+        "and on the lifecycle status the check decided on: {sql}"
+    );
 }
 
 #[tokio::test]
@@ -744,7 +748,7 @@ async fn a_health_result_is_stored_when_the_counter_is_unchanged() {
             rows_affected: 1,
         }])
         .into_connection();
-    assert!(write_health_result(&db, 7, 2, &probe_result(3))
+    assert!(write_health_result(&db, 7, 2, "running", &probe_result(3))
         .await
         .expect("write runs"));
 }
@@ -919,6 +923,67 @@ async fn a_deleted_service_has_its_down_alarms_closed() {
     let sql = format!("{log:?}");
     assert!(
         sql.contains("metadata->>'service_id'") && sql.contains("external_service_down"),
+        "{sql}"
+    );
+}
+
+/// CodeRabbit on #2287: a result dropped because the service changed under
+/// its check must not reach the uptime history either: the history row is
+/// written only after the result was stored.
+#[tokio::test]
+async fn a_dropped_result_writes_no_history() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let mut lost = running_service();
+    lost.status = "unavailable".to_string();
+    lost.metrics_enabled = false;
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // The row read under the lock, then the counter read.
+            .append_query_results([vec![lost.clone()]])
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "consecutive_health_failures".to_string(),
+                sea_orm::Value::Int(Some(0)),
+            )])]])
+            // The compare-and-set finds the service changed.
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    monitor.check_service(&lost).await.expect("the check runs");
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    let sql = format!("{log:?}");
+    assert!(sql.contains("UPDATE"), "the result was offered: {sql}");
+    assert!(
+        !sql.contains("external_service_health_checks"),
+        "no history row for a dropped result: {sql}"
+    );
+}
+
+/// The down alarms of deleted services are closed by the cycle's sweep,
+/// which picks up alarms the delete could not close.
+#[tokio::test]
+async fn the_sweep_closes_the_down_alarms_of_deleted_services() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    monitor.resolve_alarms_of_deleted_services().await;
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    let sql = format!("{log:?}");
+    assert!(
+        sql.contains("\\\"service_id\\\" IS NULL") && sql.contains("external_service_down"),
         "{sql}"
     );
 }

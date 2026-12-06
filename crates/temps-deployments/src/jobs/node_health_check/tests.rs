@@ -1122,3 +1122,82 @@ async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
         "nothing was inserted: {log:?}"
     );
 }
+
+/// CodeRabbit on #2287: a node failed over before this process started
+/// (by a version that did not mark its managed services) is not failed over
+/// again, so its services are reconciled once at startup without moving
+/// any workload; a failed read is retried.
+#[tokio::test]
+async fn nodes_failed_over_before_startup_have_their_services_marked() {
+    let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
+        println!("Docker client configuration unavailable, skipping");
+        return;
+    };
+    let mut stamped = make_node(4, "worker-4", "offline", 600);
+    stamped.failover_at = Some(chrono::Utc::now());
+    let services_db = std::sync::Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stamped.clone()]])
+            .append_exec_results([
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+            ])
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .append_query_results([Vec::<temps_entities::service_members::Model>::new()])
+            .into_connection(),
+    );
+    let manager = temps_providers::ExternalServiceManager::new(
+        services_db.clone(),
+        std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+            "reconcile-test",
+        )),
+        std::sync::Arc::new(docker),
+        std::sync::Arc::new(temps_providers::DnsRegistry::new(services_db.clone())),
+    );
+    let nodes_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![stamped]])
+        .into_connection();
+    assert!(
+        lost_node_services::reconcile_failed_over_node_services(&nodes_db, &manager, None).await
+    );
+    let listed = format!("{:?}", nodes_db.into_transaction_log());
+    assert!(
+        listed.contains("failover_at") && listed.contains("IS NOT NULL"),
+        "only failed-over offline nodes: {listed}"
+    );
+    drop(manager);
+    let marked = format!(
+        "{:?}",
+        std::sync::Arc::try_unwrap(services_db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log()
+    );
+    assert!(
+        marked.contains("UPDATE \\\"external_services\\\""),
+        "the node's services were marked: {marked}"
+    );
+
+    let failing = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+        .into_connection();
+    let unused = temps_providers::ExternalServiceManager::new(
+        std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+            "reconcile-test",
+        )),
+        std::sync::Arc::new(bollard::Docker::connect_with_local_defaults().expect("checked above")),
+        std::sync::Arc::new(temps_providers::DnsRegistry::new(std::sync::Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        ))),
+    );
+    assert!(
+        !lost_node_services::reconcile_failed_over_node_services(&failing, &unused, None).await,
+        "a failed read is retried next tick"
+    );
+}

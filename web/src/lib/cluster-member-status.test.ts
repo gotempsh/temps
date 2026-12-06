@@ -381,10 +381,16 @@ test('removing a member keeps two data members, or one when its node is lost', (
     stale,
     nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
   ])
-  expect(memberRemovalBreaksQuorum(lost, pair, nodes, promotedLive)).toBe(false)
-  expect(memberRemovalBreaksQuorum(live, pair, nodes, promotedLive)).toBe(true)
   expect(
-    memberRemovalBreaksQuorum(monitorMember, pair, nodes, promotedLive)
+    memberRemovalBreaksQuorum(lost, pair, nodes, { report: promotedLive })
+  ).toBe(false)
+  expect(
+    memberRemovalBreaksQuorum(live, pair, nodes, { report: promotedLive })
+  ).toBe(true)
+  expect(
+    memberRemovalBreaksQuorum(monitorMember, pair, nodes, {
+      report: promotedLive,
+    })
   ).toBe(false)
   // A member already being removed does not count toward what is left,
   // and cannot be the replacement either.
@@ -393,8 +399,36 @@ test('removing a member keeps two data members, or one when its node is lost', (
       lost,
       [lost, { ...live, status: 'removing' }],
       nodes,
-      promotedLive
+      { report: promotedLive }
     )
+  ).toBe(true)
+})
+
+// CodeRabbit on #2287: after a failed refresh the query keeps the last
+// report, whose rows never age; it must not confirm a replacement.
+test('a report a failed refresh left in place confirms no replacement', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const pair = [lost, onNode(2, 5)]
+  const promoted = report([
+    nodeHealth('postgres-orders-1', {
+      reported_state: 'primary',
+      health: 0,
+      seconds_since_report: 600,
+    }),
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, { report: promoted })
+  ).toBe(false)
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, {
+      report: promoted,
+      failed: true,
+    })
   ).toBe(true)
 })
 
@@ -439,17 +473,18 @@ test('a lost member keeps the usual floor until another member is confirmed as t
       ]),
     ],
   ] as const) {
-    expect([why, memberRemovalBreaksQuorum(lost, pair, nodes, health)]).toEqual(
-      [why, true]
-    )
+    expect([
+      why,
+      memberRemovalBreaksQuorum(lost, pair, nodes, { report: health }),
+    ]).toEqual([why, true])
   }
   // Known to the monitor by its legacy name.
   expect(
-    memberRemovalBreaksQuorum(
-      lost,
-      pair,
-      nodes,
-      report([stale, nodeHealth('node-2', { reported_state: 'primary' })])
-    )
+    memberRemovalBreaksQuorum(lost, pair, nodes, {
+      report: report([
+        stale,
+        nodeHealth('node-2', { reported_state: 'primary' }),
+      ]),
+    })
   ).toBe(false)
 })

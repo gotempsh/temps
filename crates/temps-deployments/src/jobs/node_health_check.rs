@@ -29,7 +29,9 @@ use crate::DeploymentService;
 
 mod lost_node_services;
 mod pinned_recovery;
-pub use lost_node_services::restore_services_on_recovered_nodes;
+pub use lost_node_services::{
+    reconcile_failed_over_node_services, restore_services_on_recovered_nodes,
+};
 use pinned_recovery::{
     blocked_recovery_alarm, failover_alarm_text, unavailable_pins, BlockedRecovery, FailoverSummary,
 };

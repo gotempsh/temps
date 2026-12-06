@@ -76,6 +76,9 @@ pub(super) fn start_node_control(
             // heartbeats: while it was down it recorded none.
             let mut heartbeat_watch = HeartbeatWatch::start(chrono::Utc::now());
             let mut resource_watch = NodeResourceWatch::default();
+            // Nodes failed over before this process started are reconciled
+            // once (see `reconcile_failed_over_node_services`).
+            let mut failed_over_services_reconciled = false;
             loop {
                 interval.tick().await;
                 let watching_since = heartbeat_watch.tick(chrono::Utc::now());
@@ -154,6 +157,22 @@ pub(super) fn start_node_control(
                             restored
                         );
                     }
+                }
+
+                // Mark the managed services of nodes failed over before this
+                // process started, until that succeeds once.
+                if !failed_over_services_reconciled {
+                    failed_over_services_reconciled = match health_external_services {
+                        Some(ref external_services) => {
+                            reconcile_failed_over_node_services(
+                                health_db.as_ref(),
+                                external_services,
+                                health_alarm_service.as_ref(),
+                            )
+                            .await
+                        }
+                        None => true,
+                    };
                 }
 
                 // Put the managed services a failover marked lost back to

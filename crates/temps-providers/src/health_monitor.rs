@@ -385,6 +385,7 @@ impl ExternalServiceHealthMonitor {
             if let Err(e) = self.run_cycle().await {
                 error!("External service health check cycle failed: {}", e);
             }
+            self.resolve_alarms_of_deleted_services().await;
 
             // Once an hour, prune old check rows.
             prune_counter = prune_counter.wrapping_add(1);
@@ -635,23 +636,7 @@ impl ExternalServiceHealthMonitor {
 
         let now = Utc::now();
 
-        // 1. Append history row
-        let history = external_service_health_checks::ActiveModel {
-            service_id: Set(service.id),
-            checked_at: Set(now),
-            status: Set(status.as_str().to_string()),
-            response_time_ms: Set(response_time_ms),
-            error_message: Set(error_message.clone()),
-            ..Default::default()
-        };
-        if let Err(e) = history.insert(self.db.as_ref()).await {
-            warn!(
-                "Failed to record health check for service {}: {}",
-                service.id, e
-            );
-        }
-
-        // 2. Update denormalized fields on external_services. The counter
+        // 1. Update denormalized fields on external_services. The counter
         // is read now, under the check lock, not from the cycle's snapshot:
         // an on-demand check may have moved it since, and closing the alarm
         // on a stale count would leave a failing service with no alarm.
@@ -707,6 +692,7 @@ impl ExternalServiceHealthMonitor {
             self.db.as_ref(),
             service.id,
             was_failing,
+            &service.status,
             &HealthResult {
                 status: status.as_str().to_string(),
                 error_message: error_message.clone(),
@@ -722,8 +708,9 @@ impl ExternalServiceHealthMonitor {
                 debug!(
                     service_id = service.id,
                     was_failing,
-                    "Health counter changed since this cycle read the service (a lost-node \
-                     restore or a reset); its result is dropped and the next probe decides"
+                    "Health counter or lifecycle status changed since this check read the \
+                     service (a lost-node restore or a reset); its result is dropped and the \
+                     next probe decides"
                 );
                 false
             }
@@ -735,6 +722,26 @@ impl ExternalServiceHealthMonitor {
                 true
             }
         };
+
+        // 2. Append the history row, only for a result that was stored: one
+        //    dropped above (the service changed under this check) is not a
+        //    probe of the service as it is, and must not count in its uptime.
+        if recorded {
+            let history = external_service_health_checks::ActiveModel {
+                service_id: Set(service.id),
+                checked_at: Set(now),
+                status: Set(status.as_str().to_string()),
+                response_time_ms: Set(response_time_ms),
+                error_message: Set(error_message.clone()),
+                ..Default::default()
+            };
+            if let Err(e) = history.insert(self.db.as_ref()).await {
+                warn!(
+                    "Failed to record health check for service {}: {}",
+                    service.id, e
+                );
+            }
+        }
 
         // 3. Fire alerts on state transitions
         //    - Down for the Nth consecutive time → alert
@@ -1498,11 +1505,37 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
+    /// Close the down alarms of every deleted service, each cycle: one the
+    /// delete could not close (the alarm store failed then), or raised before
+    /// alarms recorded their service in their metadata, is closed here. A
+    /// down alarm is always raised about a service, so one whose service the
+    /// foreign key cleared belongs to a deleted service. One indexed query
+    /// per cycle.
+    async fn resolve_alarms_of_deleted_services(&self) {
+        match self
+            .alarm_service
+            .resolve_alarms_of_deleted_services(AlarmType::ExternalServiceDown)
+            .await
+        {
+            Ok(closed) if !closed.is_empty() => info!(
+                alarms = closed.len(),
+                "Resolved the down alarms of deleted services"
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                "Failed to resolve the down alarms of deleted services; retrying next cycle: {}",
+                e
+            ),
+        }
+    }
+
     /// Close the open down alarms of a service that was just deleted: they
     /// describe a service that no longer exists (a lost-node alarm tells the
     /// operator to delete it), and with the row gone no probe will ever
     /// close them. Matched by the service ID the alarms recorded. Returns
-    /// whether they were closed; a failure is logged and the deletion stands.
+    /// whether they were closed; on a failure the deletion stands and the
+    /// cycle's sweep ([`Self::resolve_alarms_of_deleted_services`]) closes
+    /// them later.
     pub async fn resolve_deleted_service_alarms(&self, service_id: i32) -> bool {
         match self
             .alarm_service
@@ -1809,10 +1842,14 @@ pub(crate) struct HealthResult {
 /// overwrite it from its snapshot. A lost-node restore raises it to the
 /// alert threshold so the next healthy probe closes the lost-node alarm; a
 /// stale cycle writing `1` over that would leave the alarm open for good.
+/// The lifecycle status the check decided on (`read_status`) must also be
+/// unchanged: a synthetic `Down` for an `unavailable` service is not stored
+/// on a service a restore put back to `running` meanwhile.
 pub(crate) async fn write_health_result(
     db: &DatabaseConnection,
     service_id: i32,
     read_failures: i32,
+    read_status: &str,
     result: &HealthResult,
 ) -> Result<bool, sea_orm::DbErr> {
     use sea_orm::sea_query::Expr;
@@ -1846,6 +1883,7 @@ pub(crate) async fn write_health_result(
     let written = update
         .filter(external_services::Column::Id.eq(service_id))
         .filter(external_services::Column::ConsecutiveHealthFailures.eq(read_failures))
+        .filter(external_services::Column::Status.eq(read_status))
         .exec(db)
         .await?;
     Ok(written.rows_affected > 0)

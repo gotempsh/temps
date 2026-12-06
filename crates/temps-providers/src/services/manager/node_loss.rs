@@ -238,9 +238,10 @@ impl ExternalServiceManager {
     ///
     /// `observed_heartbeat` is the node's last heartbeat when the failover
     /// judged it lost. The node row is locked and checked first: if the node
-    /// is no longer offline, or has heartbeated since (the failover ran while
-    /// it came back), nothing is marked and nothing is returned. A node whose
-    /// row is gone is lost.
+    /// has heartbeated since (it came back while the failover ran), nothing
+    /// is marked and nothing is returned. Only a heartbeat counts: a status
+    /// change alone (an operator draining the offline node) is no sign the
+    /// node is back. A node whose row is gone is lost.
     pub async fn mark_services_on_lost_node(
         &self,
         node_id: i32,
@@ -253,15 +254,16 @@ impl ExternalServiceManager {
             .lock_exclusive()
             .one(&txn)
             .await?;
-        if let Some(current) = current.filter(|current| {
-            current.status != NODE_STATUS_OFFLINE || current.last_heartbeat != observed_heartbeat
-        }) {
+        if let Some(current) =
+            current.filter(|current| current.last_heartbeat != observed_heartbeat)
+        {
             txn.commit().await?;
             info!(
                 node_id,
                 node_name,
                 status = %current.status,
-                "Node came back before its services were marked lost; leaving them as they are"
+                last_heartbeat = ?current.last_heartbeat,
+                "Node heartbeated before its services were marked lost; leaving them as they are"
             );
             return Ok(Vec::new());
         }
@@ -756,17 +758,20 @@ mod tests {
     }
 
     /// CodeRabbit on #2287: the failover judged the node lost before it
-    /// moved the node's workloads; a node that came back meanwhile (no
-    /// longer offline, or a newer heartbeat) has nothing marked.
+    /// moved the node's workloads; a node that heartbeated meanwhile has
+    /// nothing marked, whatever its status says.
     #[tokio::test]
     async fn a_node_that_came_back_during_the_failover_is_not_marked() {
         let observed = node(4, NODE_STATUS_OFFLINE);
-        let mut heartbeated = observed.clone();
-        heartbeated.last_heartbeat = observed
+        let newer = observed
             .last_heartbeat
             .map(|at| at + chrono::Duration::seconds(30))
             .or(Some(Utc::now()));
-        for current in [node(4, "active"), heartbeated] {
+        let mut active = node(4, "active");
+        active.last_heartbeat = newer;
+        let mut offline_again = observed.clone();
+        offline_again.last_heartbeat = newer;
+        for current in [active, offline_again] {
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
                     .append_query_results([vec![current]])
@@ -791,6 +796,39 @@ mod tests {
                 sql[0]
             );
         }
+    }
+
+    /// CodeRabbit on #2287: an operator draining the offline node during its
+    /// failover sends no heartbeat, so the node is still lost and its
+    /// services are marked.
+    #[tokio::test]
+    async fn a_node_drained_during_the_failover_is_still_marked() {
+        let observed = node(4, NODE_STATUS_OFFLINE);
+        let mut drained = observed.clone();
+        drained.status = "draining".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![drained]])
+                .append_exec_results([exec(0), exec(0)])
+                .append_query_results([Vec::<external_services::Model>::new()])
+                .append_query_results([Vec::<service_members::Model>::new()])
+                .into_connection(),
+        );
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker client configuration unavailable, skipping");
+            return;
+        };
+        manager
+            .mark_services_on_lost_node(4, "worker-4", observed.last_heartbeat)
+            .await
+            .expect("marking succeeds");
+        drop(manager);
+        let sql = logged_sql(db);
+        assert!(
+            sql[0].contains("UPDATE \"external_services\""),
+            "the services are marked: {}",
+            sql[0]
+        );
     }
 
     /// Both updates run in one transaction, only for rows on nodes that

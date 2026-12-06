@@ -1037,6 +1037,27 @@ impl AlarmService {
         self.resolve_firing_alarms(open, alarm_type).await
     }
 
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// whose service was deleted: the foreign key cleared its `service_id`.
+    /// Only for an alarm type always raised about a service, where a
+    /// missing service means a deleted one. Returns the IDs this call
+    /// closed.
+    pub async fn resolve_alarms_of_deleted_services(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ServiceId.is_null())
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
     /// no project, when there is one: for instance-wide conditions a monitor
     /// raises once and reads back, not on every pass.

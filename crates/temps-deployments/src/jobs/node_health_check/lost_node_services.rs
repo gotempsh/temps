@@ -309,6 +309,50 @@ pub(super) async fn raise_lost_service_alarms(
     complete
 }
 
+/// Mark the managed services on nodes that are offline and were failed over
+/// already, before this process started: a version that did not mark them
+/// may have stamped the node, and a stamped node is not failed over again,
+/// so its services would keep their old state and raise no alarm. Run once
+/// per process, without moving any workload; marking returns the rows
+/// already lost too, and only missing alarms are raised, so repeating it is
+/// harmless. Returns `false` when a node could not be read or reconciled,
+/// so the caller runs it again on the next tick.
+pub async fn reconcile_failed_over_node_services(
+    db: &sea_orm::DatabaseConnection,
+    services: &ExternalServiceManager,
+    alarm_service: Option<&Arc<AlarmService>>,
+) -> bool {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let stamped = match temps_entities::nodes::Entity::find()
+        .filter(temps_entities::nodes::Column::Status.eq("offline"))
+        .filter(temps_entities::nodes::Column::FailoverAt.is_not_null())
+        .all(db)
+        .await
+    {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            tracing::error!(
+                "Failed to list the failed-over offline nodes to reconcile their managed \
+                 services; retrying next health check: {}",
+                e
+            );
+            return false;
+        }
+    };
+    let mut complete = true;
+    for node in &stamped {
+        complete &= mark_lost_node_services(
+            node.id,
+            &node.name,
+            node.last_heartbeat,
+            services,
+            alarm_service,
+        )
+        .await;
+    }
+    complete
+}
+
 /// Put the services and members a failover marked lost back to `running`
 /// once their node sends heartbeats again. Their alarms are left to the
 /// health monitor's next probe (see

@@ -1322,7 +1322,7 @@ export function ServiceDetail() {
                           member,
                           service.service.members ?? [],
                           nodeList?.nodes,
-                          clusterHealth.report
+                          clusterHealth
                         )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role

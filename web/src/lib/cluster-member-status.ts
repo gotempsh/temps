@@ -209,7 +209,7 @@ export function memberOnLostNode(
  * server decides it: two data members are needed and members already being
  * removed do not count. A member on a lost node, which protects nothing,
  * may go as long as one data member stays, but only once the monitor
- * (`report`) confirms that another data member, not itself being removed,
+ * (`health`, unless its last refresh failed) confirms that another data member, not itself being removed,
  * is the sole writer: with the monitor unreadable, or no such writer, the
  * usual floor applies. A member already being removed was admitted before,
  * so retrying its removal is never refused, as on the server.
@@ -218,9 +218,12 @@ export function memberRemovalBreaksQuorum(
   member: RemovalMember,
   members: ReadonlyArray<RemovalMember>,
   nodes: ReadonlyArray<NodeState> | undefined,
-  report: ClusterHealthReportResponse | undefined
+  health: ClusterHealthInput | undefined
 ): boolean {
   if (member.role === 'monitor' || member.status === 'removing') return false
+  // A failed refresh keeps the last report, whose rows then never age:
+  // it confirms nothing, as for the member badges.
+  const report = health?.failed ? undefined : health?.report
   const counted = members.filter(
     (candidate) =>
       candidate.role !== 'monitor' &&
