@@ -89,10 +89,14 @@ impl ExternalServiceManager {
         };
 
         // Running data nodes (not the monitor), in the order drivers try them.
-        let data_nodes: Vec<&ServiceMemberInfo> = members
-            .iter()
-            .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
-            .collect();
+        // A member whose node is lost is left out even while its row still
+        // reads `running`: a failover queues its redeploys before it marks
+        // the node's members, and a redeploy reading them in between would
+        // name an address nobody answers.
+        let lost = self
+            .lost_nodes(members.iter().filter_map(|member| member.node_id))
+            .await?;
+        let data_nodes = reachable_data_members(&members, &lost);
 
         if data_nodes.is_empty() {
             // No running data nodes — still return credentials but no URL
@@ -1384,6 +1388,23 @@ fn cluster_app_env_vars(
     env_vars
 }
 
+/// The running data members (not the monitor) whose node is not in `lost`,
+/// in the order drivers try them.
+fn reachable_data_members<'a>(
+    members: &'a [ServiceMemberInfo],
+    lost: &HashMap<i32, super::node_loss::LostNode>,
+) -> Vec<&'a ServiceMemberInfo> {
+    members
+        .iter()
+        .filter(|member| !is_role_monitor(&member.role) && member.status == "running")
+        .filter(|member| {
+            member
+                .node_id
+                .is_none_or(|node_id| !lost.contains_key(&node_id))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,6 +1433,40 @@ mod tests {
             provisioning_error: None,
             live_state: None,
         }
+    }
+
+    /// CodeRabbit on #2287: a failover queues its redeploys before it marks
+    /// the lost node's members, so the connection settings leave out a
+    /// member on a lost node even while its row still reads `running`, and
+    /// keep the others.
+    #[test]
+    fn members_on_a_lost_node_are_left_out_of_the_connection_settings() {
+        let mut members = two_members();
+        members.push(data_member(
+            3,
+            Some("orders-3.orders.temps.local"),
+            Some(6043),
+        ));
+        let mut monitor = data_member(4, None, None);
+        monitor.role = "monitor".to_string();
+        members.push(monitor);
+        let lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let kept: Vec<i32> = reachable_data_members(&members, &lost)
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
+        let all: Vec<i32> = reachable_data_members(&members, &HashMap::new())
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(all, vec![1, 2, 3], "the monitor is never a data member");
     }
 
     fn two_members() -> Vec<ServiceMemberInfo> {
@@ -1636,12 +1691,26 @@ mod tests {
             .iter()
             .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::Int(Some(*id)))]))
             .collect();
-        Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(vec![members])
-                .append_query_results(vec![worker_rows])
-                .into_connection(),
-        )
+        // The members' nodes, read to leave out members on a lost one: all
+        // active and reporting.
+        let mut member_nodes: Vec<temps_entities::nodes::Model> = members
+            .iter()
+            .filter_map(|member| member.node_id)
+            .collect::<std::collections::BTreeSet<i32>>()
+            .into_iter()
+            .map(|id| {
+                let mut node = nodes_test_model(id);
+                node.last_heartbeat = Some(Utc::now());
+                node
+            })
+            .collect();
+        member_nodes.sort_by_key(|node| node.id);
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(vec![members]);
+        if !member_nodes.is_empty() {
+            db = db.append_query_results(vec![member_nodes]);
+        }
+        Arc::new(db.append_query_results(vec![worker_rows]).into_connection())
     }
 
     async fn endpoint_cluster_vars(
@@ -1685,8 +1754,8 @@ mod tests {
         let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
         assert_eq!(
             db.into_transaction_log().len(),
-            2,
-            "only the members and the worker nodes are loaded"
+            3,
+            "only the members, their nodes and the worker nodes are loaded"
         );
     }
 

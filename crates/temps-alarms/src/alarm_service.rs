@@ -1014,7 +1014,45 @@ impl AlarmService {
         service_id: i32,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
-        let open = alarms::Entity::find()
+        let open = self.open_service_alarms(service_id, alarm_type).await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
+    /// [`Self::resolve_service_alarms`] for a recovery a health check
+    /// observed: closes them only while the service row still has the
+    /// lifecycle `status` and failure count `failures` the check read,
+    /// checked in the update itself. A check that read the service before it
+    /// changed (its node lost, which marks it `unavailable` before raising
+    /// that outage's alarm) closes nothing. Returns the IDs this call closed.
+    pub async fn resolve_service_alarms_observed(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+        status: &str,
+        failures: i32,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = self.open_service_alarms(service_id, alarm_type).await?;
+        let condition = format!(
+            "EXISTS (SELECT 1 FROM external_services \
+             WHERE external_services.id = {service_id} \
+             AND external_services.status = '{status}' \
+             AND external_services.consecutive_health_failures = {failures})",
+            status = status.replace('\'', "''"),
+        );
+        self.resolve_firing_alarms_where(open, alarm_type, Some(condition))
+            .await
+    }
+
+    /// The open (firing or acknowledged) alarms of `alarm_type` about
+    /// service `service_id`, whichever project they were scoped to, including
+    /// those of a deleted service matched by the `metadata.service_id` they
+    /// were raised with.
+    async fn open_service_alarms(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
             .filter(
                 Condition::any()
                     .add(alarms::Column::ServiceId.eq(service_id))
@@ -1033,8 +1071,7 @@ impl AlarmService {
                 AlarmStatus::Acknowledged.as_str(),
             ]))
             .all(self.db.as_ref())
-            .await?;
-        self.resolve_firing_alarms(open, alarm_type).await
+            .await?)
     }
 
     /// Record `service_id` in the metadata of its open alarms of
@@ -3631,6 +3668,77 @@ mod tests {
             assert!(!closed.contains(&alarm.id), "{relapse}: {closed:?}");
             assert_eq!(fixture.reload(alarm.id).await.status, "firing", "{relapse}");
         }
+    }
+
+    /// CodeRabbit on #2287, against a real database: a recovery a health
+    /// check observed closes the service's down alarms only while the row
+    /// still reads as the check saw it. Once failover marked it `unavailable`
+    /// (and raised that outage's alarm), the stale recovery closes nothing.
+    #[tokio::test]
+    async fn an_observed_recovery_closes_nothing_once_the_service_changed() {
+        use sea_orm::ActiveModelTrait;
+        let Some(fixture) =
+            test_support::alarm_db("an_observed_recovery_closes_nothing_once_the_service_changed")
+                .await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let now = Utc::now();
+        let service = external_services::ActiveModel {
+            name: Set("orders-db".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("unavailable".to_string()),
+            topology: Set("standalone".to_string()),
+            consecutive_health_failures: Set(6),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("service");
+        let alarm = alarms::ActiveModel {
+            service_id: Set(Some(service.id)),
+            alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+            severity: Set("critical".to_string()),
+            status: Set("firing".to_string()),
+            title: Set("Service 'orders-db' unavailable".to_string()),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("alarm");
+
+        // The check read the service while it was still running.
+        let stale = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                "running",
+                6,
+            )
+            .await
+            .expect("stale close");
+        assert!(stale.is_empty(), "{stale:?}");
+        assert_eq!(fixture.reload(alarm.id).await.status, "firing");
+
+        // A recovery observed on the row as it is closes it.
+        let closed = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                "unavailable",
+                6,
+            )
+            .await
+            .expect("close");
+        assert_eq!(closed, vec![alarm.id]);
     }
 
     // ── Bulk acknowledge/resolve against a real database ──────────────

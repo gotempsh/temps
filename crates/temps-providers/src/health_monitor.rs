@@ -660,7 +660,7 @@ impl ExternalServiceHealthMonitor {
         };
         let recovering = !matches!(status, HealthProbeStatus::Down)
             && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
-        let alarm_resolved = !recovering || self.send_recovered_alert(service).await;
+        let alarm_resolved = !recovering || self.send_observed_recovery(service, was_failing).await;
         let now_failing = if matches!(status, HealthProbeStatus::Down) {
             was_failing + 1
         } else if !alarm_resolved {
@@ -1483,6 +1483,46 @@ impl ExternalServiceHealthMonitor {
     /// under, and an acknowledgement does not end the outage. `false` when
     /// they could not be closed, so the recovery marker stays and the next
     /// probe retries.
+    /// [`Self::send_recovered_alert`] for a healthy probe of `service`, read
+    /// with `was_failing` failures: the alarms close only while the row still
+    /// has that status and count. A probe that read the service before
+    /// failover marked it lost cannot close the alarm that outage raised;
+    /// the result is then dropped too (see [`write_health_result`]). `false`
+    /// only when the alarms could not be closed, keeping the recovery marker.
+    async fn send_observed_recovery(
+        &self,
+        service: &external_services::Model,
+        was_failing: i32,
+    ) -> bool {
+        match self
+            .alarm_service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                &service.status,
+                was_failing,
+            )
+            .await
+        {
+            Ok(closed) => {
+                if !closed.is_empty() {
+                    info!(
+                        "Service {} ({}) recovered — resolved its down alarm(s)",
+                        service.id, service.name
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                error!(
+                    "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
+                    service.id, e
+                );
+                false
+            }
+        }
+    }
+
     async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
         match self
             .alarm_service
