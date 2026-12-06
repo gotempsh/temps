@@ -279,6 +279,45 @@ async fn a_short_id_finds_its_group_in_a_bulk_selection() {
     assert_eq!(outcome.updated_ids, vec![second]);
 }
 
+/// Numbers are per project: another project's prefix with this project's
+/// number finds nothing, so a bulk change never touches the wrong issue.
+#[tokio::test]
+async fn a_short_id_with_another_projects_prefix_finds_nothing() {
+    let test_db = test_db!("short id search with another prefix");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let _first = create_group(db.as_ref(), project, GroupSpec::default()).await;
+    let _second = create_group(db.as_ref(), project, GroupSpec::default()).await;
+    let other = format_short_id("zzother", 2);
+
+    let outcome = GroupWorkflowService::new(db.clone())
+        .bulk_update_status(
+            project,
+            BulkGroupSelector::Filter(BulkGroupFilter {
+                search: Some(other.clone()),
+                ..BulkGroupFilter::default()
+            }),
+            BulkGroupAction::Resolve,
+            None,
+            crate::services::group_workflow::ReleaseResolution::Plain,
+        )
+        .await
+        .expect("bulk resolve by another project's short id");
+    assert!(outcome.updated_ids.is_empty(), "{:?}", outcome.updated_ids);
+
+    let refine = crate::services::types::GroupListRefinement {
+        search: Some(other),
+        ..Default::default()
+    };
+    let (_, total) = crate::services::error_crud_service::ErrorCRUDService::new(db.clone())
+        .list_error_groups(
+            project, None, None, None, None, None, None, None, None, &refine,
+        )
+        .await
+        .expect("search by another project's short id");
+    assert_eq!(total, 0);
+}
+
 #[tokio::test]
 async fn the_list_and_the_detail_show_the_short_id_and_search_finds_it() {
     let test_db = test_db!("short id in reads");

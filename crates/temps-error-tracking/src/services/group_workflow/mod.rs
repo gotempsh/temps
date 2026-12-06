@@ -506,10 +506,12 @@ fn filter_sql(
         }
         values.push(like_pattern(search).into());
         let index = values.len();
-        let short_id = match short_id::search_short_id_number(search) {
-            Some(number) => {
+        let short_id = match short_id::search_short_id(search) {
+            Some((prefix, number)) => {
+                values.push(prefix.into());
+                let prefix = values.len();
                 values.push(number.into());
-                format!(" OR g.short_id_number = ${}", values.len())
+                format!(" OR {}", short_id::short_id_condition(prefix, values.len()))
             }
             None => String::new(),
         };

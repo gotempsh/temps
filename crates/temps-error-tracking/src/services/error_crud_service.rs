@@ -296,8 +296,13 @@ impl ErrorCRUDService {
                 .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
                 .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern));
             // A short ID (`APP-12`) finds its group.
-            if let Some(number) = super::group_workflow::short_id::search_short_id_number(search) {
-                any = any.add(error_groups::Column::ShortIdNumber.eq(number));
+            if let Some((prefix, number)) = super::group_workflow::short_id::search_short_id(search)
+            {
+                any = any.add(Expr::cust_with_values(
+                    "(short_id_number = $1 AND EXISTS (SELECT 1 FROM projects p \
+                     WHERE p.id = error_groups.project_id AND upper(p.slug) = $2))",
+                    [sea_orm::Value::from(number), sea_orm::Value::from(prefix)],
+                ));
             }
             query = query.filter(any);
         }

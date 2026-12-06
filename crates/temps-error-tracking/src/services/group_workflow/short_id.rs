@@ -132,9 +132,21 @@ pub(crate) async fn attach_short_ids<C: ConnectionTrait>(
     Ok(())
 }
 
-/// The number a search box text names, when it is a short ID.
-pub fn search_short_id_number(search: &str) -> Option<i32> {
-    parse_short_id(search).map(|(_, number)| number)
+/// The upper-cased prefix and number a search box text names, when it is a
+/// short ID. A search matches a group by it only when the prefix is the
+/// group's project slug: numbers are per project, so `WEB-12` must never
+/// find `API-12`.
+pub fn search_short_id(search: &str) -> Option<(String, i32)> {
+    parse_short_id(search)
+}
+
+/// SQL condition, for alias `g`, that a group is the short ID with the
+/// prefix in parameter `$prefix` and the number in `$number`.
+pub(crate) fn short_id_condition(prefix: usize, number: usize) -> String {
+    format!(
+        "(g.short_id_number = ${number} AND EXISTS (SELECT 1 FROM projects p \
+         WHERE p.id = g.project_id AND upper(p.slug) = ${prefix}))"
+    )
 }
 
 /// A group a pushed commit resolved.
@@ -383,7 +395,7 @@ mod tests {
 
     #[test]
     fn a_search_for_a_short_id_names_its_number() {
-        assert_eq!(search_short_id_number("APP-42"), Some(42));
-        assert_eq!(search_short_id_number("timeout"), None);
+        assert_eq!(search_short_id("app-42"), Some(("APP".to_string(), 42)));
+        assert_eq!(search_short_id("timeout"), None);
     }
 }
