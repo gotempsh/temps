@@ -79,6 +79,23 @@ fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]
     )
 }
 
+/// [`down_data_members`] judged against the monitor `rows` just read: a
+/// member marked lost that the monitor hears serving is not down.
+fn down_members_in(
+    members: &[ServiceMemberInfo],
+    rows: &[ClusterMemberHealth],
+) -> Vec<DownDataMember> {
+    let rows: Vec<MonitorRow<'_>> = rows
+        .iter()
+        .map(|row| MonitorRow {
+            name: &row.nodename,
+            health: row.health,
+            seconds_since_report: row.seconds_since_report,
+        })
+        .collect();
+    down_data_members(members, &rows)
+}
+
 /// A cluster whose members include one lost with its node is at best
 /// degraded (F-ha-12): once dropped from the monitor it no longer shows in
 /// the monitor's states, which may all read healthy.
@@ -554,6 +571,37 @@ impl ExternalServiceManager {
     /// Best-effort on (2): if the primary is briefly unreachable mid-failover,
     /// the per-member sync_state/replay_lag fields are left `None` and the
     /// caller can still render the topology view.
+    /// The connection string to cluster `service_id`'s monitor at
+    /// `host:port`, with its credentials when they can be loaded.
+    ///
+    /// SECURITY: keeps `sslmode=require`: the self-signed connector may skip
+    /// certificate authentication, but it must never downgrade this socket
+    /// to cleartext. `autoctl_node` authenticates with SCRAM.
+    async fn monitor_conn_string(&self, service_id: i32, host: &str, port: i32) -> String {
+        let monitor_auth = match crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
+            self.db.as_ref(),
+            self.encryption_service.as_ref(),
+            service_id,
+        )
+        .await
+        {
+            Ok(auth) => auth,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    error = %e,
+                    "Could not load cluster monitor credentials; probing without them"
+                );
+                None
+            }
+        };
+        crate::externalsvc::postgres_cluster::monitor_connection_string(
+            host,
+            port,
+            monitor_auth.as_ref(),
+        )
+    }
+
     pub async fn cluster_health(&self, service: &external_services::Model) -> ClusterHealthReport {
         use std::time::{Duration, Instant};
         const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -562,17 +610,13 @@ impl ExternalServiceManager {
         let members = match self.get_service_members(service.id).await {
             Ok(m) => m,
             Err(e) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: 0,
-                    members: vec![],
-                    monitor_error: Some(format!(
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!(
                         "Failed to load cluster members for service {}: {}",
                         service.id, e
-                    )),
-                };
+                    ),
+                );
             }
         };
         // Every data member but the primary is meant to be a standby.
@@ -584,17 +628,10 @@ impl ExternalServiceManager {
         let monitor = match members.iter().find(|m| is_role_monitor(&m.role)) {
             Some(m) => m,
             None => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: 0,
-                    members: vec![],
-                    monitor_error: Some(format!(
-                        "Cluster service {} has no monitor member",
-                        service.id
-                    )),
-                };
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!("Cluster service {} has no monitor member", service.id),
+                );
             }
         };
 
@@ -607,46 +644,20 @@ impl ExternalServiceManager {
         {
             Ok(host) => host,
             Err(reason) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: 0,
-                    members: vec![],
-                    monitor_error: Some(format!(
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!(
                         "Cannot reach the monitor of cluster service {}: {reason}",
                         service.id
-                    )),
-                };
+                    ),
+                );
             }
         };
         let monitor_port = monitor.port.unwrap_or(5432);
 
-        // SECURITY: keep `sslmode=require`: the self-signed connector may skip
-        // certificate authentication, but it must never downgrade this socket
-        // to cleartext. `autoctl_node` authenticates with SCRAM.
-        let monitor_auth = match crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
-            self.db.as_ref(),
-            self.encryption_service.as_ref(),
-            service.id,
-        )
-        .await
-        {
-            Ok(auth) => auth,
-            Err(e) => {
-                warn!(
-                    service_id = service.id,
-                    error = %e,
-                    "Could not load cluster monitor credentials; probing without them"
-                );
-                None
-            }
-        };
-        let monitor_conn_str = crate::externalsvc::postgres_cluster::monitor_connection_string(
-            &monitor_host,
-            monitor_port,
-            monitor_auth.as_ref(),
-        );
+        let monitor_conn_str = self
+            .monitor_conn_string(service.id, &monitor_host, monitor_port)
+            .await;
 
         let start = Instant::now();
         let monitor_client = match tokio::time::timeout(
@@ -656,30 +667,22 @@ impl ExternalServiceManager {
         .await
         {
             Err(_) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: PROBE_TIMEOUT.as_millis() as i64,
-                    members: vec![],
-                    monitor_error: Some(format!(
+                return ClusterHealthReport::unreadable(
+                    PROBE_TIMEOUT.as_millis() as i64,
+                    format!(
                         "Monitor probe to {monitor_host}:{monitor_port} timed out after {}s",
                         PROBE_TIMEOUT.as_secs()
-                    )),
-                };
+                    ),
+                );
             }
             Ok(Err(e)) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: 0,
-                    members: vec![],
-                    monitor_error: Some(format!(
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!(
                         "Monitor connect to {monitor_host}:{monitor_port} failed: {}",
                         format_pg_error(&e)
-                    )),
-                };
+                    ),
+                );
             }
             Ok(Ok(client)) => client,
         };
@@ -701,29 +704,19 @@ impl ExternalServiceManager {
         .await
         {
             Err(_) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: start.elapsed().as_millis() as i64,
-                    members: vec![],
-                    monitor_error: Some(format!(
-                        "Monitor query to {monitor_host}:{monitor_port} timed out"
-                    )),
-                };
+                return ClusterHealthReport::unreadable(
+                    start.elapsed().as_millis() as i64,
+                    format!("Monitor query to {monitor_host}:{monitor_port} timed out"),
+                );
             }
             Ok(Err(e)) => {
-                return ClusterHealthReport {
-                    configured_standbys: 0,
-                    down_members: Vec::new(),
-                    checked_at: chrono::Utc::now(),
-                    monitor_response_ms: start.elapsed().as_millis() as i64,
-                    members: vec![],
-                    monitor_error: Some(format!(
+                return ClusterHealthReport::unreadable(
+                    start.elapsed().as_millis() as i64,
+                    format!(
                         "Monitor query failed at {monitor_host}:{monitor_port}: {}",
                         format_pg_error(&e)
-                    )),
-                };
+                    ),
+                );
             }
             Ok(Ok(rows)) => rows,
         };
@@ -886,17 +879,7 @@ impl ExternalServiceManager {
                 .cmp(&a.candidate_priority)
                 .then(a.nodename.cmp(&b.nodename))
         });
-        // Judged against the rows just read: a member marked lost that the
-        // monitor hears serving is not down.
-        let monitor_rows: Vec<MonitorRow<'_>> = rows
-            .iter()
-            .map(|row| MonitorRow {
-                name: &row.nodename,
-                health: row.health,
-                seconds_since_report: row.seconds_since_report,
-            })
-            .collect();
-        let down_members = down_data_members(&members, &monitor_rows);
+        let down_members = down_members_in(&members, &rows);
         let members = rows;
 
         ClusterHealthReport {

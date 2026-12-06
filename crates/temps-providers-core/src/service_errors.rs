@@ -273,12 +273,14 @@ pub enum ExternalServiceError {
         action: &'static str,
     },
 
-    /// The failover monitor still lists a member whose removal was admitted:
-    /// its row is kept as `removing`, so retrying the removal finishes it.
+    /// A member whose removal was admitted is still there in part: the
+    /// failover monitor still lists it, or its container could not be
+    /// removed. Its row is kept as `removing`, so retrying the removal
+    /// finishes it.
     #[error(
         "Could not finish removing member '{container_name}' (id {member_id}) of cluster \
-         service {service_id}: the failover monitor still lists it ({reason}). The member is \
-         kept as being removed; retry the removal to finish it"
+         service {service_id}: {reason}. The member is kept as being removed; retry the removal \
+         to finish it"
     )]
     ClusterMemberRemovalIncomplete {
         service_id: i32,

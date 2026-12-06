@@ -1415,15 +1415,196 @@ async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
     let (service_id, lost_id) =
         insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-lost", 2, 4343).await;
 
-    manager
+    let removal = manager
         .remove_cluster_member(service_id, lost_id)
         .await
         .expect("a member lost with its host is removed");
-    assert!(service_members::Entity::find_by_id(lost_id)
+    // F-ha-15: its container could not be reached, so it is reported and
+    // the member is kept as being removed, out of the cluster, until its
+    // node comes back and the removal finishes.
+    let orphan = removal
+        .orphaned_container
+        .expect("the container on the lost node is reported");
+    assert_eq!(orphan.node_id, 4343);
+    let kept = service_members::Entity::find_by_id(lost_id)
         .one(manager.db.as_ref())
         .await
         .unwrap()
-        .is_none());
+        .expect("kept until its container is removed");
+    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+}
+
+/// A manager on a pool of `connections` connections to `test_db`.
+#[cfg(feature = "docker-tests")]
+async fn manager_on_a_pool_of(
+    test_db: &temps_test_utils::TestDatabase,
+    connections: u32,
+) -> ExternalServiceManager {
+    let options = sea_orm::ConnectOptions::new(test_db.database_url.clone())
+        .max_connections(connections)
+        .min_connections(0)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false)
+        .to_owned();
+    let db = Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a pool on the test database"),
+    );
+    ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+        Arc::new(Docker::connect_with_local_defaults().unwrap()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    )
+}
+
+/// Greptile on #2306: the removal's hold kept a connection in its
+/// transaction while reading the monitor and the members' nodes through
+/// another, so on a pool of one connection every removal timed out. Every
+/// read is made before the transaction opens now. F-ha-15: removing a
+/// member whose node is truly gone finishes quickly, calling nothing on
+/// that node.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_member_is_removed_on_a_pool_of_one_connection() {
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-pool1", 2, 4345).await;
+    let single = manager_on_a_pool_of(&test_db, 1).await;
+
+    let started = std::time::Instant::now();
+    let removal = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        single.remove_cluster_member(service_id, lost_id),
+    )
+    .await
+    .expect("the removal answers")
+    .expect("a member lost with its host is removed on one connection");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(removal.orphaned_container.is_some());
+    let kept = service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .expect("kept until its node is back");
+    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+}
+
+/// F-ha-15: a removal kept short (its container on a node that could not
+/// be reached) is retried once that node heartbeats again, and not before:
+/// not while the node is offline or still failed over, nor right after a
+/// removal touched it. A retry that still cannot reach the container keeps
+/// the member as being removed.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_kept_removal_is_retried_once_its_node_is_back() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.as_ref();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db, "rm-return", 2, 4346).await;
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("removed, its container reported orphaned");
+    let later = Utc::now() + chrono::Duration::minutes(10);
+    let pending = |now| {
+        let manager = manager.clone();
+        async move {
+            manager
+                .pending_member_removals(now)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(
+        !pending(later).await.contains(&lost_id),
+        "its node is still offline"
+    );
+
+    // The node comes back: heartbeats, the failover stamp cleared.
+    let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    node.status = sea_orm::Set("active".to_string());
+    node.failover_at = sea_orm::Set(None);
+    node.last_heartbeat = sea_orm::Set(Some(later));
+    node.update(db).await.unwrap();
+    assert!(
+        !pending(Utc::now()).await.contains(&lost_id),
+        "a removal just touched it"
+    );
+    assert_eq!(pending(later).await, vec![lost_id]);
+
+    // The retry runs (neither the monitor nor the node's agent answers
+    // here): the member stays as being removed, for the next pass.
+    // Raw, as saving the model stamps `updated_at` with now.
+    service_members::Entity::update_many()
+        .col_expr(
+            service_members::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::minutes(10)),
+        )
+        .filter(service_members::Column::Id.eq(lost_id))
+        .exec(db)
+        .await
+        .unwrap();
+    let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    node.last_heartbeat = sea_orm::Set(Some(Utc::now()));
+    node.update(db).await.unwrap();
+    let outcome = manager
+        .finish_member_removals_on_recovered_nodes()
+        .await
+        .expect("the pass runs");
+    assert_eq!(outcome.finished, 0);
+    assert_eq!(outcome.still_pending.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.still_pending[0].0, lost_id);
+    assert!(
+        outcome.still_pending[0].1.contains("kept as being removed"),
+        "{outcome:?}"
+    );
+    let kept = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .expect("kept for the next pass");
+    assert_eq!(kept.status, MEMBER_REMOVING_STATUS);
+}
+
+/// F-ha-15: a step of a removal that does not answer gives up at its bound
+/// with an error naming it, instead of holding the request.
+#[tokio::test(start_paused = true)]
+async fn a_removal_step_that_never_answers_gives_up_at_its_bound() {
+    let never = std::future::pending::<Result<(), String>>();
+    let error = super::within(
+        std::time::Duration::from_secs(30),
+        "removing the member's container on its worker",
+        never,
+    )
+    .await
+    .expect_err("never answers");
+    assert_eq!(
+        error,
+        "removing the member's container on its worker timed out after 30s"
+    );
+    assert_eq!(
+        super::within(std::time::Duration::from_secs(30), "x", async { Ok(7) }).await,
+        Ok(7)
+    );
 }
 
 /// With one other data member left and the monitor unreadable, nothing

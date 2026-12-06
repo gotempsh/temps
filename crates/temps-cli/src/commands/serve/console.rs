@@ -88,7 +88,8 @@ use tracing::{debug, error, info, warn};
 use temps_deployments::handlers::nodes::NodeAppState;
 use temps_deployments::jobs::node_health_check::{
     check_control_plane_resources, check_drain_completion, check_node_health, check_node_resources,
-    failover_due_nodes, mark_services_on_silent_drained_nodes, notify_nodes_offline,
+    failover_due_nodes, finish_member_removals_on_recovered_nodes,
+    mark_services_on_silent_drained_nodes, notify_nodes_offline,
     reconcile_failed_over_node_services, refresh_control_plane_metrics, restore_recovered_replicas,
     restore_services_on_recovered_nodes, spawn_node_alarm_recovery, HeartbeatWatch,
     NodeResourceWatch,

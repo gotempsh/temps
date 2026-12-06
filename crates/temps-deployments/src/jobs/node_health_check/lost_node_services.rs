@@ -450,6 +450,24 @@ pub async fn restore_services_on_recovered_nodes(services: &ExternalServiceManag
     }
 }
 
+/// Finish the cluster member removals that stopped short because the
+/// member's container could not be reached, once its node heartbeats again
+/// (see [`ExternalServiceManager::finish_member_removals_on_recovered_nodes`]).
+/// Returns how many finished.
+pub async fn finish_member_removals_on_recovered_nodes(services: &ExternalServiceManager) -> u64 {
+    match services.finish_member_removals_on_recovered_nodes().await {
+        Ok(outcome) => outcome.finished,
+        Err(e) => {
+            tracing::error!(
+                "Failed to look up the cluster member removals left for recovered nodes; retrying \
+                 next health check: {}",
+                e
+            );
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

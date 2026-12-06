@@ -1543,6 +1543,13 @@ impl ExternalServiceManager {
     /// confirmed as the primary. A member already being removed was
     /// admitted before: a retry finishes it without being admitted again,
     /// even if its node has come back.
+    ///
+    /// With [`QuorumSource::Confirm`], the monitor and the members' nodes
+    /// are read again right before the lock is taken (see
+    /// [`confirm_quorum`]), never while it is held: the transaction holds a
+    /// pool connection for its whole life, so no other connection, monitor
+    /// call or network wait happens inside it. A pool of one connection
+    /// works, and the lock is held only for the row reads and writes.
     pub(super) async fn hold_member_for_removal(
         &self,
         service_id: i32,
@@ -1550,6 +1557,19 @@ impl ExternalServiceManager {
         source: impl Into<QuorumSource<'_>>,
     ) -> Result<HeldRemoval, ExternalServiceError> {
         let source = source.into();
+        // The fresh read, made before the transaction opens.
+        let confirmed = match source {
+            QuorumSource::Given(_) => None,
+            QuorumSource::Confirm(earlier) => {
+                let service = self.get_service(service_id).await?;
+                let members = service_members::Entity::find()
+                    .filter(service_members::Column::ServiceId.eq(service_id))
+                    .all(self.db.as_ref())
+                    .await?;
+                let read = || self.read_removal_quorum(&service, member, &members);
+                Some(confirm_quorum(service_id, member.id, earlier, &members, read).await?)
+            }
+        };
         let txn = self.db.begin().await?;
         let held: Result<HeldRemoval, ExternalServiceError> = async {
             let service = external_services::Entity::find_by_id(service_id)
@@ -1574,23 +1594,14 @@ impl ExternalServiceManager {
             let already_admitted = members
                 .iter()
                 .any(|m| m.id == member.id && m.status == MEMBER_REMOVING_STATUS);
-            // The decision comes from a monitor read taken now, with the
-            // lock held, right before the irreversible steps, not from the
-            // one the request made before: a peer may have died or come
-            // back meanwhile (see `confirm_quorum`).
-            let confirmed;
-            let (quorum, fresh_standing, monitor_readable) = match source {
-                QuorumSource::Given(quorum) => (quorum, None, None),
-                QuorumSource::Confirm(earlier) => {
-                    let read = || self.read_removal_quorum(&service, member, &members);
-                    confirmed =
-                        confirm_quorum(service_id, member.id, earlier, &members, read).await?;
-                    (
-                        &confirmed.quorum,
-                        Some(confirmed.standing),
-                        Some(confirmed.readable),
-                    )
-                }
+            // The decision comes from the monitor read taken right before
+            // the lock, not from the one the request made before: a peer
+            // may have died or come back meanwhile (see `confirm_quorum`).
+            // The rows it is applied to are the ones read under the lock.
+            let (quorum, fresh_standing, monitor_readable) = match (&confirmed, source) {
+                (Some(read), _) => (&read.quorum, Some(read.standing), Some(read.readable)),
+                (None, QuorumSource::Given(quorum)) => (quorum, None, None),
+                (None, QuorumSource::Confirm(earlier)) => (earlier, None, None),
             };
             if fresh_standing.is_some_and(|standing| standing.live_primary) {
                 return Err(ExternalServiceError::ParameterValidationFailed {
@@ -1843,7 +1854,7 @@ impl ExternalServiceManager {
             MonitorDrop::Graceful
         };
         let drop_result = self
-            .drop_member_from_monitor(service_id, &primary_name, &legacy_name, first_mode)
+            .drop_member_from_monitor_within(service_id, &primary_name, &legacy_name, first_mode)
             .await;
 
         // 2. Stop and remove the container, noting whether it is known gone.
@@ -1855,54 +1866,14 @@ impl ExternalServiceManager {
             Some(_) => self.member_node_state(&member).await?.0,
             None => lost_node,
         };
-        let (removal, container_gone) = self
+        let (removal, container) = self
             .remove_member_container(service_id, &member, lost_node)
             .await;
+        let container_gone = matches!(container, MemberContainer::Gone);
 
-        // A graceful drop that failed (the member did not confirm in time):
-        // once its container is gone, or its node lost, nothing can confirm
-        // it any more, so it is forced. With the container possibly still
-        // running, the registration stays rather than the monitor forgetting
-        // a member that may still serve.
-        // The drop and the container removal may have taken a while: whether
-        // the member is still lost is read again, not taken from before them.
-        let lost_now = match (&drop_result, container_gone, standing.lost) {
-            (Err(_), false, true) => self
-                .member_standing(&service, &member)
-                .await
-                .is_ok_and(|now| now.lost),
-            _ => standing.lost,
-        };
-        let final_drop = match drop_result {
-            Ok(()) => Ok(()),
-            Err(e) if !may_force_drop_after_failed_drop(container_gone, lost_now) => {
-                warn!(
-                    service_id,
-                    member_id,
-                    container = %member.container_name,
-                    error = %e,
-                    "The member did not confirm its drop from the pg_auto_failover monitor and \
-                     its container could not be confirmed removed; leaving it registered"
-                );
-                Err(e)
-            }
-            Err(e) => {
-                warn!(
-                    service_id,
-                    member_id,
-                    error = %e,
-                    "The member did not confirm its drop from the pg_auto_failover monitor; \
-                     forcing it now that it can no longer confirm"
-                );
-                self.drop_member_from_monitor(
-                    service_id,
-                    &primary_name,
-                    &legacy_name,
-                    MonitorDrop::Force,
-                )
-                .await
-            }
-        };
+        let final_drop = self
+            .drop_after_container_removal(&service, &member, standing, drop_result, container_gone)
+            .await;
         // While a monitor that answered still lists the member, its row
         // stays (`removing`) so a retried removal finishes the drop: deleting
         // it would leave a registration Temps no longer tracks, which the
@@ -1927,7 +1898,7 @@ impl ExternalServiceManager {
                 service_id,
                 member_id,
                 container_name: member.container_name.clone(),
-                reason,
+                reason: format!("the failover monitor still lists it ({reason})"),
             });
         }
         if let Err(e) = &final_drop {
@@ -1942,10 +1913,22 @@ impl ExternalServiceManager {
             );
         }
 
-        // 3. Delete the service_members row.
-        service_members::Entity::delete_by_id(member_id)
-            .exec(self.db.as_ref())
-            .await?;
+        // 3. Delete the service_members row, unless its container is still
+        //    there. A container that could not be removed keeps the member
+        //    as being removed, for a retry; one on a lost node keeps it too,
+        //    and is removed when the node comes back
+        //    (`finish_member_removals_on_recovered_nodes`). Either way the
+        //    member is out of the cluster and its DNS record goes.
+        let keep_row = match &container {
+            MemberContainer::Gone | MemberContainer::NoLocalDaemon => None,
+            MemberContainer::Orphaned => Some(None),
+            MemberContainer::NotRemoved(reason) => Some(Some(reason.clone())),
+        };
+        if keep_row.is_none() {
+            service_members::Entity::delete_by_id(member_id)
+                .exec(self.db.as_ref())
+                .await?;
+        }
 
         // 4. Drop the Tier-2 DNS record (best-effort — same policy as
         //    delete_service: a stuck DNS plane shouldn't block removal).
@@ -1965,11 +1948,20 @@ impl ExternalServiceManager {
             );
         }
 
+        if let Some(Some(reason)) = keep_row {
+            return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
+                service_id,
+                member_id,
+                container_name: member.container_name.clone(),
+                reason,
+            });
+        }
         info!(
             service_id,
             member_id,
             role = %member.role,
             ordinal = member.ordinal,
+            orphaned = removal.orphaned_container.is_some(),
             "Cluster member removed; reconciler will refresh role records on next tick"
         );
         self.warn_linked_apps_holding_member_addresses(service_id, "member removed")
@@ -1978,18 +1970,76 @@ impl ExternalServiceManager {
         Ok(removal)
     }
 
-    /// Stop and remove a member's container (and, locally, its volume).
-    /// On a lost node nothing can be reached, so the container is recorded
-    /// as orphaned instead. Returns what was left behind, and whether the
-    /// container is known gone: removed, or never there.
+    /// The removal's monitor drop once the container step is done: a
+    /// graceful drop that failed (the member did not confirm in time) is
+    /// forced once nothing can confirm it any more, its container gone or
+    /// its node lost. With the container possibly still running, the
+    /// registration stays rather than the monitor forgetting a member that
+    /// may still serve. The drop and the container removal may have taken a
+    /// while: whether the member is still lost is read again, not taken from
+    /// before them.
+    async fn drop_after_container_removal(
+        &self,
+        service: &external_services::Model,
+        member: &service_members::Model,
+        standing: MemberStanding,
+        drop_result: Result<(), ExternalServiceError>,
+        container_gone: bool,
+    ) -> Result<(), ExternalServiceError> {
+        let (service_id, member_id) = (service.id, member.id);
+        let lost_now = match (&drop_result, container_gone, standing.lost) {
+            (Err(_), false, true) => self
+                .member_standing(service, member)
+                .await
+                .is_ok_and(|now| now.lost),
+            _ => standing.lost,
+        };
+        match drop_result {
+            Ok(()) => Ok(()),
+            Err(e) if !may_force_drop_after_failed_drop(container_gone, lost_now) => {
+                warn!(
+                    service_id,
+                    member_id,
+                    container = %member.container_name,
+                    error = %e,
+                    "The member did not confirm its drop from the pg_auto_failover monitor and \
+                     its container could not be confirmed removed; leaving it registered"
+                );
+                Err(e)
+            }
+            Err(e) => {
+                warn!(
+                    service_id,
+                    member_id,
+                    error = %e,
+                    "The member did not confirm its drop from the pg_auto_failover monitor; \
+                     forcing it now that it can no longer confirm"
+                );
+                self.drop_member_from_monitor_within(
+                    service_id,
+                    &member.container_name,
+                    &format!("node-{}", member.ordinal),
+                    MonitorDrop::Force,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Stop and remove a member's container (and its volume). On a lost
+    /// node nothing can be reached, so the container is recorded as
+    /// orphaned instead. Each call to a worker is bounded by
+    /// [`MEMBER_CONTAINER_REMOVAL_TIMEOUT`], so a worker that stopped
+    /// answering without being marked lost yet cannot hold the request.
+    /// Returns what was left behind, and what became of the container.
     async fn remove_member_container(
         &self,
         service_id: i32,
         member: &service_members::Model,
         lost_node: Option<super::node_loss::LostNode>,
-    ) -> (ClusterMemberRemoval, bool) {
+    ) -> (ClusterMemberRemoval, MemberContainer) {
         let mut removal = ClusterMemberRemoval::default();
-        let mut container_gone = false;
+        let mut container = MemberContainer::NoLocalDaemon;
         if let Some(lost) = lost_node {
             warn!(
                 service_id,
@@ -2006,36 +2056,40 @@ impl ExternalServiceManager {
                 container_name: member.container_name.clone(),
                 legacy_container_name: None,
             });
+            container = MemberContainer::Orphaned;
         } else if let Some(node_id) = member.node_id {
-            // Remote: dispatch to the worker's agent.
-            match self.get_remote_client(node_id).await {
-                Ok(client) => {
-                    if let Err(e) = client.remove_service(&member.container_name).await {
-                        // Log loudly but keep going — the row + DNS still
-                        // need to disappear so the cluster's view is
-                        // consistent. The container may already be gone.
-                        warn!(
-                            service_id,
-                            member_id = member.id,
-                            node_id,
-                            container = %member.container_name,
-                            error = %e,
-                            "Failed to remove remote cluster member container; continuing with row + DNS cleanup"
-                        );
-                    } else {
-                        container_gone = true;
-                    }
-                }
-                Err(e) => {
+            // Remote: dispatch to the worker's agent, within a bound.
+            let removed = within(
+                MEMBER_CONTAINER_REMOVAL_TIMEOUT,
+                "removing the member's container on its worker",
+                async {
+                    self.get_remote_client(node_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .remove_service(&member.container_name)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await;
+            container = match removed {
+                Ok(()) => MemberContainer::Gone,
+                Err(reason) => {
                     warn!(
                         service_id,
                         member_id = member.id,
                         node_id,
-                        error = %e,
-                        "Could not reach worker node to remove container; continuing with row + DNS cleanup"
+                        container = %member.container_name,
+                        error = %reason,
+                        "Failed to remove remote cluster member container; keeping the member \
+                         as being removed"
                     );
+                    MemberContainer::NotRemoved(format!(
+                        "its container '{}' on node {} could not be removed: {}",
+                        member.container_name, node_id, reason
+                    ))
                 }
-            }
+            };
         } else if let Some(docker) = self.docker.get() {
             // Local container.
             let removed = docker
@@ -2047,16 +2101,23 @@ impl ExternalServiceManager {
                     }),
                 )
                 .await;
-            container_gone = local_container_gone(&removed);
-            if let (Err(e), false) = (removed, container_gone) {
+            container = if local_container_gone(&removed) {
+                MemberContainer::Gone
+            } else {
+                let reason = removed.err().map(|e| e.to_string()).unwrap_or_default();
                 warn!(
                     service_id,
                     member_id = member.id,
                     container = %member.container_name,
-                    error = %e,
-                    "Failed to remove local cluster member container; continuing with row + DNS cleanup"
+                    error = %reason,
+                    "Failed to remove local cluster member container; keeping the member as \
+                     being removed"
                 );
-            }
+                MemberContainer::NotRemoved(format!(
+                    "its container '{}' could not be removed: {}",
+                    member.container_name, reason
+                ))
+            };
 
             let volume_name = format!("{}_data", member.container_name);
             if let Err(e) = docker
@@ -2098,7 +2159,7 @@ impl ExternalServiceManager {
                 "No local Docker daemon in this process; skipping local container/volume cleanup"
             );
         }
-        (removal, container_gone)
+        (removal, container)
     }
 
     /// Promote a replica to primary by running `pg_autoctl perform
@@ -2257,6 +2318,37 @@ impl ExternalServiceManager {
     /// Drop a member from the monitor under its container name, or under
     /// the legacy `node-N` name older clusters registered it with (see
     /// [`drop_under_either_name`]).
+    /// [`Self::drop_member_from_monitor`] within a bound: a forced drop
+    /// within [`super::lost_members::MONITOR_DROP_TIMEOUT`], a graceful one
+    /// within [`MEMBER_GRACEFUL_DROP_TIMEOUT`].
+    async fn drop_member_from_monitor_within(
+        &self,
+        service_id: i32,
+        container_name: &str,
+        legacy_name: &str,
+        mode: MonitorDrop,
+    ) -> Result<(), ExternalServiceError> {
+        let limit = match mode {
+            MonitorDrop::Force => super::lost_members::MONITOR_DROP_TIMEOUT,
+            MonitorDrop::Graceful => MEMBER_GRACEFUL_DROP_TIMEOUT,
+        };
+        tokio::time::timeout(
+            limit,
+            self.drop_member_from_monitor(service_id, container_name, legacy_name, mode),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "pg_autoctl drop node of member '{}' in cluster service {} timed out after {}s",
+                    container_name,
+                    service_id,
+                    limit.as_secs()
+                ),
+            })
+        })
+    }
+
     async fn drop_member_from_monitor(
         &self,
         service_id: i32,
@@ -2435,6 +2527,47 @@ where
     }
 }
 
+/// How long removing a member's container on its worker may take. A
+/// worker that stopped answering, not yet marked lost, would otherwise
+/// hold the removal request for the HTTP client's full timeout.
+pub(super) const MEMBER_CONTAINER_REMOVAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// How long a removal's graceful monitor drop may take, under both of the
+/// member's names. A graceful drop waits for the member to confirm, which a
+/// member on a silent worker never does; the removal then keeps it as
+/// being removed for a retry, or forces the drop once nothing can confirm.
+pub(super) const MEMBER_GRACEFUL_DROP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(20);
+
+/// What became of a member's container during its removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MemberContainer {
+    /// Removed, or never there.
+    Gone,
+    /// On a lost node, which cannot be reached: it is removed when the
+    /// node comes back.
+    Orphaned,
+    /// Its worker or Docker refused or did not answer: the reason.
+    NotRemoved(String),
+    /// No worker and no local Docker daemon: nothing to remove here.
+    NoLocalDaemon,
+}
+
+/// `fut`, or a timeout error naming `what` once `limit` has passed.
+pub(super) async fn within<T, F>(
+    limit: std::time::Duration,
+    what: &str,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(format!("{what} timed out after {}s", limit.as_secs())))
+}
+
 /// Whether removing a local container left it gone: removed, or Docker
 /// reports no such container.
 fn local_container_gone<T>(removal: &Result<T, bollard::errors::Error>) -> bool {
@@ -2590,278 +2723,18 @@ where
     }
 }
 
-/// What the removal of one member needs to know about the others, from one
-/// monitor read: the request's own, then the one taken under the cluster's
-/// lock that decides (see [`confirm_quorum`]).
-pub(super) struct RemovalQuorum {
-    /// The monitor's confirmed primary, when the member is on a lost node
-    /// and another member is the writer (see `confirmed_replacement`).
-    pub lost_replacement: Option<String>,
-    /// The monitor answered, and the member protects nothing: lost (its node,
-    /// or a minute of silence) or no longer listed. Dropping it cannot lower
-    /// the protection, and is what unblocks a failover waiting on it.
-    pub member_out_of_quorum: bool,
-    /// Members that protect nothing, by id; they do not count for the
-    /// others' quorum.
-    pub not_protecting: std::collections::HashSet<i32>,
-    /// With the monitor answered, the members it showed protecting the
-    /// cluster, by id: only those count, so a member added after that read
-    /// (not registered yet) never does. `None` with the monitor unreadable,
-    /// when every member not in `not_protecting` counts.
-    pub protecting: Option<std::collections::HashSet<i32>>,
-    /// Members the monitor read showed fresh and healthy (health 1,
-    /// reported within 30s), by id: they serve whatever their worker's
-    /// heartbeat says, so a node failover mark does not count them out.
-    pub vouched: std::collections::HashSet<i32>,
-}
-
-/// What admitting the removal of `member` needs from one monitor read
-/// (`health`) and the standings it gave every data member: a single
-/// predicate for whether a peer protects the cluster (see
-/// [`RemovalQuorum`]).
-pub(super) fn removal_quorum(
-    member: &service_members::Model,
-    standing: MemberStanding,
-    standings: &HashMap<i32, MemberStanding>,
-    all_members: &[service_members::Model],
-    health: &ClusterHealthReport,
-) -> RemovalQuorum {
-    let readable = health.monitor_error.is_none();
-    let vouched: HashSet<i32> = if readable {
-        all_members
-            .iter()
-            .filter(|m| {
-                super::lost_members::monitor_row(m, &health.members)
-                    .is_some_and(crate::services::cluster_state::monitor_row_is_fresh)
-            })
-            .map(|m| m.id)
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    RemovalQuorum {
-        // Only a member that is lost (its node failed over, the monitor not
-        // hearing it write) may lean on a replacement: missed heartbeats
-        // alone are not a failover.
-        lost_replacement: standing
-            .lost
-            .then(|| ExternalServiceManager::confirmed_replacement(health, &monitor_names(member)))
-            .flatten()
-            .map(str::to_string),
-        member_out_of_quorum: !standing.in_quorum && readable,
-        not_protecting: standings
-            .iter()
-            .filter(|(_, standing)| !standing.in_quorum)
-            .map(|(id, _)| *id)
-            .collect(),
-        // One predicate: with the monitor answered, a peer protects the
-        // cluster when the monitor vouches for it (fresh and healthy),
-        // whatever its worker's heartbeat says, and it is not lost. A peer
-        // the monitor sees failing does not, even before it is lost.
-        protecting: readable.then(|| {
-            standings
-                .iter()
-                .filter(|(id, standing)| standing.in_quorum && vouched.contains(id))
-                .map(|(id, _)| *id)
-                .collect()
-        }),
-        vouched,
-    }
-}
-
-/// What [`ExternalServiceManager::hold_member_for_removal`] found under
-/// the cluster's lock.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HeldRemoval {
-    /// The member's standing from the monitor read taken under the lock;
-    /// `None` when the quorum was given.
-    pub standing: Option<MemberStanding>,
-    /// Whether the monitor answered that read; `None` when the quorum was
-    /// given.
-    pub monitor_readable: Option<bool>,
-    /// The member's row, read under the lock, was already `removing`: this
-    /// retries a removal admitted before, by this request's caller or a
-    /// concurrent one.
-    pub already_admitted: bool,
-}
-
-/// Where [`ExternalServiceManager::hold_member_for_removal`] takes the
-/// quorum from.
-pub(super) enum QuorumSource<'a> {
-    /// As given, already judged.
-    #[cfg_attr(not(test), allow(dead_code, reason = "tests hold with a given quorum"))]
-    Given(&'a RemovalQuorum),
-    /// Read again from the monitor under the lock, the request's earlier
-    /// read only telling which peers changed (see [`confirm_quorum`]).
-    Confirm(&'a RemovalQuorum),
-}
-
-impl<'a> From<&'a RemovalQuorum> for QuorumSource<'a> {
-    fn from(quorum: &'a RemovalQuorum) -> Self {
-        Self::Given(quorum)
-    }
-}
-
-/// One monitor read made for a removal: the quorum it gives, the removed
-/// member's own standing, and whether the monitor answered.
-pub(super) struct QuorumRead {
-    pub quorum: RemovalQuorum,
-    pub standing: MemberStanding,
-    pub readable: bool,
-}
-
-impl ExternalServiceManager {
-    /// Read the monitor and the nodes of `members` now and judge removing
-    /// `member` from that read alone.
-    async fn read_removal_quorum(
-        &self,
-        service: &external_services::Model,
-        member: &service_members::Model,
-        members: &[service_members::Model],
-    ) -> Result<QuorumRead, ExternalServiceError> {
-        let health = self.cluster_health(service).await;
-        let standings = self.cluster_standings(members, &health).await?;
-        let (_, node_failed_over) = self.member_node_state(member).await?;
-        let standing = super::lost_members::standing_of(member, node_failed_over, &health);
-        Ok(QuorumRead {
-            quorum: removal_quorum(member, standing, &standings, members, &health),
-            standing,
-            readable: health.monitor_error.is_none(),
-        })
-    }
-}
-
-/// Whether `quorum` counts peer `id` as protecting the cluster.
-fn counts_peer(quorum: &RemovalQuorum, id: i32) -> bool {
-    match &quorum.protecting {
-        Some(protecting) => protecting.contains(&id),
-        None => !quorum.not_protecting.contains(&id),
-    }
-}
-
-/// The data members among `members`, other than `member_id`, whose standing
-/// differs between the `earlier` read and the `fresh` one: counted by one
-/// and not the other. A monitor that answered before and not now changes
-/// every peer the earlier read counted: none of them is confirmed.
-pub(super) fn changed_peers<'m>(
-    earlier: &RemovalQuorum,
-    fresh: &QuorumRead,
-    members: &'m [service_members::Model],
-    member_id: i32,
-) -> Vec<&'m service_members::Model> {
-    let lost_the_monitor = earlier.protecting.is_some() && !fresh.readable;
-    members
-        .iter()
-        .filter(|m| m.id != member_id && !is_role_monitor(&m.role))
-        .filter(|m| {
-            let before = counts_peer(earlier, m.id);
-            before != counts_peer(&fresh.quorum, m.id) || (lost_the_monitor && before)
-        })
-        .collect()
-}
-
-/// The quorum for removing `member_id` from `read`, a monitor read taken
-/// under the removal's lock. If a peer's standing changed since `earlier`
-/// (the request's own read), the monitor is read once more and that read
-/// decides, so a peer caught mid-change is judged as it settled. If the
-/// monitor answered earlier but not that last time, nothing confirms the
-/// peers it counted: refused as retryable, naming them.
-pub(super) async fn confirm_quorum<F, Fut>(
-    service_id: i32,
-    member_id: i32,
-    earlier: &RemovalQuorum,
-    members: &[service_members::Model],
-    mut read: F,
-) -> Result<QuorumRead, ExternalServiceError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<QuorumRead, ExternalServiceError>>,
-{
-    let fresh = read().await?;
-    let changed: Vec<String> = changed_peers(earlier, &fresh, members, member_id)
-        .into_iter()
-        .map(|m| format!("member '{}' (id {})", m.container_name, m.id))
-        .collect();
-    if changed.is_empty() {
-        return Ok(fresh);
-    }
-    let again = read().await?;
-    if earlier.protecting.is_some() && !again.readable {
-        return Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed {
-            service_id,
-            member_id,
-            peers: changed.join(", "),
-            reason: "the failover monitor did not answer when read again under the \
-                     removal's lock"
-                .to_string(),
-        });
-    }
-    Ok(again)
-}
-
-#[cfg(all(test, feature = "docker-tests"))]
-impl RemovalQuorum {
-    /// Every other member protects the cluster; `replacement` is the
-    /// confirmed primary that replaced the member, when it is lost.
-    pub(super) fn replaced_by(replacement: Option<&str>) -> Self {
-        Self {
-            lost_replacement: replacement.map(str::to_string),
-            member_out_of_quorum: false,
-            not_protecting: std::collections::HashSet::new(),
-            protecting: None,
-            vouched: std::collections::HashSet::new(),
-        }
-    }
-}
-
-/// The data members counted for the quorum when removing `member_id`: not
-/// already being removed (that one aside) and, other than it, protecting
-/// the cluster (see [`RemovalQuorum::not_protecting`]).
-pub(super) fn protecting_data_members(
-    members: &[service_members::Model],
-    member_id: i32,
-    quorum: &RemovalQuorum,
-) -> usize {
-    members
-        .iter()
-        .filter(|m| {
-            !is_role_monitor(&m.role)
-                && (m.id == member_id
-                    || (m.status != MEMBER_REMOVING_STATUS
-                        && !lost_since_the_read(m, quorum)
-                        && match &quorum.protecting {
-                            Some(protecting) => protecting.contains(&m.id),
-                            None => !quorum.not_protecting.contains(&m.id),
-                        }))
-        })
-        .count()
-}
-
-/// Whether peer `m`, as read under the removal's lock, protects nothing
-/// because its node failed over: the node failover marked it, and the sweep
-/// may already have dropped it from the monitor. A peer the monitor read
-/// vouched for as fresh and healthy is exempt, whatever its worker's
-/// heartbeat says: it serves (the sweep never drops a healthy row), and the
-/// mark only lags a returning node. The confirmed replacement is too.
-fn lost_since_the_read(m: &service_members::Model, quorum: &RemovalQuorum) -> bool {
-    crate::services::cluster_state::lost_with_its_node(
-        m.status == MEMBER_STATUS_UNREACHABLE,
-        quorum.vouched.contains(&m.id),
-    ) && !quorum
-        .lost_replacement
-        .as_deref()
-        .is_some_and(|primary| monitor_names(m).iter().any(|name| name == primary))
-}
-
 /// Every name the pg_auto_failover monitor may know `member` by: its
 /// container name, and `node-{ordinal}`, which clusters created before
 /// members were named after their containers registered.
-fn monitor_names(member: &service_members::Model) -> [String; 2] {
+pub(super) fn monitor_names(member: &service_members::Model) -> [String; 2] {
     [
         member.container_name.clone(),
         format!("node-{}", member.ordinal),
     ]
 }
+
+mod removal_quorum;
+pub(super) use removal_quorum::*;
 
 #[cfg(test)]
 mod tests;

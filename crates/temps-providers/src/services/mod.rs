@@ -44,6 +44,7 @@ pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
 pub(crate) use manager::record_wal_outcome;
+pub use manager::FinishedMemberRemovals;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,

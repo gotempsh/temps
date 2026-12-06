@@ -30,8 +30,8 @@ use crate::DeploymentService;
 mod lost_node_services;
 mod pinned_recovery;
 pub use lost_node_services::{
-    mark_services_on_silent_drained_nodes, reconcile_failed_over_node_services,
-    restore_services_on_recovered_nodes,
+    finish_member_removals_on_recovered_nodes, mark_services_on_silent_drained_nodes,
+    reconcile_failed_over_node_services, restore_services_on_recovered_nodes,
 };
 mod replica_return;
 use pinned_recovery::{

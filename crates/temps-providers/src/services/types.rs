@@ -454,6 +454,19 @@ pub struct ClusterProtection {
 }
 
 impl ClusterHealthReport {
+    /// A report of a monitor that could not be read: no member rows, and
+    /// `monitor_error` saying why, after `monitor_response_ms`.
+    pub(crate) fn unreadable(monitor_response_ms: i64, monitor_error: String) -> Self {
+        Self {
+            configured_standbys: 0,
+            down_members: Vec::new(),
+            checked_at: chrono::Utc::now(),
+            monitor_response_ms,
+            members: vec![],
+            monitor_error: Some(monitor_error),
+        }
+    }
+
     /// Whether a standby could take over now, from the monitor's view.
     ///
     /// A standby protects the cluster only once pg_auto_failover reports it

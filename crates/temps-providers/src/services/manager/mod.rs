@@ -30,6 +30,7 @@ mod member_addresses;
 mod member_watch;
 mod networking;
 mod node_loss;
+mod pending_removals;
 mod persistence;
 mod project_links;
 mod readiness;
@@ -64,6 +65,7 @@ pub use node_loss::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use pending_removals::FinishedMemberRemovals;
 pub use restore_network::{routes_to, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

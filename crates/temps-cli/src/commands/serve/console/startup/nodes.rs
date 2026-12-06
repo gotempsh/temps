@@ -299,6 +299,8 @@ pub(super) fn start_node_control(
 ///   running once their node sends heartbeats again. The replica return task
 ///   waits for this on each node (see `failed_over_replicas_on_recovered_nodes`):
 ///   its recovery redeploys read the running cluster members;
+/// - finish the cluster member removals that stopped short because the
+///   member's node could not be reached, once that node is back;
 /// - mark the managed services of nodes failed over before this process
 ///   started, until that succeeds once (`reconciled`);
 /// - mark the managed services of drained nodes that stopped sending
@@ -317,6 +319,15 @@ async fn track_lost_node_services(
             "Node health check: restored {} managed service(s) or cluster member(s) of recovered \
              node(s)",
             restored
+        );
+    }
+    // Removals that stopped short because the member's node could not be
+    // reached finish once it is back: its container and volume go too.
+    let finished = finish_member_removals_on_recovered_nodes(external_services).await;
+    if finished > 0 {
+        tracing::info!(
+            "Node health check: finished removing {} cluster member(s) whose node came back",
+            finished
         );
     }
     if !*reconciled {
