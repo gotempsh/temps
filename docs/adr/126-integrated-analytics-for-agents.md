@@ -137,6 +137,14 @@ features reuse the exact matching the Conversions card uses.
     the person's IP address, user agent and paths. The ClickHouse `sessions`
     table was dropped unused (analytics migration 0005), so there is nothing
     to purge there.
+  - **Indexes:** error events are found through
+    `idx_error_events_project_visitor_timestamp` (`project_id, visitor_id,
+    timestamp DESC`), request sessions and web-vitals samples through
+    their `visitor_id` indexes. They are built after boot like the other
+    reference indexes (`temps-schema` maintenance), the hypertable one
+    chunk per transaction, since a migration's `CREATE INDEX` would stop
+    ingestion for the whole build. Compressed chunks are read by their
+    `project_id` segment, not the index.
   - **Not covered:** records that never name the visitor, a session of
     theirs, their email or customer reference, or their user id (an error
     reported by a backend SDK without the visitor link, an email to an

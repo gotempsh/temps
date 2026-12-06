@@ -192,6 +192,21 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         predicate: None,
         hypertable: false,
     },
+    // Deleting a person deletes their error events by project and visitor,
+    // and a person's timeline reads them newest first; without this each
+    // is a scan of the project's errors. `error_events` is a compressed
+    // hypertable: the index is built one chunk per transaction, and a
+    // compressed chunk keeps its rows in the compressed form, which
+    // TimescaleDB reads by its `project_id` segment rather than this index.
+    ReferenceIndex {
+        name: "idx_error_events_project_visitor_timestamp",
+        table: "error_events",
+        column: "visitor_id",
+        key: Some("project_id, visitor_id, timestamp DESC"),
+        partial: true,
+        predicate: None,
+        hypertable: true,
+    },
 ];
 
 impl ReferenceIndex {
@@ -1624,6 +1639,7 @@ mod tests {
             .map(|i| i.table)
             .collect();
         hypertables.sort_unstable();
+        hypertables.dedup();
         assert_eq!(
             hypertables,
             ["error_events", "otel_log_events", "proxy_logs"]
@@ -1693,6 +1709,78 @@ mod tests {
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_performance_metrics_visitor ON performance_metrics \
              (visitor_id) WHERE visitor_id IS NOT NULL"
         );
+    }
+
+    #[test]
+    fn error_events_are_indexed_by_project_visitor_and_time() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_events_project_visitor_timestamp")
+            .expect("the person index on error events is built");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX IF NOT EXISTS idx_error_events_project_visitor_timestamp ON error_events \
+             (project_id, visitor_id, timestamp DESC) WITH (timescaledb.transaction_per_chunk) \
+             WHERE visitor_id IS NOT NULL"
+        );
+    }
+
+    /// The index builds on an install whose error events are already
+    /// compressed, one chunk per transaction, without decompressing them.
+    #[tokio::test]
+    async fn the_error_events_visitor_index_builds_over_compressed_chunks() -> anyhow::Result<()> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping compressed hypertable index test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        // Foreign keys are not what this test is about: rows referencing no
+        // project or group are enough to fill and compress a chunk.
+        test_db
+            .db
+            .execute_unprepared(
+                "SET session_replication_role = replica; \
+                 INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, \
+                                           timestamp, exception_type, source, created_at) \
+                 SELECT 1, 1, v, 'fp', now() - interval '30 days' + v * interval '1 minute', \
+                        'TypeError', 'custom', now() \
+                 FROM generate_series(1, 50) v; \
+                 SET session_replication_role = DEFAULT; \
+                 SELECT compress_chunk(c) FROM show_chunks('error_events') c;",
+            )
+            .await?;
+        let compressed = test_db
+            .query_sql(
+                "SELECT 1 FROM timescaledb_information.chunks \
+                 WHERE hypertable_name = 'error_events' AND is_compressed",
+            )
+            .await?;
+        assert!(!compressed.is_empty(), "the chunk is compressed");
+
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_events_project_visitor_timestamp")
+            .ok_or_else(|| anyhow::anyhow!("index missing"))?;
+        test_db.db.execute_unprepared(&index.create_sql()).await?;
+
+        let built = test_db
+            .query_sql(
+                "SELECT 1 FROM pg_indexes \
+                 WHERE tablename = 'error_events' \
+                   AND indexname = 'idx_error_events_project_visitor_timestamp'",
+            )
+            .await?;
+        assert_eq!(built.len(), 1, "the index exists on the hypertable");
+        let rows = test_db
+            .query_sql("SELECT count(*) FROM error_events WHERE project_id = 1 AND visitor_id = 7")
+            .await?;
+        assert_eq!(rows.len(), 1);
+        Ok(())
     }
 
     #[test]
