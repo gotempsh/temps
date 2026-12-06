@@ -7,6 +7,7 @@ import {
   nodeRouteOf,
   nodeSectionUrl,
   nodeSections,
+  overlayRow,
   resolveNodeSection,
   type NodeAlertInput,
 } from './node-detail'
@@ -176,5 +177,18 @@ describe('nodeOverviewAlerts: a worker serving its last snapshot', () => {
     expect(alerts).toHaveLength(1)
     expect(alerts[0].title).toBe('Serving its last snapshot')
     expect(alerts[0].description).toBe(line)
+  })
+})
+
+describe('overlayRow', () => {
+  test('a connected node shows its subnet', () => {
+    expect(overlayRow(node()).value).toBe('Connected on 10.202.0.0/24')
+  })
+
+  test('an offline node is not shown as connected from its last report', () => {
+    const row = overlayRow(node({ status: 'offline' }))
+    expect(row.value).toBe('Offline')
+    expect(row.tone).toBe('muted')
+    expect(row.detail).toContain('last reported it up on 10.202.0.0/24')
   })
 })
