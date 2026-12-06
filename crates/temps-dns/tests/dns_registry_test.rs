@@ -194,6 +194,122 @@ async fn replace_endpoints_for_owner_handles_ip_churn() {
     assert!(none.is_empty());
 }
 
+/// Publishers re-run on every route reload and periodic reconcile with the
+/// same records. Only a publish that changes something may move the
+/// generation: each bump makes every node's resolver fetch a full snapshot.
+#[tokio::test]
+async fn republishing_unchanged_records_does_not_bump_generation() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let records = [
+        draft("app.temps.local", "10.88.0.1", 501),
+        draft("app.temps.local", "10.88.1.1", 501),
+    ];
+    let owned_ids = || async {
+        let mut ids: Vec<i64> = registry
+            .list_by_owner(OwnerKind::ServiceMember, 501)
+            .await
+            .expect("list")
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let g1 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &records)
+        .await
+        .expect("first publish");
+    let ids_before = owned_ids().await;
+
+    // The same records, in either order, many times: nothing moves.
+    for _ in 0..4 {
+        let again = registry
+            .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &records)
+            .await
+            .expect("same publish");
+        assert_eq!(
+            again, g1,
+            "an unchanged publish returns the current generation"
+        );
+        let reversed = [records[1].clone(), records[0].clone()];
+        let again = registry
+            .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &reversed)
+            .await
+            .expect("same publish, other order");
+        assert_eq!(again, g1, "draft order is not a change");
+    }
+    assert_eq!(
+        generation(&db).await,
+        g1,
+        "the stored generation did not move"
+    );
+    assert_eq!(
+        ids_before,
+        owned_ids().await,
+        "an unchanged publish rewrites no row"
+    );
+
+    // A changed TTL is a change.
+    let mut longer = records.clone();
+    longer[0].ttl = 60;
+    let g2 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer)
+        .await
+        .expect("ttl change");
+    assert!(g2 > g1, "a changed TTL bumps: {g1} → {g2}");
+
+    // So is a dropped address.
+    let g3 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("drop one address");
+    assert!(g3 > g2, "a removed record bumps: {g2} → {g3}");
+    assert_eq!(owned_ids().await.len(), 1);
+
+    // A leftover row of another owner under the name (written before claims
+    // existed) is cleaned up by the next publish even though this owner's
+    // own records are unchanged, and that removal is a change.
+    db.execute(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!(
+            "INSERT INTO service_endpoints (fqdn, record_type, target_ip, target_port, ttl, \
+             owner_kind, owner_id, generation, created_at, updated_at) \
+             VALUES ('app.temps.local', 'A', '10.88.9.9', 5432, 30, 'service_member', 777, \
+             {g3}, now(), now())"
+        ),
+    ))
+    .await
+    .expect("insert a leftover row");
+    let g4 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("publish over a leftover");
+    assert!(g4 > g3, "removing a leftover bumps: {g3} → {g4}");
+    assert_eq!(
+        text_rows(
+            &db,
+            "SELECT id FROM service_endpoints WHERE owner_id = 777".to_string()
+        )
+        .await,
+        0,
+        "the leftover is gone"
+    );
+    let g5 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("publish again");
+    assert_eq!(g5, g4, "and after that the publish is unchanged again");
+
+    // An owner with nothing to publish and nothing published is no change.
+    let empty = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 502, &[])
+        .await
+        .expect("empty publish");
+    assert_eq!(empty, g4);
+}
+
 #[tokio::test]
 async fn delete_by_owner_only_bumps_generation_when_something_changes() {
     let Some(db) = boot_db().await else { return };

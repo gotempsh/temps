@@ -407,7 +407,12 @@ impl DnsRegistry {
     /// atomically. **This is the lifecycle hook's primary entry point.**
     ///
     /// Behaviour:
-    /// 1. Open a transaction and take the generation lock (bumping it).
+    /// 1. Open a transaction and take the generation lock. When the publish
+    ///    would change nothing (the owner already has exactly these
+    ///    records and claims, and nothing is left to clean up), return the
+    ///    current generation without writing: periodic republishes of an
+    ///    unchanged zone never move the generation, so resolvers re-read
+    ///    only on a real change. Otherwise bump the generation.
     /// 2. Claim every name in `drafts` (ADR-055 §10). A name another owner
     ///    holds refuses the whole publish with
     ///    [`DnsRegistryError::NameClaimed`]: the transaction rolls back, the
@@ -448,6 +453,22 @@ impl DnsRegistry {
         names.dedup();
 
         let txn = self.db.begin().await?;
+        // Lock first (lock order, see `lock_generation`), then skip the
+        // whole write when it would change nothing: publishers re-run on
+        // every route reload and periodic reconcile, and every bump makes
+        // every node's resolver fetch a full snapshot.
+        let current = lock_generation(&txn).await?;
+        if publish_is_unchanged(&txn, owner_kind, owner_id, &names, drafts).await? {
+            txn.commit().await?;
+            debug!(
+                owner_kind = owner_kind.as_str(),
+                owner_id,
+                generation = current,
+                count = drafts.len(),
+                "DNS endpoints unchanged; generation not bumped"
+            );
+            return Ok(current);
+        }
         let generation = next_generation(&txn).await?;
 
         if let Some(refusal) = claim_names(&txn, owner_kind, owner_id, &names).await? {
@@ -1303,16 +1324,136 @@ async fn next_generation(txn: &DatabaseTransaction) -> Result<i64, DnsRegistryEr
 ///
 /// Used by writers that only bump the generation when something actually
 /// changed; [`next_generation`] takes the same lock and bumps unconditionally.
-async fn lock_generation(txn: &DatabaseTransaction) -> Result<(), DnsRegistryError> {
-    txn.query_one(Statement::from_string(
-        sea_orm::DatabaseBackend::Postgres,
-        "SELECT current FROM dns_generation WHERE id = 1 FOR UPDATE".to_string(),
-    ))
-    .await?
-    .ok_or_else(|| DnsRegistryError::Validation {
-        message: "dns_generation singleton row missing — migration not applied?".into(),
-    })?;
-    Ok(())
+async fn lock_generation(txn: &DatabaseTransaction) -> Result<i64, DnsRegistryError> {
+    let row = txn
+        .query_one(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT current FROM dns_generation WHERE id = 1 FOR UPDATE".to_string(),
+        ))
+        .await?
+        .ok_or_else(|| DnsRegistryError::Validation {
+            message: "dns_generation singleton row missing — migration not applied?".into(),
+        })?;
+    row.try_get("", "current")
+        .map_err(DnsRegistryError::Database)
+}
+
+/// What a publish leaves in `service_endpoints` for one owner, keyed like
+/// the table's unique index `(fqdn, record_type, target_ip)`, with
+/// `(target_port, ttl, node_id)` as the value. A later draft with the same
+/// key replaces an earlier one, as the publish's upsert does.
+type EndpointSet =
+    std::collections::BTreeMap<(String, String, Option<String>), (Option<i32>, i32, Option<i32>)>;
+
+fn desired_endpoints(drafts: &[EndpointDraft]) -> EndpointSet {
+    drafts
+        .iter()
+        .map(|d| {
+            (
+                (
+                    d.fqdn.clone(),
+                    d.record_type.as_str().to_string(),
+                    d.target_ip.clone(),
+                ),
+                (d.target_port, d.ttl, d.node_id),
+            )
+        })
+        .collect()
+}
+
+/// Whether publishing `drafts` for this owner would leave the registry
+/// exactly as it is, so the publish can skip its writes and the generation
+/// bump. Called with the generation lock held. True only when all hold:
+///
+/// - the owner's rows are exactly the drafts (same names, types, targets,
+///   ports, TTLs and nodes);
+/// - the owner holds a claim on exactly the drafts' names, and nobody else
+///   holds one of them;
+/// - no refusal of this owner is recorded (a publish clears them);
+/// - no other owner has a row under one of the names, other than an owner
+///   recorded as a conflict (a publish removes those leftovers).
+///
+/// Anything else, and the publish runs in full.
+async fn publish_is_unchanged(
+    txn: &DatabaseTransaction,
+    owner_kind: OwnerKind,
+    owner_id: i64,
+    names: &[String],
+    drafts: &[EndpointDraft],
+) -> Result<bool, DnsRegistryError> {
+    let existing: EndpointSet = service_endpoints::Entity::find()
+        .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
+        .filter(service_endpoints::Column::OwnerId.eq(owner_id))
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            (
+                (row.fqdn, row.record_type, row.target_ip),
+                (row.target_port, row.ttl, row.node_id),
+            )
+        })
+        .collect();
+    if existing != desired_endpoints(drafts) {
+        return Ok(false);
+    }
+
+    let claims = dns_name_claims::Entity::find()
+        .filter(
+            sea_orm::Condition::any()
+                .add(
+                    sea_orm::Condition::all()
+                        .add(dns_name_claims::Column::OwnerKind.eq(owner_kind.as_str()))
+                        .add(dns_name_claims::Column::OwnerId.eq(owner_id)),
+                )
+                .add(dns_name_claims::Column::Fqdn.is_in(names.iter().cloned())),
+        )
+        .all(txn)
+        .await?;
+    let held_exactly_the_names = claims.len() == names.len()
+        && claims.iter().all(|claim| {
+            claim.owner_kind == owner_kind.as_str()
+                && claim.owner_id == owner_id
+                && names.binary_search(&claim.fqdn).is_ok()
+        });
+    if !held_exactly_the_names {
+        return Ok(false);
+    }
+
+    let names_json = serde_json::Value::from(names.to_vec());
+    let pending = txn
+        .query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT \
+                 EXISTS (SELECT 1 FROM dns_name_conflicts \
+                         WHERE owner_kind = $1 AND owner_id = $2) \
+              OR EXISTS (SELECT 1 FROM service_endpoints se \
+                         WHERE lower(rtrim(se.fqdn, '.')) IN \
+                               (SELECT jsonb_array_elements_text($3::jsonb)) \
+                           AND NOT (se.owner_kind = $1 AND se.owner_id = $2) \
+                           AND NOT EXISTS ( \
+                               SELECT 1 FROM dns_name_conflicts c \
+                               WHERE c.fqdn = lower(rtrim(se.fqdn, '.')) \
+                                 AND c.owner_kind = se.owner_kind \
+                                 AND c.owner_id = se.owner_id)) \
+             AS pending",
+            [
+                owner_kind.as_str().into(),
+                owner_id.into(),
+                names_json.into(),
+            ],
+        ))
+        .await?
+        .ok_or_else(|| DnsRegistryError::Validation {
+            message: format!(
+                "checking pending DNS changes for owner ({}, {owner_id}) returned no row",
+                owner_kind.as_str()
+            ),
+        })?;
+    let pending: bool = pending
+        .try_get("", "pending")
+        .map_err(DnsRegistryError::Database)?;
+    Ok(!pending)
 }
 
 async fn current_generation<C: ConnectionTrait>(db: &C) -> Result<i64, DnsRegistryError> {
@@ -1649,8 +1790,9 @@ mod tests {
         // dead container IPs; with per-deployment owners the second
         // deployment had to take the first one's row over. The environment
         // now owns the name (ADR-055 §10), so a redeploy is the same owner
-        // publishing again: it must succeed, keep one row, and carry the
-        // newest generation.
+        // publishing again: it must succeed and keep one row. Nothing
+        // changed, so the generation stays where it was (resolvers re-read
+        // the zone only on a real change).
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(_) => {
@@ -1680,12 +1822,15 @@ mod tests {
             .await
             .expect("a redeploy must publish its name again without a refusal");
 
-        assert!(g2 > g1, "each publish bumps the generation");
+        assert_eq!(
+            g2, g1,
+            "an unchanged republish does not bump the generation"
+        );
         let rows = rows_named(db.as_ref(), fqdn).await;
         assert_eq!(rows.len(), 1, "one row per (fqdn, type, ip)");
         assert_eq!(rows[0].owner_kind, "environment");
         assert_eq!(rows[0].owner_id, 41);
-        assert_eq!(rows[0].generation, g2, "row carries the newest generation");
+        assert_eq!(rows[0].generation, g1, "the row is the one first published");
         let claim = registry
             .claim_for(fqdn)
             .await
