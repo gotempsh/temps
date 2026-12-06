@@ -12464,6 +12464,45 @@ async fn test_error_release_order_backfills_semver_and_compares_releases() -> an
     assert_eq!(cmp("1.10.0", "2.0.0").await?, -1);
     assert_eq!(cmp("1.10.0", "1.9.7").await?, 1, "numeric, not text, order");
 
+    // Pre-releases of one version follow semantic version precedence.
+    for version in [
+        "2.0.0-rc.2",
+        "2.0.0-rc.10",
+        "2.0.0-alpha",
+        "2.0.0-alpha.1",
+        "2.0.0-beta.2",
+        "2.0.0-1",
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+             VALUES ({project}, '{version}', now(), now())"
+        ))
+        .await?;
+    }
+    assert_eq!(
+        cmp("2.0.0-rc.2", "2.0.0-rc.10").await?,
+        -1,
+        "rc.2 before rc.10"
+    );
+    assert_eq!(cmp("2.0.0-rc.10", "2.0.0-rc.2").await?, 1);
+    assert_eq!(cmp("2.0.0-rc.1", "2.0.0-rc.2").await?, -1);
+    assert_eq!(
+        cmp("2.0.0-alpha", "2.0.0-alpha.1").await?,
+        -1,
+        "a shorter prefix first"
+    );
+    assert_eq!(cmp("2.0.0-alpha.1", "2.0.0-beta.2").await?, -1);
+    assert_eq!(
+        cmp("2.0.0-1", "2.0.0-alpha").await?,
+        -1,
+        "numbers before text"
+    );
+    assert_eq!(
+        cmp("2.0.0-rc.10", "2.0.0").await?,
+        -1,
+        "every pre-release before the release"
+    );
+
     Migrator::down(&db, Some(1)).await?;
     let columns = db
         .query_all(sea_orm::Statement::from_string(

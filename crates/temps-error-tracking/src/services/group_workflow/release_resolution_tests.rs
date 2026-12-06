@@ -193,6 +193,39 @@ async fn resolved_in_the_current_release_reopens_for_it_or_a_newer_one_only() {
     );
 }
 
+/// The current release is the newest by the release order, not the last
+/// one seen: after `2.0.0` an older `1.9.7` reports, and resolving in the
+/// current release still means `2.0.0`, so a `1.9.7` event keeps the group
+/// resolved.
+#[tokio::test]
+async fn the_current_release_is_the_newest_by_version_not_the_last_seen() {
+    let test_db = test_db!("current release order");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    let id = ingestion
+        .process_error_event(event(project, Some("2.0.0")))
+        .await
+        .expect("ingest 2.0.0");
+    ingestion
+        .process_error_event(event(project, Some("1.9.7")))
+        .await
+        .expect("ingest 1.9.7");
+
+    let outcome = resolve(&db, project, id, ReleaseResolution::CurrentRelease)
+        .await
+        .expect("resolve in the current release");
+    assert_eq!(outcome.resolved_in_release.as_deref(), Some("2.0.0"));
+    expect_after_each(
+        &ingestion,
+        db.as_ref(),
+        project,
+        id,
+        &[(Some("1.9.7"), "resolved"), (Some("2.0.0"), "unresolved")],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn resolved_in_a_named_release_waits_for_it_and_orders_by_semver() {
     let test_db = test_db!("named release");

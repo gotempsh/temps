@@ -20,7 +20,9 @@
 //!
 //! `semver` is `{major, minor, patch, 1}` for a release and
 //! `{major, minor, patch, 0}` for a pre-release, so `1.2.0-rc.1` sorts
-//! before `1.2.0`; pre-releases of one version compare by their text.
+//! before `1.2.0`. Pre-releases of one version compare by semantic version
+//! precedence (`error_release_pre_cmp`): identifier by identifier, numbers
+//! as numbers and below text, so `rc.2` sorts before `rc.10`.
 
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::ConnectionTrait;
@@ -70,6 +72,41 @@ impl MigrationTrait for Migration {
                      BEFORE INSERT OR UPDATE OF version ON error_releases
                      FOR EACH ROW EXECUTE FUNCTION error_release_order_columns();
 
+                 CREATE OR REPLACE FUNCTION error_release_pre_cmp(a text, b text)
+                 RETURNS integer LANGUAGE plpgsql IMMUTABLE AS $$
+                 DECLARE
+                     left_parts text[] := string_to_array(COALESCE(a, ''), '.');
+                     right_parts text[] := string_to_array(COALESCE(b, ''), '.');
+                     i integer := 1;
+                     x text;
+                     y text;
+                 BEGIN
+                     LOOP
+                         x := left_parts[i];
+                         y := right_parts[i];
+                         IF x IS NULL AND y IS NULL THEN RETURN 0; END IF;
+                         IF x IS NULL THEN RETURN -1; END IF;
+                         IF y IS NULL THEN RETURN 1; END IF;
+                         IF x ~ '^[0-9]+$' AND y ~ '^[0-9]+$' THEN
+                             x := COALESCE(NULLIF(ltrim(x, '0'), ''), '0');
+                             y := COALESCE(NULLIF(ltrim(y, '0'), ''), '0');
+                             IF length(x) <> length(y) THEN
+                                 RETURN CASE WHEN length(x) < length(y) THEN -1 ELSE 1 END;
+                             END IF;
+                             IF x <> y THEN
+                                 RETURN CASE WHEN x COLLATE "C" < y COLLATE "C" THEN -1 ELSE 1 END;
+                             END IF;
+                         ELSIF x ~ '^[0-9]+$' THEN
+                             RETURN -1;
+                         ELSIF y ~ '^[0-9]+$' THEN
+                             RETURN 1;
+                         ELSIF x <> y THEN
+                             RETURN CASE WHEN x COLLATE "C" < y COLLATE "C" THEN -1 ELSE 1 END;
+                         END IF;
+                         i := i + 1;
+                     END LOOP;
+                 END $$;
+
                  CREATE OR REPLACE FUNCTION error_release_cmp(a error_releases, b error_releases)
                  RETURNS integer LANGUAGE sql IMMUTABLE AS $$
                      SELECT CASE
@@ -77,10 +114,12 @@ impl MigrationTrait for Migration {
                          WHEN a.ordered_by_deployment AND b.ordered_by_deployment
                               OR a.semver IS NULL OR b.semver IS NULL
                               OR a.package IS DISTINCT FROM b.package
-                              OR (a.semver, COALESCE(a.semver_pre, '')) = (b.semver, COALESCE(b.semver_pre, ''))
+                              OR (a.semver = b.semver
+                                  AND error_release_pre_cmp(a.semver_pre, b.semver_pre) = 0)
                              THEN CASE WHEN (a.released_at, a.id) < (b.released_at, b.id) THEN -1 ELSE 1 END
-                         WHEN (a.semver, COALESCE(a.semver_pre, '')) < (b.semver, COALESCE(b.semver_pre, ''))
-                             THEN -1
+                         WHEN a.semver < b.semver THEN -1
+                         WHEN a.semver > b.semver THEN 1
+                         WHEN error_release_pre_cmp(a.semver_pre, b.semver_pre) < 0 THEN -1
                          ELSE 1
                      END
                  $$;
@@ -96,6 +135,7 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(
                 "DROP FUNCTION IF EXISTS error_release_cmp(error_releases, error_releases);
+                 DROP FUNCTION IF EXISTS error_release_pre_cmp(text, text);
                  DROP TRIGGER IF EXISTS error_release_order_columns ON error_releases;
                  DROP FUNCTION IF EXISTS error_release_order_columns();
                  ALTER TABLE error_releases

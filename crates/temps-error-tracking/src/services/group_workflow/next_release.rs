@@ -31,6 +31,12 @@ const KNOWN_RELEASES_CAPACITY: u64 = 20_000;
 /// reported an event yet still counts as the current one.
 const DEPLOYMENTS_SYNCED_ON_RESOLVE: i64 = 20;
 
+/// Releases, most recently seen first, among which the newest is chosen by
+/// the release order. Comparing every pair is quadratic, so the candidates
+/// are bounded; a release first seen before this many others is no longer
+/// a candidate for "current".
+const CURRENT_RELEASE_CANDIDATES: i64 = 200;
+
 /// Registers the releases ingest sees.
 pub struct ReleaseRegistry {
     db: Arc<DatabaseConnection>,
@@ -131,6 +137,13 @@ pub(crate) async fn register_releases<C: ConnectionTrait>(
 /// recent deployments that became ready. A group resolved in the next release
 /// stays resolved for events from this release and older ones.
 ///
+/// "Newest" is the release order ingest uses to decide whether an event
+/// reopens a group (`error_release_cmp`: deployment time, else semantic
+/// version, else first seen), so `2.0.0` stays current after an older
+/// `1.9.7` reports. Among the recent candidates, a release no other one is
+/// newer than wins; ties, and a set the order cannot rank, fall back to the
+/// most recently seen.
+///
 /// Fails with a validation error when the project has no release at all:
 /// there is nothing for "the next release" to come after.
 pub(crate) async fn current_release<C: ConnectionTrait>(
@@ -153,9 +166,18 @@ pub(crate) async fn current_release<C: ConnectionTrait>(
     let row = tx
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT id, version FROM error_releases WHERE project_id = $1 \
-             ORDER BY released_at DESC, id DESC LIMIT 1",
-            [project_id.into()],
+            "WITH candidates AS ( \
+                 SELECT id FROM error_releases WHERE project_id = $1 \
+                 ORDER BY released_at DESC, id DESC LIMIT $2) \
+             SELECT r.id, r.version FROM error_releases r \
+             WHERE r.id IN (SELECT id FROM candidates) \
+             ORDER BY NOT EXISTS ( \
+                 SELECT 1 FROM error_releases o \
+                 WHERE o.id IN (SELECT id FROM candidates) \
+                   AND error_release_cmp(o, r) > 0) DESC, \
+               r.released_at DESC, r.id DESC \
+             LIMIT 1",
+            [project_id.into(), CURRENT_RELEASE_CANDIDATES.into()],
         ))
         .await?
         .ok_or_else(|| {
