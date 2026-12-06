@@ -200,6 +200,20 @@ bounded query per rule per tick, never on ingest.
 - **Incident impact.** For an alarm, an uptime incident or an explicit
   window: visitors, conversions and revenue during the window against the
   same weekday and hour of the previous four weeks.
+  *Implemented:* `GET /projects/{project_id}/insights/incident-impact`
+  (`get_incident_impact`, `analytics:read`). An alarm runs from when it
+  fired until it resolved, an uptime incident from its start until it
+  resolved, both cut at now while open; any window must be 5 minutes to 7
+  days, so it never overlaps its own baseline. Each earlier week is the same
+  UTC hours shifted by whole weeks, leaving out weeks that begin before the
+  project was created. Per metric the response gives the value during the
+  incident, each earlier week, their mean and range, and the shortfall
+  against the mean. The verdict is deterministic: below or above normal
+  means outside the range of every earlier week, and it needs 2 earlier
+  weeks averaging at least 30 visitors, 5 converted visitors or 3 payments.
+  Visitors are read through `AnalyticsEvents` (both backends); conversions
+  and revenue read PostgreSQL, like the impact service. Revenue is per
+  currency, at most three, in one query over all five windows.
 
 ### D7. Experiments with safety checks (amends ADR-110 D2)
 

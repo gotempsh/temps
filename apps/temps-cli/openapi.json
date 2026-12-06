@@ -9608,6 +9608,44 @@
         ],
         "type": "object"
       },
+      "BaselineVerdict": {
+        "description": "How the window compares with the same weekday and hour of earlier weeks.",
+        "enum": [
+          "below_normal",
+          "within_normal",
+          "above_normal",
+          "not_enough_data"
+        ],
+        "type": "string"
+      },
+      "BaselineWeek": {
+        "description": "The same window, `weeks_ago` weeks earlier.",
+        "properties": {
+          "end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          },
+          "weeks_ago": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "weeks_ago",
+          "start",
+          "end",
+          "value"
+        ],
+        "type": "object"
+      },
       "BatchObject": {
         "allOf": [
           {
@@ -46453,6 +46491,52 @@
         ],
         "type": "object"
       },
+      "IncidentImpactResponse": {
+        "properties": {
+          "baseline_weeks": {
+            "description": "Earlier weeks that could be compared (weeks before the project\nexisted are left out), at most 4.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "incident": {
+            "$ref": "#/components/schemas/IncidentWindow"
+          },
+          "method": {
+            "description": "How the baseline is built, for a caller reading the numbers.",
+            "type": "string"
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentMetric"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "unavailable": {
+            "items": {
+              "$ref": "#/components/schemas/IncidentUnavailable"
+            },
+            "type": "array"
+          },
+          "window_minutes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "incident",
+          "window_minutes",
+          "baseline_weeks",
+          "metrics",
+          "unavailable",
+          "method"
+        ],
+        "type": "object"
+      },
       "IncidentListResponse": {
         "description": "A page of incidents, newest first.",
         "properties": {
@@ -46473,6 +46557,114 @@
           "total"
         ],
         "type": "object"
+      },
+      "IncidentMetric": {
+        "properties": {
+          "baseline": {
+            "description": "Earlier weeks compared, most recent first.",
+            "items": {
+              "$ref": "#/components/schemas/BaselineWeek"
+            },
+            "type": "array"
+          },
+          "baseline_max": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "baseline_mean": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "baseline_min": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "change": {
+            "description": "`during - baseline_mean`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "currency": {
+            "description": "ISO 4217 code of `revenue`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "during": {
+            "description": "The value during the incident.",
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_shortfall": {
+            "description": "`baseline_mean - during` when the incident fell short of it: the\nvisitors, conversions or revenue it likely cost. `None` otherwise.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "goal_id": {
+            "description": "The goal of `conversions`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "metric": {
+            "$ref": "#/components/schemas/IncidentMetricKind"
+          },
+          "relative_change": {
+            "description": "`change / baseline_mean`, when the mean is not zero.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "unit": {
+            "description": "`visitors`, `converted_visitors` or `minor_units`.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/BaselineVerdict"
+          },
+          "verdict_reason": {
+            "description": "Why the verdict is what it is, in one sentence.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "metric",
+          "unit",
+          "during",
+          "baseline",
+          "verdict",
+          "verdict_reason"
+        ],
+        "type": "object"
+      },
+      "IncidentMetricKind": {
+        "description": "What an incident metric counts.",
+        "enum": [
+          "visitors",
+          "conversions",
+          "revenue"
+        ],
+        "type": "string"
       },
       "IncidentResponse": {
         "properties": {
@@ -46553,6 +46745,37 @@
         ],
         "type": "object"
       },
+      "IncidentSource": {
+        "description": "What the incident window comes from.",
+        "enum": [
+          "alarm",
+          "uptime_incident",
+          "window"
+        ],
+        "type": "string"
+      },
+      "IncidentUnavailable": {
+        "description": "A metric that could not be measured, and why.",
+        "properties": {
+          "metric": {
+            "$ref": "#/components/schemas/IncidentMetricKind"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "setup_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "metric",
+          "reason"
+        ],
+        "type": "object"
+      },
       "IncidentUpdateList": {
         "description": "One page of an incident's updates, newest first.",
         "properties": {
@@ -46627,6 +46850,52 @@
           "is_public",
           "is_system",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "IncidentWindow": {
+        "description": "The window being measured.",
+        "properties": {
+          "api_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end": {
+            "description": "The resolution, or now while the incident is still open.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "The alarm or incident title, or the window itself.",
+            "type": "string"
+          },
+          "ongoing": {
+            "description": "True when the incident is not resolved yet, so `end` is now.",
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/IncidentSource"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "label",
+          "start",
+          "end",
+          "ongoing"
         ],
         "type": "object"
       },
@@ -47269,7 +47538,8 @@
           "page_speed_conversion",
           "experiments",
           "experiment_latency_safety",
-          "ai_cost_per_customer"
+          "ai_cost_per_customer",
+          "incident_impact"
         ],
         "type": "string"
       },
@@ -187586,6 +187856,109 @@
           }
         ],
         "summary": "Did a change move the project's metrics?",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/insights/incident-impact": {
+      "get": {
+        "description": "Measures an alarm (`source=alarm&id=<alarm id>`, from when it fired until\nit resolved), an uptime incident (`source=uptime_incident&id=<incident\nid>`) or any window (`source=window&start=..&end=..`), at most 7 days and\ncut at now while it is open, against the same weekday and hour of each\nof the 4 weeks before. Per metric: the value during the incident, each\nearlier week, their mean and range, the estimated shortfall (visitors,\nconversions or revenue the incident likely cost) and a verdict:\n`below_normal`, `within_normal`, `above_normal` or `not_enough_data` with\nthe reason. Revenue is reported per currency, in minor units. Example:\n`GET /projects/12/insights/incident-impact?source=alarm&id=88`.",
+        "operationId": "get_incident_impact",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`alarm`, `uptime_incident` or `window`.",
+            "in": "query",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IncidentSource"
+            }
+          },
+          {
+            "description": "The alarm or uptime incident id. Required unless `source=window`.",
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Window start (ISO 8601), for `source=window`.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window end (ISO 8601), for `source=window`. Cut at now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Goal for conversions. Default: the project's first goal.",
+            "in": "query",
+            "name": "goal_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IncidentImpactResponse"
+                }
+              }
+            },
+            "description": "The incident against the same hours of earlier weeks"
+          },
+          "400": {
+            "description": "Missing id, start or end; a window under 5 minutes or over 7 days"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Project, alarm or uptime incident not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What did an incident cost in visitors, conversions and revenue?",
         "tags": [
           "Insights"
         ]

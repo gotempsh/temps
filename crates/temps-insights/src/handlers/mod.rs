@@ -14,6 +14,7 @@ pub mod errors;
 pub mod experiments;
 pub mod funnels;
 pub mod impact;
+pub mod incidents;
 pub mod persons;
 
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use crate::errors::ErrorImpactService;
 use crate::experiments::ExperimentService;
 use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
+use crate::incidents::IncidentImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
 
 pub struct InsightsAppState {
@@ -42,6 +44,7 @@ pub struct InsightsAppState {
     pub error_impact: Arc<ErrorImpactService>,
     pub experiments: Arc<ExperimentService>,
     pub ai_cost: Arc<AiCostService>,
+    pub incidents: Arc<IncidentImpactService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -68,6 +71,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(errors::ErrorsApiDoc::openapi());
     doc.merge(experiments::ExperimentsApiDoc::openapi());
     doc.merge(ai_cost::AiCostApiDoc::openapi());
+    doc.merge(incidents::IncidentsApiDoc::openapi());
     doc
 }
 
@@ -80,6 +84,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(errors::routes())
         .merge(experiments::routes())
         .merge(ai_cost::routes())
+        .merge(incidents::routes())
 }
 
 pub(crate) fn audit_context(
@@ -229,13 +234,15 @@ pub(crate) mod test_support {
         ));
         let events =
             Arc::new(temps_analytics_events::services::AnalyticsEventsService::new(db.clone()));
+        let impact = Arc::new(ImpactService::new(
+            db.clone(),
+            goals.clone(),
+            events,
+            Arc::new(StubTraffic),
+        ));
         Arc::new(InsightsAppState {
-            impact: Arc::new(ImpactService::new(
-                db.clone(),
-                goals.clone(),
-                events,
-                Arc::new(StubTraffic),
-            )),
+            incidents: Arc::new(IncidentImpactService::new(db.clone(), impact.clone())),
+            impact,
             drop_off: Arc::new(DropOffService::new(
                 db.clone(),
                 Arc::new(temps_analytics_funnels::services::FunnelService::new(

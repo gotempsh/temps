@@ -36,6 +36,7 @@ use crate::experiments::{
 use crate::funnels::DropOffService;
 use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
+use crate::incidents::IncidentImpactService;
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
 
 pub struct InsightsPlugin;
@@ -95,12 +96,17 @@ impl TempsPlugin for InsightsPlugin {
                 None => context.require_service::<AnalyticsEventsService>(),
             };
             let traffic: Arc<dyn RequestTraffic> = context.require_service::<ApiTrafficService>();
-            context.register_service(Arc::new(ImpactService::new(
+            let impact = Arc::new(ImpactService::new(
                 db.clone(),
                 goals.clone(),
                 events.clone(),
                 traffic,
+            ));
+            context.register_service(Arc::new(IncidentImpactService::new(
+                db.clone(),
+                impact.clone(),
             )));
+            context.register_service(impact);
             // Visitors and conversions per window for metric alert rules
             // (ADR-126 D5); the OTel plugin picks it up once every plugin
             // has registered.
@@ -169,6 +175,7 @@ impl TempsPlugin for InsightsPlugin {
             error_impact: context.require_service::<ErrorImpactService>(),
             experiments: context.require_service::<ExperimentService>(),
             ai_cost: context.require_service::<AiCostService>(),
+            incidents: context.require_service::<IncidentImpactService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

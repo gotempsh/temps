@@ -61,6 +61,9 @@ pub enum InsightsFeature {
     /// AI gateway cost per person, plan and paying customer; needs gateway
     /// requests tagged `user:<user id>`.
     AiCostPerCustomer,
+    /// Visitors, conversions and revenue during an alarm, an uptime
+    /// incident or a window, against the same hours of earlier weeks.
+    IncidentImpact,
 }
 
 /// Whether one feature works for this project now.
@@ -260,6 +263,7 @@ impl CapabilityService {
         } else {
             ready(InsightsFeature::ExperimentLatencySafety)
         });
+        features.push(ready(InsightsFeature::IncidentImpact));
         features.push(if facts.has_ai_usage {
             ready(InsightsFeature::AiCostPerCustomer)
         } else {

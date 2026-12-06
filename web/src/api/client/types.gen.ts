@@ -4549,6 +4549,21 @@ export type BackupScheduleResponse = {
 };
 
 /**
+ * How the window compares with the same weekday and hour of earlier weeks.
+ */
+export type BaselineVerdict = 'below_normal' | 'within_normal' | 'above_normal' | 'not_enough_data';
+
+/**
+ * The same window, `weeks_ago` weeks earlier.
+ */
+export type BaselineWeek = {
+    end: string;
+    start: string;
+    value: number;
+    weeks_ago: number;
+};
+
+/**
  * A batch object as returned by the provider.
  */
 export type BatchObject = {
@@ -22072,6 +22087,23 @@ export type IncidentBucketedResponse = {
     project_id: number;
 };
 
+export type IncidentImpactResponse = {
+    /**
+     * Earlier weeks that could be compared (weeks before the project
+     * existed are left out), at most 4.
+     */
+    baseline_weeks: number;
+    incident: IncidentWindow;
+    /**
+     * How the baseline is built, for a caller reading the numbers.
+     */
+    method: string;
+    metrics: Array<IncidentMetric>;
+    project_id: number;
+    unavailable: Array<IncidentUnavailable>;
+    window_minutes: number;
+};
+
 /**
  * A page of incidents, newest first.
  */
@@ -22079,6 +22111,56 @@ export type IncidentListResponse = {
     incidents: Array<IncidentResponse>;
     total: number;
 };
+
+export type IncidentMetric = {
+    /**
+     * Earlier weeks compared, most recent first.
+     */
+    baseline: Array<BaselineWeek>;
+    baseline_max?: number | null;
+    baseline_mean?: number | null;
+    baseline_min?: number | null;
+    /**
+     * `during - baseline_mean`.
+     */
+    change?: number | null;
+    /**
+     * ISO 4217 code of `revenue`.
+     */
+    currency?: string | null;
+    /**
+     * The value during the incident.
+     */
+    during: number;
+    /**
+     * `baseline_mean - during` when the incident fell short of it: the
+     * visitors, conversions or revenue it likely cost. `None` otherwise.
+     */
+    estimated_shortfall?: number | null;
+    /**
+     * The goal of `conversions`.
+     */
+    goal_id?: number | null;
+    metric: IncidentMetricKind;
+    /**
+     * `change / baseline_mean`, when the mean is not zero.
+     */
+    relative_change?: number | null;
+    /**
+     * `visitors`, `converted_visitors` or `minor_units`.
+     */
+    unit: string;
+    verdict: BaselineVerdict;
+    /**
+     * Why the verdict is what it is, in one sentence.
+     */
+    verdict_reason: string;
+};
+
+/**
+ * What an incident metric counts.
+ */
+export type IncidentMetricKind = 'visitors' | 'conversions' | 'revenue';
 
 export type IncidentResponse = {
     created_at: string;
@@ -22100,6 +22182,20 @@ export type IncidentResponse = {
      */
     title: string;
     updated_at: string;
+};
+
+/**
+ * What the incident window comes from.
+ */
+export type IncidentSource = 'alarm' | 'uptime_incident' | 'window';
+
+/**
+ * A metric that could not be measured, and why.
+ */
+export type IncidentUnavailable = {
+    metric: IncidentMetricKind;
+    reason: string;
+    setup_path?: string | null;
 };
 
 /**
@@ -22138,6 +22234,28 @@ export type IncidentUpdateResponse = {
     is_system: boolean;
     message: string;
     status: string;
+};
+
+/**
+ * The window being measured.
+ */
+export type IncidentWindow = {
+    api_path?: string | null;
+    /**
+     * The resolution, or now while the incident is still open.
+     */
+    end: string;
+    id?: number | null;
+    /**
+     * The alarm or incident title, or the window itself.
+     */
+    label: string;
+    /**
+     * True when the incident is not resolved yet, so `end` is now.
+     */
+    ongoing: boolean;
+    source: IncidentSource;
+    start: string;
 };
 
 /**
@@ -22473,7 +22591,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact';
 
 export type InsightsResponse = {
     count: number;
@@ -100756,6 +100874,71 @@ export type GetChangeImpactResponses = {
 };
 
 export type GetChangeImpactResponse = GetChangeImpactResponses[keyof GetChangeImpactResponses];
+
+export type GetIncidentImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * `alarm`, `uptime_incident` or `window`.
+         */
+        source: IncidentSource;
+        /**
+         * The alarm or uptime incident id. Required unless `source=window`.
+         */
+        id?: number;
+        /**
+         * Window start (ISO 8601), for `source=window`.
+         */
+        start?: string;
+        /**
+         * Window end (ISO 8601), for `source=window`. Cut at now.
+         */
+        end?: string;
+        /**
+         * Goal for conversions. Default: the project's first goal.
+         */
+        goal_id?: number;
+    };
+    url: '/projects/{project_id}/insights/incident-impact';
+};
+
+export type GetIncidentImpactErrors = {
+    /**
+     * Missing id, start or end; a window under 5 minutes or over 7 days
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project, alarm or uptime incident not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetIncidentImpactResponses = {
+    /**
+     * The incident against the same hours of earlier weeks
+     */
+    200: IncidentImpactResponse;
+};
+
+export type GetIncidentImpactResponse = GetIncidentImpactResponses[keyof GetIncidentImpactResponses];
 
 export type ComparePageSpeedConversionData = {
     body?: never;

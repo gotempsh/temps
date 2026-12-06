@@ -78,6 +78,7 @@ const OUTSIDER_TEXT = new Set([
   'analytics ai-cost',
   'analytics drop-off',
   'analytics error-impact',
+  'analytics incident-impact',
   'analytics get-event-entries',
   'analytics get-session-events',
   'analytics get-session-logs',

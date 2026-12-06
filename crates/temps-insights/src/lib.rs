@@ -20,6 +20,7 @@ pub mod experiments;
 pub mod funnels;
 pub mod handlers;
 pub mod impact;
+pub mod incidents;
 pub mod persons;
 pub mod plugin;
 

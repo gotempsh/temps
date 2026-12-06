@@ -125,9 +125,9 @@ impl RequestTraffic for ApiTrafficService {
 }
 
 #[derive(Debug, FromQueryResult)]
-struct ConversionRow {
-    visitors: i64,
-    converted: i64,
+pub(crate) struct ConversionRow {
+    pub(crate) visitors: i64,
+    pub(crate) converted: i64,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -691,7 +691,7 @@ impl ImpactService {
         })
     }
 
-    async fn goal(
+    pub(crate) async fn goal(
         &self,
         project_id: i32,
         goal_id: Option<i32>,
@@ -760,7 +760,7 @@ impl ImpactService {
             })
     }
 
-    async fn conversion(
+    pub(crate) async fn conversion(
         &self,
         project_id: i32,
         goal: &AnalyticsGoal,

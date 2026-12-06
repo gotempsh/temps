@@ -28,6 +28,7 @@ import { registerAnalyticsImpactCommands } from './impact.js'
 import { registerAnalyticsDropOffCommands } from './drop-off.js'
 import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
 import { registerAnalyticsAiCostCommands } from './ai-cost.js'
+import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
 import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
@@ -51,6 +52,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsErrorImpactCommands(analytics)
   registerAnalyticsExperimentsCommands(analytics)
   registerAnalyticsAiCostCommands(analytics)
+  registerAnalyticsIncidentImpactCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -512,6 +514,7 @@ Examples:
   $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency
   $ temps analytics impact -p my-site --at 2026-11-20T10:00:00Z --metrics conversion --goal-id 3
   $ temps analytics deploy-impact -p my-site --metric conversion --goal-id 3
+  $ temps analytics incident-impact -p my-site --alarm 88
 
   Why sessions leave a funnel at a step:
   $ temps analytics drop-off 3 -p my-site --step 2

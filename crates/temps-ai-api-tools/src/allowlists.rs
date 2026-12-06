@@ -416,6 +416,12 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // token counts, estimated cost and recurring revenue per currency; per
     // plan the totals. No customer reference, email, prompt or completion.
     "list_ai_cost_by_customer",
+    // Incident impact (ADR-126 D6): the alarm or uptime incident's title
+    // and times (as the alarm and incident reads return them), then counts
+    // of visitors and converted visitors and revenue totals per currency for
+    // the window and the same hours of earlier weeks. No visitor, person or
+    // customer identifier.
+    "get_incident_impact",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
