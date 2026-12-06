@@ -5,7 +5,7 @@ import type { ProjectResponse } from '@/api/client'
 import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
-import { ProjectCard } from './ProjectCard'
+import { ProjectCard, ProjectHealth } from './ProjectCard'
 
 const project = {
   id: 1,
@@ -31,8 +31,28 @@ describe('ProjectCard deployment state', () => {
 
     expect(markup).toContain('flex min-w-0 flex-1 items-center gap-3')
     expect(markup).toContain('truncate font-semibold group-hover:underline')
-    expect(markup).toContain('flex min-w-0 items-center gap-2')
     expect(markup).toContain('flex shrink-0 items-center gap-2')
+  })
+
+  test('in every layout the health goes under the name where both do not fit', () => {
+    // Two statuses ("Up · this computer only") are wider than a dot. On a
+    // phone they must not squeeze the name to nothing: the row wraps, and
+    // the name truncates only against the whole line.
+    for (const layout of ['wide', 'compact', 'dense'] as const) {
+      const markup = renderToStaticMarkup(
+        <MemoryRouter>
+          <ProjectCard project={project} layout={layout} />
+        </MemoryRouter>
+      )
+      const row =
+        /<div data-row="name" class="([^"]*)"><span class="([^"]*)">Example<\/span>/.exec(
+          markup
+        )
+      expect(row?.[1].split(' ')).toContain('flex-wrap')
+      expect(row?.[2].split(' ')).toEqual(
+        expect.arrayContaining(['min-w-0', 'max-w-full', 'truncate'])
+      )
+    }
   })
 
   test('compact card drops the traffic block and fixed height on phones', () => {
@@ -169,5 +189,78 @@ describe('ProjectCard in a dense list', () => {
 
   test('every row shows it opens its service', () => {
     expect(render({})).toContain('lucide-chevron-right')
+  })
+})
+
+describe('ProjectHealth', () => {
+  const up = {
+    tone: 'healthy' as const,
+    label: 'Up',
+    detail: 'The app answers.',
+  }
+
+  test('an app that is up and reachable keeps its quiet dot', () => {
+    const markup = renderToStaticMarkup(<ProjectHealth indicator={up} />)
+    expect(markup).toContain('bg-emerald-500')
+    expect(markup).toContain('<span class="sr-only">Up</span>')
+    expect(markup).not.toContain('data-status')
+  })
+
+  test('up and not reachable are two statuses, each in its own colour', () => {
+    const markup = renderToStaticMarkup(
+      <ProjectHealth
+        indicator={{
+          ...up,
+          reach: {
+            tone: 'bad',
+            label: 'not reachable',
+            detail: 'shop.example.com has no DNS record.',
+          },
+        }}
+      />
+    )
+    // The app's status keeps its green: a broken route is not a red "Down".
+    expect(markup).toContain('bg-emerald-500')
+    expect(markup).toContain('<span data-status="answers">Up</span>')
+    expect(markup).toMatch(
+      /<span data-status="reach" class="text-red-700[^"]*">not reachable<\/span>/
+    )
+    expect(markup).toContain(
+      'title="Up · not reachable: The app answers. shop.example.com has no DNS record."'
+    )
+  })
+
+  test('down and not reachable says both', () => {
+    const markup = renderToStaticMarkup(
+      <ProjectHealth
+        indicator={{
+          tone: 'down',
+          label: 'Down',
+          detail: 'The app does not answer.',
+          reach: { tone: 'bad', label: 'not reachable', detail: 'No route.' },
+        }}
+      />
+    )
+    expect(markup).toContain('bg-red-500')
+    expect(markup).toContain('<span data-status="answers">Down</span>')
+    expect(markup).toContain('not reachable')
+  })
+
+  test('an app that only opens on this computer is said without alarm', () => {
+    const markup = renderToStaticMarkup(
+      <ProjectHealth
+        indicator={{
+          ...up,
+          reach: {
+            tone: 'idle',
+            label: 'this computer only',
+            detail: 'Add a domain to let others in.',
+          },
+        }}
+      />
+    )
+    expect(markup).toMatch(
+      /<span data-status="reach" class="text-muted-foreground">this computer only<\/span>/
+    )
   })
 })

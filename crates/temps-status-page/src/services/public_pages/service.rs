@@ -9,7 +9,7 @@
 //! built, the page is removed from the cache rather than left serving the old
 //! content.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -200,6 +200,8 @@ pub(crate) struct SelectedComponent {
     pub monitor_id: i32,
     pub display_name: String,
     pub group_name: Option<String>,
+    /// `None` keeps what the page has for the monitor.
+    pub counts_unreachable: Option<bool>,
 }
 
 /// Validate the shape of a monitor selection (no database access). A page
@@ -251,9 +253,20 @@ fn normalize_selection(
             monitor_id: input.monitor_id,
             display_name: name.to_string(),
             group_name,
+            counts_unreachable: input.counts_unreachable,
         });
     }
     Ok(normalized)
+}
+
+/// What a component stores for `counts_unreachable`.
+///
+/// It only applies to a managed monitor of an environment. What the request
+/// says wins; a request that does not say keeps what the page has, and a
+/// monitor new to the page starts with it on, so a public page shows an
+/// outage when visitors cannot get in unless its owner turns that off.
+fn counts_unreachable(applies: bool, requested: Option<bool>, kept: Option<bool>) -> bool {
+    applies && requested.or(kept).unwrap_or(true)
 }
 
 /// A group name is trimmed; blank means "no group".
@@ -329,6 +342,8 @@ struct SelectionWithName {
     monitor_id: i32,
     display_name: String,
     group_name: Option<String>,
+    counts_unreachable: bool,
+    reachability_applies: bool,
     position: i32,
     monitor_name: String,
     project_id: i32,
@@ -913,6 +928,14 @@ impl PublicStatusPageService {
         status_page_id: i32,
         selection: &[SelectedComponent],
     ) -> Result<(), StatusPageError> {
+        // What the page has now, so a selection that does not say keeps it.
+        let kept: HashMap<i32, bool> = status_page_monitors::Entity::find()
+            .filter(status_page_monitors::Column::StatusPageId.eq(status_page_id))
+            .all(conn)
+            .await?
+            .into_iter()
+            .map(|row| (row.monitor_id, row.counts_unreachable))
+            .collect();
         status_page_monitors::Entity::delete_many()
             .filter(status_page_monitors::Column::StatusPageId.eq(status_page_id))
             .exec(conn)
@@ -920,6 +943,19 @@ impl PublicStatusPageService {
         if selection.is_empty() {
             return Ok(());
         }
+        // Only a managed monitor of an environment has the setting: any
+        // other probes the address visitors use itself.
+        let applies: HashSet<i32> = status_monitors::Entity::find()
+            .select_only()
+            .column(status_monitors::Column::Id)
+            .filter(status_monitors::Column::Id.is_in(selection.iter().map(|c| c.monitor_id)))
+            .filter(status_monitors::Column::IsManaged.eq(true))
+            .filter(status_monitors::Column::CheckKind.eq("environment"))
+            .into_tuple::<i32>()
+            .all(conn)
+            .await?
+            .into_iter()
+            .collect();
         let rows = selection.iter().enumerate().map(|(position, component)| {
             status_page_monitors::ActiveModel {
                 status_page_id: Set(status_page_id),
@@ -927,6 +963,11 @@ impl PublicStatusPageService {
                 display_name: Set(component.display_name.clone()),
                 group_name: Set(component.group_name.clone()),
                 position: Set(position as i32),
+                counts_unreachable: Set(counts_unreachable(
+                    applies.contains(&component.monitor_id),
+                    component.counts_unreachable,
+                    kept.get(&component.monitor_id).copied(),
+                )),
                 ..Default::default()
             }
         });
@@ -982,6 +1023,8 @@ impl PublicStatusPageService {
             format!(
                 r#"
                 SELECT spm.status_page_id, spm.monitor_id, spm.display_name, spm.group_name,
+                       spm.counts_unreachable,
+                       (sm.is_managed AND sm.check_kind = 'environment') AS reachability_applies,
                        spm.position, sm.name AS monitor_name, sm.project_id,
                        p.name AS project_name, p.slug AS project_slug,
                        sm.environment_id, e.name AS environment_name
@@ -1017,6 +1060,7 @@ impl PublicStatusPageService {
                     monitor_name: row.monitor_name,
                     display_name: row.display_name,
                     group_name: row.group_name,
+                    counts_unreachable: row.reachability_applies.then_some(row.counts_unreachable),
                     position: row.position,
                     project_id: row.project_id,
                     project_name: row.project_name,
@@ -1255,6 +1299,264 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_component_counts_an_unreachable_address_only_for_a_managed_monitor() {
+        // New to the page and the request does not say: on.
+        assert!(counts_unreachable(true, None, None));
+        // The request wins over what the page has.
+        assert!(!counts_unreachable(true, Some(false), Some(true)));
+        assert!(counts_unreachable(true, Some(true), Some(false)));
+        // A request that does not say keeps the owner's choice.
+        assert!(!counts_unreachable(true, None, Some(false)));
+        assert!(counts_unreachable(true, None, Some(true)));
+        // A monitor created by hand probes the address itself: never.
+        for requested in [None, Some(true), Some(false)] {
+            for kept in [None, Some(true), Some(false)] {
+                assert!(!counts_unreachable(false, requested, kept));
+            }
+        }
+    }
+
+    /// Against a real database: what a page stores for its components, and
+    /// what its public snapshot shows as an address breaks and comes back.
+    #[tokio::test]
+    async fn a_page_shows_an_outage_while_visitors_cannot_get_in_unless_turned_off() {
+        use crate::services::public_pages::types::PublicComponentStatus;
+        use crate::services::{CreateMonitorRequest, StatusPageService};
+        use temps_entities::{environments, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if is_container_runtime_unavailable(&e.to_string()) => {
+                println!("Docker not available, skipping counts_unreachable test");
+                return;
+            }
+            Err(e) => panic!("test database setup failed: {e}"),
+        };
+        let db = test_db.connection_arc();
+        let config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://test:test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .expect("server config");
+        let config_service = Arc::new(ConfigService::new(Arc::new(config), db.clone()));
+        let project_id = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            directory: Set("shop".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::Nixpacks),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project")
+        .id;
+        let environment_id = environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set("production".to_string()),
+            slug: Set("production".to_string()),
+            subdomain: Set("shop-production".to_string()),
+            host: Set(String::new()),
+            upstreams: Set(UpstreamList::default()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("environment")
+        .id;
+        let status = StatusPageService::new(db.clone(), config_service.clone());
+        let mut monitor_ids = Vec::new();
+        for name in ["managed", "by-hand"] {
+            let monitor = status
+                .monitor_service()
+                .create_monitor(
+                    project_id,
+                    CreateMonitorRequest {
+                        name: name.to_string(),
+                        monitor_type: "web".to_string(),
+                        environment_id,
+                        check_interval_seconds: Some(60),
+                        check_path: None,
+                        accepted_statuses: None,
+                    },
+                )
+                .await
+                .expect("monitor");
+            monitor_ids.push(monitor.id);
+        }
+        let (managed, by_hand) = (monitor_ids[0], monitor_ids[1]);
+        let sql = |sql: &str, values: Vec<Value>| {
+            let db = db.clone();
+            let statement = Statement::from_sql_and_values(DatabaseBackend::Postgres, sql, values);
+            async move { db.execute(statement).await.expect("test statement") }
+        };
+        sql(
+            "UPDATE status_monitors SET is_managed = true WHERE id = $1",
+            vec![managed.into()],
+        )
+        .await;
+        // Both monitors say the app answers.
+        for monitor_id in [managed, by_hand] {
+            sql(
+                "INSERT INTO status_checks (monitor_id, status, checked_at, created_at) \
+                 VALUES ($1, 'operational', now(), now())",
+                vec![monitor_id.into()],
+            )
+            .await;
+        }
+
+        let cache = Arc::new(StatusSnapshotCache::new(db.clone()));
+        let pages = PublicStatusPageService::new(db.clone(), config_service, cache.clone());
+        let component =
+            |monitor_id: i32, name: &str, counts: Option<bool>| StatusPageMonitorInput {
+                monitor_id,
+                display_name: name.to_string(),
+                group_name: None,
+                counts_unreachable: counts,
+            };
+        let page = pages
+            .create(CreateStatusPageRequest {
+                title: "Example status".to_string(),
+                description: None,
+                // Neither says; the one created by hand even asks for it.
+                monitors: vec![
+                    component(managed, "Shop", None),
+                    component(by_hand, "Shop by hand", Some(true)),
+                ],
+                appearance: None,
+            })
+            .await
+            .expect("page");
+        assert_eq!(page.monitors[0].counts_unreachable, Some(true));
+        assert_eq!(
+            page.monitors[1].counts_unreachable, None,
+            "it does not apply to a monitor created by hand"
+        );
+        pages.publish(page.id).await.expect("publish");
+        let slug = pages.get(page.id).await.expect("page").slug;
+        let shown = |cache: Arc<StatusSnapshotCache>, slug: String, page_id: i32| async move {
+            cache.refresh_page(page_id).await.expect("refresh");
+            let snapshot = cache.get(&slug).expect("published snapshot");
+            let page: crate::services::public_pages::types::PublicStatusPageResponse =
+                serde_json::from_slice(&snapshot.json).expect("public JSON");
+            page.components
+                .into_iter()
+                .map(|component| component.status)
+                .collect::<Vec<_>>()
+        };
+        let operational = vec![
+            PublicComponentStatus::Operational,
+            PublicComponentStatus::Operational,
+        ];
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await,
+            operational,
+            "nothing recorded about its addresses"
+        );
+
+        let transition =
+            |address: &'static str, from: Option<&'static str>, state: &'static str| {
+                sql(
+                    "INSERT INTO reachability_transitions \
+                 (environment_id, address, from_state, state, reason, at) \
+                 VALUES ($1, $2, $3, $4, 'test', clock_timestamp())",
+                    vec![
+                        environment_id.into(),
+                        address.into(),
+                        from.map(str::to_string).into(),
+                        state.into(),
+                    ],
+                )
+            };
+        transition("shop.example.com", None, "reachable").await;
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await,
+            operational
+        );
+        // The only address visitors have breaks.
+        transition("shop.example.com", Some("reachable"), "not_reachable").await;
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await,
+            vec![
+                PublicComponentStatus::Outage,
+                PublicComponentStatus::Operational
+            ]
+        );
+        // A second address that works: visitors can get in again.
+        transition("www.shop.example.com", None, "reachable").await;
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await,
+            operational
+        );
+        transition("www.shop.example.com", Some("reachable"), "not_reachable").await;
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await[0],
+            PublicComponentStatus::Outage
+        );
+
+        // An edit that does not mention it keeps it on.
+        let renamed = pages
+            .update(
+                page.id,
+                UpdateStatusPageRequest {
+                    title: None,
+                    description: None,
+                    monitors: Some(vec![
+                        component(managed, "Shop (EU)", None),
+                        component(by_hand, "Shop by hand", None),
+                    ]),
+                    appearance: None,
+                },
+            )
+            .await
+            .expect("rename");
+        assert_eq!(renamed.monitors[0].counts_unreachable, Some(true));
+        // The owner turns it off: the page shows what the monitor says.
+        let off = pages
+            .update(
+                page.id,
+                UpdateStatusPageRequest {
+                    title: None,
+                    description: None,
+                    monitors: Some(vec![
+                        component(managed, "Shop (EU)", Some(false)),
+                        component(by_hand, "Shop by hand", None),
+                    ]),
+                    appearance: None,
+                },
+            )
+            .await
+            .expect("turn it off");
+        assert_eq!(off.monitors[0].counts_unreachable, Some(false));
+        assert_eq!(
+            shown(cache.clone(), slug.clone(), page.id).await,
+            operational
+        );
+        // And it stays off through an edit that does not mention it.
+        let kept = pages
+            .update(
+                page.id,
+                UpdateStatusPageRequest {
+                    title: Some("Example status, renamed".to_string()),
+                    description: None,
+                    monitors: Some(vec![
+                        component(managed, "Shop (EU)", None),
+                        component(by_hand, "Shop by hand", None),
+                    ]),
+                    appearance: None,
+                },
+            )
+            .await
+            .expect("another edit");
+        assert_eq!(kept.monitors[0].counts_unreachable, Some(false));
+    }
+
     /// The service rejects an empty selection; the schema says so too, so a
     /// generated client or a plan-time validator catches it before sending.
     #[test]
@@ -1449,6 +1751,7 @@ mod tests {
             monitor_id: id,
             display_name: name.to_string(),
             group_name: None,
+            counts_unreachable: None,
         };
         assert!(matches!(
             normalize_selection(&[]),
@@ -1466,6 +1769,7 @@ mod tests {
             monitor_id: id,
             display_name: name.to_string(),
             group_name: group.map(str::to_string),
+            counts_unreachable: None,
         };
         assert_eq!(
             normalize_selection(&[input(2, " Web "), input(1, "API")]).ok(),
@@ -1479,6 +1783,7 @@ mod tests {
             monitor_id: id,
             display_name: "API".to_string(),
             group_name: group.map(str::to_string),
+            counts_unreachable: None,
         };
         let selection =
             normalize_selection(&[input(1, Some("  Temps Cloud ")), input(2, Some("   "))])

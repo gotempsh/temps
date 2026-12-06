@@ -148,6 +148,14 @@ pub struct DirectIngress {
     pub check_failed: Option<String>,
 }
 
+/// The listener of Temps the DNS answer `ips` points at: the first one with
+/// an address among them, the control plane before any worker.
+pub fn direct_for<'a>(directs: &'a [DirectIngress], ips: &[IpAddr]) -> Option<&'a DirectIngress> {
+    directs
+        .iter()
+        .find(|direct| direct.ips.iter().any(|ip| ips.contains(ip)))
+}
+
 /// A host the control plane is reached at (its edge target, or its console
 /// URL's host), and every address it resolved to. None of them public is
 /// why the control plane is no direct ingress.
@@ -493,10 +501,7 @@ pub fn address_reachability(
         );
     }
 
-    if let Some(direct) = directs
-        .iter()
-        .find(|d| d.ips.iter().any(|ip| ips.contains(ip)))
-    {
+    if let Some(direct) = direct_for(directs, ips) {
         let way_in = Some(format!("direct:{}", direct.name));
         return match &direct.check_failed {
             Some(why) => verdict(

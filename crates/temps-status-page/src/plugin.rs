@@ -273,6 +273,11 @@ impl TempsPlugin for StatusPagePlugin {
                     context,
                 );
             monitor_service.attach_monitor_ip_access(monitor_ip_access.clone());
+            if let Some(slot) =
+                context.get_service::<temps_core::environment_address::EnvironmentAddressSlot>()
+            {
+                monitor_service.attach_environment_addresses(slot);
+            }
 
             // Create health check service with mandatory ConfigService and JobQueue
             // The service will emit StatusCheckCompleted jobs for outage detection

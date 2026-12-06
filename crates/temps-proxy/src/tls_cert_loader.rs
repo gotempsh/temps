@@ -579,13 +579,7 @@ fn normalize_sni(sni: &str) -> String {
 /// [`crate::service::cert_host_cache::CertHostCache`] (HTTP→HTTPS redirect check)
 /// so that both are consistent about what constitutes a wildcard match.
 pub(crate) fn wildcard_for(domain: &str) -> Option<String> {
-    let parts: Vec<&str> = domain.split('.').collect();
-    if parts.len() >= 2 {
-        let base_domain = parts[1..].join(".");
-        Some(format!("*.{}", base_domain))
-    } else {
-        None
-    }
+    domains::wildcard_covering(domain)
 }
 
 #[cfg(test)]

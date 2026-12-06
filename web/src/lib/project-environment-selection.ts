@@ -227,7 +227,7 @@ export function environmentLiveStatus(
     return {
       tone: 'error',
       label: 'Down',
-      detail: 'Uptime monitors cannot reach this service.',
+      detail: 'The app does not answer its uptime checks.',
       explainedAt: 'monitors',
     }
   if (signals.monitorStatus === 'degraded')
