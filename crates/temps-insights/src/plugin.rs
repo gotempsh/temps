@@ -23,7 +23,7 @@ use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
 use temps_core::AuditLogger;
-use tracing::{debug, warn};
+use tracing::debug;
 use utoipa::openapi::OpenApi;
 
 use crate::ai_cost::AiCostService;
@@ -59,11 +59,11 @@ impl Default for InsightsPlugin {
 
 /// Where this installation stores events and request logs, and a ClickHouse
 /// client when it replicates events there.
+/// Where events are read from. The settings service is required: without
+/// it, a ClickHouse install would silently be read as PostgreSQL-only and
+/// every event aggregate would come back empty.
 fn storage(context: &ServiceRegistrationContext) -> (StorageProfile, Option<clickhouse::Client>) {
-    let Some(config) = context.get_service::<temps_config::ConfigService>() else {
-        warn!("insights: settings service unavailable; assuming PostgreSQL-only storage");
-        return (StorageProfile::postgres_only(), None);
-    };
+    let config = context.require_service::<temps_config::ConfigService>();
     let server = config.get_server_config();
     if !server.is_clickhouse_enabled() {
         return (StorageProfile::postgres_only(), None);
@@ -209,5 +209,19 @@ impl TempsPlugin for InsightsPlugin {
 
     fn openapi_schema(&self) -> Option<OpenApi> {
         Some(crate::handlers::openapi())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Missing settings stop startup with the service's name instead of
+    /// reading a ClickHouse install as PostgreSQL-only.
+    #[test]
+    #[should_panic(expected = "ConfigService' is required but not registered")]
+    fn storage_needs_the_settings_service() {
+        let context = ServiceRegistrationContext::new();
+        let _ = storage(&context);
     }
 }
