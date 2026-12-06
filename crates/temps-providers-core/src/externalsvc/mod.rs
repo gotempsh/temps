@@ -1150,6 +1150,12 @@ pub enum RestoreNetworkError {
         waited_secs: u64,
     },
     #[error(
+        "This Temps runs with local workloads disabled (control-plane profile), so it does not \
+         put the restore's container '{container}' on the overlay network; restore into a \
+         service on a worker node, or run the control plane with `--profile full`"
+    )]
+    LocalWorkloadsDisabled { container: String },
+    #[error(
         "Container '{container}' routes to the backup's store, but recording that in it \
          ({marker}) failed, so its recovery would not fetch WAL: {source}"
     )]

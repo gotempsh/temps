@@ -77,6 +77,23 @@ fn first_ipv4(getent: &str) -> Option<Ipv4Addr> {
 }
 
 impl ExternalServiceManager {
+    /// The local Docker daemon a restore's container runs on, the policy
+    /// checked first: a control-plane profile hears that it runs no local
+    /// workloads, not that it has no daemon.
+    fn restore_docker(
+        &self,
+        container: &str,
+    ) -> Result<&Arc<bollard::Docker>, RestoreNetworkError> {
+        if !self.local_workloads_enabled {
+            return Err(RestoreNetworkError::LocalWorkloadsDisabled {
+                container: container.to_string(),
+            });
+        }
+        self.docker
+            .get()
+            .ok_or(RestoreNetworkError::DockerUnavailable)
+    }
+
     /// Attach `container` (created or running) to this host's overlay with a
     /// fixed address, as a managed container is
     /// ([`Self::register_standalone_service_dns`]). Unlike that best-effort
@@ -88,10 +105,7 @@ impl ExternalServiceManager {
         let names = temps_network::overlay_name::current();
         let network_config = temps_network::NetworkConfig::default().with_overlay_names(&names);
         let overlay = names.docker_network;
-        let docker = self
-            .docker
-            .get()
-            .ok_or(RestoreNetworkError::DockerUnavailable)?;
+        let docker = self.restore_docker(container)?;
         temps_network::docker::validate_owned_network(docker, &network_config)
             .await
             .map_err(|error| RestoreNetworkError::OverlayNotSetUp {
@@ -125,10 +139,7 @@ impl ExternalServiceManager {
         store_host: &str,
     ) -> Result<(), RestoreNetworkError> {
         let overlay = temps_network::overlay_name::current().docker_network;
-        let docker = self
-            .docker
-            .get()
-            .ok_or(RestoreNetworkError::DockerUnavailable)?;
+        let docker = self.restore_docker(container)?;
         let gateway = temps_network::static_address::inspect_occupancy(docker, &overlay)
             .await
             .map_err(|error| RestoreNetworkError::OverlayUnreadable {
@@ -266,6 +277,44 @@ eth1\t0000D20A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
     /// With the route to one peer, `10.211.0.0/24`, installed.
     fn with_peer() -> String {
         format!("{WITHOUT_PEERS}eth1\t0000D30A\t0100D20A\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
+    }
+
+    /// CodeRabbit on #2305: a control-plane profile has no Docker handle
+    /// either, and the operator must hear the policy, not the capability.
+    #[tokio::test]
+    async fn a_control_plane_profile_is_refused_by_policy_before_docker() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let manager = ExternalServiceManager::new_with_handle(
+            db.clone(),
+            Arc::new(
+                temps_core::EncryptionService::new(&"0".repeat(64)).expect("a valid test key"),
+            ),
+            Arc::new(temps_core::DockerHandle::disabled(
+                temps_core::PROFILE_CONTROL_PLANE,
+                "control-plane profile",
+            )),
+            false,
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        );
+
+        for error in [
+            manager
+                .attach_restore_container_to_overlay("postgres-copy")
+                .await
+                .expect_err("no local workloads"),
+            manager
+                .await_restore_container_routes("postgres-copy", "store.internal")
+                .await
+                .expect_err("no local workloads"),
+        ] {
+            assert!(
+                matches!(&error, RestoreNetworkError::LocalWorkloadsDisabled { container } if container == "postgres-copy"),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("--profile full"), "{error}");
+        }
     }
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);
