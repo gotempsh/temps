@@ -46,6 +46,7 @@ pub mod envelope;
 pub mod handlers;
 pub mod logs;
 pub mod mapper;
+pub mod rate_limit_header;
 pub mod rate_limiter;
 pub mod service;
 pub mod types;

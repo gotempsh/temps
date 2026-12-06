@@ -19,6 +19,9 @@ use utoipa::OpenApi;
 use crate::providers::{sentry::SentryProvider, AuthContext, ErrorProvider};
 use crate::sentry::dsn_service::{public_key_prefix, DSNService};
 use crate::sentry::envelope::peek_envelope_dsn;
+use crate::sentry::rate_limit_header::{
+    rate_limit_value, set_rate_limits, telemetry_limit_reason, RateLimitScope, TELEMETRY_CATEGORIES,
+};
 use crate::sentry::rate_limiter::{Admission, IngestRateLimiter};
 use crate::sentry::types::{SentryEventRequest, SentryEventResponse};
 use crate::services::error_tracking_service::ErrorTrackingService;
@@ -52,6 +55,8 @@ const TUNNEL_DEFAULT_RATE_LIMIT_PER_MINUTE: i32 = 1000;
 /// value guaranteed to be past the rejection regardless of where in the window
 /// the client landed. Matches `temps-analytics`'s `INGEST_RETRY_AFTER_SECONDS`.
 const INGEST_RETRY_AFTER_SECONDS: &str = "60";
+/// [`INGEST_RETRY_AFTER_SECONDS`] as a number, for `X-Sentry-Rate-Limits`.
+const INGEST_RETRY_AFTER_SECS: u64 = 60;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -213,7 +218,7 @@ async fn ingest_sentry_event(
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
 
     // Parse event using the provider
@@ -363,7 +368,7 @@ async fn ingest_sentry_envelope(
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
 
     // Fix #2: resolve the real client IP using proxy-trust logic.
@@ -454,7 +459,7 @@ async fn ingest_browser_reports(
         return (StatusCode::UNAUTHORIZED, "Missing DSN key").into_response();
     };
     if state.rate_limiter.unresolved_budget_exhausted().await {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Key);
     }
     let dsn = match state.dsn_service.get_project_by_public_key(&key).await {
         Ok(Some(dsn)) if dsn.project_id == project_id => dsn,
@@ -484,7 +489,7 @@ async fn ingest_browser_reports(
         .check(auth.project_id, auth.rate_limit_per_minute)
         .await
     {
-        return rate_limited_response();
+        return rate_limited_response(RateLimitScope::Project);
     }
     let body = match decompress_if_needed(&headers, &body) {
         Ok(body) => body,
@@ -597,7 +602,7 @@ async fn ingest_tunneled_envelope(
             tracing::warn!(
                 "Sentry tunnel: global unresolved-credential budget exhausted; rejecting a keyed request before any lookup"
             );
-            return rate_limited_response();
+            return rate_limited_response(RateLimitScope::Key);
         }
 
         let dsn = match state.dsn_service.get_project_by_public_key(&key).await {
@@ -648,7 +653,7 @@ async fn ingest_tunneled_envelope(
             .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
             .await
         {
-            return rate_limited_response();
+            return rate_limited_response(RateLimitScope::Project);
         }
 
         // Decompression is deliberately last: it is by far the most expensive
@@ -699,7 +704,7 @@ async fn ingest_tunneled_envelope(
                 .check_reserving(auth.project_id, Some(effective_tunnel_rate_limit(auth)))
                 .await;
             if admission == Admission::Denied {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
             host_reservation = Some((auth.project_id, admission));
         }
@@ -716,7 +721,7 @@ async fn ingest_tunneled_envelope(
                 tracing::warn!(
                     "Sentry tunnel: global unresolved-credential budget exhausted; rejecting a credential-free request before decompression"
                 );
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Key);
             }
         }
     }
@@ -775,7 +780,7 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
         // `Host` had no configured limit (nothing was reserved) but the
@@ -787,7 +792,7 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
         Some((_, Admission::Denied)) => {
@@ -801,7 +806,7 @@ async fn ingest_tunneled_envelope(
                 .check(auth.project_id, Some(effective_tunnel_rate_limit(&auth)))
                 .await
             {
-                return rate_limited_response();
+                return rate_limited_response(RateLimitScope::Project);
             }
         }
     }
@@ -824,13 +829,25 @@ async fn ingest_tunneled_envelope(
 /// Every ingest route answers rate limiting identically: a browser SDK told
 /// only "too many requests" either hammers the endpoint or drops the data, and
 /// a self-hosted operator reading the network tab is left guessing.
-fn rate_limited_response() -> Response {
-    (
+///
+/// `X-Sentry-Rate-Limits` names every category at `scope`, so the SDK stops
+/// sending everything for the window instead of retrying each item type.
+fn rate_limited_response(scope: RateLimitScope) -> Response {
+    let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, INGEST_RETRY_AFTER_SECONDS)],
         "Rate limit exceeded".to_string(),
     )
-        .into_response()
+        .into_response();
+    let reason = match scope {
+        RateLimitScope::Project => "rate_limited",
+        RateLimitScope::Key => "unknown_key_budget",
+    };
+    set_rate_limits(
+        &mut response,
+        &rate_limit_value(INGEST_RETRY_AFTER_SECS, &[], scope, reason),
+    );
+    response
 }
 
 fn decompression_failed_response(error: &str) -> Response {
@@ -1267,12 +1284,47 @@ async fn process_parsed_envelope(
     if unsupported > 0 {
         tracing::debug!(project_id = auth.project_id, unsupported_items = unsupported, types = %unsupported_types, "Sentry items unsupported; none stored");
     }
+    // A telemetry rate limit or quota limits only the telemetry categories:
+    // an envelope that also carries error events still stores them, drops
+    // its telemetry and says so in `X-Sentry-Rate-Limits` on the 200; one
+    // with telemetry alone is refused with 429 and the same header.
+    let mut telemetry_limited: Option<&'static str> = None;
     if has_telemetry {
-        if let Err(error) = state.otel_service.check_rate_limit(auth.project_id) {
-            return log_ingest_error(error, 0, unsupported, &unsupported_types);
-        }
-        if let Err(error) = state.otel_service.check_quota(auth.project_id).await {
-            return log_ingest_error(error, 0, unsupported, &unsupported_types);
+        let admitted = match state.otel_service.check_rate_limit(auth.project_id) {
+            Ok(()) => state.otel_service.check_quota(auth.project_id).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = admitted {
+            match telemetry_limit_reason(&error) {
+                Some(reason) if !batch.events.is_empty() => {
+                    tracing::warn!(
+                        project_id = auth.project_id,
+                        error_class = error.error_class(),
+                        "Sentry telemetry limited; storing the envelope's error events only"
+                    );
+                    batch.feedback.clear();
+                    batch.logs.clear();
+                    batch.check_ins.clear();
+                    batch.spans.clear();
+                    batch.metrics.clear();
+                    batch.replay = None;
+                    telemetry_limited = Some(reason);
+                }
+                Some(reason) => {
+                    let mut response = log_ingest_error(error, 0, unsupported, &unsupported_types);
+                    set_rate_limits(
+                        &mut response,
+                        &rate_limit_value(
+                            INGEST_RETRY_AFTER_SECS,
+                            TELEMETRY_CATEGORIES,
+                            RateLimitScope::Project,
+                            reason,
+                        ),
+                    );
+                    return response;
+                }
+                None => return log_ingest_error(error, 0, unsupported, &unsupported_types),
+            }
         }
     }
     // Error events (ADR 111 hot-path rule): no database write per event.
@@ -1612,6 +1664,17 @@ async fn process_parsed_envelope(
         unsupported,
         &unsupported_types,
     )));
+    if let Some(reason) = telemetry_limited {
+        set_rate_limits(
+            &mut response,
+            &rate_limit_value(
+                INGEST_RETRY_AFTER_SECS,
+                TELEMETRY_CATEGORIES,
+                RateLimitScope::Project,
+                reason,
+            ),
+        );
+    }
     if check_ins.pending_configuration > 0 {
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -3890,6 +3953,58 @@ mod tests {
         assert_eq!(error_event_project_ids(&ctx).await.len(), 1);
     }
 
+    /// A telemetry rate limit limits only the telemetry categories: a mixed
+    /// envelope still stores its error event and answers 200, an envelope of
+    /// telemetry alone is refused, and both say which categories to stop.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_telemetry_limit_names_its_categories_and_keeps_error_events() {
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let path = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        // Exhaust the project's telemetry budget for this window.
+        let mut exhausted = false;
+        for _ in 0..1_000_000 {
+            if ctx
+                .app_state
+                .otel_service
+                .check_rate_limit(ctx.project_id)
+                .is_err()
+            {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted, "the telemetry rate limit is finite");
+        let expected = format!(
+            "60:{}:project:rate_limited",
+            crate::sentry::rate_limit_header::TELEMETRY_CATEGORIES.join(";")
+        );
+
+        let mut mixed = b"{\"event_id\":\"22222222222222222222222222222222\"}\n{\"type\":\"event\"}\n{\"level\":\"error\",\"message\":\"Synthetic limited telemetry\",\"platform\":\"other\"}\n".to_vec();
+        mixed.extend_from_slice(&synthetic_log_envelope()[3..]);
+        let response = server.post(&path).bytes(Bytes::from(mixed)).await;
+        response.assert_status_ok();
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(response.header("x-temps-sentry-logs-stored"), "0");
+        assert_eq!(response.header("x-sentry-rate-limits"), expected);
+        assert!(
+            !expected
+                .split(':')
+                .nth(1)
+                .unwrap_or_default()
+                .contains("error"),
+            "errors stay accepted"
+        );
+
+        let logs_only = server.post(&path).bytes(synthetic_log_envelope()).await;
+        assert_eq!(logs_only.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(logs_only.header("x-sentry-rate-limits"), expected);
+        assert_eq!(logs_only.header("x-temps-sentry-logs-stored"), "0");
+    }
+
     #[test]
     fn retry_statuses_and_partial_counts_do_not_echo_storage_errors() {
         let error = temps_otel::OtelError::Storage {
@@ -5924,6 +6039,10 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(INGEST_RETRY_AFTER_SECONDS)
         );
+        assert_eq!(
+            rate_limited.header("x-sentry-rate-limits"),
+            "60::key:unknown_key_budget"
+        );
     }
 
     /// `/envelope/` and `/store/` answer a 429 the same way the tunnel route
@@ -5968,6 +6087,11 @@ mod tests {
                         .and_then(|v| v.to_str().ok()),
                     Some(INGEST_RETRY_AFTER_SECONDS),
                     "a 429 must tell the client when to retry"
+                );
+                assert_eq!(
+                    response.header("x-sentry-rate-limits"),
+                    "60::project:rate_limited",
+                    "every category of the project is limited for the window"
                 );
                 return;
             }
