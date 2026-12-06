@@ -16,7 +16,9 @@ use futures::StreamExt;
 use temps_entities::{error_alert_rules, error_groups};
 
 use super::ErrorTrackingService;
-use crate::services::error_ingestion_service::{keyed_hex, IngestedError, PreparedEvent};
+use crate::services::error_ingestion_service::{
+    keyed_hex, BatchFailure, IngestedError, PreparedEvent,
+};
 use crate::services::types::{CreateErrorEventData, ErrorIngestReceipt, ErrorTrackingError};
 
 /// Events of a batch prepared at once. Symbolication reads a release's
@@ -73,8 +75,21 @@ impl ErrorTrackingService {
             .collect()
             .await;
         let (prepared, facts): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
-        let outcomes = self.ingestion.process_batch(prepared).await?;
         let mut memo = FinishMemo::default();
+        let outcomes = match self.ingestion.process_batch(prepared).await {
+            Ok(outcomes) => outcomes,
+            Err(failure) => {
+                let BatchFailure { committed, error } = *failure;
+                // Events committed before the failure are duplicates on the
+                // retry, which never finishes them: finish them now.
+                for (index, outcome) in committed {
+                    if let Some(facts) = facts.get(index) {
+                        self.finish_event(facts, outcome, &mut memo).await;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let mut receipts = Vec::with_capacity(outcomes.len());
         for (facts, outcome) in facts.iter().zip(outcomes) {
             receipts.push(match outcome {

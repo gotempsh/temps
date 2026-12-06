@@ -75,6 +75,22 @@ pub(in crate::services) struct PreparedEvent {
 /// What became of each event of a batch, in the batch's order.
 pub(in crate::services) type BatchResults = Vec<Result<IngestedError, ErrorTrackingError>>;
 
+/// A batch that failed as a whole, with the events it had already committed
+/// (by position in the batch) when it failed.
+pub(in crate::services) struct BatchFailure {
+    pub committed: Vec<(usize, IngestedError)>,
+    pub error: ErrorTrackingError,
+}
+
+impl std::fmt::Debug for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchFailure")
+            .field("committed", &self.committed.len())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// A stored event an SDK event id already names.
 struct StoredIdentity {
     group_id: i32,
@@ -104,14 +120,45 @@ impl ErrorIngestionService {
     /// fails the batch the same way, so the caller can tell an outage from
     /// one bad event and retry. Every event carries an identity (an SDK id or
     /// a dedup key), so a retried batch stores nothing twice.
+    ///
+    /// A failure can come after some events were committed: a new group's
+    /// first event is stored alone before the batch, and events the batch
+    /// could not place are stored alone after it. Those events are dedup'd
+    /// on the retry, which then never reports them as stored, so the failure
+    /// carries their outcomes for the caller to finish (ownership, alerts,
+    /// automatic issues) now.
     pub(in crate::services) async fn process_batch(
         &self,
         events: Vec<PreparedEvent>,
-    ) -> Result<BatchResults, ErrorTrackingError> {
+    ) -> Result<BatchResults, Box<BatchFailure>> {
         let mut results: Vec<Option<Result<IngestedError, ErrorTrackingError>>> =
             (0..events.len()).map(|_| None).collect();
+        match self.process_batch_into(&events, &mut results).await {
+            Ok(()) => Ok(results
+                .into_iter()
+                .map(|result| result.unwrap_or(Err(ErrorTrackingError::GroupNotFound)))
+                .collect()),
+            Err(error) => Err(Box::new(BatchFailure {
+                committed: results
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, result)| match result {
+                        Some(Ok(outcome)) if outcome.inserted => Some((index, outcome)),
+                        _ => None,
+                    })
+                    .collect(),
+                error,
+            })),
+        }
+    }
+
+    async fn process_batch_into(
+        &self,
+        events: &[PreparedEvent],
+        results: &mut [Option<Result<IngestedError, ErrorTrackingError>>],
+    ) -> Result<(), ErrorTrackingError> {
         let mut observed = HashSet::new();
-        for event in &events {
+        for event in events {
             let data = &event.data;
             if observed.insert((data.project_id, data.release_version.clone())) {
                 self.releases
@@ -125,7 +172,7 @@ impl ErrorIngestionService {
         }
 
         // An event whose fingerprint has no group yet creates it alone.
-        let known = self.known_fingerprints(&events).await?;
+        let known = self.known_fingerprints(events).await?;
         let mut seeded = HashSet::new();
         for (index, event) in events.iter().enumerate() {
             let project_id = event.data.project_id;
@@ -147,7 +194,7 @@ impl ErrorIngestionService {
         if !pending.is_empty() {
             let mut attempt = 0_u32;
             let outcome = loop {
-                match self.batch_once(&events, &pending).await {
+                match self.batch_once(events, &pending).await {
                     Err(error) if attempt < 4 && is_transaction_abort(&error) => {
                         self.chunk_range.store(None);
                         attempt += 1;
@@ -188,10 +235,7 @@ impl ErrorIngestionService {
                 });
             }
         }
-        Ok(results
-            .into_iter()
-            .map(|result| result.unwrap_or(Err(ErrorTrackingError::GroupNotFound)))
-            .collect())
+        Ok(())
     }
 
     /// Store one event through the per-event path. A database error fails

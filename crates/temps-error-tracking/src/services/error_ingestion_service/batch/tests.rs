@@ -382,3 +382,67 @@ fn rows_are_inserted_in_a_few_fixed_statement_shapes() {
         [1, 2, 4, 8, 16, 32, 64]
     );
 }
+
+/// A batch that fails after a new group's first event was committed hands
+/// that event back with the failure: the retry sees it as a duplicate and
+/// never reports it as stored, so this is the only chance to finish it
+/// (ownership, new-issue alerts, automatic issues).
+#[tokio::test]
+async fn a_failed_batch_returns_the_events_it_had_already_committed() {
+    let Some(test_db) = database("batch failure after commit test").await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let project_id = create_project(db.as_ref()).await;
+    let service = ErrorIngestionService::new(db.clone());
+    // The store refuses one event, so the batch fails once its first event
+    // (a new group's, stored alone) is committed.
+    let refused = sdk_id(99);
+    db.execute_unprepared(&format!(
+        "CREATE FUNCTION refuse_one_event() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF NEW.data #>> '{{sentry,event_id}}' = '{refused}' THEN \
+             RAISE EXCEPTION 'refused for the test'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER refuse_one_event BEFORE INSERT ON error_events \
+         FOR EACH ROW EXECUTE FUNCTION refuse_one_event();"
+    ))
+    .await
+    .expect("install the refusal");
+    let events = || {
+        batch(
+            &service,
+            vec![
+                event(project_id, "TypeError", 1),
+                event(project_id, "TypeError", 99),
+            ],
+        )
+    };
+
+    let Err(failure) = service.process_batch(events()).await else {
+        panic!("the refused event fails the batch");
+    };
+    assert_eq!(failure.committed.len(), 1, "{failure:?}");
+    let (index, first) = &failure.committed[0];
+    assert_eq!(*index, 0);
+    assert!(first.created && first.inserted);
+    assert_eq!(
+        scalar(
+            db.as_ref(),
+            &format!("SELECT count(*) FROM error_events WHERE project_id = {project_id}")
+        )
+        .await,
+        1
+    );
+
+    // The retry stores the rest and reports the committed event as a
+    // duplicate: it is not finished again.
+    db.execute_unprepared("DROP TRIGGER refuse_one_event ON error_events")
+        .await
+        .expect("lift the refusal");
+    let results = service.process_batch(events()).await.expect("retry");
+    assert!(!stored(&results, 0).inserted);
+    assert!(stored(&results, 1).inserted);
+}

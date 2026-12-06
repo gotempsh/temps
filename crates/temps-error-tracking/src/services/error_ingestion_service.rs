@@ -15,7 +15,7 @@ use super::types::{CreateErrorEventData, ErrorTrackingError};
 use crate::tokenizer::{create_embedding_from_tokens, HashTokenizer};
 
 mod batch;
-pub(super) use batch::PreparedEvent;
+pub(super) use batch::{BatchFailure, PreparedEvent};
 
 /// Pull a 32-hex-char OTel trace_id out of an error event's JSONB `data`
 /// blob. Probes both the Sentry layout (`contexts.trace.trace_id`) and our
