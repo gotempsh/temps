@@ -663,11 +663,14 @@ of these holds, until it no longer does and the app is redeployed:
 - **A switchover or failover reaches a running app without a redeploy.** The
   control plane reads the monitor every 5 seconds and workers pick the change up
   within about 2 more.
-- **Connections to a demoted member are closed.** When the primary moves, or
-  while no member is writable, the endpoint closes the connections it holds to
-  the old primary, so a pool reconnects instead of failing writes with SQLSTATE
-  `25006`. A new connection made mid-switchover waits up to 5 seconds for the new
-  primary.
+- **Connections to a demoted member are closed once the change is seen.** When
+  the control plane sees the primary move, or no member writable, the endpoint
+  closes the connections it holds to the old primary, so a pool reconnects to
+  the new one. Until then (up to one monitor read, about 5 seconds, or longer
+  while the control plane is unreachable) the endpoint still forwards to the old
+  primary, and a write there can fail with SQLSTATE `25006` (read-only
+  transaction) once it is a standby. A new connection made mid-switchover waits
+  up to 5 seconds for the new primary.
 - **Members added, removed or moved** are followed the same way.
 - **When the control plane is unreachable or restarting**, every endpoint keeps
   forwarding to the last primary it was told about, until the control plane has
@@ -675,8 +678,12 @@ of these holds, until it no longer does and the app is redeployed:
 
 What your app should do:
 
-- Use a connection pool that reconnects, and retry a statement that fails
-  because its connection closed. This is the one error a switchover causes.
+- Use a connection pool that reconnects. A switchover can fail a statement in
+  two ways: its connection closes, or a write fails with SQLSTATE `25006` on
+  the old primary before the endpoint has seen the change. Retry the
+  transaction on a new connection after either, and make retried writes
+  idempotent: a closed connection does not tell you whether the statement
+  committed.
 - Keep using `POSTGRES_PRIMARY_URL` or `POSTGRES_URL` as they are; do not cache
   a member's address.
 - Apps deployed before this release keep the members' addresses they were
