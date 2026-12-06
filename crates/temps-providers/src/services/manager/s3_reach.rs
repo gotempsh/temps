@@ -153,6 +153,27 @@ pub(crate) fn select_container_s3_endpoint(
     }
 }
 
+/// The one managed store among `stores` whose published listener
+/// `configured` names, for an S3 source not linked to its store (created by
+/// hand with the store's node address, or before sources were linked).
+/// `None` when none does, or when several do and the endpoint cannot tell
+/// them apart. Pure.
+pub(crate) fn store_named_by_endpoint(
+    configured: Option<&str>,
+    stores: Vec<(external_services::Model, PublishedListener)>,
+) -> Option<external_services::Model> {
+    let mut named = stores
+        .into_iter()
+        .filter(|(store, listener)| {
+            store.topology != "cluster"
+                && S3_SERVICE_TYPES.contains(&store.service_type.as_str())
+                && names_published_listener(configured, listener)
+        })
+        .map(|(store, _)| store);
+    let store = named.next()?;
+    named.next().is_none().then_some(store)
+}
+
 /// Whether `configured` reaches the store at the address and port it
 /// publishes on its host.
 fn names_published_listener(configured: Option<&str>, listener: &PublishedListener) -> bool {
@@ -239,22 +260,29 @@ pub struct ServiceContainerProbe {
 impl ExternalServiceManager {
     /// Where a container on `client_node` (`None`: the control plane) sends
     /// S3 requests for `source`. See [`ContainerS3Endpoint`]. A source whose
-    /// backing service no longer exists keeps its endpoint.
+    /// backing service no longer exists keeps its endpoint. A source not
+    /// linked to its store is treated as the store's when its endpoint names
+    /// that store's published listener ([`store_named_by_endpoint`]): every
+    /// backup, scheduled or not, then reaches the store the same way.
     pub async fn container_s3_endpoint(
         &self,
         source: &s3_sources::Model,
         client_node: Option<i32>,
     ) -> Result<ContainerS3Endpoint, ExternalServiceError> {
-        let Some(backing_id) = source.backing_service_id else {
-            return Ok(ContainerS3Endpoint::Configured);
+        let backing = match source.backing_service_id {
+            Some(backing_id) => match self.get_service(backing_id).await {
+                Ok(backing) => backing,
+                Err(ExternalServiceError::ServiceNotFound { .. }) => {
+                    return Ok(ContainerS3Endpoint::Configured)
+                }
+                Err(error) => return Err(error),
+            },
+            None => match self.store_named_by_source(source).await? {
+                Some(backing) => backing,
+                None => return Ok(ContainerS3Endpoint::Configured),
+            },
         };
-        let backing = match self.get_service(backing_id).await {
-            Ok(backing) => backing,
-            Err(ExternalServiceError::ServiceNotFound { .. }) => {
-                return Ok(ContainerS3Endpoint::Configured)
-            }
-            Err(error) => return Err(error),
-        };
+        let backing_id = backing.id;
         if backing.topology == "cluster"
             || !S3_SERVICE_TYPES.contains(&backing.service_type.as_str())
             || host_of(backing.node_id) == host_of(client_node)
@@ -294,6 +322,63 @@ impl ExternalServiceManager {
             ContainerS3Endpoint::Configured => {}
         }
         Ok(decision)
+    }
+
+    /// The managed store an unlinked `source` names by its endpoint. A store
+    /// whose address cannot be read now is skipped, not an error: the source
+    /// then keeps its endpoint, as it did before.
+    async fn store_named_by_source(
+        &self,
+        source: &s3_sources::Model,
+    ) -> Result<Option<external_services::Model>, ExternalServiceError> {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        if source
+            .endpoint
+            .as_deref()
+            .and_then(endpoint_host_port)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let stores = external_services::Entity::find()
+            .filter(external_services::Column::ServiceType.is_in(S3_SERVICE_TYPES))
+            .filter(external_services::Column::Topology.ne("cluster"))
+            .all(self.db.as_ref())
+            .await?;
+        let mut listeners = Vec::with_capacity(stores.len());
+        for store in stores {
+            let published_port = match self.get_service_effective_address(store.id).await {
+                Ok((_container, _internal_port, published_port)) => published_port,
+                Err(error) => {
+                    tracing::debug!(
+                        s3_source_id = source.id,
+                        store_id = store.id,
+                        %error,
+                        "Skipping a managed store whose published address cannot be read"
+                    );
+                    continue;
+                }
+            };
+            let host = self.listener_host(&store).await?;
+            listeners.push((
+                store,
+                PublishedListener {
+                    port: published_port,
+                    host,
+                },
+            ));
+        }
+        let store = store_named_by_endpoint(source.endpoint.as_deref(), listeners);
+        if let Some(store) = &store {
+            info!(
+                s3_source_id = source.id,
+                store_id = store.id,
+                "The S3 source is not linked to a managed store, but its endpoint is store '{}''s \
+                 published listener: treating it as that store's",
+                store.name
+            );
+        }
+        Ok(store)
     }
 
     /// The addresses a store's published listener is reached at: loopback on
@@ -656,6 +741,65 @@ mod tests {
             true,
         );
         assert!(decision.is_overlay(), "{decision:?}");
+    }
+
+    /// Reported: scheduled backups of a cluster to a store on a worker were
+    /// given the worker's mesh address when the schedule's S3 source was not
+    /// linked to the store. A source whose endpoint is the store's published
+    /// listener is treated as the store's, whichever node address it uses.
+    #[test]
+    fn an_unlinked_source_is_matched_to_the_store_its_endpoint_names() {
+        for endpoint in [
+            "http://10.100.0.7:9100",
+            "http://203.0.113.20:9100",
+            "http://[fd00::7]:9100",
+        ] {
+            let named =
+                store_named_by_endpoint(Some(endpoint), vec![(store(Some(2)), worker_listener())]);
+            assert_eq!(named.map(|s| s.id), Some(4), "{endpoint}");
+        }
+    }
+
+    /// Another port on the node, another host, a cluster or a store of
+    /// another type is not the store's listener: the endpoint is kept.
+    #[test]
+    fn an_unlinked_source_naming_no_store_listener_keeps_its_endpoint() {
+        for endpoint in [
+            "http://10.100.0.7:9443",
+            "http://198.51.100.9:9100",
+            "not an endpoint",
+        ] {
+            assert!(
+                store_named_by_endpoint(Some(endpoint), vec![(store(Some(2)), worker_listener())])
+                    .is_none(),
+                "{endpoint}"
+            );
+        }
+        assert!(store_named_by_endpoint(None, vec![(store(Some(2)), worker_listener())]).is_none());
+        let mut cluster = store(Some(2));
+        cluster.topology = "cluster".to_string();
+        let mut database = store(Some(2));
+        database.service_type = "postgres".to_string();
+        assert!(store_named_by_endpoint(
+            Some("http://10.100.0.7:9100"),
+            vec![(cluster, worker_listener()), (database, worker_listener())],
+        )
+        .is_none());
+    }
+
+    /// Two stores the endpoint could both name: neither is guessed.
+    #[test]
+    fn an_endpoint_naming_two_stores_is_not_guessed() {
+        let mut other = store(Some(2));
+        other.id = 5;
+        assert!(store_named_by_endpoint(
+            Some("http://10.100.0.7:9100"),
+            vec![
+                (store(Some(2)), worker_listener()),
+                (other, worker_listener())
+            ],
+        )
+        .is_none());
     }
 
     #[test]
