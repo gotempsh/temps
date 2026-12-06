@@ -952,14 +952,16 @@ async fn a_judgment_under_way_when_the_order_is_dropped_is_not_taken() {
         assert_eq!(memory.newest.len(), 1, "the order was dropped");
     }
 
-    transitions.record(&under_way, &before).await.expect("old");
+    let taken = transitions.record(&under_way, &before).await.expect("old");
+    assert!(!taken, "a judgment that is dropped says so to its caller");
     {
         let memory = transitions.memory.lock().expect("memory");
         let (_, last) = memory.last.get(&7).expect("remembered");
         assert!(last.contains_key("b.example.com"), "{last:?}");
     }
     // A check that began afterwards is taken, and removes what is gone.
-    transitions.record(&scope(), &before).await.expect("next");
+    let taken = transitions.record(&scope(), &before).await.expect("next");
+    assert!(taken, "a judgment that is taken says so to its caller");
 
     let log = log_of_after(transitions, db);
     assert_eq!(reads(&log), 3, "the one under way read nothing: {log}");
