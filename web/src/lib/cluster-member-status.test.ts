@@ -996,3 +996,23 @@ test('a peer the monitor sees failing does not count for a removal', () => {
     })
   ).toBe(false)
 })
+
+// CodeRabbit on #2306: a writer the monitor stopped hearing from may still
+// take writes; its tooltip says so rather than that it stopped serving,
+// while the badge stays Unreachable and the primary keeps its protection.
+test('a silent writer is shown as unreachable without claiming it stopped serving', () => {
+  const view = describeClusterMember(dataNode(1), {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        health: 1,
+        seconds_since_report: 45,
+      }),
+    ]),
+  })
+  expect(view.status.label).toBe('Unreachable')
+  expect(view.role.title).toContain('last reported primary')
+  expect(view.role.title).toContain('may still be serving')
+  expect(view.role.title).not.toContain('not serving')
+  expect(view.confirmedNotPrimary).toBe(false)
+})

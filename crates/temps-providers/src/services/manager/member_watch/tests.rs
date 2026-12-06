@@ -978,7 +978,7 @@ mod docker {
             member_at(&manager, lost, 1).await,
             member_at(&manager, lost, 2).await,
         );
-        manager
+        let admitted = manager
             .hold_member_for_removal(
                 lost,
                 &first,
@@ -986,6 +986,7 @@ mod docker {
             )
             .await
             .expect("a lost member of two may go once the other is the primary");
+        assert!(!admitted.already_admitted, "a first removal");
         // A provisioning task failing late must not hand the reserved
         // member back to the count.
         manager
@@ -1011,10 +1012,29 @@ mod docker {
             "the last data member stays: {refused:?}"
         );
         assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
-        manager
+        // CodeRabbit on #2306: `first` is the row as read before the
+        // removal above marked it (`unreachable`), as a second, concurrent
+        // DELETE would hold it. The hold tells a retry from the row it reads
+        // under the lock, so that request keeps the member registered when
+        // its drop fails, even with the monitor unreadable.
+        assert_eq!(first.status, "unreachable");
+        let retried = manager
             .hold_member_for_removal(lost, &first, &RemovalQuorum::replaced_by(None))
             .await
             .expect("a retried removal finishes, even once its node is back");
+        assert!(retried.already_admitted, "decided from the locked row");
+        let failed_drop = Err(ExternalServiceError::InternalError {
+            reason: "pg_autoctl drop node failed".to_string(),
+        });
+        assert!(
+            crate::services::manager::cluster_members::removal_left_registered(
+                &failed_drop,
+                false,
+                retried.already_admitted,
+            )
+            .is_some(),
+            "a retried removal whose drop failed keeps the member"
+        );
 
         let name = unique("quorum-live");
         let live = insert_cluster_at_auth_version(

@@ -173,7 +173,8 @@ function unreachableRole(lastState: string): MemberBadge {
     ...UNKNOWN_ROLE,
     title:
       'The monitor cannot reach this member, so its role is unknown. It ' +
-      `last reported ${lastState}; it is not serving as that now.`,
+      `last reported ${lastState}, and may still be serving as that: ` +
+      'the monitor only stopped hearing from it.',
   }
 }
 

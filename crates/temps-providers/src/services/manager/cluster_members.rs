@@ -1548,10 +1548,10 @@ impl ExternalServiceManager {
         service_id: i32,
         member: &service_members::Model,
         source: impl Into<QuorumSource<'_>>,
-    ) -> Result<Option<MemberStanding>, ExternalServiceError> {
+    ) -> Result<HeldRemoval, ExternalServiceError> {
         let source = source.into();
         let txn = self.db.begin().await?;
-        let held: Result<Option<MemberStanding>, ExternalServiceError> = async {
+        let held: Result<HeldRemoval, ExternalServiceError> = async {
             let service = external_services::Entity::find_by_id(service_id)
                 .lock_exclusive()
                 .one(&txn)
@@ -1579,13 +1579,17 @@ impl ExternalServiceManager {
             // one the request made before: a peer may have died or come
             // back meanwhile (see `confirm_quorum`).
             let confirmed;
-            let (quorum, fresh_standing) = match source {
-                QuorumSource::Given(quorum) => (quorum, None),
+            let (quorum, fresh_standing, monitor_readable) = match source {
+                QuorumSource::Given(quorum) => (quorum, None, None),
                 QuorumSource::Confirm(earlier) => {
                     let read = || self.read_removal_quorum(&service, member, &members);
                     confirmed =
                         confirm_quorum(service_id, member.id, earlier, &members, read).await?;
-                    (&confirmed.quorum, Some(confirmed.standing))
+                    (
+                        &confirmed.quorum,
+                        Some(confirmed.standing),
+                        Some(confirmed.readable),
+                    )
                 }
             };
             if fresh_standing.is_some_and(|standing| standing.live_primary) {
@@ -1651,13 +1655,17 @@ impl ExternalServiceManager {
                 .filter(service_members::Column::Id.eq(member.id))
                 .exec(&txn)
                 .await?;
-            Ok(fresh_standing)
+            Ok(HeldRemoval {
+                standing: fresh_standing,
+                monitor_readable,
+                already_admitted,
+            })
         }
         .await;
         match held {
-            Ok(fresh_standing) => {
+            Ok(held) => {
                 txn.commit().await?;
-                Ok(fresh_standing)
+                Ok(held)
             }
             Err(error) => Err(rollback_before_error(txn, error).await),
         }
@@ -1803,10 +1811,14 @@ impl ExternalServiceManager {
         // the same lock, so concurrent removals cannot both pass it.
         // The hold confirms the quorum and the member's own standing from a
         // monitor read taken under its lock; what follows acts on that.
-        let standing = self
+        let held = self
             .hold_member_for_removal(service_id, &member, QuorumSource::Confirm(&quorum))
-            .await?
-            .unwrap_or(standing);
+            .await?;
+        let standing = held.standing.unwrap_or(standing);
+        // Whether the monitor answered, as the locked read found it.
+        let monitor_readable = held
+            .monitor_readable
+            .unwrap_or(health.monitor_error.is_none());
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat
@@ -1835,12 +1847,13 @@ impl ExternalServiceManager {
             .await;
 
         // 2. Stop and remove the container, noting whether it is known gone.
-        //    Its node is read again: a graceful drop may have waited a
-        //    while, and a node back meanwhile has its container removed
-        //    rather than recorded as orphaned.
-        let lost_node = match (&lost_node, member.node_id) {
-            (Some(_), Some(_)) => self.member_node_state(&member).await?.0,
-            _ => lost_node,
+        //    Its node is read again, whatever the earlier read found: the
+        //    hold and a graceful drop may have waited a while, and a node
+        //    back meanwhile has its container removed rather than recorded
+        //    as orphaned, while one lost meanwhile is not contacted.
+        let lost_node = match member.node_id {
+            Some(_) => self.member_node_state(&member).await?.0,
+            None => lost_node,
         };
         let (removal, container_gone) = self
             .remove_member_container(service_id, &member, lost_node)
@@ -1895,11 +1908,12 @@ impl ExternalServiceManager {
         // it would leave a registration Temps no longer tracks, which the
         // other members may wait on in a failover. With the monitor down
         // from the start, cleanup stays best-effort.
-        if let Some(reason) = removal_left_registered(
-            &final_drop,
-            health.monitor_error.is_none(),
-            member.status == MEMBER_REMOVING_STATUS,
-        ) {
+        // Whether this retries an admitted removal comes from the row read
+        // under the lock: two requests may both have read the member before
+        // either marked it.
+        if let Some(reason) =
+            removal_left_registered(&final_drop, monitor_readable, held.already_admitted)
+        {
             warn!(
                 service_id,
                 member_id,
@@ -2052,15 +2066,27 @@ impl ExternalServiceManager {
                 )
                 .await
             {
-                // Volume removal failures are common (in-use, missing) and
-                // not fatal — log at debug.
-                debug!(
-                    service_id,
-                    member_id = member.id,
-                    volume = %volume_name,
-                    error = %e,
-                    "Volume cleanup skipped"
-                );
+                // Already gone is the usual case on a retry. Anything else
+                // leaves the old member's identity (`pg_autoctl.cfg`) on a
+                // volume a member re-added under this name would mount.
+                if matches!(
+                    e,
+                    bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }
+                ) {
+                    debug!(service_id, member_id = member.id, volume = %volume_name, "Member data volume already absent");
+                } else {
+                    warn!(
+                        service_id,
+                        member_id = member.id,
+                        volume = %volume_name,
+                        error = %e,
+                        "Failed to remove the member's data volume; remove it before re-adding a \
+                         member under this name, or it starts with the old identity"
+                    );
+                }
             }
         } else {
             // No local Docker daemon in this process (control-plane
@@ -2326,7 +2352,7 @@ impl ExternalServiceManager {
             // pg_autoctl writes the actual reason to stderr.
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             let detail = detail.trim();
-            if detail.contains("not found") || detail.contains("does not exist") {
+            if drop_output_says_absent(detail) {
                 debug!(
                     service_id,
                     node_name, "pg_autoctl drop node reported the node was already absent"
@@ -2349,6 +2375,18 @@ impl ExternalServiceManager {
         );
         Ok(MonitorDropOutcome::Dropped)
     }
+}
+
+/// Whether the output of a failed `pg_autoctl drop node --name <name>`
+/// says the monitor lists no node by that name, so there is nothing left
+/// to drop. pg_auto_failover 2.x logs "Failed to find the node to remove on
+/// the monitor" and exits nonzero; older releases and the monitor's own
+/// SQL errors say "not found" or "does not exist". Any other failure means
+/// the registration may still be listed.
+pub(super) fn drop_output_says_absent(detail: &str) -> bool {
+    detail.contains("Failed to find the node to remove")
+        || detail.contains("not found")
+        || detail.contains("does not exist")
 }
 
 /// What one `pg_autoctl drop node --name <name>` found.
@@ -2629,6 +2667,22 @@ pub(super) fn removal_quorum(
         }),
         vouched,
     }
+}
+
+/// What [`ExternalServiceManager::hold_member_for_removal`] found under
+/// the cluster's lock.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeldRemoval {
+    /// The member's standing from the monitor read taken under the lock;
+    /// `None` when the quorum was given.
+    pub standing: Option<MemberStanding>,
+    /// Whether the monitor answered that read; `None` when the quorum was
+    /// given.
+    pub monitor_readable: Option<bool>,
+    /// The member's row, read under the lock, was already `removing`: this
+    /// retries a removal admitted before, by this request's caller or a
+    /// concurrent one.
+    pub already_admitted: bool,
 }
 
 /// Where [`ExternalServiceManager::hold_member_for_removal`] takes the

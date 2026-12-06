@@ -1954,3 +1954,125 @@ async fn a_removal_is_admitted_on_the_monitor_read_taken_under_its_lock() {
         Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. })
     ));
 }
+
+/// CodeRabbit on #2306: pg_auto_failover 2.2 answers a drop of a name it no
+/// longer lists by exiting nonzero with "Failed to find the node to remove
+/// on the monitor" (the message its `pg_autoctl` 2.2 binary carries). A
+/// member the sweep already dropped, listed under neither name, is then
+/// gone, not a failed drop; any other failure still leaves it registered.
+#[tokio::test]
+async fn a_member_the_monitor_no_longer_lists_is_already_dropped() {
+    use super::{drop_output_says_absent, drop_under_either_name, MonitorDropOutcome};
+
+    let absent = "Failed to find the node to remove on the monitor";
+    assert!(drop_output_says_absent(absent));
+    assert!(drop_output_says_absent(
+        "15:02:11 812 ERROR Failed to find the node to remove on the monitor"
+    ));
+    assert!(drop_output_says_absent("node \"node-2\" not found"));
+    for failure in [
+        "Failed to connect to \"postgres://autoctl_node@monitor:5432/pg_auto_failover\"",
+        "pg_autoctl drop node timed out",
+        "permission denied for function remove_node",
+    ] {
+        assert!(!drop_output_says_absent(failure), "{failure}");
+    }
+
+    // Both names absent, as pg_autoctl 2.2 reports it: the removal goes on.
+    let outcome = |output: &'static str| async move {
+        if drop_output_says_absent(output) {
+            Ok(MonitorDropOutcome::Absent)
+        } else {
+            Err(ExternalServiceError::InternalError {
+                reason: format!("pg_autoctl drop node failed (exit 1): {output}"),
+            })
+        }
+    };
+    assert!(
+        drop_under_either_name("postgres-orders-2", "node-2", |_| outcome(absent))
+            .await
+            .is_ok()
+    );
+    // The monitor could not be reached: a failure, the member kept.
+    let unreachable =
+        "Failed to connect to \"postgres://autoctl_node@monitor:5432/pg_auto_failover\"";
+    let kept = drop_under_either_name("postgres-orders-2", "node-2", |name| {
+        outcome(if name == "node-2" {
+            absent
+        } else {
+            unreachable
+        })
+    })
+    .await;
+    assert!(kept.is_err_and(|e| e.to_string().contains("Failed to connect")));
+}
+
+/// CodeRabbit on #2306: in a two-member cluster the monitor can omit a
+/// standby while its keeper starts. The lower floor for a member the
+/// monitor does not list comes from the read taken under the removal's
+/// lock: if the standby registered meanwhile, the usual floor refuses its
+/// removal; if it is still absent, it may go.
+#[tokio::test]
+async fn a_member_that_registered_since_the_request_keeps_the_usual_floor() {
+    use super::super::lost_members::standing_of;
+    use super::{confirm_quorum, protecting_data_members, removal_quorum, QuorumRead};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32| {
+        let mut member = cluster_member(ordinal, "replica", "running");
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    let writer = member(11, 1);
+    let joining = member(12, 2);
+    let all = vec![monitor_member, writer.clone(), joining.clone()];
+    let read_of = |registered: bool| {
+        let mut rows = vec![cluster_member_health(&writer.container_name, "primary")];
+        if registered {
+            rows.push(cluster_member_health(&joining.container_name, "secondary"));
+        }
+        let health = ClusterHealthReport {
+            configured_standbys: 1,
+            down_members: Vec::new(),
+            checked_at: chrono::Utc::now(),
+            monitor_response_ms: 5,
+            monitor_error: None,
+            members: rows,
+        };
+        let standings: HashMap<i32, _> = [&writer, &joining]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, false, &health)))
+            .collect();
+        let standing = standings[&joining.id];
+        QuorumRead {
+            quorum: removal_quorum(&joining, standing, &standings, &all, &health),
+            standing,
+            readable: true,
+        }
+    };
+    let admitted = |locked_registered: bool| {
+        let earlier = read_of(false).quorum;
+        let all = all.clone();
+        let read_of = &read_of;
+        async move {
+            let read = confirm_quorum(7, joining.id, &earlier, &all, || async move {
+                Ok(read_of(locked_registered))
+            })
+            .await
+            .expect("the monitor answered");
+            let counted = protecting_data_members(&all, joining.id, &read.quorum);
+            !member_removal_breaks_quorum(counted, read.quorum.member_out_of_quorum)
+        }
+    };
+    assert!(
+        !admitted(true).await,
+        "registered by the locked read: the usual floor keeps two members"
+    );
+    assert!(
+        admitted(false).await,
+        "still unlisted: it protects nothing and may go"
+    );
+}
