@@ -916,6 +916,14 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 base_components.schemas.extend(components.schemas.clone());
             }
         }
+        let proguard_schema =
+            <crate::handlers::sentry_compat_handlers::proguard::ProguardUploadApiDoc as OpenApiTrait>::openapi();
+        schema.paths.paths.extend(proguard_schema.paths.paths);
+        if let Some(components) = &proguard_schema.components {
+            if let Some(base_components) = &mut schema.components {
+                base_components.schemas.extend(components.schemas.clone());
+            }
+        }
 
         Some(schema)
     }
@@ -951,6 +959,8 @@ mod tests {
             "/projects/{project_id}/performance-issues/thresholds",
             "/projects/{project_id}/dsns/{dsn_id}/forwarding",
             "/projects/{project_id}/error-issue-template",
+            "/0/projects/{org_slug}/{project_slug}/files/difs/assemble/",
+            "/0/projects/{org_slug}/{project_slug}/files/dsyms/",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

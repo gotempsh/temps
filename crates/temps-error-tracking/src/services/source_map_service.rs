@@ -20,6 +20,8 @@ mod build_credentials;
 mod debug_ids;
 /// Regular, index and Hermes source maps.
 pub mod decode;
+/// ProGuard and R8 deobfuscation (ADR 111, D7).
+pub mod proguard;
 pub use artifacts::{ArtifactAssembly, ArtifactUploadError, ARTIFACT_WORKERS, CHUNK_BYTES};
 pub use build_credentials::{BuildCredentialError, ProjectBuildCredential};
 
@@ -130,11 +132,16 @@ impl From<source_files::Model> for SourceFileInfo {
 /// Service for managing source maps and symbolicating stack traces
 pub struct SourceMapService {
     db: Arc<DatabaseConnection>,
+    /// Parsed ProGuard mappings.
+    proguard: Arc<proguard::ProguardCache>,
 }
 
 impl SourceMapService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            proguard: Arc::default(),
+        }
     }
 
     /// Upload a source map for a specific release and file path.
@@ -407,6 +414,7 @@ impl SourceMapService {
     ) -> Result<(), SourceMapError> {
         if let Some(raw) = &mut error_data.raw_sentry_event {
             self.symbolicate_debug_ids(error_data.project_id, raw).await;
+            let types_changed = self.symbolicate_proguard(error_data.project_id, raw).await;
             if let Some(values) = raw
                 .pointer("/exception/values")
                 .and_then(serde_json::Value::as_array)
@@ -414,6 +422,23 @@ impl SourceMapService {
                 for (exception, value) in error_data.exceptions.iter_mut().zip(values) {
                     if let Some(stack) = value.get("stacktrace") {
                         exception.stack_trace = Some(stack.clone());
+                    }
+                    // A deobfuscated exception shows its class from the
+                    // source. Its group was chosen before, from the event
+                    // as sent, so it does not change.
+                    if types_changed {
+                        if let Some(ty) = value.get("type").and_then(serde_json::Value::as_str) {
+                            exception.exception_type = ty.to_string();
+                        }
+                        exception.module = value
+                            .get("module")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string);
+                    }
+                }
+                if types_changed {
+                    if let Some(last) = error_data.exceptions.last() {
+                        error_data.exception_type = Some(last.exception_type.clone());
                     }
                 }
             }

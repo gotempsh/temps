@@ -12774,3 +12774,93 @@ async fn test_error_issue_automation_columns_default_off_and_are_checked() -> an
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_proguard_mappings_table_is_unique_per_project_and_uuid() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping ProGuard mappings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping ProGuard mappings migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000007_proguard_mappings";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let insert = |size: i64| {
+        format!(
+            "INSERT INTO proguard_mappings (project_id, uuid, data, size_bytes, checksum) \
+             VALUES ({project}, '5b3c1f0e-8d2a-4e61-9c7b-2a4f6e8d0c13', 'a.B -> a:', {size}, 'x')"
+        )
+    };
+    db.execute_unprepared(&insert(9)).await?;
+    assert!(
+        db.execute_unprepared(&insert(9)).await.is_err(),
+        "one mapping per project and UUID"
+    );
+    assert!(
+        db.execute_unprepared(&insert(0)).await.is_err(),
+        "an empty mapping is refused"
+    );
+    // Deleting the project deletes its mappings.
+    db.execute_unprepared(&format!("DELETE FROM projects WHERE id = {project}"))
+        .await?;
+    let left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM proguard_mappings".to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(left.try_get::<i64>("", "n")?, 0);
+
+    Migrator::down(&db, Some(1)).await?;
+    let tables = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'proguard_mappings'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(tables.is_empty(), "the table is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
