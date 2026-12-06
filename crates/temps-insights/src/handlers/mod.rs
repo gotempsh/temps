@@ -16,6 +16,7 @@ pub mod funnels;
 pub mod impact;
 pub mod incidents;
 pub mod persons;
+pub mod retention;
 pub mod what_changed;
 
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
 use crate::incidents::IncidentImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
+use crate::retention::RetentionService;
 use crate::what_changed::WhatChangedService;
 
 pub struct InsightsAppState {
@@ -48,6 +50,7 @@ pub struct InsightsAppState {
     pub ai_cost: Arc<AiCostService>,
     pub incidents: Arc<IncidentImpactService>,
     pub what_changed: Arc<WhatChangedService>,
+    pub retention: Arc<RetentionService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -76,6 +79,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(ai_cost::AiCostApiDoc::openapi());
     doc.merge(incidents::IncidentsApiDoc::openapi());
     doc.merge(what_changed::WhatChangedApiDoc::openapi());
+    doc.merge(retention::RetentionApiDoc::openapi());
     doc
 }
 
@@ -90,6 +94,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(ai_cost::routes())
         .merge(incidents::routes())
         .merge(what_changed::routes())
+        .merge(retention::routes())
 }
 
 pub(crate) fn audit_context(
@@ -140,8 +145,12 @@ impl From<InsightsError> for Problem {
                     .with_title("Not Configured")
                     .with_detail(error.to_string())
             }
-            InsightsError::CookielessProject { .. } => {
+            InsightsError::CookielessProject { feature, .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_type(format!(
+                        "https://temps.sh/probs/{}-unavailable-cookieless",
+                        feature.to_lowercase().replace(' ', "-")
+                    ))
                     .with_title("Unavailable In Cookieless Mode")
                     .with_detail(error.to_string())
             }
@@ -249,8 +258,13 @@ pub(crate) mod test_support {
             what_changed: Arc::new(WhatChangedService::new(
                 db.clone(),
                 impact.clone(),
-                events,
+                events.clone(),
                 Arc::new(StubTraffic),
+            )),
+            retention: Arc::new(RetentionService::new(
+                db.clone(),
+                events,
+                StorageProfile::postgres_only(),
             )),
             incidents: Arc::new(IncidentImpactService::new(db.clone(), impact.clone())),
             impact,

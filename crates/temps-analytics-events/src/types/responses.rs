@@ -114,6 +114,45 @@ pub struct VisitorBucket {
     pub visitors: i64,
 }
 
+/// The visitors in one cohort (and segment, when split).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCohortSize {
+    /// Weeks after the spec's `start`, from 0.
+    pub cohort: u32,
+    pub segment: Option<String>,
+    pub visitors: i64,
+}
+
+/// The visitors of a cohort (and segment) who returned in a period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCell {
+    pub cohort: u32,
+    pub segment: Option<String>,
+    /// Weeks after the cohort's week, from 0.
+    pub period: u32,
+    pub visitors: i64,
+}
+
+/// Retention counts, sorted by cohort, segment and period. Cohorts and
+/// cells with no visitor are left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionMatrix {
+    pub sizes: Vec<RetentionCohortSize>,
+    pub cells: Vec<RetentionCell>,
+}
+
+impl RetentionMatrix {
+    /// Sort rows so both backends return the same order.
+    pub fn sorted(mut self) -> Self {
+        self.sizes
+            .sort_by(|a, b| (a.cohort, &a.segment).cmp(&(b.cohort, &b.segment)));
+        self.cells.sort_by(|a, b| {
+            (a.cohort, &a.segment, a.period).cmp(&(b.cohort, &b.segment, b.period))
+        });
+        self
+    }
+}
+
 /// Sessions with a page view, and those with exactly one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct SessionBounceCounts {

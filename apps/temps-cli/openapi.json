@@ -47625,7 +47625,9 @@
           "experiment_latency_safety",
           "ai_cost_per_customer",
           "incident_impact",
-          "what_changed"
+          "what_changed",
+          "retention",
+          "retention_error_split"
         ],
         "type": "string"
       },
@@ -73529,6 +73531,140 @@
           "candidate_backup_ids_truncated"
         ],
         "type": "object"
+      },
+      "RetentionCohort": {
+        "properties": {
+          "cohort_start": {
+            "description": "Monday 00:00 UTC of the cohort's week.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "periods": {
+            "description": "Only weeks that have started.",
+            "items": {
+              "$ref": "#/components/schemas/RetentionPeriod"
+            },
+            "type": "array"
+          },
+          "segment": {
+            "description": "The flag variant, or `error_in_first_session` /\n`no_error_in_first_session`; `None` unsplit or for visitors never\nexposed to the flag.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitors": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cohort_start",
+          "visitors",
+          "periods"
+        ],
+        "type": "object"
+      },
+      "RetentionPeriod": {
+        "description": "One week after a cohort's week.",
+        "properties": {
+          "complete": {
+            "description": "False while the week has not ended, so the rate can still rise.",
+            "type": "boolean"
+          },
+          "period": {
+            "description": "Weeks after the cohort's week; 0 is the cohort's own week.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate": {
+            "description": "`visitors / cohort visitors`.",
+            "format": "double",
+            "type": "number"
+          },
+          "visitors": {
+            "description": "Cohort visitors who did the return event in that week.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period",
+          "visitors",
+          "rate",
+          "complete"
+        ],
+        "type": "object"
+      },
+      "RetentionResponse": {
+        "properties": {
+          "cohorts": {
+            "description": "Oldest first, then by segment. Weeks without a new visitor are left\nout.",
+            "items": {
+              "$ref": "#/components/schemas/RetentionCohort"
+            },
+            "type": "array"
+          },
+          "definition": {
+            "description": "What a cohort and a return mean, for a caller reading the numbers.",
+            "type": "string"
+          },
+          "flag_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "return_event": {
+            "type": "string"
+          },
+          "split": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RetentionSplitKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_event": {
+            "description": "`page_view` or the event name.",
+            "type": "string"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "description": "Monday of the first cohort.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "start_event",
+          "return_event",
+          "window_start",
+          "window_end",
+          "cohorts",
+          "definition"
+        ],
+        "type": "object"
+      },
+      "RetentionSplitKind": {
+        "description": "How each cohort is split.",
+        "enum": [
+          "flag_variant",
+          "error_in_first_session"
+        ],
+        "type": "string"
       },
       "RetryClusterRequest": {
         "description": "Request body for retrying a failed cluster initialization.",
@@ -188252,6 +188388,139 @@
           }
         ],
         "summary": "Do slow pages convert less?",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/insights/retention": {
+      "get": {
+        "description": "Weekly cohorts (1 to 12, default 8) of visitors by the week of their first\nstart event (default a page view, or any event name such as `signup`),\nand for each the share that did the return event in each later week (1\nto 12, default 8; period 0 is the cohort's own week). Split each cohort\nby the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by\nwhether they hit an error in their first session\n(`split=error_in_first_session`, PostgreSQL events only). A project in\ncookieless mode gets 422 with type\n`https://temps.sh/probs/retention-unavailable-cookieless`: a visitor\nthere lasts one day. Example:\n`GET /projects/12/insights/retention?start_event=signup&cohorts=6&periods=6`.",
+        "operationId": "get_retention",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The event that puts a visitor in a cohort (its first occurrence).\nDefault: a page view. Example: `signup`.",
+            "in": "query",
+            "name": "start_event",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The event that counts as returning. Default: a page view.",
+            "in": "query",
+            "name": "return_event",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Weekly cohorts, 1 to 12. Default 8.",
+            "in": "query",
+            "name": "cohorts",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Weeks followed after each cohort's own week, 1 to 12. Default 8.",
+            "in": "query",
+            "name": "periods",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Any instant in the first cohort's week (weeks start Monday 00:00\nUTC). Default: so the last cohort is this week.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`flag_variant` (with `flag_key`) or `error_in_first_session`.",
+            "in": "query",
+            "name": "split",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RetentionSplitKind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flag_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionResponse"
+                }
+              }
+            },
+            "description": "Weekly cohorts and their return rates"
+          },
+          "400": {
+            "description": "Cohorts or periods outside 1 to 12, a first week in the future, or a flag split without flag_key"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "422": {
+            "description": "The project is cookieless, or the error split is asked of ClickHouse events"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Do visitors come back, week after week?",
         "tags": [
           "Insights"
         ]

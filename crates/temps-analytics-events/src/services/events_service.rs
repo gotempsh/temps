@@ -2758,6 +2758,128 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
             .collect())
     }
 
+    async fn query_retention(
+        &self,
+        q: crate::services::queries::RetentionSpec,
+    ) -> Result<crate::types::RetentionMatrix, EventsError> {
+        use crate::services::queries::RetentionSplit;
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            cohort: i32,
+            segment: Option<String>,
+            period: Option<i32>,
+            visitors: i64,
+        }
+        // The segment of each cohort visitor, or no row.
+        let segment = match &q.split {
+            None => "SELECT NULL::int AS visitor_id, NULL::text AS segment WHERE false".to_string(),
+            Some(RetentionSplit::FlagVariant { .. }) => r#"
+                SELECT DISTINCT ON (x.visitor_id) x.visitor_id, x.props ->> 'variant' AS segment
+                FROM events x JOIN cohort c ON c.visitor_id = x.visitor_id
+                WHERE x.project_id = $1 AND x.timestamp >= $2 AND x.timestamp < $5
+                  AND x.event_name = 'flag_exposure' AND x.props ->> 'flag_key' = $9
+                ORDER BY x.visitor_id, x.timestamp"#
+                .to_string(),
+            Some(RetentionSplit::ErrorInFirstSession) => r#"
+                SELECT b.visitor_id,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM error_events x
+                           WHERE x.project_id = $1 AND x.visitor_id = b.visitor_id
+                             AND x.timestamp >= b.first_event
+                             AND x.timestamp <= b.last_event + INTERVAL '5 minutes'
+                       ) THEN 'error_in_first_session' ELSE 'no_error_in_first_session' END
+                           AS segment
+                FROM (
+                    SELECT c.visitor_id, MIN(e.timestamp) AS first_event,
+                           MAX(e.timestamp) AS last_event
+                    FROM cohort c
+                    JOIN events e ON e.project_id = $1 AND e.visitor_id = c.visitor_id
+                                 AND e.session_id = c.session_id
+                    WHERE e.timestamp >= c.first_at - INTERVAL '1 day'
+                      AND e.timestamp < c.first_at + INTERVAL '1 day'
+                    GROUP BY c.visitor_id
+                ) b"#
+                .to_string(),
+        };
+        // Cohort and period are computed in CTEs, so the final GROUP BY
+        // only sees plain integers.
+        let sql = format!(
+            r#"
+            WITH firsts AS (
+                SELECT DISTINCT ON (visitor_id) visitor_id, timestamp AS first_at, session_id
+                FROM events
+                WHERE project_id = $1 AND timestamp >= $2 AND timestamp < $3
+                  AND is_crawler = false AND visitor_id IS NOT NULL
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND (($7::text IS NULL AND event_type = 'page_view') OR event_name = $7::text)
+                ORDER BY visitor_id, timestamp
+            ), cohort AS (
+                SELECT visitor_id, first_at, session_id,
+                       floor(extract(epoch FROM (first_at - $2)) / 604800)::int AS cohort
+                FROM firsts
+            ), seg AS ({segment}
+            ), returns AS (
+                SELECT DISTINCT c.visitor_id, c.cohort,
+                       floor(extract(epoch FROM (e.timestamp - $2)) / 604800)::int - c.cohort
+                           AS period
+                FROM events e JOIN cohort c ON c.visitor_id = e.visitor_id
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $5
+                  AND e.timestamp >= c.first_at AND e.is_crawler = false
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND (($8::text IS NULL AND e.event_type = 'page_view') OR e.event_name = $8::text)
+            )
+            SELECT c.cohort, s.segment, NULL::int AS period, COUNT(*)::bigint AS visitors
+            FROM cohort c LEFT JOIN seg s ON s.visitor_id = c.visitor_id
+            GROUP BY c.cohort, s.segment
+            UNION ALL
+            SELECT r.cohort, s.segment, r.period, COUNT(*)::bigint AS visitors
+            FROM returns r LEFT JOIN seg s ON s.visitor_id = r.visitor_id
+            WHERE r.period BETWEEN 0 AND $6
+            GROUP BY r.cohort, s.segment, r.period
+            "#
+        );
+        let flag_key = match &q.split {
+            Some(RetentionSplit::FlagVariant { flag_key }) => Some(flag_key.clone()),
+            _ => None,
+        };
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.cohort_end().into(),
+                q.scope.environment_id.into(),
+                q.read_end().into(),
+                (q.periods as i32).into(),
+                q.start_event.clone().into(),
+                q.return_event.clone().into(),
+                flag_key.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        let mut matrix = crate::types::RetentionMatrix::default();
+        for row in rows {
+            let cohort = row.cohort.max(0) as u32;
+            match row.period {
+                None => matrix.sizes.push(crate::types::RetentionCohortSize {
+                    cohort,
+                    segment: row.segment,
+                    visitors: row.visitors,
+                }),
+                Some(period) => matrix.cells.push(crate::types::RetentionCell {
+                    cohort,
+                    segment: row.segment,
+                    period: period.max(0) as u32,
+                    visitors: row.visitors,
+                }),
+            }
+        }
+        Ok(matrix.sorted())
+    }
+
     async fn query_session_bounce(
         &self,
         q: crate::services::queries::SessionBounceSpec,
@@ -2891,7 +3013,7 @@ fn resolve_site_hostname(site_hostname: Option<&str>, event_data: &serde_json::V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use sea_orm::{Database, DatabaseConnection, DbErr};
@@ -7411,6 +7533,194 @@ mod tests {
         );
 
         println!("✅ property breakdown crawler-exclusion test passed!");
+    }
+
+    /// The retention seed shared with `ch_retention_matches_the_timescale_definition`:
+    /// (visitor, event name, days after the first cohort's start, crawler,
+    /// flag variant). Visitor 1 returns in weeks 1 and 2, visitor 2 never
+    /// returns, visitor 3 joins in week 1 and returns the week after; the
+    /// crawler is left out.
+    pub(crate) const RETENTION_SEED: [(u8, &str, i64, bool, Option<&str>); 9] = [
+        (1, "page_view", 1, false, None),
+        (1, "flag_exposure", 1, false, Some("test")),
+        (1, "page_view", 8, false, None),
+        (1, "page_view", 15, false, None),
+        (2, "page_view", 2, false, None),
+        (2, "flag_exposure", 2, false, Some("control")),
+        (3, "page_view", 9, false, None),
+        (3, "page_view", 16, false, None),
+        (4, "page_view", 1, true, None),
+    ];
+
+    /// What both backends must return for [`RETENTION_SEED`] over 2 cohorts
+    /// and 2 periods, unsplit and split by the `checkout` flag.
+    pub(crate) fn assert_retention_expectations(
+        plain: &crate::types::RetentionMatrix,
+        split: &crate::types::RetentionMatrix,
+    ) {
+        use crate::types::{RetentionCell, RetentionCohortSize};
+        let size = |cohort, segment: Option<&str>, visitors| RetentionCohortSize {
+            cohort,
+            segment: segment.map(str::to_string),
+            visitors,
+        };
+        let cell = |cohort, segment: Option<&str>, period, visitors| RetentionCell {
+            cohort,
+            segment: segment.map(str::to_string),
+            period,
+            visitors,
+        };
+        assert_eq!(plain.sizes, vec![size(0, None, 2), size(1, None, 1)]);
+        assert_eq!(
+            plain.cells,
+            vec![
+                cell(0, None, 0, 2),
+                cell(0, None, 1, 1),
+                cell(0, None, 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+        assert_eq!(
+            split.sizes,
+            vec![
+                size(0, Some("control"), 1),
+                size(0, Some("test"), 1),
+                size(1, None, 1),
+            ]
+        );
+        assert_eq!(
+            split.cells,
+            vec![
+                cell(0, Some("control"), 0, 1),
+                cell(0, Some("test"), 0, 1),
+                cell(0, Some("test"), 1, 1),
+                cell(0, Some("test"), 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_counts_weekly_cohorts_and_their_returns() {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec, RetentionSplit};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType, visitor};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::days(21);
+        let project = projects::ActiveModel {
+            name: Set("retention".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("retention".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let mut ids = std::collections::HashMap::new();
+        for key in 1..=4u8 {
+            let row = visitor::ActiveModel {
+                visitor_id: Set(format!("retention-{key}")),
+                project_id: Set(project.id),
+                first_seen: Set(start),
+                last_seen: Set(now),
+                is_crawler: Set(key == 4),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            ids.insert(key, row.id);
+        }
+        for (key, name, days, crawler, variant) in RETENTION_SEED {
+            let at = start
+                + chrono::Duration::days(days)
+                + chrono::Duration::minutes(i64::from(variant.is_some()));
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(format!("s-{key}-{days}"))),
+                visitor_id: Set(ids.get(&key).copied()),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(variant.map(
+                    |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+                )),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(at),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |split| RetentionSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split,
+            end: now,
+        };
+        let plain = service
+            .query_retention(spec(None))
+            .await
+            .expect("retention");
+        let split = service
+            .query_retention(spec(Some(RetentionSplit::FlagVariant {
+                flag_key: "checkout".into(),
+            })))
+            .await
+            .expect("split retention");
+        assert_retention_expectations(&plain, &split);
+
+        // The error split reads PostgreSQL error events: nobody here had one.
+        let errors = service
+            .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
+            .await
+            .expect("error split");
+        assert!(errors
+            .sizes
+            .iter()
+            .all(|s| s.segment.as_deref() == Some("no_error_in_first_session")));
+        let invalid = service
+            .query_retention(RetentionSpec {
+                cohorts: 13,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(invalid, Err(EventsError::Validation(m)) if m.contains("cohorts")));
     }
 
     /// Same seed and expectations as `ch_session_bounce_matches_the_timescale_definition`

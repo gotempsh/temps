@@ -67,6 +67,11 @@ pub enum InsightsFeature {
     /// Why a metric moved: the window against the one before, with candidate
     /// causes ranked by a deterministic score.
     WhatChanged,
+    /// Weekly retention cohorts; needs persistent visitor identity.
+    Retention,
+    /// Retention split by errors in the first session; needs events in
+    /// PostgreSQL, where error events are.
+    RetentionErrorSplit,
 }
 
 /// Whether one feature works for this project now.
@@ -268,6 +273,32 @@ impl CapabilityService {
         });
         features.push(ready(InsightsFeature::IncidentImpact));
         features.push(ready(InsightsFeature::WhatChanged));
+        features.push(if facts.identity_mode == "cookieless" {
+            missing(
+                InsightsFeature::Retention,
+                "The project tracks visitors in cookieless mode, where a visitor lasts one day, \
+                 so nobody can be followed across weeks"
+                    .into(),
+                format!("/projects/{project_id}/analytics/identity"),
+            )
+        } else {
+            ready(InsightsFeature::Retention)
+        });
+        features.push(if self.storage.events_in_clickhouse {
+            FeatureCapability {
+                feature: InsightsFeature::RetentionErrorSplit,
+                configured: false,
+                supported_on_backend: false,
+                reason: Some(
+                    "Events are read from ClickHouse and error events live in PostgreSQL, so \
+                     retention cannot be split by errors in the first session"
+                        .into(),
+                ),
+                setup_path: None,
+            }
+        } else {
+            ready(InsightsFeature::RetentionErrorSplit)
+        });
         features.push(if facts.has_ai_usage {
             ready(InsightsFeature::AiCostPerCustomer)
         } else {
@@ -396,7 +427,9 @@ mod tests {
         for feature in &caps.features {
             if matches!(
                 feature.feature,
-                InsightsFeature::FunnelDropOffLatency | InsightsFeature::ExperimentLatencySafety
+                InsightsFeature::FunnelDropOffLatency
+                    | InsightsFeature::ExperimentLatencySafety
+                    | InsightsFeature::RetentionErrorSplit
             ) {
                 assert!(!feature.configured && !feature.supported_on_backend);
                 assert!(feature.reason.as_deref().unwrap().contains("ClickHouse"));

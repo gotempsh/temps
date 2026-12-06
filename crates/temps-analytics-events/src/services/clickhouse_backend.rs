@@ -476,6 +476,21 @@ struct VisitorBucketRow {
 }
 
 #[derive(Row, Deserialize)]
+struct RetentionSizeRow {
+    cohort: i64,
+    segment: Option<String>,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct RetentionCellRow {
+    cohort: i64,
+    segment: Option<String>,
+    period: i64,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
 struct BounceRow {
     sessions: u64,
     bounced_sessions: u64,
@@ -1056,6 +1071,149 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                 visitors: r.visitors as i64,
             })
             .collect())
+    }
+
+    async fn query_retention(
+        &self,
+        q: crate::services::queries::RetentionSpec,
+    ) -> Result<crate::types::RetentionMatrix, EventsError> {
+        use crate::services::queries::{RetentionSplit, RETENTION_PERIOD_SECS};
+        q.validate().map_err(EventsError::Validation)?;
+        let flag_key =
+            match &q.split {
+                None => None,
+                Some(RetentionSplit::FlagVariant { flag_key }) => Some(flag_key.clone()),
+                Some(RetentionSplit::ErrorInFirstSession) => return Err(EventsError::Validation(
+                    "Retention split by errors in the first session is not supported when events \
+                     are read from ClickHouse: error events live in PostgreSQL"
+                        .into(),
+                )),
+            };
+        // Numbers are validated and inlined; strings are bound.
+        let t0 = q.start.timestamp();
+        let week = RETENTION_PERIOD_SECS;
+        let start_ms = to_unix_milli(q.start);
+        let cohort_end_ms = to_unix_milli(q.cohort_end());
+        let read_end_ms = to_unix_milli(q.read_end());
+        let env_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_value: i32 = q.scope.environment_id.unwrap_or(0);
+        let start_named: i32 = i32::from(q.start_event.is_some());
+        let return_named: i32 = i32::from(q.return_event.is_some());
+        // `uniqExact` and `min`, so the counts match Timescale's.
+        let cohort_sql = format!(
+            "SELECT assumeNotNull(visitor_id) AS vid, min(timestamp) AS first_at, \
+                    intDiv(toInt64(toUnixTimestamp(min(timestamp))) - {t0}, {week}) AS cohort \
+             FROM events FINAL \
+             WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+               AND timestamp < fromUnixTimestamp64Milli(?) \
+               AND is_crawler = 0 AND visitor_id IS NOT NULL AND (? = 0 OR environment_id = ?) \
+               AND ((? = 0 AND event_type = 'page_view') OR (? = 1 AND event_name = ?)) \
+             GROUP BY vid"
+        );
+        let (segment_join, segment_expr) = if flag_key.is_some() {
+            (
+                "LEFT JOIN ( \
+                     SELECT assumeNotNull(visitor_id) AS vid, \
+                            argMin(JSONExtractString(props, 'variant'), timestamp) AS segment \
+                     FROM events FINAL \
+                     WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                       AND timestamp < fromUnixTimestamp64Milli(?) AND visitor_id IS NOT NULL \
+                       AND event_name = 'flag_exposure' \
+                       AND JSONExtractString(props, 'flag_key') = ? \
+                     GROUP BY vid \
+                 ) AS s ON s.vid = c.vid",
+                "s.segment",
+            )
+        } else {
+            ("", "CAST(NULL, 'Nullable(String)')")
+        };
+        let bind_cohort = |query: clickhouse::query::Query| {
+            query
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(cohort_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
+                .bind(start_named)
+                .bind(start_named)
+                .bind(q.start_event.clone().unwrap_or_default())
+        };
+        let bind_segment = |query: clickhouse::query::Query| match &flag_key {
+            Some(key) => query
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(read_end_ms)
+                .bind(key.clone()),
+            None => query,
+        };
+
+        let sizes_sql = format!(
+            "SELECT c.cohort AS cohort, {segment_expr} AS segment, uniqExact(c.vid) AS visitors \
+             FROM ({cohort_sql}) AS c {segment_join} \
+             GROUP BY cohort, segment \
+             SETTINGS join_use_nulls = 1"
+        );
+        let sizes = bind_segment(bind_cohort(self.client.query(&sizes_sql)))
+            .fetch_all::<RetentionSizeRow>()
+            .await
+            .map_err(|e| ch_err("query_retention sizes", e))?;
+
+        let periods = q.periods;
+        let cells_sql = format!(
+            "SELECT c.cohort AS cohort, {segment_expr} AS segment, e.week - c.cohort AS period, \
+                    uniqExact(c.vid) AS visitors \
+             FROM ({cohort_sql}) AS c \
+             INNER JOIN ( \
+                 SELECT assumeNotNull(visitor_id) AS vid, timestamp AS ts, \
+                        intDiv(toInt64(toUnixTimestamp(timestamp)) - {t0}, {week}) AS week \
+                 FROM events FINAL \
+                 WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                   AND timestamp < fromUnixTimestamp64Milli(?) \
+                   AND is_crawler = 0 AND visitor_id IS NOT NULL \
+                   AND (? = 0 OR environment_id = ?) \
+                   AND ((? = 0 AND event_type = 'page_view') OR (? = 1 AND event_name = ?)) \
+             ) AS e ON e.vid = c.vid \
+             {segment_join} \
+             WHERE e.ts >= c.first_at \
+             GROUP BY cohort, segment, period \
+             HAVING period >= 0 AND period <= {periods} \
+             SETTINGS join_use_nulls = 1"
+        );
+        let cells = bind_segment(
+            bind_cohort(self.client.query(&cells_sql))
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(read_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
+                .bind(return_named)
+                .bind(return_named)
+                .bind(q.return_event.clone().unwrap_or_default()),
+        )
+        .fetch_all::<RetentionCellRow>()
+        .await
+        .map_err(|e| ch_err("query_retention cells", e))?;
+
+        Ok(crate::types::RetentionMatrix {
+            sizes: sizes
+                .into_iter()
+                .map(|r| crate::types::RetentionCohortSize {
+                    cohort: r.cohort.max(0) as u32,
+                    segment: r.segment,
+                    visitors: r.visitors as i64,
+                })
+                .collect(),
+            cells: cells
+                .into_iter()
+                .map(|r| crate::types::RetentionCell {
+                    cohort: r.cohort.max(0) as u32,
+                    segment: r.segment,
+                    period: r.period.max(0) as u32,
+                    visitors: r.visitors as i64,
+                })
+                .collect(),
+        }
+        .sorted())
     }
 
     async fn query_session_bounce(
@@ -2752,6 +2910,76 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode} mode: second pass failed: {e}"));
             assert!(again.applied.is_empty(), "{mode} mode");
         }
+    }
+
+    /// Same seed and expectations as
+    /// `retention_counts_weekly_cohorts_and_their_returns` on Timescale.
+    #[tokio::test]
+    async fn ch_retention_matches_the_timescale_definition() {
+        use crate::services::events_service::tests::{
+            assert_retention_expectations, RETENTION_SEED,
+        };
+        use crate::services::queries::{RetentionSpec, RetentionSplit};
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let start = now - Duration::days(21);
+        let rows: Vec<SeedRow> = RETENTION_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (key, name, days, crawler, variant))| {
+                let at =
+                    start + Duration::days(*days) + Duration::minutes(i64::from(variant.is_some()));
+                let mut row = make_row(
+                    n as i64 + 1,
+                    40,
+                    &format!("s-{key}-{days}"),
+                    Some(i32::from(*key)),
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    at.timestamp_millis(),
+                );
+                row.is_crawler = u8::from(*crawler);
+                if let Some(v) = variant {
+                    row.props =
+                        serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"})
+                            .to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let spec = |split| RetentionSpec {
+            scope: AnalyticsScope::project(40),
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split,
+            end: now,
+        };
+        let plain = backend
+            .query_retention(spec(None))
+            .await
+            .expect("retention");
+        let split = backend
+            .query_retention(spec(Some(RetentionSplit::FlagVariant {
+                flag_key: "checkout".into(),
+            })))
+            .await
+            .expect("split retention");
+        assert_retention_expectations(&plain, &split);
+        let errors = backend
+            .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
+            .await;
+        assert!(matches!(errors, Err(EventsError::Validation(m)) if m.contains("PostgreSQL")));
     }
 
     /// Same seed and expectations as

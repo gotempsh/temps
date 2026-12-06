@@ -22630,7 +22630,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split';
 
 export type InsightsResponse = {
     count: number;
@@ -35350,6 +35350,76 @@ export type RetentionCleanupReport = {
      */
     schedule_id?: number | null;
 };
+
+export type RetentionCohort = {
+    /**
+     * Monday 00:00 UTC of the cohort's week.
+     */
+    cohort_start: string;
+    /**
+     * Only weeks that have started.
+     */
+    periods: Array<RetentionPeriod>;
+    /**
+     * The flag variant, or `error_in_first_session` /
+     * `no_error_in_first_session`; `None` unsplit or for visitors never
+     * exposed to the flag.
+     */
+    segment?: string | null;
+    visitors: number;
+};
+
+/**
+ * One week after a cohort's week.
+ */
+export type RetentionPeriod = {
+    /**
+     * False while the week has not ended, so the rate can still rise.
+     */
+    complete: boolean;
+    /**
+     * Weeks after the cohort's week; 0 is the cohort's own week.
+     */
+    period: number;
+    /**
+     * `visitors / cohort visitors`.
+     */
+    rate: number;
+    /**
+     * Cohort visitors who did the return event in that week.
+     */
+    visitors: number;
+};
+
+export type RetentionResponse = {
+    /**
+     * Oldest first, then by segment. Weeks without a new visitor are left
+     * out.
+     */
+    cohorts: Array<RetentionCohort>;
+    /**
+     * What a cohort and a return mean, for a caller reading the numbers.
+     */
+    definition: string;
+    flag_key?: string | null;
+    project_id: number;
+    return_event: string;
+    split?: RetentionSplitKind | null;
+    /**
+     * `page_view` or the event name.
+     */
+    start_event: string;
+    window_end: string;
+    /**
+     * Monday of the first cohort.
+     */
+    window_start: string;
+};
+
+/**
+ * How each cohort is split.
+ */
+export type RetentionSplitKind = 'flag_variant' | 'error_in_first_session';
 
 /**
  * A plugin an earlier version installed as an executable. It does not run:
@@ -101086,6 +101156,83 @@ export type ComparePageSpeedConversionResponses = {
 };
 
 export type ComparePageSpeedConversionResponse = ComparePageSpeedConversionResponses[keyof ComparePageSpeedConversionResponses];
+
+export type GetRetentionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The event that puts a visitor in a cohort (its first occurrence).
+         * Default: a page view. Example: `signup`.
+         */
+        start_event?: string;
+        /**
+         * The event that counts as returning. Default: a page view.
+         */
+        return_event?: string;
+        /**
+         * Weekly cohorts, 1 to 12. Default 8.
+         */
+        cohorts?: number;
+        /**
+         * Weeks followed after each cohort's own week, 1 to 12. Default 8.
+         */
+        periods?: number;
+        /**
+         * Any instant in the first cohort's week (weeks start Monday 00:00
+         * UTC). Default: so the last cohort is this week.
+         */
+        start?: string;
+        environment_id?: number;
+        /**
+         * `flag_variant` (with `flag_key`) or `error_in_first_session`.
+         */
+        split?: RetentionSplitKind;
+        flag_key?: string;
+    };
+    url: '/projects/{project_id}/insights/retention';
+};
+
+export type GetRetentionErrors = {
+    /**
+     * Cohorts or periods outside 1 to 12, a first week in the future, or a flag split without flag_key
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The project is cookieless, or the error split is asked of ClickHouse events
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRetentionResponses = {
+    /**
+     * Weekly cohorts and their return rates
+     */
+    200: RetentionResponse;
+};
+
+export type GetRetentionResponse = GetRetentionResponses[keyof GetRetentionResponses];
 
 export type ExplainWhatChangedData = {
     body?: never;

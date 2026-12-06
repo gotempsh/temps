@@ -430,6 +430,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // Request paths are attacker-written, so on an assistant call
     // (AiToolCall) a route is named by method and hash, never its path.
     "explain_what_changed",
+    // Retention (ADR-126 D10): counts and rates per weekly cohort, split by
+    // a flag variant name or an error flag. No visitor or person identifier.
+    "get_retention",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs

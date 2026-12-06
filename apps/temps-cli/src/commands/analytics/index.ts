@@ -30,6 +30,7 @@ import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
 import { registerAnalyticsAiCostCommands } from './ai-cost.js'
 import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
 import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
+import { registerAnalyticsRetentionCommands } from './retention.js'
 import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
@@ -55,6 +56,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsAiCostCommands(analytics)
   registerAnalyticsIncidentImpactCommands(analytics)
   registerAnalyticsWhatChangedCommands(analytics)
+  registerAnalyticsRetentionCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -533,6 +535,9 @@ Examples:
   $ temps analytics experiments start 5 -p my-site
   $ temps analytics experiments results 5 -p my-site
   $ temps analytics experiments safety-set -p my-site --auto-stop on
+
+  Weekly retention, split by a flag variant:
+  $ temps analytics retention -p my-site --start-event signup --split flag_variant --flag-key checkout-button
 
   AI cost per customer and plan (gateway requests tagged user:<user id>):
   $ temps analytics ai-cost -p my-site --plan pro

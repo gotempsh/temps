@@ -20,13 +20,14 @@ use crate::services::events_service::EventsError;
 use crate::services::queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
     EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
+    PropertyTimelineSpec, RetentionSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
     VisitorBucketsSpec,
 };
 use crate::types::{
     AggregatedBucketsResponse, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
     EventCount, EventTimeline, EventTypeBreakdown, PropertyBreakdownResponse,
-    PropertyTimelineResponse, SessionBounceCounts, UniqueCountsResponse, VisitorBucket,
+    PropertyTimelineResponse, RetentionMatrix, SessionBounceCounts, UniqueCountsResponse,
+    VisitorBucket,
 };
 
 /// Read-side analytics queries. Implementations must produce identical
@@ -111,4 +112,7 @@ pub trait AnalyticsEvents: Send + Sync {
         &self,
         q: VisitorBucketsSpec,
     ) -> Result<Vec<VisitorBucket>, EventsError>;
+
+    /// Weekly retention cohorts (ADR-126 D10); see [`RetentionSpec`].
+    async fn query_retention(&self, q: RetentionSpec) -> Result<RetentionMatrix, EventsError>;
 }

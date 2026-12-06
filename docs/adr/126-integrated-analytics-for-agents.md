@@ -337,6 +337,19 @@ its method and a stable hash, never by its path.
   in the first session, or saw a given flag variant. It is a method on the
   `AnalyticsEvents` trait with both implementations. A cookieless project
   gets `retention_unavailable_cookieless`, since a visitor there lasts a day.
+  *Implemented:* `get_retention` (`analytics:read`) over
+  `AnalyticsEvents::query_retention`, with a Timescale and a ClickHouse
+  implementation checked against one seed. Weeks start Monday 00:00 UTC. A
+  visitor's cohort is the week of their first start event within the
+  cohort weeks, so a visitor active before the first week joins the first
+  cohort; reading all history for a "first ever" event would be unbounded.
+  Period 0 is the cohort's own week, and a period is returned once its week
+  has started, flagged incomplete until it ends. The flag split uses the
+  variant in the visitor's first `flag_exposure` of that flag; visitors
+  never exposed form their own row. The error split reads `error_events`,
+  which only PostgreSQL holds, so on ClickHouse events it is
+  `not_supported_on_backend`. A cookieless project gets 422 with type
+  `https://temps.sh/probs/retention-unavailable-cookieless`.
 - **Saved insights:** a name and a typed query definition (retention,
   impact, what-changed, funnel drop-off, breakdown), per project, API only.
 - **CSV export:** breakdowns, event lists and funnels, streamed in pages of

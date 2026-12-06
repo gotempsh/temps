@@ -38,6 +38,7 @@ use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
 use crate::incidents::IncidentImpactService;
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
+use crate::retention::RetentionService;
 use crate::what_changed::WhatChangedService;
 
 pub struct InsightsPlugin;
@@ -113,6 +114,11 @@ impl TempsPlugin for InsightsPlugin {
                 events.clone(),
                 traffic,
             )));
+            context.register_service(Arc::new(RetentionService::new(
+                db.clone(),
+                events.clone(),
+                profile,
+            )));
             context.register_service(impact);
             // Visitors and conversions per window for metric alert rules
             // (ADR-126 D5); the OTel plugin picks it up once every plugin
@@ -184,6 +190,7 @@ impl TempsPlugin for InsightsPlugin {
             ai_cost: context.require_service::<AiCostService>(),
             incidents: context.require_service::<IncidentImpactService>(),
             what_changed: context.require_service::<WhatChangedService>(),
+            retention: context.require_service::<RetentionService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

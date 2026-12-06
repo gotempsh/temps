@@ -17374,6 +17374,7 @@ View project analytics
 - `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
 - `incident-impact` - Visitors, conversions and revenue an alarm or incident cost, against the same hours of earlier weeks
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
+- `retention` - Weekly cohorts and the share of visitors returning each week after
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -18129,6 +18130,25 @@ Why a metric moved: deploys, flag changes, incidents, errors, routes and channel
 | `--end <iso>` | Window end (default now) | - | No |
 | `--goal-id <id>` | The goal for conversion (default the project's first) | - | No |
 | `--limit <n>` | Causes to show (default 10, at most 50) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics retention`
+
+Weekly cohorts and the share of visitors returning each week after
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start-event <name>` | Event that starts a cohort (default a page view) | - | No |
+| `--return-event <name>` | Event that counts as returning (default a page view) | - | No |
+| `--cohorts <n>` | Weekly cohorts, 1 to 12 (default 8) | - | No |
+| `--periods <n>` | Weeks followed after each cohort, 1 to 12 (default 8) | - | No |
+| `--start <iso>` | Any instant in the first cohort's week (default: last cohort is this week) | - | No |
+| `--environment-id <id>` | Only this environment's events | - | No |
+| `--split <kind>` | Split each cohort: flag_variant or error_in_first_session | - | No |
+| `--flag-key <key>` | The flag for --split flag_variant | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

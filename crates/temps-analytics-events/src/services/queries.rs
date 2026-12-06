@@ -261,6 +261,82 @@ pub struct SessionBounceSpec {
     pub scope: AnalyticsScope,
 }
 
+/// Seconds in a retention period (one week).
+pub const RETENTION_PERIOD_SECS: i64 = 604_800;
+/// Most cohorts, and most periods after a cohort's week, one query reads.
+pub const MAX_RETENTION_COHORTS: u32 = 12;
+pub const MAX_RETENTION_PERIODS: u32 = 12;
+
+/// Weekly retention (ADR-126 D10): a visitor joins the cohort of the week
+/// of their first `start_event` in the cohort range
+/// `[start, start + cohorts weeks)`, and counts in period `k` when they did
+/// `return_event` in week `cohort + k` at or after that first event
+/// (period 0 is the cohort's own week), up to `periods` and before `end`.
+/// Crawlers are left out. `None` for an event means a page view.
+#[derive(Debug, Clone)]
+pub struct RetentionSpec {
+    pub scope: AnalyticsScope,
+    pub start: UtcDateTime,
+    pub cohorts: u32,
+    pub periods: u32,
+    pub start_event: Option<String>,
+    pub return_event: Option<String>,
+    pub split: Option<RetentionSplit>,
+    /// Nothing at or after this instant is read (normally now).
+    pub end: UtcDateTime,
+}
+
+impl RetentionSpec {
+    /// End of the cohort range: a visitor's first event must fall before it.
+    pub fn cohort_end(&self) -> UtcDateTime {
+        (self.start + chrono::Duration::seconds(RETENTION_PERIOD_SECS * i64::from(self.cohorts)))
+            .min(self.end)
+    }
+
+    /// End of everything read: the last cohort's last period, or `end`.
+    pub fn read_end(&self) -> UtcDateTime {
+        (self.start
+            + chrono::Duration::seconds(
+                RETENTION_PERIOD_SECS * i64::from(self.cohorts + self.periods),
+            ))
+        .min(self.end)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_RETENTION_COHORTS).contains(&self.cohorts) {
+            return Err(format!(
+                "cohorts must be between 1 and {MAX_RETENTION_COHORTS} (got {})",
+                self.cohorts
+            ));
+        }
+        if !(1..=MAX_RETENTION_PERIODS).contains(&self.periods) {
+            return Err(format!(
+                "periods must be between 1 and {MAX_RETENTION_PERIODS} (got {})",
+                self.periods
+            ));
+        }
+        if self.start >= self.end {
+            return Err(format!(
+                "the first cohort starts at {} which is not before {}",
+                self.start, self.end
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How each cohort is split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionSplit {
+    /// By the variant of `flag_key` in the visitor's first `flag_exposure`
+    /// event in the read range; `None` for visitors never exposed.
+    FlagVariant { flag_key: String },
+    /// By whether an error event of the visitor fell in their first
+    /// session (from its first event to five minutes after its last).
+    /// Error events live in PostgreSQL only.
+    ErrorInFirstSession,
+}
+
 /// Distinct visitors with a page view per `bucket_secs` bucket over
 /// `[start, end)`, buckets aligned to the Unix epoch, crawlers left out: the
 /// same definition as the `visitors` unique count, so an alert baseline and
