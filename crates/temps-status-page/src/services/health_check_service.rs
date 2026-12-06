@@ -332,8 +332,10 @@ fn managed_probe_base(generated_url: &str) -> Result<String, StatusPageError> {
 /// rather than the address visitors use.
 ///
 /// The exception is an app whose containers run on a worker and that has a
-/// public address: a control plane that cannot route to that worker would
-/// call a healthy app Down, so it keeps asking at the address as before.
+/// public address (a custom domain, a tunnel host, or its generated host
+/// when that one is reachable): a control plane that cannot route to that
+/// worker would call a healthy app Down, so it keeps asking at the address
+/// as before.
 /// (Without an address, the worker's own runtime health answers: ADR-096.)
 fn managed_probes_locally(is_managed: bool, on_worker: bool, has_public_primary: bool) -> bool {
     is_managed && !(on_worker && has_public_primary)
@@ -870,6 +872,25 @@ fn primary_probe_url(address: Option<&EnvironmentAddress>) -> Option<String> {
         AddressKind::CustomDomain | AddressKind::TunnelHost => Some(https_url(&primary.address)),
         AddressKind::Generated | AddressKind::Private => None,
     }
+}
+
+/// Whether the primary address is one the public opens: a custom domain, a
+/// tunnel host, or the generated host when that is the reachable one. An
+/// address only a private network can open is not.
+fn has_public_primary(address: Option<&EnvironmentAddress>) -> bool {
+    address
+        .and_then(|address| address.primary.as_ref())
+        .is_some_and(|primary| primary.kind != AddressKind::Private)
+}
+
+/// Why the URL a monitor probes could not be told. Formatted only where the
+/// check is recorded and logged.
+#[derive(Debug, thiserror::Error)]
+enum ProbeUrlError {
+    #[error("{0:?}")]
+    Config(temps_config::ConfigServiceError),
+    #[error(transparent)]
+    Probe(#[from] StatusPageError),
 }
 
 /// Only a settled absence of ingress permits substituting runtime health.
@@ -1413,7 +1434,8 @@ impl HealthCheckService {
             .as_ref()
             .is_some_and(EnvironmentAddress::has_no_address);
         let primary_url = primary_probe_url(address.as_ref());
-        let has_worker = if no_address || (monitor.is_managed && primary_url.is_some()) {
+        let public_primary = has_public_primary(address.as_ref());
+        let has_worker = if no_address || (monitor.is_managed && public_primary) {
             deployment_containers::Entity::find()
                 .filter(deployment_containers::Column::DeploymentId.eq(current_deployment_id))
                 .filter(deployment_containers::Column::DeletedAt.is_null())
@@ -1488,21 +1510,22 @@ impl HealthCheckService {
         // keeps probing the address visitors use: the primary one, else the
         // generated URL.
         let through_local_proxy =
-            managed_probes_locally(monitor.is_managed, has_worker, primary_url.is_some());
-        let public_url = if through_local_proxy {
-            config_service
-                .get_deployment_url_by_slug_with_source(&environment.subdomain)
-                .await
-                .map_err(|error| format!("{error:?}"))
-                .and_then(|(url, _)| managed_probe_base(&url).map_err(|error| error.to_string()))
-        } else {
-            match primary_url {
-                Some(url) => Ok(url),
-                None => config_service
+            managed_probes_locally(monitor.is_managed, has_worker, public_primary);
+        let public_url: Result<String, ProbeUrlError> = match primary_url {
+            Some(url) if !through_local_proxy => Ok(url),
+            _ => {
+                let generated = config_service
                     .get_deployment_url_by_slug_with_source(&environment.subdomain)
                     .await
                     .map(|(url, _)| url)
-                    .map_err(|error| format!("{error:?}")),
+                    .map_err(ProbeUrlError::Config);
+                if through_local_proxy {
+                    generated.and_then(|url| Ok(managed_probe_base(&url)?))
+                } else {
+                    // An app on a worker whose reachable address is the
+                    // generated one: asked at that address, as before.
+                    generated
+                }
             }
         };
         let health_url = match public_url {
@@ -2742,8 +2765,29 @@ mod tests {
     }
 
     #[test]
+    fn a_public_primary_is_any_address_the_public_opens() {
+        for kind in [
+            AddressKind::CustomDomain,
+            AddressKind::TunnelHost,
+            AddressKind::Generated,
+        ] {
+            assert!(
+                has_public_primary(Some(&settled(Some(("x.example.dev", kind)), None))),
+                "{kind:?}"
+            );
+        }
+        assert!(!has_public_primary(Some(&settled(
+            Some(("x.example.dev", AddressKind::Private)),
+            None
+        ))));
+        // No reachable address, or none told.
+        assert!(!has_public_primary(Some(&settled(None, Some("nothing")))));
+        assert!(!has_public_primary(None));
+    }
+
+    #[test]
     fn a_managed_monitor_asks_this_machines_own_proxy_whatever_the_address() {
-        // Run here: with no address, with a generated one, with a public one.
+        // Run here: with no address, with a private one, with a public one.
         assert!(managed_probes_locally(true, false, false));
         assert!(managed_probes_locally(true, false, true));
         // On a worker without a public address: here too, as before.
@@ -4790,6 +4834,62 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .expect("a check was emitted");
+        assert_eq!(check.status, "major_outage", "{check:?}");
+        assert!(
+            check
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("DNS resolution failed")),
+            "{check:?}"
+        );
+    }
+
+    /// The same for an app on a worker whose reachable address is the
+    /// generated one: it is asked at that address, as before, not through
+    /// this machine's proxy.
+    #[tokio::test]
+    async fn an_app_on_a_worker_with_a_generated_public_address_is_still_asked_at_that_address() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let mut monitor = make_monitor(1, Some(1));
+        monitor.is_managed = true;
+        let on_a_worker: deployment_containers::Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "deployment_id": 1, "container_id": "c1", "container_name": "web",
+            "health_state": "healthy", "created_at": Utc::now(), "deployed_at": Utc::now(),
+            "node_id": 3
+        }))
+        .expect("a container row");
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![make_env(1, false)]])
+            .append_query_results([vec![health_probe_deployment()]])
+            .append_query_results([vec![on_a_worker]])
+            .append_query_results([vec![health_probe_counts(1, 1)]])
+            .append_query_results([vec![settings_row(temps_config::AppSettings {
+                preview_domain: "apps.example.invalid".into(),
+                ..temps_config::AppSettings::default()
+            })]]);
+        let db = Arc::new(persisted_check(db, &monitor, "major_outage").into_connection());
+        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(FixedAddress(settled(
+            Some(("shop.apps.example.invalid", AddressKind::Generated)),
+            None,
+        )));
+        let queue = Arc::new(CaptureCheck::default());
+        HealthCheckService::check_monitor_with(
+            db.clone(),
+            test_config_service(&db, "postgres://localhost/test"),
+            monitor,
+            queue.clone(),
+            ProbeLookups::with_addresses(addresses),
+        )
+        .await
+        .expect("the outage is recorded");
+        let check = queue
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .expect("a check was emitted");
+        // The name was resolved, which a probe through this machine's own
+        // proxy never does.
         assert_eq!(check.status, "major_outage", "{check:?}");
         assert!(
             check
