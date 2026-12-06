@@ -1158,7 +1158,8 @@ impl ReachabilityService {
             }
         }))
         .await;
-        self.judge_certificates(environment_id, judged).await
+        self.judge_certificates(environment_id, judged, directs)
+            .await
     }
 
     /// The last word on the addresses Temps serves over HTTPS itself:
@@ -1172,6 +1173,7 @@ impl ReachabilityService {
         &self,
         environment_id: i32,
         judged: Vec<(AddressReachability, Resolution)>,
+        directs: &[DirectIngress],
     ) -> Vec<AddressReachability> {
         let unjudged = |judged: Vec<(AddressReachability, Resolution)>| {
             judged.into_iter().map(|(verdict, _)| verdict).collect()
@@ -1183,7 +1185,7 @@ impl ReachabilityService {
             Ok(install) => install,
             Err(error) => {
                 warn!(%error, "could not tell who ends TLS; certificates were not judged");
-                return certificate_check::unread(judged, None);
+                return certificate_check::unread(judged, None, directs);
             }
         };
         let hosts: Vec<String> = judged
@@ -1200,11 +1202,11 @@ impl ReachabilityService {
         };
         match read.await {
             Ok((rows, added)) => {
-                certificate_check::judge_all(judged, &install, &rows, &added, Utc::now())
+                certificate_check::judge_all(judged, &install, directs, &rows, &added, Utc::now())
             }
             Err(error) => {
                 warn!(%error, "could not read the stored certificates; they were not judged");
-                certificate_check::unread(judged, Some(&install))
+                certificate_check::unread(judged, Some(&install), directs)
             }
         }
     }
@@ -1220,7 +1222,8 @@ impl ReachabilityService {
         let external_url = settings.external_url.as_deref();
         // Only an install that links its apps over plain HTTP has to ask
         // the environment whether it redirects to HTTPS all the same.
-        let force_https = if certificate_check::generated_hosts_use_https(external_url) {
+        let generated_links_https = certificate_check::generated_hosts_use_https(external_url);
+        let force_https = if generated_links_https {
             None
         } else {
             environments::Entity::find_by_id(environment_id)
@@ -1235,6 +1238,7 @@ impl ReachabilityService {
             external_tls,
             on_demand: settings.on_demand_zone().ok(),
             generated: certificate_check::generated_hosts(external_url, force_https),
+            generated_links_https,
         })
     }
 

@@ -1358,6 +1358,7 @@ async fn a_certificate_that_expires_breaks_the_address_once_and_raises_one_alarm
         external_tls: false,
         on_demand: None,
         generated: crate::reachability::certificate_check::GeneratedHosts::Https,
+        generated_links_https: true,
     };
     let now = chrono::Utc::now();
     let served = |expires: chrono::DateTime<chrono::Utc>| {
@@ -1381,6 +1382,7 @@ async fn a_certificate_that_expires_breaks_the_address_once_and_raises_one_alarm
         judge_all(
             judged,
             &install,
+            &[],
             &stored,
             &std::collections::HashMap::new(),
             now,

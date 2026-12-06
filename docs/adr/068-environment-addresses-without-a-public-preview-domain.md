@@ -184,7 +184,12 @@ into one colour.
   is stored and with no network: the certificate the proxy would serve for
   the name, exact or the one-label wildcard (with both stored the proxy
   may answer with either, so an address is called broken only when neither
-  is valid). None, or an expired one, is
+  is valid). A worker's direct ingress is judged by what it is sent: the
+  certificate named exactly like the address, while its row serves, and
+  never a wildcard, whose key is not given to a worker. It issues none on
+  demand and does not send plain HTTP on to HTTPS, so its generated host
+  is an HTTPS address only where generated hosts are linked over HTTPS.
+  None, or an expired one, is
   not reachable; one being issued, or a custom domain added in the last 15
   minutes that has none yet, is checking (a generated host with none counts
   as being issued only when on-demand TLS admits its name, a direct

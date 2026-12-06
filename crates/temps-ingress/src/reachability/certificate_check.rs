@@ -6,10 +6,14 @@
 //! DNS pointing at Temps says a visitor arrives; it does not say the HTTPS
 //! handshake works. For an address whose TLS ends at this Temps (the control
 //! plane's proxy or a worker's direct ingress), this reads the certificate
-//! the proxy would serve for the name from what Temps stores, with no
-//! network: the row named exactly like the address, else the one-label
-//! wildcard covering it, each only when it holds a certificate and its key
+//! that listener would serve for the name from what Temps stores, with no
+//! network ([`Listener`]). The control plane's proxy serves the row named
+//! exactly like the address, else the one-label wildcard covering it, each
+//! only when it holds a certificate and its key
 //! ([`temps_entities::domains::wildcard_covering`], the proxy's own rule).
+//! A worker is only ever sent the row named exactly like the address, and
+//! only while that row's status is one that serves: never a wildcard, whose
+//! key would let it answer for every other name of the zone.
 //!
 //! - no certificate covers the name: not reachable;
 //! - the covering certificate expired: not reachable;
@@ -37,7 +41,7 @@ use sea_orm::{
 };
 use temps_entities::{domains, project_custom_domains};
 
-use super::compute::Resolution;
+use super::compute::{direct_for, DirectIngress, Resolution};
 use super::model::{
     ActionKind, AddressReachability, AddressSource, Audience, FindingKind, FindingLevel,
     ReachAction, ReachFinding, ReachState,
@@ -78,7 +82,39 @@ pub struct StoredCertificate {
     pub failure: Option<String>,
 }
 
-/// The rows the proxy would look at for one name.
+/// The listener of Temps that ends TLS for an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Listener {
+    /// The control plane's proxy. It reads every stored certificate, a
+    /// wildcard included, issues one on demand for a generated host, and
+    /// sends plain HTTP on to HTTPS by the install's rule.
+    #[default]
+    ControlPlane,
+    /// A worker's direct ingress. It is sent the certificate named exactly
+    /// like an address it serves and no other (route sync refuses to export
+    /// a wildcard key to a worker), it issues none itself, and it answers
+    /// plain HTTP without sending the visitor on to HTTPS.
+    Worker,
+}
+
+impl Listener {
+    /// The listener the DNS answer of an address points at, by the rule the
+    /// address was called reachable with ([`direct_for`]). An answer that
+    /// names no listener of Temps' own (a record Temps manages) is taken as
+    /// the control plane's.
+    pub fn of(resolution: &Resolution, directs: &[DirectIngress]) -> Self {
+        match resolution {
+            Resolution::Ips(ips)
+                if direct_for(directs, ips).is_some_and(|direct| direct.node_id.is_some()) =>
+            {
+                Self::Worker
+            }
+            _ => Self::ControlPlane,
+        }
+    }
+}
+
+/// The rows stored for one name, and the listener that would serve them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CertificateFacts {
     /// The row named exactly like the address.
@@ -88,6 +124,8 @@ pub struct CertificateFacts {
     /// When the address was added, for a custom domain: one added a moment
     /// ago has not had the time to get a certificate.
     pub added: Option<DateTime<Utc>>,
+    /// Who ends TLS for the address.
+    pub listener: Listener,
 }
 
 impl CertificateFacts {
@@ -102,7 +140,14 @@ impl CertificateFacts {
             exact: named(host),
             wildcard: domains::wildcard_covering(host).and_then(|name| named(&name)),
             added: None,
+            listener: Listener::ControlPlane,
         }
+    }
+
+    /// The same rows, for an address `listener` ends TLS for.
+    pub fn served_from(mut self, listener: Listener) -> Self {
+        self.listener = listener;
+        self
     }
 
     /// The same rows, for an address added at `added`.
@@ -111,11 +156,32 @@ impl CertificateFacts {
         self
     }
 
-    /// The exact row and the wildcard row, the exact one first.
+    /// The rows the listener looks at: the exact row and the wildcard row,
+    /// the exact one first, and for a worker the exact row alone.
     fn rows(&self) -> impl Iterator<Item = &StoredCertificate> {
-        [self.exact.as_ref(), self.wildcard.as_ref()]
-            .into_iter()
-            .flatten()
+        let wildcard = match self.listener {
+            Listener::ControlPlane => self.wildcard.as_ref(),
+            Listener::Worker => None,
+        };
+        [self.exact.as_ref(), wildcard].into_iter().flatten()
+    }
+
+    /// Whether the listener can answer a handshake with `row`. The control
+    /// plane's proxy serves any row holding a certificate and its key,
+    /// whatever its status. A worker is sent one only while its status is
+    /// one that serves (`domains::CERT_SERVING_STATUSES`).
+    fn can_serve(&self, row: &StoredCertificate) -> bool {
+        row.served
+            && match self.listener {
+                Listener::ControlPlane => true,
+                Listener::Worker => domains::CERT_SERVING_STATUSES.contains(&row.status.as_str()),
+            }
+    }
+
+    /// A worker serves the address, and the only certificate stored that
+    /// covers it is a wildcard, which a worker is never sent.
+    fn only_a_wildcard_on_a_worker(&self) -> bool {
+        self.listener == Listener::Worker && self.wildcard.as_ref().is_some_and(|row| row.served)
     }
 
     /// The certificate the address is judged by, among those a handshake
@@ -126,10 +192,11 @@ impl CertificateFacts {
     /// in its memory for another name of the zone, so with both stored
     /// either may be what a visitor gets. The first that has not expired
     /// is taken, the exact one first: an address is not called broken over
-    /// a certificate its visitors may not be given.
+    /// a certificate its visitors may not be given. A worker has the exact
+    /// one or none.
     fn served(&self, now: DateTime<Utc>) -> Option<&StoredCertificate> {
         let unexpired = |row: &&StoredCertificate| row.expires.is_none_or(|on| on > now);
-        let mut servable = self.rows().filter(|row| row.served);
+        let mut servable = self.rows().filter(|row| self.can_serve(row));
         let first = servable.next()?;
         if unexpired(&first) {
             return Some(first);
@@ -163,9 +230,24 @@ pub struct Install {
     /// generated host under it gets its certificate when it is first
     /// needed.
     pub on_demand: Option<String>,
-    /// How the environment's generated hosts are opened
-    /// ([`generated_hosts`]).
+    /// How the environment's generated hosts are opened when the control
+    /// plane's proxy serves them ([`generated_hosts`]).
     pub generated: GeneratedHosts,
+    /// Whether generated hosts are linked over HTTPS
+    /// ([`generated_hosts_use_https`]). A worker never sends plain HTTP on
+    /// to HTTPS, so that alone says how one it serves is opened.
+    pub generated_links_https: bool,
+}
+
+impl Install {
+    /// How a generated host served by `listener` is opened.
+    pub fn generated_on(&self, listener: Listener) -> GeneratedHosts {
+        match listener {
+            Listener::ControlPlane => self.generated,
+            Listener::Worker if self.generated_links_https => GeneratedHosts::Https,
+            Listener::Worker => GeneratedHosts::PlainHttp,
+        }
+    }
 }
 
 /// The certificate visitors of an address get.
@@ -187,6 +269,9 @@ pub enum Certificate {
     Missing {
         failure: Option<String>,
     },
+    /// A wildcard certificate covers the name, but a worker serves the
+    /// address and is only ever sent one named exactly like it.
+    WildcardOnly,
     /// The address is served over plain HTTP: there is none to judge.
     PlainHttp,
 }
@@ -239,7 +324,7 @@ pub fn certificate(
     // certificate is stored for it: from then on plain HTTP is sent on to
     // HTTPS, and an expired certificate there keeps visitors out.
     let plain_http = generated
-        && match install.generated {
+        && match install.generated_on(facts.listener) {
             GeneratedHosts::Https => false,
             GeneratedHosts::HttpsWhenStored => served.is_none(),
             GeneratedHosts::PlainHttp => true,
@@ -269,16 +354,26 @@ pub fn certificate(
     if being_issued {
         return Certificate::Issuing;
     }
+    let failed = |row: &StoredCertificate| {
+        row.failure
+            .as_deref()
+            .is_some_and(|failure| !failure.trim().is_empty())
+    };
     match facts.rows().next() {
-        Some(row) => Certificate::Missing {
+        // An attempt for the name itself failed: that is what to look at.
+        Some(row) if failed(row) || !facts.only_a_wildcard_on_a_worker() => Certificate::Missing {
             failure: row.failure.clone(),
         },
+        Some(_) => Certificate::WildcardOnly,
         // Nothing was asked for it yet, and it was only just added.
         None if facts.added.is_some_and(within_window) => Certificate::JustAdded,
+        None if facts.only_a_wildcard_on_a_worker() => Certificate::WildcardOnly,
         // On-demand TLS issues it when the name is first needed, and only
         // for a name its zone admits: the proxy starts no order for any
-        // other, so that one has no certificate and none is coming.
+        // other, so that one has no certificate and none is coming. Only
+        // the control plane's proxy issues that way.
         None if generated
+            && facts.listener == Listener::ControlPlane
             && install
                 .on_demand
                 .as_deref()
@@ -296,6 +391,7 @@ const OWN_LISTENER: Install = Install {
     external_tls: false,
     on_demand: None,
     generated: GeneratedHosts::Https,
+    generated_links_https: true,
 };
 
 /// Whether any of these verdicts could be about a certificate Temps
@@ -312,6 +408,7 @@ pub fn served_by_temps(judged: &[(AddressReachability, Resolution)]) -> bool {
 pub fn judge_all(
     judged: Vec<(AddressReachability, Resolution)>,
     install: &Install,
+    directs: &[DirectIngress],
     rows: &[(String, StoredCertificate)],
     added: &HashMap<i32, DateTime<Utc>>,
     now: DateTime<Utc>,
@@ -322,11 +419,13 @@ pub fn judge_all(
             if !applies(&verdict, &resolution, install) {
                 return verdict;
             }
-            let facts = CertificateFacts::for_host(&verdict.address, rows).added_at(
-                verdict
-                    .custom_domain_id
-                    .and_then(|id| added.get(&id).copied()),
-            );
+            let facts = CertificateFacts::for_host(&verdict.address, rows)
+                .added_at(
+                    verdict
+                        .custom_domain_id
+                        .and_then(|id| added.get(&id).copied()),
+                )
+                .served_from(Listener::of(&resolution, directs));
             let certificate = certificate(&verdict.address, &facts, verdict.source, install, now);
             self::judged(verdict, certificate)
         })
@@ -341,13 +440,15 @@ pub fn judge_all(
 pub fn unread(
     judged: Vec<(AddressReachability, Resolution)>,
     install: Option<&Install>,
+    directs: &[DirectIngress],
 ) -> Vec<AddressReachability> {
     let install = install.unwrap_or(&OWN_LISTENER);
     judged
         .into_iter()
         .map(|(mut verdict, resolution)| {
             let plain_http = verdict.source == AddressSource::Generated
-                && install.generated == GeneratedHosts::PlainHttp;
+                && install.generated_on(Listener::of(&resolution, directs))
+                    == GeneratedHosts::PlainHttp;
             if verdict.state == ReachState::Reachable
                 && !plain_http
                 && applies(&verdict, &resolution, install)
@@ -566,6 +667,15 @@ pub fn judged(mut verdict: AddressReachability, certificate: Certificate) -> Add
             };
             verdict.action = Some(open_certificates());
         }
+        Certificate::WildcardOnly => {
+            verdict.state = ReachState::NotReachable;
+            verdict.reason = format!(
+                "No certificate is stored for {host} itself. A wildcard certificate covers it, \
+                 but the worker that serves {host} is only given a certificate issued for that \
+                 exact name."
+            );
+            verdict.action = Some(open_certificates());
+        }
     }
     verdict
 }
@@ -606,7 +716,36 @@ mod tests {
         external_tls: false,
         on_demand: None,
         generated: GeneratedHosts::Https,
+        generated_links_https: true,
     };
+
+    /// The control plane's proxy at 203.0.113.7 and a worker's direct
+    /// ingress at 203.0.113.20.
+    fn listeners() -> Vec<DirectIngress> {
+        let listener = |name: &str, node_id: Option<i32>, ip: &str| DirectIngress {
+            name: name.into(),
+            node_id,
+            ips: vec![ip.parse().expect("an address")],
+            takes_port_80: true,
+            check_failed: None,
+        };
+        vec![
+            listener("control-plane", None, "203.0.113.7"),
+            listener("worker-1", Some(4), "203.0.113.20"),
+        ]
+    }
+
+    fn at_the_worker() -> Resolution {
+        Resolution::Ips(vec!["203.0.113.20".parse().expect("an address")])
+    }
+
+    /// A custom domain whose DNS points at the worker.
+    fn on_the_worker(source: AddressSource) -> AddressReachability {
+        let mut verdict = direct(source);
+        verdict.way_in = Some("direct:worker-1".into());
+        verdict.reason = "DNS points at worker-1 (203.0.113.20).".into();
+        verdict
+    }
 
     fn stored(status: &str, served: bool, expires_in_days: Option<i64>) -> StoredCertificate {
         StoredCertificate {
@@ -909,6 +1048,7 @@ mod tests {
             exact: Some(stored("on_demand_failed", false, None)),
             wildcard: None,
             added: None,
+            listener: Listener::ControlPlane,
         };
         assert_eq!(
             certificate(
@@ -1028,7 +1168,7 @@ mod tests {
         let judged = vec![(tunnel.clone(), Resolution::Skipped)];
         assert!(!served_by_temps(&judged));
         assert_eq!(
-            judge_all(judged, &OWN_TLS, &[], &HashMap::new(), now()),
+            judge_all(judged, &OWN_TLS, &listeners(), &[], &HashMap::new(), now()),
             vec![tunnel]
         );
     }
@@ -1042,7 +1182,14 @@ mod tests {
         let stored = rows(&[(HOST, stored("active", true, Some(-30)))]);
         let judged = vec![(fronted.clone(), at_this_server())];
         assert_eq!(
-            judge_all(judged, &OWN_TLS, &stored, &HashMap::new(), now()),
+            judge_all(
+                judged,
+                &OWN_TLS,
+                &listeners(),
+                &stored,
+                &HashMap::new(),
+                now()
+            ),
             vec![fronted]
         );
     }
@@ -1060,7 +1207,7 @@ mod tests {
         let judged = vec![(local.clone(), Resolution::Skipped)];
         assert!(!served_by_temps(&judged), "nothing is read for it");
         assert_eq!(
-            judge_all(judged, &OWN_TLS, &[], &HashMap::new(), now()),
+            judge_all(judged, &OWN_TLS, &listeners(), &[], &HashMap::new(), now()),
             vec![local]
         );
     }
@@ -1079,7 +1226,14 @@ mod tests {
             (custom, at_this_server()),
         ];
         assert!(served_by_temps(&judged));
-        let judged = judge_all(judged, &OWN_TLS, &stored, &HashMap::new(), now());
+        let judged = judge_all(
+            judged,
+            &OWN_TLS,
+            &listeners(),
+            &stored,
+            &HashMap::new(),
+            now(),
+        );
         assert_eq!(judged[0], generated);
         assert_eq!(judged[1].state, ReachState::NotReachable);
     }
@@ -1092,7 +1246,7 @@ mod tests {
             let added = HashMap::from([(7, now() - Duration::minutes(added_minutes_ago))]);
             let judged = vec![(custom, at_this_server())];
             assert_eq!(custom_domains_judged(&judged, &OWN_TLS), [7]);
-            judge_all(judged, &OWN_TLS, &rows(stored), &added, now()).remove(0)
+            judge_all(judged, &OWN_TLS, &listeners(), &rows(stored), &added, now()).remove(0)
         };
         // Nothing was asked for it yet: not an outage, and the way to ask.
         let fresh = judge(ISSUANCE_WINDOW_MINUTES - 1, &[]);
@@ -1222,6 +1376,220 @@ mod tests {
         assert_eq!(verdict, direct(AddressSource::CustomDomain));
     }
 
+    /// A worker's direct ingress is only ever sent the certificate named
+    /// exactly like an address it serves: route sync refuses to export a
+    /// wildcard key to a worker. The same rows that make an address
+    /// reachable on the control plane leave it without a certificate there.
+    #[test]
+    fn a_worker_is_judged_by_the_certificate_named_for_the_address_alone() {
+        let judge = |resolution: Resolution, stored: &[(&str, StoredCertificate)]| {
+            let verdict = match &resolution {
+                at if *at == at_the_worker() => on_the_worker(AddressSource::CustomDomain),
+                _ => direct(AddressSource::CustomDomain),
+            };
+            judge_all(
+                vec![(verdict, resolution)],
+                &OWN_TLS,
+                &listeners(),
+                &rows(stored),
+                &HashMap::new(),
+                now(),
+            )
+            .remove(0)
+        };
+        let wildcard = ("*.example.com", stored("active", true, Some(60)));
+
+        // Only the wildcard covers it: the control plane serves that one.
+        let here = judge(at_this_server(), std::slice::from_ref(&wildcard));
+        assert_eq!(here.state, ReachState::Reachable);
+        // The worker is never given it, and the reason says so.
+        let there = judge(at_the_worker(), std::slice::from_ref(&wildcard));
+        assert_eq!(there.state, ReachState::NotReachable);
+        assert_eq!(
+            there.reason,
+            "No certificate is stored for shop.example.com itself. A wildcard certificate \
+             covers it, but the worker that serves shop.example.com is only given a \
+             certificate issued for that exact name."
+        );
+        assert_eq!(
+            there.action.as_ref().and_then(|a| a.href.as_deref()),
+            Some(CERTIFICATES_PATH)
+        );
+
+        // A valid wildcard does not hide the expired certificate the worker
+        // answers with.
+        let expired = (HOST, stored("active", true, Some(-6)));
+        let here = judge(at_this_server(), &[expired.clone(), wildcard.clone()]);
+        assert_eq!(here.state, ReachState::Reachable);
+        let there = judge(at_the_worker(), &[expired, wildcard.clone()]);
+        assert_eq!(there.state, ReachState::NotReachable);
+        assert_eq!(
+            there.reason,
+            "The certificate for shop.example.com expired on 30 November 2026."
+        );
+
+        // With its own valid certificate the worker serves it.
+        let own = (HOST, stored("active", true, Some(60)));
+        let there = judge(at_the_worker(), &[own, wildcard.clone()]);
+        assert_eq!(there, on_the_worker(AddressSource::CustomDomain));
+
+        // An order for the wildcard brings the worker nothing; one for the
+        // name itself does.
+        let mut order = stored("pending_dns", false, None);
+        order.updated_at = now() - Duration::minutes(2);
+        let there = judge(at_the_worker(), &[("*.example.com", order.clone())]);
+        assert_eq!(there.state, ReachState::NotReachable);
+        assert_eq!(there.reason, "No certificate covers shop.example.com.");
+        let there = judge(at_the_worker(), &[(HOST, order), wildcard.clone()]);
+        assert_eq!(there.state, ReachState::Checking);
+
+        // A failed attempt for the name itself is what to look at, even
+        // with a wildcard stored.
+        let mut failed = stored("failed", false, None);
+        failed.failure = Some("the name did not resolve".into());
+        let there = judge(at_the_worker(), &[(HOST, failed), wildcard]);
+        assert_eq!(
+            there.reason,
+            "No certificate covers shop.example.com. The last attempt to issue one failed: \
+             the name did not resolve"
+        );
+    }
+
+    /// A worker is sent a certificate only while its row's status is one
+    /// that serves. The control plane's proxy keeps answering with a stored
+    /// certificate whatever the status of its row.
+    #[test]
+    fn a_worker_is_sent_a_certificate_only_while_its_row_serves() {
+        let with = |listener: Listener, status: &str| {
+            let facts =
+                CertificateFacts::for_host(HOST, &rows(&[(HOST, stored(status, true, Some(60)))]))
+                    .served_from(listener);
+            certificate(HOST, &facts, AddressSource::CustomDomain, &OWN_TLS, now())
+        };
+        for serving in domains::CERT_SERVING_STATUSES {
+            assert_eq!(
+                with(Listener::Worker, serving),
+                Certificate::Valid,
+                "{serving}"
+            );
+        }
+        // An order that failed long ago, with the earlier certificate kept.
+        assert_eq!(with(Listener::ControlPlane, "failed"), Certificate::Valid);
+        assert_eq!(
+            with(Listener::Worker, "failed"),
+            Certificate::Missing { failure: None }
+        );
+    }
+
+    /// A worker issues no certificate on demand and never sends plain HTTP
+    /// on to HTTPS: its generated host is an HTTPS address only when the
+    /// install links generated hosts over HTTPS.
+    #[test]
+    fn a_generated_host_on_a_worker_follows_how_the_worker_serves_it() {
+        let nothing = |listener: Listener| CertificateFacts::default().served_from(listener);
+        let judge = |listener: Listener, install: &Install| {
+            certificate(
+                HOST,
+                &nothing(listener),
+                AddressSource::Generated,
+                install,
+                now(),
+            )
+        };
+        // Linked over HTTPS, in the zone on-demand TLS issues in: the
+        // control plane gets it a certificate at the first visit, a worker
+        // never does.
+        let on_demand = Install {
+            on_demand: Some("example.com".into()),
+            ..OWN_TLS
+        };
+        assert_eq!(
+            judge(Listener::ControlPlane, &on_demand),
+            Certificate::Issuing
+        );
+        assert_eq!(
+            judge(Listener::Worker, &on_demand),
+            Certificate::Missing { failure: None }
+        );
+        // Linked over plain HTTP on an install whose proxy sends every app
+        // on to HTTPS: the worker answers plain HTTP as it is.
+        let redirected = Install {
+            generated: GeneratedHosts::Https,
+            generated_links_https: false,
+            ..OWN_TLS
+        };
+        assert_eq!(
+            judge(Listener::ControlPlane, &redirected),
+            Certificate::Missing { failure: None }
+        );
+        assert_eq!(judge(Listener::Worker, &redirected), Certificate::PlainHttp);
+        // An expired certificate stored for it changes nothing there.
+        let expired =
+            CertificateFacts::for_host(HOST, &rows(&[(HOST, stored("active", true, Some(-1)))]))
+                .served_from(Listener::Worker);
+        assert_eq!(
+            certificate(HOST, &expired, AddressSource::Generated, &redirected, now()),
+            Certificate::PlainHttp
+        );
+        // A custom domain is HTTPS wherever it is served.
+        assert!(matches!(
+            certificate(
+                HOST,
+                &expired,
+                AddressSource::CustomDomain,
+                &redirected,
+                now()
+            ),
+            Certificate::Expired { .. }
+        ));
+
+        // The same rule when what is stored could not be read: the plain
+        // HTTP host stays reachable, the HTTPS one cannot be told about.
+        let judged = || vec![(on_the_worker(AddressSource::Generated), at_the_worker())];
+        assert_eq!(
+            unread(judged(), Some(&redirected), &listeners())[0].state,
+            ReachState::Reachable
+        );
+        assert_eq!(
+            unread(judged(), Some(&OWN_TLS), &listeners())[0].state,
+            ReachState::Unknown
+        );
+    }
+
+    /// Which listener an address is served by is read from where its DNS
+    /// points, as the address was called reachable: the control plane when
+    /// the answer names both, and when it names no listener of Temps' own.
+    #[test]
+    fn the_listener_is_the_one_dns_points_at() {
+        let ips = |addresses: &[&str]| {
+            Resolution::Ips(
+                addresses
+                    .iter()
+                    .map(|ip| ip.parse().expect("an address"))
+                    .collect(),
+            )
+        };
+        let listeners = listeners();
+        assert_eq!(
+            Listener::of(&at_this_server(), &listeners),
+            Listener::ControlPlane
+        );
+        assert_eq!(Listener::of(&at_the_worker(), &listeners), Listener::Worker);
+        assert_eq!(
+            Listener::of(&ips(&["203.0.113.20", "203.0.113.7"]), &listeners),
+            Listener::ControlPlane
+        );
+        assert_eq!(
+            Listener::of(&ips(&["198.51.100.9"]), &listeners),
+            Listener::ControlPlane
+        );
+        assert_eq!(
+            Listener::of(&Resolution::Skipped, &listeners),
+            Listener::ControlPlane
+        );
+        assert_eq!(Listener::of(&at_the_worker(), &[]), Listener::ControlPlane);
+    }
+
     #[test]
     fn a_signed_in_address_served_here_is_judged_by_its_certificate() {
         let mut signed_in = direct(AddressSource::CustomDomain);
@@ -1236,6 +1604,7 @@ mod tests {
             judge_all(
                 vec![(verdict.clone(), at_this_server())],
                 &OWN_TLS,
+                &listeners(),
                 stored,
                 &HashMap::new(),
                 now(),
@@ -1272,7 +1641,7 @@ mod tests {
             ]
         };
         // Reachable would end an outage its certificate opened.
-        let unread_all = unread(judged(), None);
+        let unread_all = unread(judged(), None, &listeners());
         assert_eq!(unread_all[0].state, ReachState::Unknown);
         assert!(
             unread_all[0]
@@ -1288,7 +1657,7 @@ mod tests {
             generated: GeneratedHosts::PlainHttp,
             ..OWN_TLS
         };
-        let unread_plain = unread(judged(), Some(&plain));
+        let unread_plain = unread(judged(), Some(&plain), &listeners());
         assert_eq!(unread_plain[0].state, ReachState::Unknown);
         assert_eq!(unread_plain[2], generated, "opened over plain HTTP");
         let in_front = Install {
@@ -1296,7 +1665,7 @@ mod tests {
             ..OWN_TLS
         };
         assert_eq!(
-            unread(judged(), Some(&in_front)),
+            unread(judged(), Some(&in_front), &listeners()),
             vec![custom.clone(), tunnel.clone(), generated.clone()]
         );
     }
