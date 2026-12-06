@@ -63,7 +63,8 @@ export function describeProtection(
 /**
  * Bucket a member into one of four health states for the row's left dot.
  * Order of precedence (most-severe wins):
- * - unreachable: monitor hasn't heard from the node in >30s OR health<0.
+ * - unreachable: monitor hasn't heard from the node in >30s OR its health
+ *                check fails (health 0; -1 means not checked yet).
  *                Overrides reported_state — a stale "primary" badge means
  *                nothing if the node isn't actually responding.
  * - down: state is terminal/non-data (draining, demoted, dropped, …).
@@ -83,7 +84,8 @@ export function bucketMemberHealth(m: ClusterMemberHealth): MemberHealthBucket {
   // wrongly mark every node unreachable when the backend is mid-restart.
   const health = m.health ?? 1
   const sinceReport = m.seconds_since_report ?? 0
-  if (health < 0 || sinceReport > STALE_REPORT_SECONDS) {
+  // pg_auto_failover's health: 1 good, 0 failing, -1 not checked yet.
+  if (health === 0 || sinceReport > STALE_REPORT_SECONDS) {
     return 'unreachable'
   }
 

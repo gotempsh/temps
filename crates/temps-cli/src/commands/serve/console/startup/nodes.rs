@@ -263,6 +263,18 @@ pub(super) fn start_node_control(
         debug!("Failed-over replica return started (every 60s)");
     }
 
+    // Finish what cluster member removals left on nodes that were lost,
+    // once they are back: the orphaned containers and the removals kept
+    // for a retry. Its own task, never inline with the health check above:
+    // each step can take its bounded tens of seconds, and offline detection
+    // and failover must not wait on them.
+    if let Some(external_services) =
+        service_context.get_service::<temps_providers::ExternalServiceManager>()
+    {
+        spawn_member_removal_cleanup(external_services, std::time::Duration::from_secs(60));
+        debug!("Cluster member removal cleanup started (every 60s)");
+    }
+
     // Remove containers of superseded deployments that their deploy could
     // not remove because the node was down, now that it is back: Docker's
     // restart policy starts them again, and nothing else would remove them
