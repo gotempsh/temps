@@ -32,15 +32,73 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
         return None;
     }
     let mut candidates = health.members.iter().filter(|member| {
-        member.health == 1
-            && member.seconds_since_report < 30
-            && live_state_is_writable_primary(Some(&member.reported_state))
+        monitor_row_is_fresh(member) && live_state_is_writable_primary(Some(&member.reported_state))
     });
     let candidate = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
     Some(&candidate.nodename)
+}
+
+/// Seconds without a report after which the monitor's row for a node is
+/// stale: what it last reported no longer says what the node is now.
+const STALE_MONITOR_REPORT_SECS: i64 = 30;
+
+/// The monitor heard from this node recently and its health check passes.
+fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
+    member.health == 1 && member.seconds_since_report < STALE_MONITOR_REPORT_SECS
+}
+
+/// Whether the monitor has moved the primary role away from `nodename`
+/// although that node's own row still says `primary`.
+///
+/// pg_auto_failover keeps a lost node's last `reported_state`, so after a
+/// failover the dead former primary still reads `primary` next to the
+/// promoted node. It is superseded when its row is stale (health check
+/// failing, or no report for 30s) and another node is the sole healthy,
+/// recently reporting writer. A fresh row is never superseded, nor one with
+/// no other trustworthy primary (a total outage, or an ambiguous report):
+/// both fail closed and keep it treated as the primary.
+pub(super) fn primary_superseded(health: &ClusterHealthReport, nodename: &str) -> bool {
+    let Some(row) = health.members.iter().find(|m| m.nodename == nodename) else {
+        return false;
+    };
+    if monitor_row_is_fresh(row) {
+        return false;
+    }
+    healthy_writable_primary_nodename(health).is_some_and(|primary| primary != nodename)
+}
+
+/// The state to show for a node: what it last reported, except for a
+/// superseded former primary, which shows what the monitor wants it to be
+/// (`demoted` once failover settled), so no two nodes read `primary`.
+pub(super) fn effective_member_state(
+    health: &ClusterHealthReport,
+    row: &ClusterMemberHealth,
+) -> String {
+    if live_state_is_writable_primary(Some(&row.reported_state))
+        && primary_superseded(health, &row.nodename)
+    {
+        if !live_state_is_writable_primary(Some(&row.goal_state)) {
+            return row.goal_state.clone();
+        }
+        return "demoted".to_string();
+    }
+    row.reported_state.clone()
+}
+
+/// Whether removing a data member would leave the cluster without HA.
+///
+/// pg_auto_failover needs two data members for a standby to take over. A
+/// member on a lost node already contributes nothing, so removing it never
+/// lowers protection; it is refused only when it is the last data member.
+pub(super) fn member_removal_breaks_quorum(data_member_count: usize, member_lost: bool) -> bool {
+    if member_lost {
+        data_member_count < 2
+    } else {
+        data_member_count <= 2
+    }
 }
 
 /// Which cluster member a `pg_stat_replication` row on the primary
@@ -645,11 +703,18 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 /// reports that its container does not exist. A member being removed is
 /// settled too: Stop stops what is left of it and Start skips it (see
 /// [`member_is_never_started`]), so a removal that was interrupted never
-/// blocks the cluster's Stop or Start.
+/// blocks the cluster's Stop or Start. An `unreachable` member (its node
+/// is offline) is settled as well: no task owns it, and calling it "still
+/// being provisioned" would send the operator after the wrong cause.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
     matches!(
         status,
-        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS | MEMBER_REMOVING_STATUS
+        "running"
+            | "stopped"
+            | "failed"
+            | MEMBER_EXITED_STATUS
+            | MEMBER_REMOVING_STATUS
+            | super::MEMBER_STATUS_UNREACHABLE
     )
 }
 
@@ -889,6 +954,91 @@ mod tests {
             members: vec![cluster_member_health("orders-2", "wait_primary")],
         };
         assert!(healthy_writable_primary_nodename(&unreachable).is_none());
+    }
+
+    /// F-ha-6: the former primary on a deleted node keeps reporting
+    /// `primary` in the monitor, next to the standby it promoted. The monitor
+    /// says who the primary is: the dead row is superseded and shows its
+    /// demotion, so no two members read `primary`.
+    fn failed_over_report(dead_goal: &str) -> ClusterHealthReport {
+        let mut dead = cluster_member_health("orders-1", "primary");
+        dead.health = 0;
+        dead.seconds_since_report = 600;
+        dead.goal_state = dead_goal.to_string();
+        health_report(vec![
+            dead,
+            cluster_member_health("orders-2", "wait_primary"),
+        ])
+    }
+
+    #[test]
+    fn a_failed_over_primary_is_superseded_by_the_promoted_standby() {
+        let report = failed_over_report("demoted");
+        assert!(primary_superseded(&report, "orders-1"));
+        assert!(!primary_superseded(&report, "orders-2"));
+        assert!(!primary_superseded(&report, "orders-absent"));
+
+        assert_eq!(
+            effective_member_state(&report, &report.members[0]),
+            "demoted"
+        );
+        assert_eq!(
+            effective_member_state(&report, &report.members[1]),
+            "wait_primary"
+        );
+        // The monitor may not have moved its goal yet: still not `primary`.
+        let lagging = failed_over_report("primary");
+        assert_eq!(
+            effective_member_state(&lagging, &lagging.members[0]),
+            "demoted"
+        );
+    }
+
+    /// Fail closed: a primary is only superseded when its own row is stale
+    /// AND another node is the sole trustworthy writer.
+    #[test]
+    fn a_primary_is_not_superseded_without_a_trustworthy_replacement() {
+        // Total outage: the stale primary is all there is.
+        let mut dead = cluster_member_health("orders-1", "primary");
+        dead.health = 0;
+        dead.seconds_since_report = 600;
+        let outage = health_report(vec![
+            dead.clone(),
+            cluster_member_health("orders-2", "secondary"),
+        ]);
+        assert!(!primary_superseded(&outage, "orders-1"));
+        assert_eq!(
+            effective_member_state(&outage, &outage.members[0]),
+            "primary"
+        );
+
+        // A fresh row (node reachable, still reporting primary) never is.
+        let fresh = health_report(vec![
+            cluster_member_health("orders-1", "primary"),
+            cluster_member_health("orders-2", "secondary"),
+        ]);
+        assert!(!primary_superseded(&fresh, "orders-1"));
+
+        // The monitor itself could not be read.
+        let mut unreadable = failed_over_report("demoted");
+        unreadable.monitor_error = Some("monitor unavailable".to_string());
+        assert!(!primary_superseded(&unreadable, "orders-1"));
+    }
+
+    #[test]
+    fn removing_a_member_on_a_lost_node_keeps_only_the_last_data_member() {
+        // A healthy member: the usual 2-member floor.
+        assert!(member_removal_breaks_quorum(2, false));
+        assert!(!member_removal_breaks_quorum(3, false));
+        // A lost member protects nothing: removable down to one survivor.
+        assert!(!member_removal_breaks_quorum(2, true));
+        assert!(member_removal_breaks_quorum(1, true));
+    }
+
+    #[test]
+    fn an_unreachable_member_is_settled_for_cluster_lifecycle_actions() {
+        assert!(cluster_member_is_settled(super::MEMBER_STATUS_UNREACHABLE));
+        assert!(!cluster_member_is_settled("creating"));
     }
 
     /// When no primary can be trusted, the error says what the monitor saw,

@@ -22,17 +22,14 @@ const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
-/// A member on a node in `lost_nodes` is down whatever its row says: the
-/// row keeps the last status its node reported.
-fn down_data_members(
-    members: &[ServiceMemberInfo],
-    lost_nodes: &std::collections::HashSet<i32>,
-) -> Vec<DownDataMember> {
+/// A member the node failover marked lost (`unreachable`, see
+/// `mark_services_on_lost_node`) is down and lost.
+fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownDataMember> {
     members
         .iter()
         .filter(|m| is_role_data_member(&m.role))
         .filter_map(|m| {
-            let lost = m.node_id.is_some_and(|id| lost_nodes.contains(&id));
+            let lost = m.status == MEMBER_STATUS_UNREACHABLE;
             (lost || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| DownDataMember {
                 container_name: m.container_name.clone(),
                 provisioning_failed: !lost && m.status == "failed",
@@ -268,11 +265,9 @@ impl ExternalServiceManager {
         }))
     }
 
-    /// [`with_lost_members`] for cluster `service_id`: one nodes query when
-    /// members run on workers. A failed read leaves the verdict as it is.
-    async fn with_lost_members_verdict(
-        &self,
-        service_id: i32,
+    /// [`with_lost_members`] for a cluster's `members`: those the node
+    /// failover marked lost (`unreachable`).
+    fn with_lost_members_verdict(
         members: &[ServiceMemberInfo],
         status: HealthProbeStatus,
         error_message: Option<String>,
@@ -281,23 +276,9 @@ impl ExternalServiceManager {
             .iter()
             .filter(|m| is_role_data_member(&m.role))
             .collect();
-        let lost_nodes = match self
-            .confirmed_lost_nodes(data.iter().filter_map(|m| m.node_id))
-            .await
-        {
-            Ok(lost) => lost,
-            Err(e) => {
-                warn!(
-                    service_id,
-                    error = %e,
-                    "Could not read the nodes of the cluster's members"
-                );
-                return (status, error_message);
-            }
-        };
         let lost: Vec<String> = data
             .iter()
-            .filter(|m| m.node_id.is_some_and(|id| lost_nodes.contains(&id)))
+            .filter(|m| m.status == MEMBER_STATUS_UNREACHABLE)
             .map(|m| m.container_name.clone())
             .collect();
         with_lost_members(status, error_message, &lost, data.len())
@@ -476,9 +457,8 @@ impl ExternalServiceManager {
             .collect();
 
         let (status, error_message) = classify_cluster_states(service.id, &states);
-        let (status, error_message) = self
-            .with_lost_members_verdict(service.id, &members, status, error_message)
-            .await;
+        let (status, error_message) =
+            Self::with_lost_members_verdict(&members, status, error_message);
 
         // The monitor only proves the cluster's members are alive. Linked
         // apps also need the managed superuser to log in on the primary;
@@ -547,27 +527,7 @@ impl ExternalServiceManager {
             .filter(|m| is_role_data_member(&m.role))
             .count()
             .saturating_sub(1);
-        let lost_nodes = match self
-            .confirmed_lost_nodes(
-                members
-                    .iter()
-                    .filter(|m| is_role_data_member(&m.role))
-                    .filter_map(|m| m.node_id),
-            )
-            .await
-        {
-            Ok(lost) => lost,
-            Err(e) => {
-                warn!(
-                    service_id = service.id,
-                    error = %e,
-                    "Could not read the nodes of the cluster's members; members lost with \
-                     their node are not reported"
-                );
-                std::collections::HashSet::new()
-            }
-        };
-        let down_members = down_data_members(&members, &lost_nodes);
+        let down_members = down_data_members(&members);
         let monitor = match members.iter().find(|m| is_role_monitor(&m.role)) {
             Some(m) => m,
             None => {
@@ -946,15 +906,13 @@ mod tests {
     use crate::services::test_support::*;
 
     #[test]
-    fn a_member_on_a_lost_node_is_down_and_lost_whatever_its_row_says() {
+    fn a_member_marked_lost_with_its_node_is_down_and_lost() {
         let mut on_lost = service_member_info(2, "app-ha-1", "replica", "running");
         on_lost.node_id = Some(11);
+        on_lost.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
         let mut elsewhere = service_member_info(3, "app-ha-2", "replica", "running");
         elsewhere.node_id = Some(12);
-        let down = super::down_data_members(
-            &[on_lost, elsewhere],
-            &std::collections::HashSet::from([11]),
-        );
+        let down = super::down_data_members(&[on_lost, elsewhere]);
         assert_eq!(
             down,
             vec![crate::services::types::DownDataMember {
@@ -1020,7 +978,7 @@ mod tests {
                 ordinal,
             };
         assert_eq!(
-            super::down_data_members(&members, &std::collections::HashSet::new()),
+            super::down_data_members(&members),
             vec![
                 down("app-ha-2", 3, false),
                 down("app-ha-3", 4, false),

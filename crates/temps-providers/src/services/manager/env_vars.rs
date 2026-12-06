@@ -74,6 +74,22 @@ impl ExternalServiceManager {
             .cloned()
             .unwrap_or_else(|| "postgres".to_string());
 
+        // Running data nodes (not the monitor), in the order drivers try them.
+        // A member whose node is lost is left out even while its row still
+        // reads `running`: a failover queues its redeploys before it marks
+        // the node's members, and a redeploy reading them in between would
+        // name an address nobody answers. Read before anything is provisioned:
+        // a deployment that node loss leaves with no data member is refused.
+        let lost = self
+            .lost_nodes(members.iter().filter_map(|member| member.node_id))
+            .await?;
+        let data_nodes = reachable_data_members(&members, &lost);
+        if purpose == ClusterEnvPurpose::Deployment {
+            if let Some(node) = all_data_members_lost(&members, &data_nodes, &lost) {
+                return Err(super::node_loss::service_node_lost(service, node));
+            }
+        }
+
         // Per-tenant database: when the caller passes a resource name
         // a deployment provisions a dedicated DB on the primary so each app
         // gets its own; a preview only names it, side-effect free. Falls
@@ -87,12 +103,6 @@ impl ExternalServiceManager {
         } else {
             admin_database
         };
-
-        // Running data nodes (not the monitor), in the order drivers try them.
-        let data_nodes: Vec<&ServiceMemberInfo> = members
-            .iter()
-            .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
-            .collect();
 
         if data_nodes.is_empty() {
             // No running data nodes — still return credentials but no URL
@@ -359,7 +369,7 @@ impl ExternalServiceManager {
         let service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
-            version: service.version,
+            version: service.version.clone(),
             parameters: serde_json::to_value(&parameters).map_err(|e| {
                 ExternalServiceError::InternalError {
                     reason: format!("Failed to serialize parameters: {}", e),
@@ -372,6 +382,10 @@ impl ExternalServiceManager {
                 service_id = service_id_val,
                 node_id, "Dispatching external-service runtime provisioning to owning node"
             );
+            // A node that stopped sending heartbeats would only make the
+            // deploy wait for its agent to time out; fail now, naming the
+            // service and node and what to do.
+            self.ensure_service_node_reachable(&service).await?;
             let client = self.get_remote_client(node_id).await?;
             return client
                 .get_runtime_env_vars(crate::remote_service_client::RemoteRuntimeEnvRequest {
@@ -1372,6 +1386,47 @@ fn cluster_app_env_vars(
     env_vars
 }
 
+/// The running data members (not the monitor) whose node is not in `lost`,
+/// in the order drivers try them.
+fn reachable_data_members<'a>(
+    members: &'a [ServiceMemberInfo],
+    lost: &HashMap<i32, super::node_loss::LostNode>,
+) -> Vec<&'a ServiceMemberInfo> {
+    members
+        .iter()
+        .filter(|member| !is_role_monitor(&member.role) && member.status == "running")
+        .filter(|member| {
+            member
+                .node_id
+                .is_none_or(|node_id| !lost.contains_key(&node_id))
+        })
+        .collect()
+}
+
+/// The lost node of a cluster with no reachable data member because its
+/// data members sit on lost nodes, whether still `running` (failover not
+/// done yet) or already marked `unreachable` by it: a deployment must then
+/// be refused rather than provision a database or get credentials without
+/// addresses. `None` when a data member remains, or none was running or
+/// lost (a stopped cluster).
+fn all_data_members_lost<'a>(
+    members: &[ServiceMemberInfo],
+    reachable: &[&ServiceMemberInfo],
+    lost: &'a HashMap<i32, super::node_loss::LostNode>,
+) -> Option<&'a super::node_loss::LostNode> {
+    if !reachable.is_empty() {
+        return None;
+    }
+    members
+        .iter()
+        .filter(|member| {
+            !is_role_monitor(&member.role)
+                && (member.status == "running"
+                    || member.status == super::node_loss::MEMBER_STATUS_UNREACHABLE)
+        })
+        .find_map(|member| member.node_id.and_then(|node_id| lost.get(&node_id)))
+}
+
 /// `POSTGRES_HOST` and `POSTGRES_PORT` for a cluster, always describing the
 /// same hosts (F-ha-10).
 ///
@@ -1435,6 +1490,102 @@ mod tests {
             provisioning_error: None,
             live_state: None,
         }
+    }
+
+    /// CodeRabbit on #2287: a failover queues its redeploys before it marks
+    /// the lost node's members, so the connection settings leave out a
+    /// member on a lost node even while its row still reads `running`, and
+    /// keep the others.
+    #[test]
+    fn members_on_a_lost_node_are_left_out_of_the_connection_settings() {
+        let mut members = two_members();
+        members.push(data_member(
+            3,
+            Some("orders-3.orders.temps.local"),
+            Some(6043),
+        ));
+        let mut monitor = data_member(4, None, None);
+        monitor.role = "monitor".to_string();
+        members.push(monitor);
+        let lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let kept: Vec<i32> = reachable_data_members(&members, &lost)
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
+        let all: Vec<i32> = reachable_data_members(&members, &HashMap::new())
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(all, vec![1, 2, 3], "the monitor is never a data member");
+    }
+
+    /// CodeRabbit on #2287: when node loss leaves a cluster no data member,
+    /// a deployment is refused naming the lost node instead of getting
+    /// credentials without addresses; with one left, or none running anyway,
+    /// nothing is refused.
+    #[test]
+    fn a_cluster_whose_data_members_are_all_lost_names_the_lost_node() {
+        let members = two_members();
+        let both_lost = HashMap::from([
+            (
+                1,
+                super::super::node_loss::LostNode {
+                    node_id: 1,
+                    node_name: "worker-1".to_string(),
+                },
+            ),
+            (
+                2,
+                super::super::node_loss::LostNode {
+                    node_id: 2,
+                    node_name: "worker-2".to_string(),
+                },
+            ),
+        ]);
+        let reachable = reachable_data_members(&members, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&members, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
+
+        let one_lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let reachable = reachable_data_members(&members, &one_lost);
+        assert!(all_data_members_lost(&members, &reachable, &one_lost).is_none());
+
+        // CodeRabbit on #2287: once failover marked them `unreachable` they
+        // are still lost, and the deployment is still refused.
+        let mut marked = two_members();
+        for member in &mut marked {
+            member.status = "unreachable".to_string();
+        }
+        let reachable = reachable_data_members(&marked, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&marked, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
+
+        let mut stopped = two_members();
+        for member in &mut stopped {
+            member.status = "stopped".to_string();
+        }
+        let reachable = reachable_data_members(&stopped, &both_lost);
+        assert!(
+            all_data_members_lost(&stopped, &reachable, &both_lost).is_none(),
+            "no member was running: not a node loss"
+        );
     }
 
     fn two_members() -> Vec<ServiceMemberInfo> {
@@ -1697,12 +1848,26 @@ mod tests {
             .iter()
             .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::Int(Some(*id)))]))
             .collect();
-        Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results(vec![members])
-                .append_query_results(vec![worker_rows])
-                .into_connection(),
-        )
+        // The members' nodes, read to leave out members on a lost one: all
+        // active and reporting.
+        let mut member_nodes: Vec<temps_entities::nodes::Model> = members
+            .iter()
+            .filter_map(|member| member.node_id)
+            .collect::<std::collections::BTreeSet<i32>>()
+            .into_iter()
+            .map(|id| {
+                let mut node = nodes_test_model(id);
+                node.last_heartbeat = Some(Utc::now());
+                node
+            })
+            .collect();
+        member_nodes.sort_by_key(|node| node.id);
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(vec![members]);
+        if !member_nodes.is_empty() {
+            db = db.append_query_results(vec![member_nodes]);
+        }
+        Arc::new(db.append_query_results(vec![worker_rows]).into_connection())
     }
 
     async fn endpoint_cluster_vars(
@@ -1746,8 +1911,8 @@ mod tests {
         let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
         assert_eq!(
             db.into_transaction_log().len(),
-            2,
-            "only the members and the worker nodes are loaded"
+            3,
+            "only the members, their nodes and the worker nodes are loaded"
         );
     }
 

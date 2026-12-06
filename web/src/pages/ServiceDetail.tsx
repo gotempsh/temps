@@ -11,9 +11,13 @@ import {
   canOfferPromote,
   clusterHasNoWritablePrimary,
   describeClusterMember,
+  memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
+import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
+import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
+  adminListNodesOptions,
   deleteServiceMutation,
   getClusterHealthOptions,
   getClusterHealthQueryKey,
@@ -296,6 +300,17 @@ export function ServiceDetail() {
   // health panel below, so it is fetched once.
   const isPostgresCluster =
     isPostgres && service?.service?.topology === 'cluster'
+  // Whether a member's node is lost decides how many data members its
+  // removal must leave, as on the server. Without access to the node list
+  // (it needs SettingsRead) the member's own `unreachable` mark stands in,
+  // so a refusal is expected and not reported as a page failure.
+  const { data: nodeList } = useQuery({
+    ...adminListNodesOptions(),
+    enabled: !!id && isPostgresCluster,
+    retry: false,
+    refetchInterval: 15000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE_REFUSAL },
+  })
   const clusterHealthQuery = useQuery({
     ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
     enabled: !!id && isPostgresCluster,
@@ -685,8 +700,12 @@ export function ServiceDetail() {
     )
   }
 
+  const deletionPlan = serviceDeletionPlan(service?.service.status ?? '')
   const handleDelete = () => {
-    deleteService.mutate({ path: { id: parseInt(id!) } })
+    deleteService.mutate({
+      path: { id: parseInt(id!) },
+      ...(deletionPlan.unlink ? { query: { unlink: true } } : {}),
+    })
   }
 
   if (isLoading) {
@@ -753,6 +772,8 @@ export function ServiceDetail() {
     starting: { tone: 'running', label: 'Starting' },
     restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
+    // Its node stopped sending heartbeats and was failed over.
+    unavailable: { tone: 'error', label: 'Node lost' },
   }
   // A running cluster with a member whose container is not running is not
   // "Running": that is how a cluster without its monitor looked healthy.
@@ -1183,6 +1204,20 @@ export function ServiceDetail() {
               />
             )}
 
+            {service.service.status === 'unavailable' && (
+              <Callout
+                tone="error"
+                title="The node this service runs on is lost"
+              >
+                {service.service.error_message ??
+                  `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
+                Deploys of linked projects fail until it is back. If it is gone
+                for good, restore a backup onto another node, delete this
+                service (deleting it also unlinks it from its projects), then
+                link the projects to the restored service.
+              </Callout>
+            )}
+
             {downMembers && (
               <Callout tone="warning" title="Cluster member not running">
                 {downMembers.join(', ')}{' '}
@@ -1290,13 +1325,15 @@ export function ServiceDetail() {
                         // The backend rejects removal of monitor + current
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
-                        // 400. Quorum check uses the wire-side member list:
-                        // 2 data members minimum to keep HA.
-                        const dataMembers = (
-                          service.service.members ?? []
-                        ).filter((m) => m.role !== 'monitor')
-                        const quorumCounts =
-                          member.role !== 'monitor' && dataMembers.length <= 2
+                        // 400. A member whose node is lost protects nothing,
+                        // so once the monitor confirms another member as
+                        // the primary, it only needs one data member left.
+                        const wouldBreakQuorum = memberRemovalBreaksQuorum(
+                          member,
+                          service.service.members ?? [],
+                          nodeList?.nodes,
+                          clusterHealth
+                        )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
@@ -1304,10 +1341,6 @@ export function ServiceDetail() {
                           member,
                           clusterHealth
                         )
-                        // A lost member provides none of the quorum, and
-                        // removing it is what unblocks the others.
-                        const wouldBreakQuorum =
-                          quorumCounts && !presentation.lost
                         // Remove: only a member a current answer says is
                         // not the primary; an unknown role keeps it.
                         const removable =
@@ -2067,7 +2100,7 @@ export function ServiceDetail() {
         resourceType="service"
         resourceName={service.service.name}
         requireTypedName
-        consequences="All data associated with this service will be permanently removed."
+        consequences={deletionPlan.consequences}
         isPending={deleteService.isPending}
         onConfirm={handleDelete}
       />

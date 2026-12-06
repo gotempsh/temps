@@ -343,12 +343,73 @@ fn standing_blocks_deletion_of_a_wait_primary_member() {
         standing_of(&member("orders-2"), false, &health).live_primary,
         "a member reported as wait_primary must be treated as the live primary"
     );
+    assert!(ExternalServiceManager::primary_member_from_health(
+        &health,
+        &["orders-2".to_string()]
+    ));
 
     // Sanity: an unambiguous non-primary state must not be blocked,
     // and a name absent from the health report must never match.
     let secondary_health = report(vec![cluster_member_health("orders-3", "secondary")]);
     assert!(!standing_of(&member("orders-3"), false, &secondary_health).live_primary);
     assert!(!standing_of(&member("orders-does-not-exist"), false, &health).live_primary);
+    assert!(!ExternalServiceManager::primary_member_from_health(
+        &secondary_health,
+        &["orders-3".to_string()]
+    ));
+    assert!(!ExternalServiceManager::primary_member_from_health(
+        &health,
+        &["orders-does-not-exist".to_string()]
+    ));
+}
+
+/// F-ha-6: after a node with the primary was lost, the monitor promoted the
+/// standby, but the dead node's row still reads `primary`. The removal gate
+/// follows the monitor: the dead former primary is removable, the promoted
+/// node is not. Removing it also frees its node for removal.
+#[test]
+fn primary_member_from_health_allows_removing_a_failed_over_former_primary() {
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    dead.goal_state = "demoted".to_string();
+    let report = health_report(vec![
+        dead,
+        cluster_member_health("orders-2", "wait_primary"),
+    ]);
+
+    assert!(
+        !ExternalServiceManager::primary_member_from_health(&report, &["orders-1".to_string()]),
+        "a former primary the monitor replaced must be removable"
+    );
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&report, &["orders-2".to_string()]),
+        "the promoted node is the primary"
+    );
+}
+
+/// The safety side: while the monitor reports a member as primary and its
+/// node is reachable (a fresh row), or no other node is a trustworthy
+/// primary, the member stays protected.
+#[test]
+fn primary_member_from_health_keeps_a_reachable_or_sole_primary_protected() {
+    let reachable = health_report(vec![
+        cluster_member_health("orders-1", "primary"),
+        cluster_member_health("orders-2", "secondary"),
+    ]);
+    assert!(ExternalServiceManager::primary_member_from_health(
+        &reachable,
+        &["orders-1".to_string()]
+    ));
+
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    let outage = health_report(vec![dead, cluster_member_health("orders-2", "secondary")]);
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&outage, &["orders-1".to_string()]),
+        "with no promoted replacement the last primary must not be removable"
+    );
 }
 
 #[tokio::test]
@@ -1271,68 +1332,73 @@ fn a_dead_member_is_never_reported_as_primary() {
     assert_eq!(live_member_state(false, None), None);
 }
 
-/// F-ha-11: a member whose host was deleted is removed, although the cluster
-/// has only two data members (the quorum rule would refuse a live one), its
-/// node never answers, its container is gone and the monitor cannot confirm
-/// a drop. Removing it is what lets the remaining members elect a primary.
+/// Insert a cluster with `healthy` running data members and one more whose
+/// node is offline past the failover grace period, at an address nothing
+/// answers on, with no container and no monitor to ask. Returns the
+/// service and the lost member.
 #[cfg(feature = "docker-tests")]
-#[tokio::test]
-async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
-    let (manager, _test_db) = setup_test_manager_or_skip!();
-
-    let service_id = insert_test_service(
-        manager.db.as_ref(),
-        "test-rm-lost",
-        "postgres",
-        "cluster",
-        "running",
-    )
-    .await;
+async fn insert_cluster_with_a_member_on_a_gone_host(
+    db: &DatabaseConnection,
+    name: &str,
+    healthy: i32,
+    node_id: i32,
+) -> (i32, i32) {
+    let service_id = insert_test_service(db, name, "postgres", "cluster", "running").await;
     insert_test_member(
-        manager.db.as_ref(),
+        db,
         service_id,
         "monitor",
         0,
-        "postgres-test-rm-lost-monitor",
+        &format!("postgres-{name}-monitor"),
     )
     .await;
-    insert_test_member(
-        manager.db.as_ref(),
-        service_id,
-        "replica",
-        1,
-        "postgres-test-rm-lost-1",
-    )
-    .await;
+    for ordinal in 1..=healthy {
+        insert_test_member(
+            db,
+            service_id,
+            "replica",
+            ordinal,
+            &format!("postgres-{name}-{ordinal}"),
+        )
+        .await;
+    }
+    let lost_ordinal = healthy + 1;
     let lost_id = insert_test_member(
-        manager.db.as_ref(),
+        db,
         service_id,
         "replica",
-        2,
-        "postgres-test-rm-lost-2",
+        lost_ordinal,
+        &format!("postgres-{name}-{lost_ordinal}"),
     )
     .await;
 
-    // Its node: offline past the failover grace period, at an address
-    // nothing answers on.
-    let node_id = 4343;
     let mut node = crate::services::test_support::nodes_test_model(node_id);
     node.address = "https://127.0.0.1:1".to_string();
     node.status = "offline".to_string();
     node.failover_at = Some(Utc::now());
     let node: nodes::ActiveModel = node.into();
-    nodes::Entity::insert(node)
-        .exec(manager.db.as_ref())
-        .await
-        .unwrap();
+    nodes::Entity::insert(node).exec(db).await.unwrap();
     let mut lost: service_members::ActiveModel = service_members::Entity::find_by_id(lost_id)
-        .one(manager.db.as_ref())
+        .one(db)
         .await
         .unwrap()
         .unwrap()
         .into();
     lost.node_id = sea_orm::Set(Some(node_id));
-    lost.update(manager.db.as_ref()).await.unwrap();
+    lost.status = sea_orm::Set(MEMBER_STATUS_UNREACHABLE.to_string());
+    lost.update(db).await.unwrap();
+    (service_id, lost_id)
+}
+
+/// F-ha-11: a member whose host was deleted is removed although its node
+/// never answers, its container is gone and the monitor cannot confirm a
+/// drop, as long as two data members are left to protect the cluster.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-lost", 2, 4343).await;
 
     manager
         .remove_cluster_member(service_id, lost_id)
@@ -1343,6 +1409,83 @@ async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// With one other data member left and the monitor unreadable, nothing
+/// confirms the lost member is not the cluster's last primary (#2287's
+/// rule), so it is kept and the refusal says why. With a readable monitor
+/// that no longer counts it, it goes (`a_member_out_of_quorum_never_counts`).
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn test_a_lost_member_is_kept_when_an_unreadable_monitor_leaves_one_other() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-last", 1, 4344).await;
+
+    let error = manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect_err("the lost member may be the last primary");
+    assert!(error.to_string().contains("2-member quorum"), "{error}");
+    let kept = service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .expect("the member is kept");
+    assert_eq!(kept.status, MEMBER_STATUS_UNREACHABLE);
+}
+
+/// CodeRabbit on #2306: members that protect nothing (lost, or no longer
+/// listed by a readable monitor) never count towards the quorum of another
+/// member's removal, and one already being removed never does either. The
+/// member being removed is always counted, so a lost member out of the
+/// quorum can go with one healthy member left.
+#[test]
+fn a_member_out_of_quorum_never_counts() {
+    use super::{protecting_data_members, RemovalQuorum};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+    let member = |id: i32, role: &str, status: &str| {
+        let mut member = cluster_member(id, role, status);
+        member.id = id;
+        member
+    };
+    let members = vec![
+        member(1, "monitor", "running"),
+        member(2, "replica", "running"),
+        member(3, "replica", "running"),
+        member(4, "replica", MEMBER_STATUS_UNREACHABLE),
+        member(5, "replica", MEMBER_REMOVING_STATUS),
+    ];
+    let quorum = |not_protecting: &[i32], member_out_of_quorum| RemovalQuorum {
+        lost_replacement: None,
+        member_out_of_quorum,
+        not_protecting: not_protecting.iter().copied().collect(),
+    };
+
+    // Removing healthy member 3: the lost member 4 and the departing 5 do
+    // not protect anything, so only 2 and 3 count, and 3 must stay.
+    let healthy = quorum(&[4], false);
+    assert_eq!(protecting_data_members(&members, 3, &healthy), 2);
+    assert!(member_removal_breaks_quorum(
+        2,
+        healthy.member_out_of_quorum
+    ));
+    // Were 4 still protecting, it would count.
+    assert_eq!(protecting_data_members(&members, 3, &quorum(&[], false)), 3);
+
+    // Removing the lost member 4 itself: it counts, and protects nothing,
+    // so it may go while two members are left.
+    let lost = quorum(&[4], true);
+    assert_eq!(protecting_data_members(&members, 4, &lost), 3);
+    assert!(!member_removal_breaks_quorum(3, lost.member_out_of_quorum));
+    // Two data members, one of them lost and out of the quorum: removable.
+    let pair = [members[0].clone(), members[1].clone(), members[3].clone()];
+    let lost_of_pair = quorum(&[4], true);
+    assert_eq!(protecting_data_members(&pair, 4, &lost_of_pair), 2);
+    assert!(!member_removal_breaks_quorum(
+        2,
+        lost_of_pair.member_out_of_quorum
+    ));
 }
 
 /// A member registered under the legacy `node-N` name is dropped under it
@@ -1439,4 +1582,84 @@ fn a_local_container_is_gone_only_when_removed_or_missing() {
     assert!(local_container_gone(&server_error(404)));
     assert!(!local_container_gone(&server_error(409)));
     assert!(!local_container_gone(&server_error(500)));
+}
+
+/// CodeRabbit on #2287: a cluster registered before members were named
+/// after their containers knows them as `node-{ordinal}`. The primary guard
+/// checks that name too, so a reachable legacy primary is never removable.
+#[test]
+fn the_primary_guard_knows_a_member_by_its_legacy_monitor_name() {
+    let health = ClusterHealthReport {
+        configured_standbys: 1,
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: None,
+        members: vec![
+            cluster_member_health("node-1", "primary"),
+            cluster_member_health("node-2", "secondary"),
+        ],
+        down_members: Vec::new(),
+    };
+    let mut member = cluster_member(1, "replica", "running");
+    member.container_name = "postgres-orders-1".to_string();
+    member.ordinal = 1;
+    assert!(ExternalServiceManager::member_is_primary_in(
+        &health, &member
+    ));
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(&health, &monitor_names(&member)),
+        None
+    );
+}
+
+/// Greptile and CodeRabbit on #2287: a lost member may go with one data
+/// member left only once the monitor confirms another primary. With the
+/// monitor unreadable the stored role (`replica` for every data member)
+/// cannot tell, so nothing is confirmed.
+#[test]
+fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
+    let names = ["orders-1".to_string(), "node-1".to_string()];
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    let promoted = cluster_member_health("orders-2", "wait_primary");
+    let report = |members, monitor_error: Option<String>| ClusterHealthReport {
+        configured_standbys: 1,
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error,
+        members,
+        down_members: Vec::new(),
+    };
+
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![dead.clone(), promoted.clone()], None),
+            &names
+        ),
+        Some("orders-2")
+    );
+    assert!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![], Some("connection refused".to_string())),
+            &names
+        )
+        .is_none(),
+        "an unreadable monitor confirms nothing"
+    );
+    assert!(
+        ExternalServiceManager::confirmed_replacement(&report(vec![dead.clone()], None), &names)
+            .is_none(),
+        "no other writer: the lost member may be the last primary"
+    );
+    let mut second = cluster_member_health("orders-3", "primary");
+    second.nodename = "orders-3".to_string();
+    assert!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![dead, promoted, second], None),
+            &names
+        )
+        .is_none(),
+        "two writers are ambiguous"
+    );
 }

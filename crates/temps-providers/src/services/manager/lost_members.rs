@@ -11,18 +11,18 @@
 //! primary again until they are dropped from the monitor, and a plain
 //! `pg_autoctl drop node` waits for a confirmation a lost member never sends.
 //!
-//! So a member is **lost** once Temps has given its node up (offline past the
-//! failover grace period, its workloads already moved: `failover_at` set) or
-//! the monitor has heard nothing from it for [`MEMBER_SILENT_AFTER_SECS`]
-//! while failing its health checks. Then:
+//! A member is **lost** once its node is lost (see `node_loss`: the node
+//! failover marks its members `unreachable`, and `lost_node` judges the
+//! node as it is now) or the monitor has heard nothing from it for
+//! [`MEMBER_SILENT_AFTER_SECS`] while failing its health checks. Then:
 //!
 //! * [`ExternalServiceManager::drop_lost_cluster_members`], run by the health
-//!   monitor, drops a member whose node is confirmed lost from the monitor
-//!   with `--force`, so the remaining members can elect a primary, and the
-//!   caller raises a [`temps_alarms`] alarm naming it;
-//! * removing a lost member always works: it is never taken for the live
-//!   primary, it does not count towards the two-member quorum it no longer
-//!   provides, and its drop is forced.
+//!   monitor, drops a member marked `unreachable` whose node is still lost
+//!   from the monitor with `--force`, so the remaining members can elect a
+//!   primary. The node failover already raised the alarm naming it;
+//! * removing a lost member works while the monitor answers: it is never
+//!   taken for the live primary, it does not count towards the two-member
+//!   quorum it no longer provides, and its drop is forced.
 //!
 //! A dropped primary whose host comes back does not accept writes: cut off
 //! from the monitor and its standbys, its keeper stops Postgres (the
@@ -31,9 +31,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
-use temps_entities::{external_services, nodes, service_members};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use temps_entities::{external_services, service_members};
 use temps_providers_postgres::cluster_membership::MonitorDrop;
 use tracing::{info, warn};
 
@@ -43,12 +42,6 @@ use crate::services::*;
 /// health checks before it counts as lost: well past a restart or a brief
 /// network blip, which pg_auto_failover itself rides out.
 pub(crate) const MEMBER_SILENT_AFTER_SECS: i64 = 60;
-
-/// Whether Temps has given a node up: offline, and past the failover grace
-/// period that moved its workloads elsewhere.
-pub(crate) fn node_confirmed_lost(status: &str, failover_at: Option<DateTime<Utc>>) -> bool {
-    status == "offline" && failover_at.is_some()
-}
 
 /// Whether the monitor has stopped hearing from a member: its health checks
 /// fail (`health` 0) and it has not reported for
@@ -81,10 +74,17 @@ pub struct LostClusterMember {
     pub monitor_name: String,
 }
 
-/// The data members of a cluster to drop from its monitor: on a node in
-/// `lost_nodes`, still listed by the monitor, and not reported healthy by
-/// it (a node Temps lost track of whose member the monitor still reaches is
-/// left alone).
+/// Whether `member` is marked lost with its node: the node failover marks
+/// a lost node's members `unreachable` (`mark_services_on_lost_node`), and
+/// its recovery puts them back.
+fn marked_lost(member: &service_members::Model) -> bool {
+    member.status == MEMBER_STATUS_UNREACHABLE
+}
+
+/// The data members of a cluster to drop from its monitor: marked lost with
+/// a node that is still lost (`lost_nodes`, read now, as the mark lags a
+/// returning node), still listed by the monitor, and not reported healthy
+/// by it (a member the monitor still reaches is left alone).
 pub(crate) fn members_to_drop(
     members: &[service_members::Model],
     lost_nodes: &HashSet<i32>,
@@ -92,7 +92,7 @@ pub(crate) fn members_to_drop(
 ) -> Vec<LostClusterMember> {
     members
         .iter()
-        .filter(|member| !is_role_monitor(&member.role))
+        .filter(|member| !is_role_monitor(&member.role) && marked_lost(member))
         .filter_map(|member| {
             let node_id = member.node_id.filter(|id| lost_nodes.contains(id))?;
             let row = monitor_row(member, monitor).filter(|row| row.health != 1)?;
@@ -121,48 +121,27 @@ pub(crate) struct MemberStanding {
     pub in_quorum: bool,
 }
 
-/// Why removing a member would leave its cluster unable to fail over:
-/// `Some(n)`, the members that would still count, when the member counts
-/// towards the quorum and fewer than two others do. A member that does not
-/// count (lost, or no longer listed) can always go: removing it changes
-/// nothing, and removing a lost one is what lets the others elect a primary.
-pub(crate) fn quorum_left_by_removal(
-    member: &MemberStanding,
-    others: impl IntoIterator<Item = MemberStanding>,
-) -> Option<usize> {
-    if !member.in_quorum {
-        return None;
-    }
-    let left = others.into_iter().filter(|other| other.in_quorum).count();
-    (left < 2).then_some(left)
-}
-
-/// [`MemberStanding`] of `member` from one monitor read. With the monitor
-/// unreadable only Temps' own view is left: a member on a confirmed-lost
-/// node is lost, and otherwise the stored role decides whether it may be
-/// the primary.
+/// [`MemberStanding`] of `member` from one monitor read, `node_lost` judged
+/// by its node now. Whether it is the primary is the monitor's answer (a
+/// former primary the monitor replaced is not), or with the monitor
+/// unreadable the stored role; a lost member never is.
 pub(crate) fn standing_of(
     member: &service_members::Model,
     node_lost: bool,
     health: &ClusterHealthReport,
 ) -> MemberStanding {
-    if health.monitor_error.is_some() {
-        return MemberStanding {
-            lost: node_lost,
-            live_primary: !node_lost && is_role_primary(&member.role),
-            in_quorum: !node_lost,
-        };
-    }
-    let row = monitor_row(member, &health.members);
+    let readable = health.monitor_error.is_none();
+    let row = readable
+        .then(|| monitor_row(member, &health.members))
+        .flatten();
     let lost = node_lost || row.is_some_and(monitor_lost_member);
     // A failed health check alone is not proof the member stopped being the
     // writer: until it counts as lost, a member reporting a primary state
     // keeps the primary's protection.
     MemberStanding {
         lost,
-        live_primary: !lost
-            && row.is_some_and(|row| live_state_is_writable_primary(Some(&row.reported_state))),
-        in_quorum: !lost && row.is_some(),
+        live_primary: !lost && ExternalServiceManager::member_is_primary_in(health, member),
+        in_quorum: !lost && (!readable || row.is_some()),
     }
 }
 
@@ -187,31 +166,11 @@ where
     }
 }
 
-/// Every data member of `members` on a node in `lost_nodes`, listed by the
-/// monitor or not: each is owed a member-lost alarm until it is removed.
-pub(crate) fn lost_members_on(
-    members: &[service_members::Model],
-    lost_nodes: &HashSet<i32>,
-) -> Vec<LostClusterMember> {
-    members
-        .iter()
-        .filter(|m| !is_role_monitor(&m.role))
-        .filter_map(|member| {
-            let node_id = member.node_id.filter(|id| lost_nodes.contains(id))?;
-            Some(LostClusterMember {
-                member_id: member.id,
-                container_name: member.container_name.clone(),
-                node_id,
-                monitor_name: member.container_name.clone(),
-            })
-        })
-        .collect()
-}
-
 /// Of `selected`, the members whose rows `current` still holds unchanged
-/// (same id, node and container name). One removed while the monitor was
-/// read, and perhaps replaced under the same name on a healthy node, is not
-/// dropped: the drop names a registration, not a row.
+/// (same id, node and container name) and still marked lost. One removed
+/// while the monitor was read, perhaps replaced under the same name on a
+/// healthy node, or whose node came back, is not dropped: the drop names a
+/// registration, not a row.
 pub(crate) fn still_selected(
     selected: Vec<LostClusterMember>,
     current: &[service_members::Model],
@@ -223,6 +182,7 @@ pub(crate) fn still_selected(
                 row.id == lost.member_id
                     && row.node_id == Some(lost.node_id)
                     && row.container_name == lost.container_name
+                    && marked_lost(row)
             })
         })
         .collect()
@@ -231,9 +191,6 @@ pub(crate) fn still_selected(
 /// What one sweep of a cluster's lost members did.
 #[derive(Debug, Default)]
 pub struct LostMemberSweep {
-    /// Every data member on a confirmed-lost node, dropped from the monitor
-    /// now, earlier or not at all: each is owed an alarm.
-    pub lost: Vec<LostClusterMember>,
     /// Dropped from the monitor this time.
     pub dropped: Vec<LostClusterMember>,
     /// Still listed: the drop failed, with why.
@@ -243,32 +200,6 @@ pub struct LostMemberSweep {
 }
 
 impl ExternalServiceManager {
-    /// The ids among `node_ids` of nodes Temps has given up
-    /// ([`node_confirmed_lost`]). One query; none for an empty set.
-    pub(crate) async fn confirmed_lost_nodes(
-        &self,
-        node_ids: impl IntoIterator<Item = i32>,
-    ) -> Result<HashSet<i32>, ExternalServiceError> {
-        let node_ids: HashSet<i32> = node_ids.into_iter().collect();
-        if node_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let rows: Vec<(i32, String, Option<DateTime<Utc>>)> = nodes::Entity::find()
-            .select_only()
-            .column(nodes::Column::Id)
-            .column(nodes::Column::Status)
-            .column(nodes::Column::FailoverAt)
-            .filter(nodes::Column::Id.is_in(node_ids))
-            .into_tuple()
-            .all(self.db.as_ref())
-            .await?;
-        Ok(rows
-            .into_iter()
-            .filter(|(_, status, failover_at)| node_confirmed_lost(status, *failover_at))
-            .map(|(id, _, _)| id)
-            .collect())
-    }
-
     /// [`MemberStanding`] of `member` of cluster `service`: one nodes query
     /// for a member on a worker, and one monitor read.
     pub(crate) async fn member_standing(
@@ -277,50 +208,60 @@ impl ExternalServiceManager {
         member: &service_members::Model,
     ) -> Result<MemberStanding, ExternalServiceError> {
         let node_lost = match member.node_id {
-            Some(node_id) => self
-                .confirmed_lost_nodes([node_id])
-                .await?
-                .contains(&node_id),
+            Some(node_id) => self.lost_node(node_id).await?.is_some(),
             None => false,
         };
         let health = self.cluster_health(service).await;
         Ok(standing_of(member, node_lost, &health))
     }
 
-    /// [`MemberStanding`] of every data member of cluster `service` among
-    /// `members`, by member id: one nodes query and one monitor read.
+    /// [`MemberStanding`] of every data member among `members`, by member
+    /// id, from the monitor read `health`: one nodes query.
     pub(crate) async fn cluster_standings(
         &self,
-        service: &external_services::Model,
         members: &[service_members::Model],
+        health: &ClusterHealthReport,
     ) -> Result<HashMap<i32, MemberStanding>, ExternalServiceError> {
         let data_members: Vec<&service_members::Model> = members
             .iter()
             .filter(|m| !is_role_monitor(&m.role))
             .collect();
         let lost_nodes = self
-            .confirmed_lost_nodes(data_members.iter().filter_map(|m| m.node_id))
+            .lost_nodes(data_members.iter().filter_map(|m| m.node_id))
             .await?;
-        let health = self.cluster_health(service).await;
         Ok(data_members
             .into_iter()
             .map(|member| {
-                let node_lost = member.node_id.is_some_and(|id| lost_nodes.contains(&id));
-                (member.id, standing_of(member, node_lost, &health))
+                let node_lost = member
+                    .node_id
+                    .is_some_and(|id| lost_nodes.contains_key(&id));
+                (member.id, standing_of(member, node_lost, health))
             })
             .collect())
     }
 
+    /// The nodes among `members`' that are lost now (see `lost_nodes`).
+    async fn lost_node_ids<'a>(
+        &self,
+        members: impl Iterator<Item = &'a service_members::Model>,
+    ) -> Result<HashSet<i32>, ExternalServiceError> {
+        Ok(self
+            .lost_nodes(members.filter_map(|m| m.node_id))
+            .await?
+            .into_keys()
+            .collect())
+    }
+
     /// Drop from the monitor, with `--force`, every data member of running
-    /// cluster `service` whose node is confirmed lost and that the monitor
-    /// still lists, so the remaining members can elect a primary. The row
-    /// stays, so the console shows the member as lost until it is removed
-    /// and replaced.
+    /// cluster `service` marked lost with a node that is still lost and that
+    /// the monitor still lists, so the remaining members can elect a
+    /// primary. The row stays, so the console shows the member as lost
+    /// until it is removed and replaced.
     ///
-    /// Cost when nothing is lost: one members query and, when members run on
-    /// workers, one nodes query. The monitor is read only when a node is
-    /// lost, and the lost nodes are read again after it, so one that came
-    /// back meanwhile is left alone.
+    /// Cost when nothing is lost: one members query. The nodes are read only
+    /// for members marked lost, and the monitor only when one's node is still
+    /// lost; both are read again after the monitor, with the rows, so a node
+    /// that came back or a member removed meanwhile is left alone.
     pub async fn drop_lost_cluster_members(
         &self,
         service: &external_services::Model,
@@ -332,42 +273,41 @@ impl ExternalServiceManager {
             .filter(service_members::Column::ServiceId.eq(service.id))
             .all(self.db.as_ref())
             .await?;
-        let lost_nodes = self
-            .confirmed_lost_nodes(
-                members
-                    .iter()
-                    .filter(|m| !is_role_monitor(&m.role))
-                    .filter_map(|m| m.node_id),
-            )
-            .await?;
+        let marked: Vec<&service_members::Model> = members
+            .iter()
+            .filter(|m| !is_role_monitor(&m.role) && marked_lost(m))
+            .collect();
+        if marked.is_empty() {
+            return Ok(LostMemberSweep::default());
+        }
+        let lost_nodes = self.lost_node_ids(marked.iter().copied()).await?;
         if lost_nodes.is_empty() {
             return Ok(LostMemberSweep::default());
         }
-        let mut sweep = LostMemberSweep {
-            lost: lost_members_on(&members, &lost_nodes),
-            ..LostMemberSweep::default()
-        };
         let health = self.cluster_health(service).await;
         if let Some(error) = health.monitor_error {
-            sweep.monitor_error = Some(error);
-            return Ok(sweep);
+            return Ok(LostMemberSweep {
+                monitor_error: Some(error),
+                ..LostMemberSweep::default()
+            });
         }
-        // A node that came back while the monitor was read is not dropped:
-        // only nodes still lost after the read are.
-        let still_lost = self
-            .confirmed_lost_nodes(lost_nodes.iter().copied())
-            .await?;
-        let lost_nodes: HashSet<i32> = lost_nodes.intersection(&still_lost).copied().collect();
+        let mut sweep = LostMemberSweep::default();
         let selected = members_to_drop(&members, &lost_nodes, &health.members);
         if selected.is_empty() {
             return Ok(sweep);
         }
-        // Nor is a member removed meanwhile: its name may already be reused.
+        // A node that came back while the monitor was read is not dropped,
+        // nor a member removed meanwhile: its name may already be reused.
         let current = service_members::Entity::find()
             .filter(service_members::Column::Id.is_in(selected.iter().map(|m| m.member_id)))
             .all(self.db.as_ref())
             .await?;
-        for lost in still_selected(selected, &current) {
+        let still_lost = self.lost_node_ids(current.iter()).await?;
+        let selected: Vec<LostClusterMember> = still_selected(selected, &current)
+            .into_iter()
+            .filter(|lost| still_lost.contains(&lost.node_id))
+            .collect();
+        for lost in selected {
             match bounded_drop(
                 MONITOR_DROP_TIMEOUT,
                 self.drop_node_from_monitor(service.id, &lost.monitor_name, MonitorDrop::Force),
@@ -415,6 +355,7 @@ impl ExternalServiceManager {
 mod tests {
     use super::*;
     use crate::services::test_support::cluster_member;
+    use chrono::Utc;
 
     fn row(name: &str, health: i32, seconds_since_report: i64) -> ClusterMemberHealth {
         ClusterMemberHealth {
@@ -438,15 +379,11 @@ mod tests {
         member
     }
 
-    #[test]
-    fn a_node_is_lost_only_once_it_outlasted_the_failover_grace_period() {
-        assert!(node_confirmed_lost("offline", Some(Utc::now())));
-        assert!(
-            !node_confirmed_lost("offline", None),
-            "offline, not yet given up"
-        );
-        assert!(!node_confirmed_lost("active", Some(Utc::now())));
-        assert!(!node_confirmed_lost("draining", None));
+    /// A member the node failover marked lost (`unreachable`).
+    fn marked_on_node(ordinal: i32, node_id: i32) -> service_members::Model {
+        let mut member = on_node(ordinal, node_id);
+        member.status = MEMBER_STATUS_UNREACHABLE.to_string();
+        member
     }
 
     #[test]
@@ -537,39 +474,6 @@ mod tests {
                 in_quorum: false
             }
         );
-        assert_eq!(
-            quorum_left_by_removal(&standing_of(&member, false, &without_it), []),
-            None
-        );
-    }
-
-    /// Removing a member that counts is refused when fewer than two other
-    /// members count, lost or unlisted ones not counting: a cluster with a
-    /// writer, a healthy standby and a lost member cannot lose the standby.
-    #[test]
-    fn the_quorum_counts_only_members_that_still_protect_the_cluster() {
-        let counts = MemberStanding {
-            lost: false,
-            live_primary: false,
-            in_quorum: true,
-        };
-        let lost = MemberStanding {
-            lost: true,
-            live_primary: false,
-            in_quorum: false,
-        };
-        let writer = MemberStanding {
-            live_primary: true,
-            ..counts
-        };
-        // Writer + standby + a lost member: the standby must stay.
-        assert_eq!(quorum_left_by_removal(&counts, [writer, lost]), Some(1));
-        // The lost member itself can go.
-        assert_eq!(quorum_left_by_removal(&lost, [writer, counts]), None);
-        // Three members that all count: one may go.
-        assert_eq!(quorum_left_by_removal(&counts, [writer, counts]), None);
-        // The two-member case as before.
-        assert_eq!(quorum_left_by_removal(&counts, [writer]), Some(1));
     }
 
     /// A stuck monitor does not hold the health check: the drop gives up at
@@ -601,31 +505,17 @@ mod tests {
         );
     }
 
-    /// Every data member on a lost node is owed an alarm, listed by the
-    /// monitor or already dropped from it; the monitor never is.
-    #[test]
-    fn every_data_member_on_a_lost_node_is_owed_an_alarm() {
-        let mut monitor = cluster_member(0, "monitor", "running");
-        monitor.node_id = Some(11);
-        let members = vec![monitor, on_node(1, 11), on_node(2, 12), on_node(3, 11)];
-        let lost = lost_members_on(&members, &HashSet::from([11]));
-        let names: Vec<&str> = lost.iter().map(|m| m.container_name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                members[1].container_name.as_str(),
-                members[3].container_name.as_str()
-            ]
-        );
-        assert!(lost.iter().all(|m| m.node_id == 11));
-    }
-
     /// A member removed while the monitor was read, or replaced under the
     /// same name on another node, is not dropped.
     #[test]
     fn a_member_removed_or_replaced_meanwhile_is_not_dropped() {
-        let original = on_node(1, 11);
-        let selected = lost_members_on(std::slice::from_ref(&original), &HashSet::from([11]));
+        let original = marked_on_node(1, 11);
+        let selected = vec![LostClusterMember {
+            member_id: original.id,
+            container_name: original.container_name.clone(),
+            node_id: 11,
+            monitor_name: original.container_name.clone(),
+        }];
         assert_eq!(
             still_selected(selected.clone(), std::slice::from_ref(&original)).len(),
             1
@@ -635,7 +525,11 @@ mod tests {
         // Replaced: same name, new row on a healthy node.
         let mut replacement = on_node(1, 12);
         replacement.id = original.id + 100;
-        assert!(still_selected(selected, &[replacement]).is_empty());
+        assert!(still_selected(selected.clone(), &[replacement]).is_empty());
+        // Its node came back: the recovery put it back to running.
+        let mut recovered = original.clone();
+        recovered.status = "running".to_string();
+        assert!(still_selected(selected, &[recovered]).is_empty());
     }
 
     /// With the monitor unreadable, only a confirmed-lost node decides; the
@@ -669,8 +563,8 @@ mod tests {
     fn members_on_lost_nodes_the_monitor_cannot_reach_are_dropped() {
         let members = vec![
             cluster_member(0, "monitor", "running"),
-            on_node(1, 11),
-            on_node(2, 12),
+            marked_on_node(1, 11),
+            marked_on_node(2, 12),
             on_node(3, 13),
         ];
         let monitor = vec![
@@ -693,7 +587,11 @@ mod tests {
     /// one registered under the legacy `node-N` name is dropped by that name.
     #[test]
     fn only_listed_unreachable_members_are_dropped_by_the_name_they_are_listed_under() {
-        let members = vec![on_node(1, 11), on_node(2, 11), on_node(3, 11)];
+        let members = vec![
+            marked_on_node(1, 11),
+            marked_on_node(2, 11),
+            marked_on_node(3, 11),
+        ];
         let monitor = vec![row("postgres-ha-2", 1, 0), row("node-3", 0, 300)];
         let dropped = members_to_drop(&members, &HashSet::from([11]), &monitor);
         assert_eq!(dropped.len(), 1);
@@ -701,5 +599,15 @@ mod tests {
         assert_eq!(dropped[0].monitor_name, "node-3");
 
         assert!(members_to_drop(&members, &HashSet::new(), &monitor).is_empty());
+    }
+
+    /// Only a member the node failover marked lost is dropped: an offline
+    /// node still inside its failover grace period, whose members are not
+    /// marked yet, keeps its registrations.
+    #[test]
+    fn a_member_not_yet_marked_lost_is_not_dropped() {
+        let members = vec![on_node(1, 11)];
+        let monitor = vec![row("postgres-ha-1", 0, 300)];
+        assert!(members_to_drop(&members, &HashSet::from([11]), &monitor).is_empty());
     }
 }

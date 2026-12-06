@@ -13,6 +13,8 @@ import {
   canOfferPromote,
   clusterHasNoWritablePrimary,
   describeClusterMember,
+  memberOnLostNode,
+  memberRemovalBreaksQuorum,
 } from './cluster-member-status'
 
 const monitor = {
@@ -235,6 +237,53 @@ test('only a member a current answer says is not the primary can be removed', ()
   ).toBe(false)
 })
 
+// A worker with the primary was lost: the monitor promoted the standby, but
+// keeps the dead node's last `primary` report. Only one member is the
+// primary, and the former one can be removed.
+test('a former primary the monitor replaced is not shown as primary and is removable', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        goal_state: 'demoted',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
+    ]),
+  }
+  const former = describeClusterMember(dataNode(1, 'unreachable'), health)
+  expect(former.role.label).toBe('former primary')
+  expect(former.role.title).toContain('postgres-orders-2')
+  expect(former.isPrimary).toBe(false)
+  expect(former.confirmedNotPrimary).toBe(true)
+  expect(former.status.label).toBe('Node lost')
+  expect(former.status.variant).toBe('destructive')
+})
+
+// F-ui-4: with no replacement it is no "former primary", but nor is it
+// shown as the primary: the monitor has not heard from it for minutes.
+test('a stale primary with no replacement is unreachable, not the primary', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+    ]),
+  }
+  const view = describeClusterMember(dataNode(1), health)
+  expect(view.role.label).toBe('unknown role')
+  expect(view.role.title).toContain('last reported primary')
+  expect(view.isPrimary).toBe(false)
+  // Silent and failing for ten minutes: lost, as the server counts it.
+  expect(view.lost).toBe(true)
+  expect(view.confirmedNotPrimary).toBe(true)
+  expect(clusterHasNoWritablePrimary(health)).toBe(true)
+})
+
 // Regression: a monitor whose container could not start after a reboot
 // read "running" for as long as nobody looked at the cluster health.
 test('an exited monitor is shown down, not running', () => {
@@ -429,4 +478,269 @@ test('a stale writable report is not a writer, and is never offered Promote', ()
   expect(
     canOfferPromote(lost, describeClusterMember(lost, stale), 'running')
   ).toBe(false)
+})
+
+// CodeRabbit on #2287: the server treats a stale `wait_primary` row as a
+// superseded writer too; the console showed it as a replica.
+test('a stale wait_primary the monitor replaced is a former primary', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'wait_primary',
+        goal_state: 'demoted',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+    ]),
+  }
+  const former = describeClusterMember(dataNode(1, 'unreachable'), health)
+  expect(former.role.label).toBe('former primary')
+  expect(former.isPrimary).toBe(false)
+  expect(former.confirmedNotPrimary).toBe(true)
+})
+
+const onNode = (id: number, nodeId: number, status = 'running') => ({
+  id,
+  role: 'replica',
+  status,
+  node_id: nodeId,
+  container_name: `postgres-orders-${id}`,
+  ordinal: id,
+})
+
+// CodeRabbit on #2287: the server judges a lost member by its node, not by
+// the member's `unreachable` mark, which lags.
+test('a member is lost when its node is offline or gone, whatever its mark', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  expect(memberOnLostNode(onNode(1, 4), nodes)).toBe(true)
+  expect(memberOnLostNode(onNode(1, 9), nodes)).toBe(true)
+  expect(memberOnLostNode(onNode(1, 5, 'unreachable'), nodes)).toBe(false)
+  // Without the node list, the member's mark is all there is.
+  expect(memberOnLostNode(onNode(1, 4), undefined)).toBe(false)
+  expect(memberOnLostNode(onNode(1, 4, 'unreachable'), undefined)).toBe(true)
+  expect(memberOnLostNode({ ...onNode(1, 4), node_id: null }, nodes)).toBe(
+    false
+  )
+})
+
+test('removing a member keeps two data members, or one when its node is lost', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const live = onNode(2, 5)
+  const monitorMember = {
+    id: 3,
+    role: 'monitor',
+    status: 'running',
+    container_name: 'postgres-orders-monitor',
+    ordinal: 0,
+  }
+  const pair = [lost, live, monitorMember]
+  const stale = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 600,
+  })
+  const promotedLive = report([
+    stale,
+    nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, { report: promotedLive })
+  ).toBe(false)
+  expect(
+    memberRemovalBreaksQuorum(live, pair, nodes, { report: promotedLive })
+  ).toBe(true)
+  expect(
+    memberRemovalBreaksQuorum(monitorMember, pair, nodes, {
+      report: promotedLive,
+    })
+  ).toBe(false)
+  // A member already being removed does not count toward what is left,
+  // and cannot be the replacement either.
+  expect(
+    memberRemovalBreaksQuorum(
+      lost,
+      [lost, { ...live, status: 'removing' }],
+      nodes,
+      { report: promotedLive }
+    )
+  ).toBe(true)
+})
+
+// Greptile on #2287: a draining or drained node is not marked offline when
+// it goes silent, so the server judges it by its heartbeat; so does this.
+test('a silent draining or drained node is lost, a heartbeating one is not', () => {
+  const now = Date.parse('2026-12-06T08:00:00Z')
+  const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString()
+  for (const status of ['draining', 'drained']) {
+    const at = (last_heartbeat: string | null) => [
+      { id: 4, status, last_heartbeat },
+    ]
+    expect(memberOnLostNode(onNode(1, 4), at(ago(91)), now)).toBe(true)
+    expect(memberOnLostNode(onNode(1, 4), at(null), now)).toBe(true)
+    expect(memberOnLostNode(onNode(1, 4), at(ago(5)), now)).toBe(false)
+  }
+  expect(
+    memberOnLostNode(
+      onNode(1, 4),
+      [{ id: 4, status: 'active', last_heartbeat: ago(600) }],
+      now
+    )
+  ).toBe(false)
+})
+
+// CodeRabbit on #2287: after a failed refresh the query keeps the last
+// report, whose rows never age; it must not confirm a replacement.
+test('a report a failed refresh left in place confirms no replacement', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const pair = [lost, onNode(2, 5)]
+  const promoted = report([
+    nodeHealth('postgres-orders-1', {
+      reported_state: 'primary',
+      health: 0,
+      seconds_since_report: 600,
+    }),
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, { report: promoted })
+  ).toBe(false)
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, {
+      report: promoted,
+      failed: true,
+    })
+  ).toBe(true)
+})
+
+// CodeRabbit on #2287: the server finishes a removal it admitted before
+// without counting again, so the console keeps offering the retry.
+test('a member already being removed can always be removed again', () => {
+  const nodes = [{ id: 5, status: 'active' }]
+  const removing = onNode(1, 5, 'removing')
+  const members = [removing, onNode(2, 5, 'removing'), onNode(3, 5)]
+  expect(memberRemovalBreaksQuorum(removing, members, nodes, undefined)).toBe(
+    false
+  )
+  expect(memberRemovalBreaksQuorum(members[2], members, nodes, undefined)).toBe(
+    true
+  )
+})
+
+// CodeRabbit on #2287: the server lowers the floor for a lost member only
+// once a readable monitor confirms another tracked data member as the sole
+// writer; the console must not offer a removal the server refuses.
+test('a lost member keeps the usual floor until another member is confirmed as the writer', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const pair = [lost, onNode(2, 5)]
+  const stale = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 600,
+  })
+  for (const [why, health] of [
+    ['no report yet', undefined],
+    ['the monitor cannot be read', report([], 'connection refused')],
+  ] as const) {
+    expect([
+      why,
+      memberRemovalBreaksQuorum(lost, pair, nodes, { report: health }),
+    ]).toEqual([why, true])
+  }
+  // Known to the monitor by its legacy name.
+  expect(
+    memberRemovalBreaksQuorum(lost, pair, nodes, {
+      report: report([
+        stale,
+        nodeHealth('node-2', { reported_state: 'primary' }),
+      ]),
+    })
+  ).toBe(false)
+})
+
+// F-ha-11, CodeRabbit on #2306: a dead primary the survivor's failover
+// waits on goes once a readable monitor counts it out, even with no other
+// writer yet; and a member that protects nothing never counts for the
+// removal of another, as on the server.
+test('a member the monitor counts out may go, and never counts for another', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+    { id: 6, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const pair = [lost, onNode(2, 5)]
+  const stale = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 600,
+  })
+  for (const health of [
+    report([stale, nodeHealth('postgres-orders-2')]),
+    report([nodeHealth('postgres-orders-2')]),
+  ]) {
+    expect(
+      memberRemovalBreaksQuorum(lost, pair, nodes, { report: health })
+    ).toBe(false)
+  }
+
+  // Three rows, one of them lost: the healthy standby must stay.
+  const trio = [lost, onNode(2, 5), onNode(3, 6)]
+  const listed = report([
+    stale,
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+    nodeHealth('postgres-orders-3'),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(trio[2], trio, nodes, { report: listed })
+  ).toBe(true)
+
+  // Silent to the monitor for a minute on a node still online: out too.
+  const silent = report([
+    nodeHealth('postgres-orders-1', {
+      reported_state: 'secondary',
+      health: 0,
+      seconds_since_report: 90,
+    }),
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+    nodeHealth('postgres-orders-3'),
+  ])
+  const online = [onNode(1, 6), onNode(2, 5), onNode(3, 6)]
+  expect(
+    memberRemovalBreaksQuorum(online[2], online, nodes, { report: silent })
+  ).toBe(true)
+  expect(
+    memberRemovalBreaksQuorum(online[0], online.slice(0, 2), nodes, {
+      report: silent,
+    })
+  ).toBe(false)
+  // A ten-second blip is not.
+  const blip = report([
+    nodeHealth('postgres-orders-1', {
+      reported_state: 'secondary',
+      health: 0,
+      seconds_since_report: 10,
+    }),
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(online[0], online.slice(0, 2), nodes, {
+      report: blip,
+    })
+  ).toBe(true)
 })
