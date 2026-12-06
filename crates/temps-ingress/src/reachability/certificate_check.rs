@@ -21,8 +21,9 @@
 //! Not judged, because the certificate visitors get is not one Temps serves:
 //! a tunnel host (TLS ends at the provider's edge), an address behind a CDN
 //! or a reverse proxy in front of Temps, a private address. A generated host
-//! on an install that serves its apps over plain HTTP is not an HTTPS
-//! address at all.
+//! on an install that links its apps over plain HTTP is not an HTTPS
+//! address at all, whatever is stored for its name, unless its environment
+//! always redirects to HTTPS.
 //!
 //! The judgment itself is pure. [`stored_certificates`] is the one read it
 //! needs: the rows of an environment's names, without their certificates or
@@ -129,7 +130,8 @@ pub struct Install {
     /// Certificates for generated hosts are issued when they are first
     /// needed (on-demand TLS).
     pub on_demand: bool,
-    /// Generated hosts are linked over HTTPS.
+    /// The environment's generated hosts are HTTPS addresses
+    /// ([`generated_hosts_are_https`]).
     pub generated_https: bool,
 }
 
@@ -188,6 +190,11 @@ pub fn certificate(
     let issuing = |row: &StoredCertificate| {
         ISSUING.contains(&row.status.as_str()) && within_window(row.updated_at)
     };
+    // A generated host visitors open over plain HTTP works whatever is
+    // stored for its name: an expired certificate there breaks nothing.
+    if source == AddressSource::Generated && !install.generated_https {
+        return Certificate::PlainHttp;
+    }
     if let Some(row) = facts.served() {
         return match row.expires {
             Some(on) if on <= now => {
@@ -217,9 +224,6 @@ pub fn certificate(
         None if facts.added.is_some_and(within_window) => Certificate::JustAdded,
         // On-demand TLS issues it when the name is first needed.
         None if source == AddressSource::Generated && install.on_demand => Certificate::Issuing,
-        None if source == AddressSource::Generated && !install.generated_https => {
-            Certificate::PlainHttp
-        }
         None => Certificate::Missing { failure: None },
     }
 }
@@ -288,6 +292,15 @@ pub fn generated_hosts_use_https(external_url: Option<&str>) -> bool {
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .is_some_and(|url| !url.to_ascii_lowercase().starts_with("http://"))
+}
+
+/// Whether an environment's generated hosts are HTTPS addresses: their
+/// links are ([`generated_hosts_use_https`]), or the environment always
+/// redirects plain HTTP to HTTPS (`environments.force_https` on). An
+/// environment that inherits the proxy's default, or never redirects, is
+/// opened over plain HTTP where the links are plain HTTP.
+pub fn generated_hosts_are_https(external_url: Option<&str>, force_https: Option<bool>) -> bool {
+    generated_hosts_use_https(external_url) || force_https == Some(true)
 }
 
 /// A `domains` row without its certificate or key, which the judgment does
@@ -681,6 +694,29 @@ mod tests {
         assert_eq!(generated(&plain), Certificate::PlainHttp);
         let verdict = direct(AddressSource::Generated);
         assert_eq!(judged(verdict.clone(), generated(&plain)), verdict);
+        // And it stays one whatever is stored for its name: visitors open
+        // it over plain HTTP, so an expired certificate breaks nothing.
+        for stored in [
+            stored("active", true, Some(-1)),
+            stored("failed", false, None),
+        ] {
+            let facts = CertificateFacts::for_host(HOST, &rows(&[(HOST, stored.clone())]));
+            assert_eq!(
+                certificate(&facts, AddressSource::Generated, &plain, now()),
+                Certificate::PlainHttp,
+                "{stored:?}"
+            );
+            // The same certificate on an HTTPS address, or on a custom
+            // domain of that install, is judged.
+            assert_ne!(
+                certificate(&facts, AddressSource::Generated, &OWN_TLS, now()),
+                Certificate::PlainHttp
+            );
+            assert_ne!(
+                certificate(&facts, AddressSource::CustomDomain, &plain, now()),
+                Certificate::PlainHttp
+            );
+        }
         // An on-demand attempt that failed is said.
         let failed = CertificateFacts {
             exact: Some(stored("on_demand_failed", false, None)),
@@ -909,6 +945,19 @@ mod tests {
                 "www.example.com"
             ]
         );
+    }
+
+    #[test]
+    fn an_environment_that_always_redirects_makes_its_generated_hosts_https() {
+        let plain = Some("http://temps.example.com");
+        assert!(!generated_hosts_are_https(plain, None));
+        assert!(!generated_hosts_are_https(plain, Some(false)));
+        assert!(generated_hosts_are_https(plain, Some(true)));
+        assert!(!generated_hosts_are_https(None, None));
+        // Linked over HTTPS, they are HTTPS addresses whatever it says.
+        let https = Some("https://temps.example.com");
+        assert!(generated_hosts_are_https(https, Some(false)));
+        assert!(generated_hosts_are_https(https, None));
     }
 
     #[test]

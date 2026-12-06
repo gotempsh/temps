@@ -184,9 +184,11 @@ into one colour.
   minutes that has none yet, is checking; one that expires within 7 days
   after a failed renewal stays reachable with a warning. A certificate
   Temps does not serve is not judged: a tunnel host, an address behind a CDN
-  or a reverse proxy in front, a private address. Where reachability
-  already asks an address over HTTPS, a certificate the handshake refuses
-  is not reachable.
+  or a reverse proxy in front, a private address. Nor is a generated host
+  on an install that links its apps over plain HTTP, unless its environment
+  always redirects to HTTPS: it opens whatever is stored for its name.
+  Where reachability already asks an address over HTTPS, a certificate the
+  handshake refuses is not reachable.
 - An address that only opens on this computer is not an outage. Lists say
   "This computer only", and the Domains row is shown before any domain is
   added.

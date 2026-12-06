@@ -19,7 +19,7 @@ use chrono::Utc;
 use futures::future::join_all;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::Value;
 
@@ -1159,7 +1159,7 @@ impl ReachabilityService {
             }
         }))
         .await;
-        self.judge_certificates(judged).await
+        self.judge_certificates(environment_id, judged).await
     }
 
     /// The last word on the addresses Temps serves over HTTPS itself:
@@ -1170,6 +1170,7 @@ impl ReachabilityService {
     /// turn every address not reachable.
     async fn judge_certificates(
         &self,
+        environment_id: i32,
         judged: Vec<(AddressReachability, Resolution)>,
     ) -> Vec<AddressReachability> {
         let unjudged = |judged: Vec<(AddressReachability, Resolution)>| {
@@ -1178,7 +1179,7 @@ impl ReachabilityService {
         if !certificate_check::served_by_temps(&judged) {
             return unjudged(judged);
         }
-        let install = match self.certificate_install().await {
+        let install = match self.certificate_install(environment_id).await {
             Ok(install) => install,
             Err(error) => {
                 warn!(%error, "could not tell who ends TLS; certificates were not judged");
@@ -1208,8 +1209,12 @@ impl ReachabilityService {
         }
     }
 
-    /// Who ends TLS on this install, and how generated hosts are served.
-    async fn certificate_install(&self) -> Result<certificate_check::Install, ReachabilityError> {
+    /// Who ends TLS on this install, and how the environment's generated
+    /// hosts are served.
+    async fn certificate_install(
+        &self,
+        environment_id: i32,
+    ) -> Result<certificate_check::Install, ReachabilityError> {
         let settings = self.settings().await?;
         let external_tls = self
             .deps
@@ -1217,11 +1222,26 @@ impl ReachabilityService {
             .external_tls_enabled()
             .await
             .map_err(|e| ReachabilityError::Settings(e.to_string()))?;
+        let external_url = settings.external_url.as_deref();
+        // Only an install that links its apps over plain HTTP has to ask
+        // the environment whether it redirects to HTTPS all the same.
+        let force_https = if certificate_check::generated_hosts_use_https(external_url) {
+            None
+        } else {
+            environments::Entity::find_by_id(environment_id)
+                .select_only()
+                .column(environments::Column::ForceHttps)
+                .into_tuple::<Option<bool>>()
+                .one(self.deps.db.as_ref())
+                .await?
+                .flatten()
+        };
         Ok(certificate_check::Install {
             external_tls,
             on_demand: settings.on_demand_tls.enabled,
-            generated_https: certificate_check::generated_hosts_use_https(
-                settings.external_url.as_deref(),
+            generated_https: certificate_check::generated_hosts_are_https(
+                external_url,
+                force_https,
             ),
         })
     }
