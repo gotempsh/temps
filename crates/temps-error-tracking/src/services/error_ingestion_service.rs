@@ -245,8 +245,9 @@ impl ErrorIngestionService {
         &self,
         error_data: CreateErrorEventData,
     ) -> Result<IngestedError, ErrorTrackingError> {
-        let fingerprint = self.generate_fingerprint(&error_data);
-        self.process_with_fingerprint(error_data, fingerprint).await
+        let (fingerprint, previous) = self.generate_fingerprint_versions(&error_data);
+        self.process_with_fingerprint(error_data, fingerprint, previous)
+            .await
     }
 
     /// Register a release seen outside an error event (in sessions), once
@@ -263,10 +264,15 @@ impl ErrorIngestionService {
     }
 
     /// The orchestrator may capture submitted-frame identity before symbolication.
+    ///
+    /// `previous_fingerprint` is the key the previous message normalizer
+    /// gives, when it differs: a group keyed by it is joined, and gets the
+    /// current key too.
     pub(super) async fn process_with_fingerprint(
         &self,
         error_data: CreateErrorEventData,
         fingerprint: String,
+        previous_fingerprint: Option<String>,
     ) -> Result<IngestedError, ErrorTrackingError> {
         // Registered before the event's transaction so it is committed even if
         // that transaction is retried, and so the counter statement can order
@@ -280,7 +286,9 @@ impl ErrorIngestionService {
             .await?;
         let mut attempt = 0;
         loop {
-            let result = self.process_once(&error_data, &fingerprint).await;
+            let result = self
+                .process_once(&error_data, &fingerprint, previous_fingerprint.as_deref())
+                .await;
             match &result {
                 Err(error) if attempt < 4 && is_transaction_abort(error) => {
                     // Timescale's first-chunk FK creation can deadlock concurrent
@@ -302,6 +310,7 @@ impl ErrorIngestionService {
         &self,
         error_data: &CreateErrorEventData,
         fingerprint: &str,
+        previous_fingerprint: Option<&str>,
     ) -> Result<IngestedError, ErrorTrackingError> {
         let event_time = Utc::now();
         let tx = self.db.begin().await?;
@@ -367,9 +376,18 @@ impl ErrorIngestionService {
             [fingerprint.into(), i64::from(error_data.project_id).into()],
         ))
         .await?;
-        let existing = self
+        let mut existing = self
             .find_group_by_fingerprint_on(&tx, fingerprint, error_data.project_id)
             .await?;
+        if existing.is_none() {
+            if let Some(previous) = previous_fingerprint {
+                // Created before the normalizer changed; the insert below
+                // records the current key for it.
+                existing = self
+                    .find_group_by_fingerprint_on(&tx, previous, error_data.project_id)
+                    .await?;
+            }
+        }
         let mut created = false;
         let mut owner = None;
         let group_id = if let Some(id) = existing {
@@ -520,8 +538,31 @@ impl ErrorIngestionService {
             "DELETE FROM error_event_source_keys WHERE (project_id,sdk_event_id) IN (SELECT project_id,sdk_event_id FROM error_event_source_keys WHERE received_at < NOW() - INTERVAL '7 days' ORDER BY received_at LIMIT 2000)")).await?.rows_affected())
     }
 
-    /// Generate a fingerprint for error matching
+    /// Generate a fingerprint for error matching, with the current message
+    /// normalizer.
     pub fn generate_fingerprint(&self, error_data: &CreateErrorEventData) -> String {
+        self.fingerprint_with(error_data, NormalizerVersion::CURRENT)
+    }
+
+    /// The current fingerprint, and the one the previous message normalizer
+    /// gives when it differs. Groups created before the normalizer changed
+    /// are keyed by the previous one; an event matches either, so an issue
+    /// does not fork on upgrade.
+    pub fn generate_fingerprint_versions(
+        &self,
+        error_data: &CreateErrorEventData,
+    ) -> (String, Option<String>) {
+        let current = self.fingerprint_with(error_data, NormalizerVersion::CURRENT);
+        let previous = self.fingerprint_with(error_data, NormalizerVersion::V1);
+        let previous = (previous != current).then_some(previous);
+        (current, previous)
+    }
+
+    fn fingerprint_with(
+        &self,
+        error_data: &CreateErrorEventData,
+        normalizer: NormalizerVersion,
+    ) -> String {
         // Use first exception for fingerprint, or fall back to legacy fields
         let (exception_type, exception_value, stack_trace) =
             if let Some(first_exception) = primary_exception(error_data) {
@@ -595,7 +636,7 @@ impl ErrorIngestionService {
         } else {
             vec![
                 exception_type,
-                self.normalize_error_message(template),
+                normalize_message(template, normalizer),
                 signature,
             ]
         };
@@ -624,68 +665,12 @@ impl ErrorIngestionService {
         }
     }
 
-    /// Normalize error messages for consistent grouping
-    /// Replaces dynamic values (IDs, UUIDs, numbers, paths, URLs) with placeholders
+    /// Normalize error messages for consistent grouping, with the current
+    /// normalizer. Replaces dynamic values (IDs, UUIDs, numbers, paths, URLs,
+    /// durations, dates, MAC addresses) with placeholders.
+    #[cfg(test)]
     fn normalize_error_message(&self, message: &str) -> String {
-        use regex::Regex;
-        use std::sync::LazyLock;
-
-        /// Compile one of the fixed patterns below. Every caller passes a
-        /// string literal, and every pattern is exercised by this module's
-        /// normalization tests, so compilation cannot fail at runtime.
-        #[allow(
-            clippy::expect_used,
-            reason = "only called with the compile-time literal patterns below, all covered by the normalize_error_message tests"
-        )]
-        fn literal_regex(pattern: &str) -> Regex {
-            Regex::new(pattern).expect("error normalization regex literal must compile")
-        }
-
-        static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-            literal_regex(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-        });
-        static HEX_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(0x)?[0-9a-f]{8,}\b"));
-        static URL_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"https?://[\w./\-?=&%]+"));
-        static EMAIL_RE: LazyLock<Regex> =
-            LazyLock::new(|| literal_regex(r"\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b"));
-        static UNIX_PATH_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"/[\w/.]+\.[\w]+"));
-        static WIN_PATH_RE: LazyLock<Regex> =
-            LazyLock::new(|| literal_regex(r"[a-z]:\\[\w\\]+\.[\w]+"));
-        static IP_RE: LazyLock<Regex> =
-            LazyLock::new(|| literal_regex(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"));
-        static TABLE_REF_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(\w+)_\d+\b"));
-        static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b\d{4,}\b"));
-        static QUOTED_RE: LazyLock<Regex> =
-            LazyLock::new(|| literal_regex(r#"["']([^"']{10,})["']"#));
-
-        let mut normalized = message.to_lowercase();
-
-        // Replace UUIDs (e.g., 550e8400-e29b-41d4-a716-446655440000) - FIRST
-        normalized = UUID_RE.replace_all(&normalized, "<uuid>").to_string();
-        // Replace hex IDs (e.g., 0x1a2b3c4d, deadbeef) - SECOND
-        normalized = HEX_RE.replace_all(&normalized, "<hex_id>").to_string();
-        // Replace URLs (http/https) - BEFORE paths
-        normalized = URL_RE.replace_all(&normalized, "<url>").to_string();
-        // Replace email addresses - BEFORE paths
-        normalized = EMAIL_RE.replace_all(&normalized, "<email>").to_string();
-        // Replace file paths (Unix and Windows style) - AFTER URLs/emails
-        normalized = UNIX_PATH_RE.replace_all(&normalized, "<path>").to_string();
-        normalized = WIN_PATH_RE.replace_all(&normalized, "<path>").to_string();
-        // Replace IP addresses (v4) - BEFORE table refs and numbers
-        normalized = IP_RE.replace_all(&normalized, "<ip>").to_string();
-        // Replace database table references (table_123, users_456)
-        normalized = TABLE_REF_RE
-            .replace_all(&normalized, "${1}_<id>")
-            .to_string();
-        // Replace numeric IDs and timestamps (standalone numbers of 4+ digits)
-        normalized = NUMBER_RE.replace_all(&normalized, "<num>").to_string();
-        // Replace quoted strings (often dynamic user input) - FINAL
-        normalized = QUOTED_RE
-            .replace_all(&normalized, r#""<string>""#)
-            .to_string();
-
-        // Truncate to 200 characters
-        normalized.chars().take(200).collect::<String>()
+        normalize_message(message, NormalizerVersion::CURRENT)
     }
 
     /// Extract stack trace signature for fingerprinting
@@ -1055,6 +1040,113 @@ impl ErrorIngestionService {
         let event = new_event.insert(db).await?;
         Ok(event.id)
     }
+}
+
+/// Versions of the message normalizer. A new version only adds rules, and
+/// the previous one stays available so groups keyed by it still match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NormalizerVersion {
+    /// IDs, UUIDs, hex, URLs, emails, paths, IPv4, table refs, numbers,
+    /// long quoted strings.
+    V1,
+    /// V1 plus MAC addresses, dates and times, and durations.
+    V2,
+}
+
+impl NormalizerVersion {
+    pub(crate) const CURRENT: Self = Self::V2;
+}
+
+/// Replace the dynamic values of `message` with placeholders, as `version`
+/// does.
+pub(crate) fn normalize_message(message: &str, version: NormalizerVersion) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    /// Compile one of the fixed patterns below. Every caller passes a
+    /// string literal, and every pattern is exercised by this module's
+    /// normalization tests, so compilation cannot fail at runtime.
+    #[allow(
+        clippy::expect_used,
+        reason = "only called with the compile-time literal patterns below, all covered by the normalize_error_message tests"
+    )]
+    fn literal_regex(pattern: &str) -> Regex {
+        Regex::new(pattern).expect("error normalization regex literal must compile")
+    }
+
+    static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    });
+    static HEX_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(0x)?[0-9a-f]{8,}\b"));
+    static URL_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"https?://[\w./\-?=&%]+"));
+    static EMAIL_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b[\w._%+-]+@[\w.-]+\.[a-z]{2,}\b"));
+    static UNIX_PATH_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"/[\w/.]+\.[\w]+"));
+    static WIN_PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"[a-z]:\\[\w\\]+\.[\w]+"));
+    static IP_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"));
+    static TABLE_REF_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b(\w+)_\d+\b"));
+    static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\b\d{4,}\b"));
+    static QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r#"["']([^"']{10,})["']"#));
+    // V2. MAC-48 with colons or dashes (`00:1a:2b:3c:4d:5e`).
+    static MAC_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}\b"));
+    // V2. ISO dates with an optional time and zone
+    // (`2024-03-01`, `2024-03-01t10:22:31.120z`), and d/m/y or m/d/y.
+    static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(
+            r"\b\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:z|[+-]\d{2}:?\d{2})?)?\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b",
+        )
+    });
+    // V2. Clock times (`10:22:31`, `10:22:31.120`).
+    static TIME_RE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"));
+    // V2. A number with a time unit (`3021ms`, `1.5 s`, `30 seconds`).
+    static DURATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+        literal_regex(
+            r"\b\d+(?:\.\d+)?\s?(?:ns|µs|us|ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b",
+        )
+    });
+
+    let mut normalized = message.to_lowercase();
+
+    // Replace UUIDs (e.g., 550e8400-e29b-41d4-a716-446655440000) - FIRST
+    normalized = UUID_RE.replace_all(&normalized, "<uuid>").to_string();
+    if version == NormalizerVersion::V2 {
+        // Before hex IDs and numbers, which would otherwise take parts
+        // of them.
+        normalized = MAC_RE.replace_all(&normalized, "<mac>").to_string();
+        normalized = DATE_RE.replace_all(&normalized, "<date>").to_string();
+        normalized = TIME_RE.replace_all(&normalized, "<time>").to_string();
+        normalized = DURATION_RE
+            .replace_all(&normalized, "<duration>")
+            .to_string();
+    }
+    // Replace hex IDs (e.g., 0x1a2b3c4d, deadbeef) - SECOND
+    normalized = HEX_RE.replace_all(&normalized, "<hex_id>").to_string();
+    // Replace URLs (http/https) - BEFORE paths
+    normalized = URL_RE.replace_all(&normalized, "<url>").to_string();
+    // Replace email addresses - BEFORE paths
+    normalized = EMAIL_RE.replace_all(&normalized, "<email>").to_string();
+    // Replace file paths (Unix and Windows style) - AFTER URLs/emails
+    normalized = UNIX_PATH_RE.replace_all(&normalized, "<path>").to_string();
+    normalized = WIN_PATH_RE.replace_all(&normalized, "<path>").to_string();
+    // Replace IP addresses (v4) - BEFORE table refs and numbers
+    normalized = IP_RE.replace_all(&normalized, "<ip>").to_string();
+    // Replace database table references (table_123, users_456)
+    normalized = TABLE_REF_RE
+        .replace_all(&normalized, "${1}_<id>")
+        .to_string();
+    // Replace numeric IDs and timestamps (standalone numbers of 4+ digits)
+    normalized = NUMBER_RE.replace_all(&normalized, "<num>").to_string();
+    // Replace quoted strings (often dynamic user input) - FINAL
+    normalized = QUOTED_RE
+        .replace_all(&normalized, r#""<string>""#)
+        .to_string();
+
+    // Truncate to 200 characters
+    normalized.chars().take(200).collect::<String>()
 }
 
 #[cfg(test)]
@@ -2224,5 +2316,130 @@ mod sdk_grouping_tests {
         let missing_symbols = svc.generate_fingerprint(&item);
         item.exception_value = Some("A different failure without symbols".into());
         assert_ne!(svc.generate_fingerprint(&item), missing_symbols);
+    }
+
+    #[test]
+    fn the_current_normalizer_folds_durations_dates_times_and_mac_addresses() {
+        let v2 = |m: &str| normalize_message(m, NormalizerVersion::V2);
+        for (a, b, placeholder) in [
+            (
+                "timed out after 3021ms",
+                "timed out after 87ms",
+                "<duration>",
+            ),
+            ("retry in 1.5 s", "retry in 30 s", "<duration>"),
+            (
+                "lock held for 30 seconds",
+                "lock held for 2 minutes",
+                "<duration>",
+            ),
+            ("expired on 2024-03-01", "expired on 2025-11-30", "<date>"),
+            (
+                "job started 2024-03-01T10:22:31.120Z failed",
+                "job started 2026-12-06T23:01:09+02:00 failed",
+                "<date>",
+            ),
+            (
+                "invoice 12/31/2024 rejected",
+                "invoice 1/2/25 rejected",
+                "<date>",
+            ),
+            (
+                "tick at 10:22:31 skipped",
+                "tick at 7:00:05.250 skipped",
+                "<time>",
+            ),
+            (
+                "device 00:1A:2B:3C:4D:5E unreachable",
+                "device a4-5e-60-f1-02-9c unreachable",
+                "<mac>",
+            ),
+        ] {
+            assert_eq!(v2(a), v2(b), "{a} / {b}");
+            assert!(v2(a).contains(placeholder), "{a} -> {}", v2(a));
+        }
+        // Words that merely end like a unit are left alone.
+        assert_eq!(v2("1st attempt of 3 users"), "1st attempt of 3 users");
+    }
+
+    #[test]
+    fn the_previous_normalizer_is_unchanged() {
+        let v1 = |m: &str| normalize_message(m, NormalizerVersion::V1);
+        assert_ne!(v1("timed out after 3021ms"), v1("timed out after 87ms"));
+        assert_eq!(
+            v1("Resource 550e8400-e29b-41d4-a716-446655440000 not found"),
+            "resource <uuid> not found"
+        );
+        // Messages without the new patterns give the same key either way.
+        assert_eq!(
+            v1("user 123456 not found"),
+            normalize_message("user 123456 not found", NormalizerVersion::V2)
+        );
+    }
+
+    /// A group created before the normalizer changed is keyed by the
+    /// previous fingerprint. An event the current normalizer keys
+    /// differently joins it instead of forking a new issue, and the group
+    /// gets the current key for the events after it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_event_matching_a_group_by_its_previous_key_joins_it() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = ErrorIngestionService::new(db.clone());
+        let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+        let event = |message: &str| CreateErrorEventData {
+            source: Some("custom".to_string()),
+            exception_type: Some("TimeoutError".to_string()),
+            exception_value: Some(message.to_string()),
+            project_id,
+            ..Default::default()
+        };
+
+        // As the previous binary stored it: only the V1 key.
+        let old = event("timed out after 3021ms");
+        let old_key = service.fingerprint_with(&old, NormalizerVersion::V1);
+        let group_id = service
+            .process_with_fingerprint(old.clone(), old_key.clone(), None)
+            .await
+            .expect("ingest with the previous key")
+            .group_id;
+        let (current, previous) = service.generate_fingerprint_versions(&old);
+        assert_eq!(previous.as_deref(), Some(old_key.as_str()));
+        assert_ne!(current, old_key);
+
+        let joined = service
+            .process_error_event(event("timed out after 3021ms"))
+            .await
+            .expect("same message after the upgrade");
+        assert_eq!(joined, group_id, "the issue does not fork");
+        let other_duration = service
+            .process_error_event(event("timed out after 87ms"))
+            .await
+            .expect("another duration");
+        assert_eq!(other_duration, group_id, "durations no longer split it");
+
+        let keys: Vec<String> = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT fingerprint_hash FROM error_group_fingerprints \
+                 WHERE project_id = $1 AND error_group_id = $2 ORDER BY fingerprint_hash",
+                [project_id.into(), group_id.into()],
+            ))
+            .await
+            .expect("keys")
+            .into_iter()
+            .map(|row| row.try_get("", "fingerprint_hash").expect("hash"))
+            .collect();
+        assert!(
+            keys.contains(&old_key) && keys.contains(&current),
+            "{keys:?}"
+        );
+
+        let unrelated = service
+            .process_error_event(event("connection refused"))
+            .await
+            .expect("another error");
+        assert_ne!(unrelated, group_id);
     }
 }

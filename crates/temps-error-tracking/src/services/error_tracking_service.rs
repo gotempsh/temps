@@ -479,11 +479,12 @@ impl ErrorTrackingService {
         // Artifact availability and symbolication admission must never change
         // the identity of the same SDK-submitted stack.
         let submitted_fingerprint = match error_data.grouping_key.as_deref() {
-            Some(key) => Some(super::error_ingestion_service::keyed_hex(&format!(
-                "group:{key}"
-            ))),
+            Some(key) => Some((
+                super::error_ingestion_service::keyed_hex(&format!("group:{key}")),
+                None,
+            )),
             None => (error_data.source.as_deref() == Some("sentry"))
-                .then(|| self.ingestion.generate_fingerprint(&error_data)),
+                .then(|| self.ingestion.generate_fingerprint_versions(&error_data)),
         };
         // Symbolicate stack traces if source maps are available
         if let Some(sm_service) = self.source_map_service.get() {
@@ -502,9 +503,9 @@ impl ErrorTrackingService {
         let project_id = error_data.project_id;
         let event_release = error_data.release_version.clone();
         let outcome = match submitted_fingerprint {
-            Some(fingerprint) => {
+            Some((fingerprint, previous)) => {
                 self.ingestion
-                    .process_with_fingerprint(error_data, fingerprint)
+                    .process_with_fingerprint(error_data, fingerprint, previous)
                     .await?
             }
             None => self.ingestion.process_with_outcome(error_data).await?,
