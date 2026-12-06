@@ -15437,6 +15437,7 @@ dependencies = [
  "temps-migrations",
  "temps-network",
  "temps-node-dns",
+ "temps-nodes",
  "temps-providers-core",
  "temps-providers-mariadb",
  "temps-providers-mongodb",

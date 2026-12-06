@@ -689,6 +689,61 @@ fn binlog_uploads_treat_an_unset_path_style_as_every_other_client_does() {
     assert!(!creds.force_path_style);
 }
 
+/// A drop that failed this check degrades the verdict and says which member
+/// and why; a check with no failed drop leaves the verdict alone, so a drop
+/// that succeeds later clears it.
+#[test]
+fn a_failed_drop_degrades_the_verdict_until_it_succeeds() {
+    let failed = [FailedDrop {
+        member: "postgres-orders-1".to_string(),
+        error: "pg_autoctl drop node did not finish within 30s".to_string(),
+    }];
+    let (status, message) = with_failed_drops(HealthProbeStatus::Operational, None, &failed);
+    assert_eq!(status, HealthProbeStatus::Degraded);
+    let message = message.expect("it explains itself");
+    assert!(message.contains("postgres-orders-1"), "{message}");
+    assert!(message.contains("did not finish within 30s"), "{message}");
+
+    // Down stays down, and the probe's own message is kept.
+    let (status, message) = with_failed_drops(
+        HealthProbeStatus::Down,
+        Some("Cluster has no leader".to_string()),
+        &failed,
+    );
+    assert_eq!(status, HealthProbeStatus::Down);
+    assert!(message.is_some_and(|m| m.ends_with("Cluster has no leader")));
+
+    assert_eq!(
+        with_failed_drops(HealthProbeStatus::Operational, None, &[]),
+        (HealthProbeStatus::Operational, None)
+    );
+}
+
+/// A cluster that went down and is now failing over still has no writer:
+/// that `degraded` verdict holds the outage and its alarm open. A real
+/// recovery, or a cluster degraded with a writer, ends it.
+#[test]
+fn a_failover_without_a_writer_does_not_end_the_outage() {
+    let failing_over = format!(
+        "{} Node states: node-2 (prepare_promotion).",
+        crate::services::FAILOVER_WITHOUT_WRITER
+    );
+    assert!(!ends_outage(
+        HealthProbeStatus::Degraded,
+        Some(&failing_over)
+    ));
+    // Still recognised once a lost member's note leads the message.
+    let wrapped = format!("Degraded: 1 of 2 data members lost (postgres-orders-1). {failing_over}");
+    assert!(!ends_outage(HealthProbeStatus::Degraded, Some(&wrapped)));
+    assert!(!ends_outage(HealthProbeStatus::Down, None));
+
+    assert!(ends_outage(HealthProbeStatus::Operational, None));
+    assert!(ends_outage(
+        HealthProbeStatus::Degraded,
+        Some("Cluster is unprotected: node-2 (catchingup).")
+    ));
+}
+
 fn probe_result(consecutive_failures: i32) -> HealthResult {
     HealthResult {
         status: HealthProbeStatus::Down.as_str().to_string(),

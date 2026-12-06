@@ -515,10 +515,13 @@ impl ExternalServiceHealthMonitor {
         // one that is not running is recorded `exited` and started again
         // (with backoff). That runs on its own task (see `MemberWatches`);
         // the verdict below says what its last finished run found.
+        let mut failed_drops = Vec::new();
         let member_watch = if lifecycle_probe(&service.status) == LifecycleProbe::Probe
             && service.topology == "cluster"
         {
             self.spawn_member_watch(service);
+            // Before the probe, so it sees the cluster after the drop.
+            failed_drops = self.sweep_lost_members(service).await;
             self.member_watches.latest(service.id)
         } else {
             ClusterMemberWatchReport::default()
@@ -581,6 +584,7 @@ impl ExternalServiceHealthMonitor {
             };
 
         (status, error_message) = with_member_watch(status, error_message, &member_watch);
+        (status, error_message) = with_failed_drops(status, error_message, &failed_drops);
 
         // Postgres standalone services get an additional WAL/archive probe.
         // The result is persisted under `health_metadata.postgres_wal` so the
@@ -660,14 +664,16 @@ impl ExternalServiceHealthMonitor {
                 service.consecutive_health_failures
             }
         };
-        let recovering = !matches!(status, HealthProbeStatus::Down)
-            && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
+        let ends_outage = ends_outage(status, error_message.as_deref());
+        let recovering = ends_outage && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
         let alarm_resolved = !recovering || self.send_observed_recovery(service, was_failing).await;
         let now_failing = if matches!(status, HealthProbeStatus::Down) {
             was_failing + 1
-        } else if !alarm_resolved {
-            // Keep the recovery marker until resolution succeeds, so a
-            // transient database failure cannot strand the active alarm.
+        } else if !ends_outage || !alarm_resolved {
+            // Keep the count while a cluster is still without a writer, and
+            // the recovery marker until resolution succeeds, so neither a
+            // failover in flight nor a transient database failure can
+            // strand the active alarm.
             was_failing
         } else {
             0
@@ -1479,6 +1485,65 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
+    /// Drop the members of cluster `service` lost with their node from its
+    /// monitor, so the remaining members can elect a primary (F-ha-11). The
+    /// node failover already raised the alarm naming them (F-ha-12). Returns
+    /// the drops that failed, for the check's verdict. Bounded by
+    /// [`LOST_MEMBER_SWEEP_TIMEOUT`]: a stuck sweep never holds up the
+    /// health check, and what it did not finish is retried next time.
+    async fn sweep_lost_members(&self, service: &external_services::Model) -> Vec<FailedDrop> {
+        // The drops share the budget and report what they had no time for;
+        // the outer bound only catches a stuck read before them.
+        let sweep = match tokio::time::timeout(
+            LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE,
+            self.manager
+                .drop_lost_cluster_members(service, LOST_MEMBER_SWEEP_TIMEOUT),
+        )
+        .await
+        {
+            Ok(Ok(sweep)) => sweep,
+            Ok(Err(error)) => {
+                warn!(
+                    service_id = service.id,
+                    error = %error,
+                    "Could not check the cluster for members lost with their node"
+                );
+                return Vec::new();
+            }
+            Err(_) => {
+                warn!(
+                    service_id = service.id,
+                    timeout_secs = LOST_MEMBER_SWEEP_TIMEOUT.as_secs(),
+                    "The sweep for cluster members lost with their node did not finish in \
+                     time; probing the cluster anyway and retrying on the next check"
+                );
+                return vec![FailedDrop {
+                    member: "(not yet identified)".to_string(),
+                    error: format!(
+                        "the sweep for lost members did not finish within {}s",
+                        (LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE).as_secs()
+                    ),
+                }];
+            }
+        };
+        if let Some(error) = &sweep.monitor_error {
+            debug!(
+                service_id = service.id,
+                error = %error,
+                "A cluster member's node is lost, but the monitor could not be read to \
+                 drop it; retrying on the next check"
+            );
+        }
+        sweep
+            .failed
+            .into_iter()
+            .map(|(lost, error)| FailedDrop {
+                member: lost.container_name,
+                error,
+            })
+            .collect()
+    }
+
     /// Close every open down alarm of the service, whichever project it
     /// was scoped to and even once acknowledged: the lowest linked project
     /// the monitor scopes new alarms to can differ from the one an older
@@ -2158,6 +2223,62 @@ fn s3_credentials_from_source(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     })
+}
+
+/// Whether a check verdict ends an outage, resolving its down alarm. Not
+/// `down`, and not a cluster still without a writable primary while a member
+/// is failing over: its apps still cannot write, so the outage goes on.
+pub(crate) fn ends_outage(status: HealthProbeStatus, message: Option<&str>) -> bool {
+    !matches!(status, HealthProbeStatus::Down)
+        && !message
+            .is_some_and(|message| message.contains(crate::services::FAILOVER_WITHOUT_WRITER))
+}
+
+/// How long the lost-member sweep's drops may hold up a cluster's health
+/// check.
+const LOST_MEMBER_SWEEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Beyond [`LOST_MEMBER_SWEEP_TIMEOUT`], how long the sweep's reads may take
+/// before the health check gives up on it.
+const LOST_MEMBER_SWEEP_GRACE: Duration = Duration::from_secs(5);
+
+/// A lost member the sweep could not drop from the monitor, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedDrop {
+    pub member: String,
+    pub error: String,
+}
+
+/// A check's verdict with the drops that failed this check: at least
+/// `degraded`, as the monitor may wait for those members before promoting
+/// another, and saying which and why. Rewritten every check, so a drop
+/// that succeeds later clears it.
+pub(crate) fn with_failed_drops(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    failed: &[FailedDrop],
+) -> (HealthProbeStatus, Option<String>) {
+    if failed.is_empty() {
+        return (status, error_message);
+    }
+    let status = match status {
+        HealthProbeStatus::Operational => HealthProbeStatus::Degraded,
+        other => other,
+    };
+    let listed = failed
+        .iter()
+        .map(|drop| format!("{} ({})", drop.member, drop.error))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let note = format!(
+        "Could not drop lost member(s) {listed} from the failover monitor; while listed, the \
+         monitor may wait for them before promoting another member. Retrying on every check"
+    );
+    let message = match error_message {
+        Some(message) => format!("{note}. {message}"),
+        None => note,
+    };
+    (status, Some(message))
 }
 
 #[cfg(test)]
