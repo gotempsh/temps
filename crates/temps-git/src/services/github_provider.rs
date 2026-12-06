@@ -9,7 +9,6 @@ use super::git_provider::{
 use super::github::create_github_app_jwt;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
 use octocrab::{Octocrab, OctocrabBuilder};
 use reqwest;
 use serde::{Deserialize, Serialize};
@@ -2348,68 +2347,7 @@ impl GitProviderService for GitHubProvider {
             .await);
         }
 
-        // Cap the total bytes written: the client `.timeout()` bounds idle/stall
-        // time but not the size of a steady stream, so an unexpectedly huge (or
-        // hostile) tarball could otherwise fill the control-plane volume. Reject
-        // an oversized `Content-Length` up front, and enforce the same ceiling
-        // while streaming in case the header lies or is absent.
-        const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
-        if let Some(len) = response.content_length() {
-            if len > MAX_ARCHIVE_BYTES {
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive too large: Content-Length {} exceeds limit {} bytes",
-                    len, MAX_ARCHIVE_BYTES
-                )));
-            }
-        }
-
-        // Stream the response body to a file
-        let mut file = tokio::fs::File::create(target_path)
-            .await
-            .map_err(|e| GitProviderError::Other(format!("Failed to create file: {}", e)))?;
-
-        let total_bytes = response.content_length();
-        debug!(
-            "Archive: streaming body to {} (content_length={:?})",
-            target_path.display(),
-            total_bytes
-        );
-        // Emit a progress update at most every ~512 KiB so a slow link still
-        // shows steady movement without flooding the log.
-        const PROGRESS_STEP: u64 = 512 * 1024;
-        let mut next_progress_at: u64 = PROGRESS_STEP;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| GitProviderError::ApiError(format!("Failed to read chunk: {}", e)))?;
-            written = written.saturating_add(chunk.len() as u64);
-            if written > MAX_ARCHIVE_BYTES {
-                // Best-effort cleanup of the partial file before bailing. Drop the
-                // handle first so the file isn't held open during removal.
-                drop(file);
-                let _ = tokio::fs::remove_file(target_path).await;
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive exceeded maximum size of {} bytes mid-stream",
-                    MAX_ARCHIVE_BYTES
-                )));
-            }
-            if let Some(tx) = progress {
-                if written >= next_progress_at {
-                    // Ignore send errors: a dropped receiver just means nobody is
-                    // listening for progress, which must not fail the download.
-                    let _ = tx.try_send(crate::services::git_provider::ArchiveProgress {
-                        downloaded_bytes: written,
-                        total_bytes,
-                    });
-                    next_progress_at = written.saturating_add(PROGRESS_STEP);
-                }
-            }
-            use tokio::io::AsyncWriteExt;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| GitProviderError::Other(format!("Failed to write chunk: {}", e)))?;
-        }
+        crate::services::archive_download::save_archive(response, target_path, progress).await?;
 
         info!("Successfully downloaded archive to {:?}", target_path);
         Ok(())
