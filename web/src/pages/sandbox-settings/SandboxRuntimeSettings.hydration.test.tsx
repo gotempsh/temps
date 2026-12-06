@@ -263,3 +263,77 @@ test('a save of edits made before a refetch names the revision they started from
     api.restore()
   }
 })
+
+test('an edit made while a save is in flight stays as the unsaved draft', async () => {
+  const sent: { expected_revision?: string | null }[] = []
+  let finishSave: (() => void) | undefined
+  const stored = {
+    sandbox_backend: 'docker',
+    cpu_limit: 1,
+    memory_limit_mb: 1024,
+    stopped_sandbox_retention_days: 7,
+  }
+  const api = mockApi({
+    'GET /v1/sandboxes/resource-defaults': () =>
+      jsonResponse({
+        host_cpu_cores: 2,
+        host_memory_mb: 2048,
+        agent_cpu: 1,
+        agent_memory_mb: 1024,
+      }),
+    'GET /settings': () =>
+      jsonResponse({
+        preview_domain: 'example.com',
+        agent_sandbox: stored,
+        revision: sent.length === 0 ? 'r1' : 'r2',
+      }),
+    'PUT /settings': async (request) => {
+      sent.push(await request.json())
+      if (sent.length === 1) {
+        // Hold the first save until the test has edited the form.
+        await new Promise<void>((resolve) => {
+          finishSave = resolve
+        })
+        return jsonResponse({ message: 'Updated', revision: 'r2' })
+      }
+      return jsonResponse({ message: 'Updated', revision: 'r3' })
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  client.setQueryData(['platform-settings'], {
+    agent_sandbox: stored,
+    revision: 'r1',
+  })
+  client.setQueryData(['sandbox-status'], null)
+  try {
+    const view = render(settingsTree(client))
+    const retention = view.getByLabelText(
+      'Destroy stopped sandboxes after (days)'
+    ) as HTMLInputElement
+    const pids = view.getByLabelText(
+      'Max processes per sandbox'
+    ) as HTMLInputElement
+    fireEvent.change(retention, { target: { value: '3' } })
+    fireEvent.click(view.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(finishSave).toBeDefined())
+
+    // Edited while the first save is in flight.
+    fireEvent.change(pids, { target: { value: '900' } })
+    await act(async () => {
+      finishSave?.()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+
+    // The edit survives the save's reload and is still unsaved; saving it
+    // is based on the revision the first save produced, not refused.
+    expect(pids.value).toBe('900')
+    fireEvent.click(view.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[0].expected_revision).toBe('r1')
+    expect(sent[1].expected_revision).toBe('r2')
+  } finally {
+    api.restore()
+  }
+})
