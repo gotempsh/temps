@@ -694,6 +694,8 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterMemberProvisioning { .. }
         | ExternalServiceError::ClusterNotSettled { .. }
         | ExternalServiceError::ClusterBusy { .. }
+        | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }
         | ExternalServiceError::LockTimeout { .. }
