@@ -534,6 +534,16 @@ impl DnsRegistry {
     ///
     /// Bumps the generation iff a record was deleted. Nothing is committed
     /// here; a caller that rolls back keeps the records.
+    /// Take the registry's generation lock in the caller's transaction
+    /// `txn`, without bumping the generation: for a caller that will write
+    /// endpoints in `txn` and must lock another row first. Every DNS writer
+    /// takes this lock before an endpoint row or a `nodes` row (a node's
+    /// removal does, in this order), so taking it first keeps the caller in
+    /// that order.
+    pub async fn lock_generation_in(txn: &DatabaseTransaction) -> Result<(), DnsRegistryError> {
+        lock_generation(txn).await.map(|_| ())
+    }
+
     pub async fn delete_node_endpoints_in(
         txn: &DatabaseTransaction,
         node_id: i32,

@@ -593,6 +593,77 @@ async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
     waiting.await.unwrap().unwrap().expect("record published");
 }
 
+/// A worker's DNS write and a node's removal take their locks in one
+/// order (the DNS generation, then the node row), so running them at once
+/// queues one behind the other and both finish. The removal here takes
+/// the locks `NodeService::remove_with` takes, in its order, while the
+/// write holds its record lock and then publishes.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_worker_dns_write_and_a_node_removal_both_finish() {
+    use crate::services::test_support::*;
+    use sea_orm::{ActiveModelTrait, TransactionTrait};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "removal-order-node").await;
+    let service = worker_service(&manager, node_id, "orderdb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+    // The write takes its record lock first...
+    let (held, stored) = manager.lock_worker_record(service.id).await.unwrap();
+    assert_eq!(stored.as_deref(), Some("10.0.4.254"));
+    // ...then the removal starts: the generation lock, then the node row.
+    let removal = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let txn = db.begin().await.map_err(|e| e.to_string())?;
+            temps_dns::DnsRegistry::delete_node_endpoints_in(&txn, node_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            temps_entities::nodes::Entity::find_by_id(node_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await
+                .map_err(|e| e.to_string())?;
+            // It would refuse: the node still runs a service.
+            txn.rollback().await.map_err(|e| e.to_string())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // ...and the write publishes in its transaction.
+    let draft = temps_dns::EndpointDraft {
+        fqdn: "orderdb.temps.local".to_string(),
+        record_type: temps_dns::InternalRecordType::A,
+        target_ip: stored,
+        target_port: Some(5432),
+        ttl: 30,
+        owner_kind: temps_dns::InternalOwnerKind::ServiceRole,
+        owner_id: i64::from(service.id),
+        node_id: Some(node_id),
+    };
+    let published = tokio::time::timeout(
+        Duration::from_secs(10),
+        temps_dns::DnsRegistry::replace_endpoints_for_owner_in(
+            &held,
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service.id),
+            &[draft],
+        ),
+    )
+    .await
+    .expect("the write finishes");
+    published.expect("the write is not aborted as a deadlock");
+    held.commit().await.expect("the write commits");
+    tokio::time::timeout(Duration::from_secs(10), removal)
+        .await
+        .expect("the removal finishes")
+        .unwrap()
+        .expect("the removal is not aborted as a deadlock");
+}
+
 /// A move reports the address its record was written with: one stored
 /// while the follower waited for the record lock wins, and the drift names
 /// it rather than the address the heartbeat reported.

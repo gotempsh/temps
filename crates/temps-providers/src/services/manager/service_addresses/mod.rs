@@ -119,7 +119,9 @@ async fn node_compute_cidr<C: sea_orm::ConnectionTrait>(
 ) -> Result<Option<String>, sea_orm::DbErr> {
     // `FOR SHARE`: a reallocation of the node's subnet waits until the
     // address checked against it is stored or published, and the next
-    // check sees the new subnet.
+    // check sees the new subnet. A caller that also writes DNS records in
+    // `conn` takes the registry's generation lock before this (see
+    // `lock_worker_record`), as a node's removal does.
     Ok(temps_entities::nodes::Entity::find_by_id(node_id)
         .lock_shared()
         .one(conn)
@@ -244,6 +246,23 @@ impl ExternalServiceManager {
             let (Some(node_id), Some(address)) = (row.node_id, stored) else {
                 return Ok(None);
             };
+            // The generation lock before the node row, as every DNS writer
+            // and a node's removal take them: the record is published in
+            // this transaction, so taking the node row first would wait on
+            // a removal holding the generation lock while it waits on ours.
+            temps_dns::DnsRegistry::lock_generation_in(&txn)
+                .await
+                .map_err(|e| match e {
+                    // A lock wait that timed out reads as the service's
+                    // `LockTimeout` below, as the other waits here do.
+                    temps_dns::DnsRegistryError::Database(db) => ExternalServiceError::from(db),
+                    other => ExternalServiceError::InternalError {
+                        reason: format!(
+                            "could not take the DNS generation lock to publish the record of \
+                             service {service_id} on node {node_id}: {other}"
+                        ),
+                    },
+                })?;
             let subnet = node_compute_cidr(&txn, node_id).await?;
             if !admitted(subnet.as_deref(), &address) {
                 warn!(
