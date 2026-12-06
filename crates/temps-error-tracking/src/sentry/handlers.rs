@@ -105,6 +105,9 @@ pub struct AppState {
     /// Hands acknowledged envelopes of DSNs that forward to another tracker
     /// to the background forwarder, without waiting.
     pub forwarder: Arc<super::forwarding::EnvelopeForwarder>,
+    /// Memory the error routes may hold for bodies being parsed. Error
+    /// events are bounded by the spool once parsed; this bounds the parsing.
+    pub parse_budget: super::parse_budget::ParseBudget,
 }
 
 /// The encrypted target an answered envelope is forwarded to: only an
@@ -141,6 +144,119 @@ fn forward_acknowledged(
             dsn_id = dsn.id,
             "Envelope not forwarded: the forwarding budget is full"
         );
+    }
+}
+
+/// Admission to the store route, *before* Axum buffers its JSON body: a
+/// share of [`super::parse_budget::ParseBudget`] sized from the declared
+/// length, `SENTRY_INGEST_BODY_LIMIT` when none is declared, held until the
+/// request is answered. The envelope routes read their body through
+/// [`ChargedBody`] instead. Error events are accepted while the spool has
+/// room; this bounds only the memory of requests still being parsed.
+struct SentryParseAdmission {
+    _permit: super::parse_budget::ParsePermit,
+}
+
+impl axum::extract::FromRequestParts<Arc<AppState>> for SentryParseAdmission {
+    type Rejection = Response;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let declared = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(SENTRY_INGEST_BODY_LIMIT, |length| {
+                length.min(SENTRY_INGEST_BODY_LIMIT)
+            });
+        state
+            .parse_budget
+            .try_admit(declared)
+            .map(|permit| Self { _permit: permit })
+            .map_err(|error| parse_budget_refused(&error))
+    }
+}
+
+/// 503 for a request the parse budget cannot hold now; the SDK retries.
+fn parse_budget_refused(error: &super::parse_budget::ParseBudgetExhausted) -> Response {
+    tracing::debug!(%error, "Sentry ingest refused: parse budget spent");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        "Ingest capacity exhausted",
+    )
+        .into_response()
+}
+
+/// The body of an envelope route, read into the parse budget: admitted
+/// from its declared length before anything is read, then charged frame by
+/// frame for what it is, so a body sent without a length (chunked) costs its
+/// real size rather than the limit. Replaces Axum's `Bytes`, and enforces
+/// `SENTRY_INGEST_BODY_LIMIT` itself.
+struct ChargedBody {
+    permit: super::parse_budget::ParsePermit,
+    bytes: Bytes,
+}
+
+impl axum::extract::FromRequest<Arc<AppState>> for ChargedBody {
+    type Rejection = Response;
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        if declared.is_some_and(|length| length > SENTRY_INGEST_BODY_LIMIT) {
+            return Err(body_too_large());
+        }
+        let mut permit = state
+            .parse_budget
+            .try_admit(declared.unwrap_or(0))
+            .map_err(|error| parse_budget_refused(&error))?;
+        let frames = request.into_body().into_data_stream();
+        match permit.read_body(frames, SENTRY_INGEST_BODY_LIMIT).await {
+            Ok(body) => Ok(Self {
+                permit,
+                bytes: Bytes::from(body),
+            }),
+            Err(super::parse_budget::ReadBodyError::Budget(error)) => {
+                Err(parse_budget_refused(&error))
+            }
+            Err(super::parse_budget::ReadBodyError::TooLarge { .. }) => Err(body_too_large()),
+            Err(error @ super::parse_budget::ReadBodyError::Read(_)) => {
+                Err((StatusCode::BAD_REQUEST, error.to_string()).into_response())
+            }
+        }
+    }
+}
+
+fn body_too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("Request body exceeds the {SENTRY_INGEST_BODY_LIMIT}-byte limit"),
+    )
+        .into_response()
+}
+
+/// Decode `body` as its `Content-Encoding` says, charging an inflated gzip
+/// body to the request's parse budget.
+fn decompress_within(headers: &HeaderMap, body: &mut ChargedBody) -> Result<Bytes, Response> {
+    match gzip_encoded(headers) {
+        Ok(false) => Ok(body.bytes.clone()),
+        Ok(true) => body
+            .permit
+            .inflate_gzip(&body.bytes.clone(), MAX_DECOMPRESSED_SIZE)
+            .map(Bytes::from)
+            .map_err(|error| match error {
+                super::parse_budget::InflateError::Budget(error) => parse_budget_refused(&error),
+                other => decompression_failed_response(&other.to_string()),
+            }),
+        Err(error) => Err(decompression_failed_response(&error)),
     }
 }
 
@@ -219,7 +335,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
     tag = "sentry-ingestor"
 )]
 async fn ingest_sentry_event(
-    _permit: SentryIngestPermit,
+    _admission: SentryParseAdmission,
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -352,14 +468,13 @@ fn set_retry_after(response: &mut Response, secs: u64) {
     tag = "sentry-ingestor"
 )]
 async fn ingest_sentry_envelope(
-    _permit: SentryIngestPermit,
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
     // Fix #2: read ConnectInfo from extensions for proxy-trust IP resolution.
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    body: Bytes,
+    mut body: ChargedBody,
 ) -> impl IntoResponse {
     // Log only key names — values and headers can contain the Sentry DSN auth key.
     debug!(
@@ -371,16 +486,9 @@ async fn ingest_sentry_envelope(
     let dsn_key = extract_dsn_key(&headers, &params);
 
     // Check if body is gzip-compressed
-    let decompressed_body = match decompress_if_needed(&headers, &body) {
+    let decompressed_body = match decompress_within(&headers, &mut body) {
         Ok(data) => data,
-        Err(e) => {
-            tracing::warn!("Failed to decompress envelope: {}", e);
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to decompress envelope: {}", e),
-            )
-                .into_response();
-        }
+        Err(response) => return response,
     };
 
     // Authenticate using the provider (envelope parsing happens in provider)
@@ -621,13 +729,12 @@ async fn ingest_browser_reports(
     tag = "sentry-ingestor"
 )]
 async fn ingest_tunneled_envelope(
-    _permit: SentryIngestPermit,
     State(state): State<Arc<AppState>>,
     Extension(metadata): Extension<temps_core::RequestMetadata>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    mut body: ChargedBody,
 ) -> Response {
     let peer = connect_info.map(|ext| ext.0 .0);
 
@@ -704,9 +811,9 @@ async fn ingest_tunneled_envelope(
         // Decompression is deliberately last: it is by far the most expensive
         // thing this route does (up to `MAX_DECOMPRESSED_SIZE` of inflate) and
         // nothing above it needed the body.
-        let decompressed_body = match decompress_if_needed(&headers, &body) {
+        let decompressed_body = match decompress_within(&headers, &mut body) {
             Ok(data) => data,
-            Err(e) => return decompression_failed_response(&e),
+            Err(response) => return response,
         };
 
         let client_ip = temps_core::resolve_client_ip(&headers, peer);
@@ -773,9 +880,9 @@ async fn ingest_tunneled_envelope(
         }
     }
 
-    let decompressed_body = match decompress_if_needed(&headers, &body) {
+    let decompressed_body = match decompress_within(&headers, &mut body) {
         Ok(data) => data,
-        Err(e) => {
+        Err(response) => {
             // A malformed body still fails after a slot was reserved above —
             // release it so a burst of bad gzip against project X cannot
             // quietly exhaust X's tunnel allowance without ever ingesting an
@@ -786,7 +893,7 @@ async fn ingest_tunneled_envelope(
                     .release(reserved_project_id, marker)
                     .await;
             }
-            return decompression_failed_response(&e);
+            return response;
         }
     };
 
@@ -1378,6 +1485,24 @@ async fn process_parsed_envelope(
             }
         }
     }
+    // Items other than error events are written synchronously, so an
+    // envelope carrying any still takes the ingest permit OTel shares, before
+    // anything is written: a refusal leaves nothing for the retry to
+    // duplicate. Error-only envelopes, the burst case, are bounded by the
+    // spool instead.
+    let writes_synchronously = has_telemetry
+        || !batch.client_outcomes.is_empty()
+        || !sessions.is_empty()
+        || !session_aggregates.is_empty()
+        || attachments.is_some();
+    let _store_permit = if writes_synchronously {
+        match state.otel_service.try_acquire_ingest_permit() {
+            Ok(permit) => Some(permit),
+            Err(error) => return log_ingest_error(error, 0, unsupported, &unsupported_types),
+        }
+    } else {
+        None
+    };
     // Error events (ADR 111 hot-path rule): no database write per event.
     // Inbound filters run in memory; the rest is appended to the durable
     // spool before anything else in the envelope is stored, so a refusal
@@ -1870,16 +1995,24 @@ const MAX_DECOMPRESSED_SIZE: usize = 10 * 1024 * 1024;
 ///
 /// SECURITY: Uses a size-limited reader to prevent decompression bomb attacks where
 /// a small compressed payload expands to consume all available memory.
-fn decompress_if_needed(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, String> {
+/// Whether the body is gzip (`true`) or sent as is (`false`); any other
+/// encoding is refused.
+fn gzip_encoded(headers: &HeaderMap) -> Result<bool, String> {
     let encodings: Vec<_> = headers.get_all(header::CONTENT_ENCODING).iter().collect();
     match encodings.as_slice() {
-        [] => return Ok(body.clone()),
+        [] => Ok(false),
         [value] => match value.to_str().map(str::trim) {
-            Ok(value) if value.eq_ignore_ascii_case("identity") => return Ok(body.clone()),
-            Ok(value) if value.eq_ignore_ascii_case("gzip") => {}
-            _ => return Err("Unsupported content encoding; use identity or gzip".into()),
+            Ok(value) if value.eq_ignore_ascii_case("identity") => Ok(false),
+            Ok(value) if value.eq_ignore_ascii_case("gzip") => Ok(true),
+            _ => Err("Unsupported content encoding; use identity or gzip".into()),
         },
-        _ => return Err("Multiple content encodings are unsupported".into()),
+        _ => Err("Multiple content encodings are unsupported".into()),
+    }
+}
+
+fn decompress_if_needed(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, String> {
+    if !gzip_encoded(headers)? {
+        return Ok(body.clone());
     }
 
     // Decompress gzip data with size limit to prevent decompression bombs
@@ -2977,13 +3110,19 @@ mod tests {
             .assert_status_unauthorized();
     }
 
+    /// A burst of error envelopes larger than the ingest permits OTel shares
+    /// is accepted while the spool has room: those permits bound requests
+    /// that write synchronously, and an envelope with a log still needs one.
     #[tokio::test]
     #[serial_test::serial]
-    async fn shared_ingest_permits_reject_before_body_buffering() {
+    async fn an_error_burst_past_the_shared_ingest_permits_is_accepted() {
+        use futures::StreamExt;
         let Some(ctx) = conformance_test_context().await else {
             return;
         };
-        let permits: Vec<_> = (0..8)
+        // Every shared permit is taken, as by slow OTLP exports.
+        let permits: Vec<_> = (0
+            ..temps_otel::services::otel_service::DEFAULT_MAX_CONCURRENT_INGEST_REQUESTS)
             .map(|_| {
                 ctx.app_state
                     .otel_service
@@ -2992,21 +3131,66 @@ mod tests {
             })
             .collect();
         let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let burst = 64_usize;
+        let statuses = futures::stream::iter(0..burst)
+            .map(|i| {
+                let i = i + 1;
+                let body = format!(
+                    "{{\"event_id\":\"{i:032x}\"}}\n{{\"type\":\"event\"}}\n\
+                     {{\"event_id\":\"{i:032x}\",\"platform\":\"javascript\",\"level\":\"error\",\
+                     \"exception\":{{\"values\":[{{\"type\":\"Error\",\"value\":\"Synthetic burst\"}}]}}}}\n"
+                );
+                let request = server.post(&url).text(body);
+                async move {
+                    let response = request.await;
+                    (response.status_code(), response.text())
+                }
+            })
+            .buffer_unordered(burst)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            statuses.iter().all(|(status, _)| *status == StatusCode::OK),
+            "{statuses:?}"
+        );
+        assert_eq!(ctx.digest().await.written, burst as u64);
+
+        // Telemetry is written on the request, so it still waits for a permit.
+        let log = server.post(&url).bytes(synthetic_log_envelope()).await;
+        log.assert_status_service_unavailable();
+        drop(permits);
+        server
+            .post(&url)
+            .bytes(synthetic_log_envelope())
+            .await
+            .assert_status_ok();
+    }
+
+    /// The parse budget refuses before Axum buffers the body: a body past
+    /// the size limit is answered 503, not 413, while the budget is spent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_spent_parse_budget_refuses_before_body_buffering() {
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        let budget = &ctx.app_state.parse_budget;
+        let mut held = Vec::new();
+        while let Ok(permit) = budget.try_admit(0) {
+            held.push(permit);
+        }
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
         let response = server
-            .post(&format!(
-                "/{}/envelope/?sentry_key={}",
-                ctx.project_id, ctx.dsn_key
-            ))
+            .post(&url)
             .bytes(Bytes::from(vec![b'x'; SENTRY_INGEST_BODY_LIMIT + 1]))
             .await;
         response.assert_status_service_unavailable();
         assert_eq!(response.header("retry-after"), "1");
-        drop(permits);
+        drop(held);
         server
-            .post(&format!(
-                "/{}/envelope/?sentry_key={}",
-                ctx.project_id, ctx.dsn_key
-            ))
+            .post(&url)
             .bytes(synthetic_log_envelope())
             .await
             .assert_status_ok();
@@ -4282,6 +4466,7 @@ mod tests {
             dsn_service: dsn_service.clone(),
             rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
             forwarder: Arc::new(crate::sentry::forwarding::EnvelopeForwarder::new().0),
+            parse_budget: crate::sentry::parse_budget::ParseBudget::default(),
             cookieless_identity: Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
                 db.connection_arc(),
                 Arc::new(

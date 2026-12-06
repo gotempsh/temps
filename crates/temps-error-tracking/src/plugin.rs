@@ -796,6 +796,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
             cookieless_identity: context
                 .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
             forwarder: context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+            parse_budget: crate::sentry::parse_budget::ParseBudget::default(),
         });
         let sentry_routes = crate::sentry::handlers::configure_routes().with_state(sentry_state);
 

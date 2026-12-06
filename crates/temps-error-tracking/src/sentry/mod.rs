@@ -47,6 +47,7 @@ pub mod forwarding;
 pub mod handlers;
 pub mod logs;
 pub mod mapper;
+pub mod parse_budget;
 pub mod rate_limit_header;
 pub mod rate_limiter;
 pub mod service;
