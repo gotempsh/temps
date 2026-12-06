@@ -1082,7 +1082,9 @@ async fn recovery_context(
 ) -> Option<(HashMap<i32, RecoveryPlacement>, Vec<nodes::Model>)> {
     let environment_ids: Vec<i32> = affected
         .iter()
-        .filter(|dep| dep.is_current && dep.needs_redeploy())
+        // Every current deployment: one still serving from other nodes is
+        // re-created too, and its other replicas can be on nodes as dead.
+        .filter(|dep| dep.is_current)
         .map(|dep| dep.environment_id)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1319,17 +1321,7 @@ async fn failover_node(
                 continue;
             }
 
-            let blocked = context.as_ref().and_then(|(placements, nodes)| {
-                let placement = placements.get(&dep.environment_id)?;
-                let pinned =
-                    unavailable_pins(placement, nodes, now, HEARTBEAT_STALE_THRESHOLD_SECS)?;
-                Some(BlockedRecovery {
-                    placement: placement.clone(),
-                    deployment_id: dep.deployment_id,
-                    pinned,
-                })
-            });
-            if let Some(blocked) = blocked {
+            if let Some(blocked) = blocked_recovery(context.as_ref(), dep, now) {
                 tracing::warn!(
                     node_id,
                     project_id = dep.project_id,
@@ -1380,9 +1372,32 @@ async fn failover_node(
             // count is restored once the node sends heartbeats again
             // (see `restore_recovered_replicas`). Their re-creation on
             // healthy nodes is queued first: once retired, a later pass no
-            // longer sees this deployment to retry it.
-            if !restore_lost_capacity(node_id, dep, targets, redeployed_environments, &mut pass)
-                .await
+            // longer sees this deployment to retry it. Not when it is
+            // pinned to nodes none of which can run it: that is reported,
+            // once per environment, like a deployment with nothing left.
+            if let Some(blocked) = blocked_recovery(context.as_ref(), dep, now) {
+                if redeployed_environments.insert((dep.project_id, dep.environment_id)) {
+                    tracing::warn!(
+                        node_id,
+                        project_id = dep.project_id,
+                        environment_id = dep.environment_id,
+                        deployment_id = dep.deployment_id,
+                        pinned_nodes = ?blocked.pinned,
+                        "Failover: not re-creating the lost replicas of {}: it is pinned to \
+                         nodes none of which can run it",
+                        blocked.placement.label()
+                    );
+                    pass.summary.blocked.push(blocked.placement.label());
+                    pass.blocked.push(blocked);
+                }
+            } else if !restore_lost_capacity(
+                node_id,
+                dep,
+                targets,
+                redeployed_environments,
+                &mut pass,
+            )
+            .await
             {
                 continue;
             }
@@ -1412,6 +1427,24 @@ async fn failover_node(
         }
     }
     pass
+}
+
+/// The recovery of `dep` that cannot run: its environment is pinned to
+/// nodes none of which can run it now. `None` when it can, or when the
+/// placements could not be read.
+fn blocked_recovery(
+    context: Option<&(HashMap<i32, RecoveryPlacement>, Vec<nodes::Model>)>,
+    dep: &AffectedDeployment,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<BlockedRecovery> {
+    let (placements, nodes) = context?;
+    let placement = placements.get(&dep.environment_id)?;
+    let pinned = unavailable_pins(placement, nodes, now, HEARTBEAT_STALE_THRESHOLD_SECS)?;
+    Some(BlockedRecovery {
+        placement: placement.clone(),
+        deployment_id: dep.deployment_id,
+        pinned,
+    })
 }
 
 /// `replicas` grouped by deployment, in first-seen order. The first row of

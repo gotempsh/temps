@@ -315,6 +315,15 @@ pub enum DnsRegistryError {
         current: i64,
     },
 
+    /// More addresses are named on one host than a create's reservation
+    /// list may carry. A partial list could leave out an address a record
+    /// still names, so none is returned.
+    #[error(
+        "more than {limit} overlay addresses are named by DNS records or cluster members on \
+         node {node_id:?}; the full set of reserved addresses could not be read"
+    )]
+    TooManyNamedAddresses { node_id: Option<i32>, limit: u64 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -785,6 +794,19 @@ impl DnsRegistry {
         node_id: Option<i32>,
         except: (OwnerKind, i64),
     ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        self.addresses_named_on_host_within(node_id, except, Self::MAX_NAMED_ADDRESSES)
+            .await
+    }
+
+    /// [`Self::addresses_named_on_host`] with `limit` in place of
+    /// [`Self::MAX_NAMED_ADDRESSES`]: one row more is read, and finding it
+    /// is [`DnsRegistryError::TooManyNamedAddresses`].
+    async fn addresses_named_on_host_within(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+        limit: u64,
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
         let rows = self
             .db
             .query_all(Statement::from_sql_and_values(
@@ -805,10 +827,15 @@ impl DnsRegistry {
                     node_id.into(),
                     except.0.as_str().into(),
                     except.1.into(),
-                    (Self::MAX_NAMED_ADDRESSES as i64).into(),
+                    i64::try_from(limit.saturating_add(1))
+                        .unwrap_or(i64::MAX)
+                        .into(),
                 ],
             ))
             .await?;
+        if rows.len() as u64 > limit {
+            return Err(DnsRegistryError::TooManyNamedAddresses { node_id, limit });
+        }
         let mut addresses = Vec::with_capacity(rows.len());
         for row in rows {
             let ip: String = row.try_get("", "ip")?;
@@ -1691,6 +1718,44 @@ const _: fn() -> Option<DBDateTime> = || None;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named_rows(ips: &[&str]) -> Vec<std::collections::BTreeMap<String, sea_orm::Value>> {
+        ips.iter()
+            .map(|ip| std::collections::BTreeMap::from([("ip".to_string(), (*ip).into())]))
+            .collect()
+    }
+
+    /// A reservation list cut at the limit could leave out an address a
+    /// record still names: one row past it is an error, not a short list.
+    #[tokio::test]
+    async fn more_named_addresses_than_the_limit_is_an_error_not_a_partial_list() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2", "10.0.0.3"])])
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2"])])
+                .into_connection(),
+        );
+        let registry = DnsRegistry::new(db);
+        let error = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect_err("three addresses do not fit in two");
+        assert!(
+            matches!(
+                error,
+                DnsRegistryError::TooManyNamedAddresses {
+                    node_id: Some(4),
+                    limit: 2
+                }
+            ),
+            "{error}"
+        );
+        let within = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect("two addresses fit");
+        assert_eq!(within.len(), 2);
+    }
 
     #[test]
     fn record_type_round_trip() {

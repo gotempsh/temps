@@ -143,13 +143,17 @@ impl ExternalServiceManager {
     /// `compute_ip` when it moved. Falls back to the stored address when the
     /// agent does not answer in time, does not report one (an older agent,
     /// a stopped container) or the node is unknown.
+    ///
+    /// An error when the moved address cannot be stored: publishing it
+    /// anyway would let a later fallback to the stored address move the
+    /// record back, so the publish fails and is retried instead.
     pub(super) async fn live_remote_compute_ip(
         &self,
         service_id: i32,
         node_id: i32,
         container_name: &str,
         stored: Option<String>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, ExternalServiceError> {
         let live = async {
             let client = self.get_remote_client(node_id).await.ok()?;
             let status = client.service_status(container_name).await.ok()?;
@@ -159,10 +163,10 @@ impl ExternalServiceManager {
                 .filter(|ip| ip.parse::<IpAddr>().is_ok())
         };
         let Ok(Some(live)) = tokio::time::timeout(LIVE_ADDRESS_TIMEOUT, live).await else {
-            return stored;
+            return Ok(stored);
         };
         if stored.as_deref() == Some(live.as_str()) {
-            return stored;
+            return Ok(stored);
         }
         warn!(
             service_id,
@@ -173,16 +177,8 @@ impl ExternalServiceManager {
             "managed service container holds another overlay address than recorded; storing \
              the one it holds before publishing its record"
         );
-        if let Err(error) = self.store_compute_ip(service_id, &live).await {
-            warn!(
-                service_id,
-                node_id,
-                %error,
-                "could not store the managed service's new overlay address; its record is \
-                 still published on it"
-            );
-        }
-        Some(live)
+        self.store_compute_ip(service_id, &live).await?;
+        Ok(Some(live))
     }
 
     /// Store `ip` as the overlay address of service `service_id`.
@@ -364,6 +360,18 @@ impl ExternalServiceManager {
     ) -> Result<Option<ServiceAddressDrift>, ExternalServiceError> {
         let Some(actual) = drifted_address(&container_name, stored.as_deref(), published, observed)
         else {
+            // Stored and held agree, but no record was ever written (its
+            // publish failed after the address was stored): publish it now.
+            // Not a move, so no drift is reported.
+            if published.is_empty() && stored.is_some() {
+                self.publish_standalone_service_record(service.id).await?;
+                info!(
+                    service_id = service.id,
+                    service_name = %service.name,
+                    node_id,
+                    "published the missing internal DNS record of a managed service"
+                );
+            }
             return Ok(None);
         };
         if stored.as_deref() != Some(actual.to_string().as_str()) {
@@ -863,10 +871,11 @@ mod tests {
             .await
             .iter()
             .all(|ip| ip == "10.0.4.252"));
-        assert!(record_ips(other.id)
-            .await
-            .iter()
-            .all(|ip| ip == "10.0.4.253"));
+        let other_ips = record_ips(other.id).await;
+        assert!(
+            !other_ips.is_empty() && other_ips.iter().all(|ip| ip == "10.0.4.253"),
+            "otherdb keeps its record: {other_ips:?}"
+        );
 
         // A new service on the node never gets appdb's address, and keeps
         // the one stored for it.
@@ -891,5 +900,23 @@ mod tests {
             .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
+
+        // A record whose publish failed after its address was stored is
+        // published from the next report, without reporting a move.
+        manager
+            .dns_registry
+            .delete_by_owner(
+                temps_dns::InternalOwnerKind::ServiceRole,
+                i64::from(other.id),
+            )
+            .await
+            .unwrap();
+        assert!(record_ips(other.id).await.is_empty());
+        let republished = manager
+            .follow_standalone_service_addresses(node_id, &observed)
+            .await
+            .unwrap();
+        assert!(republished.is_empty(), "{republished:?}");
+        assert_eq!(record_ips(other.id).await, vec!["10.0.4.253".to_string()]);
     }
 }

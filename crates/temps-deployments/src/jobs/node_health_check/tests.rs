@@ -627,6 +627,43 @@ async fn a_pinned_environment_whose_node_is_offline_is_not_redeployed() {
     );
 }
 
+/// An environment pinned to two nodes, one replica on each, both offline:
+/// the first node's pass sees a replica left on the other and would queue
+/// a re-creation that can only fail. It is reported as blocked instead,
+/// once, and the second node's pass does not report it again.
+#[tokio::test]
+async fn a_pinned_environment_whose_other_replica_is_also_offline_is_blocked_once() {
+    let targets = FakeTargets {
+        affected: vec![AffectedDeployment {
+            containers_on_node: 1,
+            total_active_containers: 2,
+            ..sole_replica(9, 61)
+        }],
+        placements: vec![recovery_placement(9, "api", Some(vec![2, 4]))],
+        nodes: vec![
+            make_node(2, "worker-2", "offline", 600),
+            make_node(4, "worker-4", "offline", 600),
+            make_node(3, "worker-3", "active", 5),
+        ],
+        ..FakeTargets::default()
+    };
+    let mut handled = HashSet::new();
+    let pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
+
+    assert!(pass.complete);
+    assert!(targets.restored.lock().expect("lock").is_empty());
+    assert_eq!(pass.blocked.len(), 1);
+    assert_eq!(pass.summary.blocked, vec!["shop/api".to_string()]);
+    assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
+
+    let second = FakeTargets {
+        affected: vec![sole_replica(9, 61)],
+        ..targets
+    };
+    let pass = failover_node(4, &second, &mut handled, chrono::Utc::now()).await;
+    assert!(pass.blocked.is_empty(), "reported once per environment");
+}
+
 #[tokio::test]
 async fn a_pinned_environment_with_a_healthy_pinned_node_is_redeployed() {
     let mut targets = two_environments_on_a_dead_node();

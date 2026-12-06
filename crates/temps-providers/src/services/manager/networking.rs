@@ -349,7 +349,7 @@ impl ExternalServiceManager {
                     .filter(|ip| !ip.is_empty())
                     .map(str::to_string);
                 self.live_remote_compute_ip(service_id, node_id, &container_name, stored)
-                    .await
+                    .await?
             }
         };
 
