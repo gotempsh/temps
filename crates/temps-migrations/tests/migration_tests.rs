@@ -13338,3 +13338,76 @@ async fn test_error_group_status_changed_at_starts_empty_and_reverses() -> anyho
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// m20261206_000003 — orphaned_service_containers
+// ---------------------------------------------------------------------------
+
+/// Rows of `orphaned_service_containers`.
+async fn orphaned_container_count(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM orphaned_service_containers".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    Ok(row.try_get::<i64>("", "n")?)
+}
+
+/// A container a removal left on a lost node is recorded once per node and
+/// name, and goes with its node: deleting the node is never blocked by it.
+#[tokio::test]
+async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_orphaned_service_containers_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261206_000003_create_orphaned_service_containers";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
+    assert_eq!(
+        orphaned_container_count(&db).await?,
+        0,
+        "nothing to backfill"
+    );
+
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+         labels, capacity) \
+         VALUES ('gone', 'h-gone', '127.0.0.9', '10.0.0.9', 'worker', 'offline', '{}', '{}'); \
+         INSERT INTO orphaned_service_containers (node_id, container_name) \
+         SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+    assert_eq!(orphaned_container_count(&db).await?, 1);
+    // Once per node and container name.
+    assert!(db
+        .execute_unprepared(
+            "INSERT INTO orphaned_service_containers (node_id, container_name) \
+             SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+        )
+        .await
+        .is_err());
+    // Deleting the node takes its records with it.
+    db.execute_unprepared("DELETE FROM nodes WHERE name = 'gone'")
+        .await?;
+    assert_eq!(orphaned_container_count(&db).await?, 0);
+
+    // Only migrations up to the target are applied: it is the newest.
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
+    Ok(())
+}

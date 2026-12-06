@@ -1268,6 +1268,7 @@ mod tests {
             name: name.to_string(),
             state: state.to_string(),
             health,
+            seconds_since_report: 0,
         }
     }
 
