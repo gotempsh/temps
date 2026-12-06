@@ -60,8 +60,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// A TLS server on loopback presenting `certificate`, answering nothing
-    /// after the handshake.
+    /// A TLS server on loopback presenting `certificate`, answering every
+    /// request with `204 No Content` once the handshake succeeds.
     async fn serve(certificate: &rcgen::Certificate, key: &rcgen::KeyPair) -> std::net::SocketAddr {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -80,7 +80,24 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let _ = acceptor.accept(stream).await;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
                 });
             }
         });
@@ -96,7 +113,7 @@ mod tests {
     async fn request(
         address: std::net::SocketAddr,
         trusted: &rcgen::Certificate,
-    ) -> reqwest::Error {
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let client = reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_der(trusted.der()).unwrap())
             .timeout(std::time::Duration::from_secs(5))
@@ -106,7 +123,6 @@ mod tests {
             .get(format!("https://localhost:{}/", address.port()))
             .send()
             .await
-            .expect_err("the server answers no HTTP")
     }
 
     /// The certificate `openssl req -x509` makes by default: self-signed and
@@ -118,7 +134,9 @@ mod tests {
             .self_signed(&key)
             .unwrap();
         let address = serve(&certificate, &key).await;
-        let error = request(address, &certificate).await;
+        let error = request(address, &certificate)
+            .await
+            .expect_err("refused at the handshake");
         assert_eq!(
             refused_certificate_hint(&error),
             Some(CA_AS_SERVER_CERTIFICATE),
@@ -134,24 +152,22 @@ mod tests {
     }
 
     /// What the fix suggests: the same self-signed certificate marked as a
-    /// leaf, trusted directly, passes verification.
+    /// leaf, trusted directly, is accepted and the request goes through.
     #[tokio::test]
     async fn a_trusted_self_signed_leaf_is_accepted() {
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = params(rcgen::IsCa::ExplicitNoCa).self_signed(&key).unwrap();
         let address = serve(&certificate, &key).await;
-        let error = request(address, &certificate).await;
-        assert_eq!(refused_certificate_hint(&error), None, "{error:?}");
-        assert!(
-            !format!("{error:?}").contains("InvalidCertificate"),
-            "{error:?}"
-        );
+        let response = request(address, &certificate)
+            .await
+            .expect("the leaf is accepted");
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
     }
 
-    /// A leaf signed by that CA passes verification; whatever fails after
-    /// the handshake is left as it was.
+    /// A leaf signed by the trusted CA is accepted, and an error that is not
+    /// about the certificate gets no explanation.
     #[tokio::test]
-    async fn a_leaf_signed_by_the_trusted_ca_is_not_explained_away() {
+    async fn a_leaf_signed_by_the_trusted_ca_is_accepted_and_other_errors_are_left_alone() {
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca = params(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained))
             .self_signed(&ca_key)
@@ -165,11 +181,18 @@ mod tests {
             .signed_by(&leaf_key, &issuer)
             .unwrap();
         let address = serve(&leaf, &leaf_key).await;
-        let error = request(address, &ca).await;
+        let response = request(address, &ca)
+            .await
+            .expect("the CA-signed leaf is accepted");
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // Nothing listens on the port any more: a plain connection error.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let error = request(address, &ca).await.expect_err("nothing listens");
         assert_eq!(refused_certificate_hint(&error), None, "{error:?}");
-        assert!(
-            !format!("{error:?}").contains("InvalidCertificate"),
-            "{error:?}"
-        );
+        let unexplained = control_plane_request_error("https://localhost/api", error);
+        assert!(unexplained.downcast_ref::<reqwest::Error>().is_some());
     }
 }
