@@ -1080,11 +1080,18 @@ pub trait RestoreContainerNetwork: Send + Sync {
 
 /// Written in a restore's container by
 /// [`RestoreContainerNetwork::await_routes`] once it routes to the backup's
-/// store. A server that starts straight into recovery runs its
-/// `restore_command` before the routes can be confirmed; that command waits
-/// for this file, so a store not yet reachable is never read as the end of
-/// the WAL archive. Under `/tmp`, so a recreated container starts without it.
+/// store, holding the identity of the network namespace whose routes were
+/// confirmed ([`RESTORE_NETNS_IDENTITY`]). A server that starts straight
+/// into recovery runs its `restore_command` before the routes can be
+/// confirmed; that command waits until this file names its own namespace,
+/// so a store not yet reachable is never read as the end of the WAL archive.
+/// A container restarted keeps its files but gets a new namespace without
+/// the routes, so a marker left from before the restart does not count.
 pub const RESTORE_STORE_ROUTED_MARKER: &str = "/tmp/temps-restore-store-routed";
+
+/// Shell printing the network namespace of the process running it (the
+/// container's, inside it): `net:[<inode>]`, different after a restart.
+pub const RESTORE_NETNS_IDENTITY: &str = "readlink /proc/self/ns/net";
 
 /// The failure of a source behind a [`RestoreNetworkError`].
 pub type RestoreNetworkSource = Box<dyn std::error::Error + Send + Sync>;

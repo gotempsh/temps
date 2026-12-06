@@ -68,6 +68,19 @@ pub fn endpoint_host(endpoint: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Records in `marker` the network namespace whose routes were just
+/// confirmed, replacing whatever an earlier namespace left there.
+fn routed_marker_command(marker: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "n=$({}) && [ -n \"$n\" ] && printf '%s\\n' \"$n\" > {marker}",
+            crate::externalsvc::RESTORE_NETNS_IDENTITY
+        ),
+    ]
+}
+
 /// The first IPv4 address in `getent ahostsv4` output.
 fn first_ipv4(getent: &str) -> Option<Ipv4Addr> {
     getent
@@ -188,7 +201,7 @@ impl ExternalServiceManager {
                         );
                         // Releases a recovery already waiting on it.
                         let marker = crate::externalsvc::RESTORE_STORE_ROUTED_MARKER;
-                        return exec(vec!["touch".to_string(), marker.to_string()])
+                        return exec(routed_marker_command(marker))
                             .await
                             .map(|_| ())
                             .map_err(|error| RestoreNetworkError::RoutedMarkerUnwritten {
@@ -315,6 +328,20 @@ eth1\t0000D20A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
             );
             assert!(error.to_string().contains("--profile full"), "{error}");
         }
+    }
+
+    /// The marker names the namespace whose routes were confirmed, so the
+    /// recovery gate can tell it from one a restart left behind.
+    #[test]
+    fn the_routed_marker_records_the_confirmed_namespace() {
+        let command = routed_marker_command("/tmp/routed");
+        assert_eq!(&command[..2], &["sh".to_string(), "-c".to_string()]);
+        assert!(
+            command[2].starts_with("n=$(readlink /proc/self/ns/net) && [ -n \"$n\" ]"),
+            "{}",
+            command[2]
+        );
+        assert!(command[2].ends_with("> /tmp/routed"), "{}", command[2]);
     }
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);

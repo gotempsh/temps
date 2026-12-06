@@ -1218,7 +1218,9 @@ const STORE_ROUTE_GATE_SECS: u32 = 120;
 
 /// Recovery's `restore_command`: `wal-g wal-fetch` with the restore's
 /// read-only credentials. With `route_marker`, it first waits up to
-/// `gate_secs` for that file, and exits 126 if it never appears: PostgreSQL
+/// `gate_secs` for that file to name its own network namespace (routes
+/// confirmed for this start of the container, not an earlier one), and
+/// exits 126 if it never does: PostgreSQL
 /// reads 1 to 125 as "no such WAL" (the end of the archive, so an unreachable
 /// store could promote a database missing its later WAL), but aborts
 /// recovery on a status above 125. Single quotes cannot appear: the command
@@ -1227,15 +1229,25 @@ fn walg_restore_command(route_marker: Option<&str>, gate_secs: u32) -> String {
     let fetch = ". /var/lib/postgresql/walg-restore.env && wal-g wal-fetch %f %p";
     match route_marker {
         None => fetch.to_string(),
-        Some(marker) => format!("{}; {fetch}", store_route_gate(marker, gate_secs)),
+        Some(marker) => format!(
+            "{}; {fetch}",
+            store_route_gate(
+                marker,
+                crate::externalsvc::RESTORE_NETNS_IDENTITY,
+                gate_secs
+            )
+        ),
     }
 }
 
-/// Shell that returns once `marker` exists, or exits 126 after `gate_secs`.
-fn store_route_gate(marker: &str, gate_secs: u32) -> String {
+/// Shell that returns once `marker` holds what `identity` prints (the
+/// namespace this process runs in), or exits 126 after `gate_secs`.
+fn store_route_gate(marker: &str, identity: &str, gate_secs: u32) -> String {
+    let routed = format!("[ -n \"$n\" ] && [ \"$(cat {marker} 2>/dev/null)\" = \"$n\" ]");
     format!(
-        "i=0; while [ ! -e {marker} ] && [ $i -lt {gate_secs} ]; do sleep 1; i=$((i+1)); done; \
-         [ -e {marker} ] || {{ echo \"temps: no route to the backup store after {gate_secs}s\" >&2; exit 126; }}"
+        "n=$({identity}); i=0; while ! {{ {routed}; }} && [ $i -lt {gate_secs} ]; do sleep 1; \
+         i=$((i+1)); done; {routed} || {{ echo \"temps: no route to the backup store after \
+         {gate_secs}s\" >&2; exit 126; }}"
     )
 }
 
@@ -1333,7 +1345,7 @@ mod tests {
         );
         let gated = walg_restore_command(Some("/tmp/routed"), 120);
         assert!(
-            gated.starts_with("i=0; while [ ! -e /tmp/routed ]"),
+            gated.starts_with("n=$(readlink /proc/self/ns/net); i=0;"),
             "{gated}"
         );
         assert!(gated.ends_with(&plain), "{gated}");
@@ -1347,6 +1359,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let marker = dir.path().join("routed");
         let marker = marker.to_str().expect("utf-8 path");
+        // This start's namespace, as `readlink /proc/self/ns/net` prints it.
+        let identity = "echo 'net:[4026532002]'";
         let run = |gate: String| {
             std::process::Command::new("sh")
                 .arg("-c")
@@ -1355,7 +1369,7 @@ mod tests {
                 .expect("sh runs")
         };
 
-        let never_routed = run(store_route_gate(marker, 1));
+        let never_routed = run(store_route_gate(marker, identity, 1));
         assert_eq!(never_routed.status.code(), Some(126), "{never_routed:?}");
         assert!(never_routed.stdout.is_empty(), "nothing is fetched");
         assert!(
@@ -1363,8 +1377,15 @@ mod tests {
             "{never_routed:?}"
         );
 
-        std::fs::write(marker, b"").expect("marker written");
-        let routed = run(store_route_gate(marker, 1));
+        // Left by the container's previous start, whose namespace (and
+        // routes) went with the restart: it does not open the gate.
+        std::fs::write(marker, b"net:[4026532001]\n").expect("stale marker");
+        let stale = run(store_route_gate(marker, identity, 1));
+        assert_eq!(stale.status.code(), Some(126), "{stale:?}");
+        assert!(stale.stdout.is_empty(), "nothing is fetched");
+
+        std::fs::write(marker, b"net:[4026532002]\n").expect("marker written");
+        let routed = run(store_route_gate(marker, identity, 1));
         assert_eq!(routed.status.code(), Some(0), "{routed:?}");
         assert_eq!(String::from_utf8_lossy(&routed.stdout), "fetched\n");
     }
