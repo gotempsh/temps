@@ -860,19 +860,17 @@ mod tests {
 
     /// A write that records how many writes run at once and finishes only
     /// when the test releases it.
-    fn gated_write(
+    async fn gated_write(
         gate: Arc<tokio::sync::Semaphore>,
         running: Arc<AtomicU64>,
         peak: Arc<AtomicU64>,
         done: Arc<AtomicU64>,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        async move {
-            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            let _permit = gate.acquire().await.expect("gate stays open");
-            running.fetch_sub(1, Ordering::SeqCst);
-            done.fetch_add(1, Ordering::SeqCst);
-        }
+    ) {
+        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        let _permit = gate.acquire().await.expect("gate stays open");
+        running.fetch_sub(1, Ordering::SeqCst);
+        done.fetch_add(1, Ordering::SeqCst);
     }
 
     // The writer must keep receiving while inserts run: several batches are
