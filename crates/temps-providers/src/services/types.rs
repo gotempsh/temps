@@ -529,8 +529,9 @@ impl ClusterHealthReport {
             }
             if !failed.is_empty() {
                 detail.push_str(&format!(
-                    " Member(s) {failed} did not finish provisioning: remove them and add the \
-                     replica again."
+                    " Member(s) {failed} did not finish provisioning: add a replica first, then \
+                     remove them (a cluster keeps at least two data members, so a removal is \
+                     refused until the new replica is in)."
                 ));
             }
             return ClusterProtection {
@@ -1123,8 +1124,8 @@ mod tests {
         assert!(
             detail.contains("Member(s) app-ha-2 are not running: start")
                 && detail.contains(
-                    "Member(s) app-ha-3 did not finish provisioning: remove them and add the \
-                     replica again"
+                    "Member(s) app-ha-3 did not finish provisioning: add a replica first, then \
+                     remove them"
                 )
                 && !detail.contains("app-ha-2, app-ha-3"),
             "{detail}"
