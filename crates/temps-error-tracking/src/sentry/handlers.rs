@@ -102,6 +102,46 @@ pub struct AppState {
     /// native replay routes and cleared when the setting changes. A
     /// cookieless project stores no replay from any recording adapter.
     pub cookieless_identity: Arc<temps_analytics::cookieless::CookielessIdentity>,
+    /// Hands acknowledged envelopes of DSNs that forward to another tracker
+    /// to the background forwarder, without waiting.
+    pub forwarder: Arc<super::forwarding::EnvelopeForwarder>,
+}
+
+/// The encrypted target an answered envelope is forwarded to: only an
+/// acknowledged envelope of a DSN that forwards, and never one that an
+/// instance already forwarded.
+fn forward_target<'a>(
+    dsn: &'a temps_entities::project_dsns::Model,
+    headers: &HeaderMap,
+    status: StatusCode,
+) -> Option<&'a str> {
+    let target = dsn.forward_dsn_encrypted.as_deref()?;
+    (status.is_success() && !super::forwarding::was_forwarded(headers)).then_some(target)
+}
+
+/// After an envelope was acknowledged, queue it for the DSN's forward
+/// target, if it has one. Never waits and never changes the response; an
+/// envelope that was itself forwarded is not forwarded again.
+fn forward_acknowledged(
+    state: &AppState,
+    dsn: &temps_entities::project_dsns::Model,
+    headers: &HeaderMap,
+    body: &Bytes,
+    response: &Response,
+) {
+    let Some(target) = forward_target(dsn, headers, response.status()) else {
+        return;
+    };
+    if state
+        .forwarder
+        .offer(dsn.id, Arc::from(target), body.clone())
+        == super::forwarding::ForwardOffer::Dropped
+    {
+        tracing::debug!(
+            dsn_id = dsn.id,
+            "Envelope not forwarded: the forwarding budget is full"
+        );
+    }
 }
 
 /// Share native OTel concurrency admission *before* Axum buffers the body.
@@ -376,7 +416,7 @@ async fn ingest_sentry_envelope(
     let peer = connect_info.map(|ext| ext.0 .0);
     let client_ip = temps_core::resolve_client_ip(&headers, peer);
 
-    process_parsed_envelope(
+    let response = process_parsed_envelope(
         &state,
         &auth,
         &decompressed_body,
@@ -384,7 +424,12 @@ async fn ingest_sentry_envelope(
         &headers,
         true,
     )
-    .await
+    .await;
+    // The DSN row is in the resolution cache: authentication just read it.
+    if let Ok(Some(dsn)) = state.dsn_service.get_project_by_public_key(dsn_key).await {
+        forward_acknowledged(&state, &dsn, &headers, &decompressed_body, &response);
+    }
+    response
 }
 
 #[utoipa::path(post,path="/{project_id}/security/",tag="sentry-ingestor",params(("project_id"=i32,Path)),
@@ -665,7 +710,7 @@ async fn ingest_tunneled_envelope(
         };
 
         let client_ip = temps_core::resolve_client_ip(&headers, peer);
-        return process_parsed_envelope(
+        let response = process_parsed_envelope(
             &state,
             &auth,
             &decompressed_body,
@@ -674,6 +719,8 @@ async fn ingest_tunneled_envelope(
             true,
         )
         .await;
+        forward_acknowledged(&state, &dsn, &headers, &decompressed_body, &response);
+        return response;
     }
 
     // ── Path 2: no explicit credential ──────────────────────────────────
@@ -746,8 +793,8 @@ async fn ingest_tunneled_envelope(
     let embedded = resolve_embedded_envelope_dsn(&state, &headers, &decompressed_body).await;
     let dsn_authenticated = embedded.is_some();
 
-    let auth = match embedded {
-        Some(dsn) => auth_from_dsn(&dsn),
+    let auth = match &embedded {
+        Some(dsn) => auth_from_dsn(dsn),
         None => match host_scope {
             Ok(auth) => auth,
             Err(response) => {
@@ -813,7 +860,7 @@ async fn ingest_tunneled_envelope(
 
     let client_ip = temps_core::resolve_client_ip(&headers, peer);
 
-    process_parsed_envelope(
+    let response = process_parsed_envelope(
         &state,
         &auth,
         &decompressed_body,
@@ -821,7 +868,11 @@ async fn ingest_tunneled_envelope(
         &headers,
         dsn_authenticated,
     )
-    .await
+    .await;
+    if let Some(dsn) = &embedded {
+        forward_acknowledged(&state, dsn, &headers, &decompressed_body, &response);
+    }
+    response
 }
 
 /// 429 with the `Retry-After` a client needs to back off sensibly.
@@ -1911,6 +1962,54 @@ fn extract_dsn_key(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_acknowledged_envelopes_of_forwarding_dsns_are_forwarded_once() {
+        let now = chrono::Utc::now();
+        let mut dsn = temps_entities::project_dsns::Model {
+            id: 3,
+            project_id: 1,
+            environment_id: None,
+            deployment_id: None,
+            name: "default".into(),
+            public_key: "0123456789abcdef".into(),
+            secret_key: "secret".into(),
+            is_active: true,
+            rate_limit_per_minute: None,
+            allowed_origins: None,
+            last_used_at: None,
+            event_count: 0,
+            forward_dsn_encrypted: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let headers = HeaderMap::new();
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::OK),
+            None,
+            "not forwarding"
+        );
+        dsn.forward_dsn_encrypted = Some("ciphertext".into());
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::OK),
+            Some("ciphertext")
+        );
+        assert_eq!(
+            forward_target(&dsn, &headers, StatusCode::SERVICE_UNAVAILABLE),
+            None,
+            "an envelope Temps refused is not forwarded"
+        );
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(
+            super::super::forwarding::FORWARDED_HEADER,
+            http::HeaderValue::from_static("1"),
+        );
+        assert_eq!(
+            forward_target(&dsn, &forwarded, StatusCode::OK),
+            None,
+            "an envelope another instance forwarded is not forwarded again"
+        );
+    }
     use super::*;
     use crate::providers::sentry::SentryProvider;
     use crate::sentry::dsn_service::DSNService;
@@ -4180,6 +4279,7 @@ mod tests {
             route_table: route_table.clone(),
             dsn_service: dsn_service.clone(),
             rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
+            forwarder: Arc::new(crate::sentry::forwarding::EnvelopeForwarder::new().0),
             cookieless_identity: Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
                 db.connection_arc(),
                 Arc::new(

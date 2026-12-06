@@ -4,18 +4,21 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    routing::post,
+    routing::{get, post},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_authz::{permission_guard, project_access_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::RequestMetadata;
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
-use crate::handlers::audit::{AuditContext, DsnCreatedAudit, DsnRegeneratedAudit, DsnRevokedAudit};
+use crate::handlers::audit::{
+    AuditContext, DsnCreatedAudit, DsnForwardingUpdatedAudit, DsnRegeneratedAudit, DsnRevokedAudit,
+};
+use crate::sentry::forwarding::{DsnForwardingError, DsnForwardingService, ForwardingSetting};
 use crate::sentry::{DSNService, ProjectDSN, SentryIngesterError};
 
 #[derive(OpenApi)]
@@ -26,12 +29,16 @@ use crate::sentry::{DSNService, ProjectDSN, SentryIngesterError};
         list_dsns,
         regenerate_dsn,
         revoke_dsn,
+        get_dsn_forwarding,
+        update_dsn_forwarding,
     ),
     components(schemas(
         CreateDSNRequest,
         GetOrCreateDSNRequest,
         ProjectDSNResponse,
         RegenerateDSNRequest,
+        DsnForwardingResponse,
+        UpdateDsnForwardingRequest,
     )),
     tags(
         (name = "dsn", description = "DSN management endpoints")
@@ -45,6 +52,8 @@ pub struct DSNAppState {
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
     pub config_service: Arc<temps_config::ConfigService>,
     pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    /// A DSN's forwarding to another Sentry-compatible tracker.
+    pub forwarding: Arc<DsnForwardingService>,
 }
 
 pub fn configure_dsn_routes() -> Router<Arc<DSNAppState>> {
@@ -65,6 +74,175 @@ pub fn configure_dsn_routes() -> Router<Arc<DSNAppState>> {
             "/projects/{project_id}/dsns/{dsn_id}/revoke",
             post(revoke_dsn),
         )
+        .route(
+            "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+            get(get_dsn_forwarding).put(update_dsn_forwarding),
+        )
+}
+
+/// A DSN's forwarding to another Sentry-compatible tracker, so the team can
+/// keep it running while they try Temps.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DsnForwardingResponse {
+    pub dsn_id: i32,
+    /// Whether this DSN's envelopes are also sent to another DSN.
+    pub enabled: bool,
+    /// The target with its key masked: `https://***@host/<project id>`.
+    pub target: Option<String>,
+    pub target_host: Option<String>,
+    /// Envelopes the target accepted since the server started.
+    pub forwarded: u64,
+    /// Envelopes not forwarded because the forwarding queue was full.
+    pub dropped: u64,
+    /// Sends that failed or that the target refused.
+    pub failed: u64,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_error_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_error: Option<String>,
+}
+
+impl From<ForwardingSetting> for DsnForwardingResponse {
+    fn from(setting: ForwardingSetting) -> Self {
+        Self {
+            dsn_id: setting.dsn_id,
+            enabled: setting.target.is_some(),
+            target: setting.target,
+            target_host: setting.host,
+            forwarded: setting.status.forwarded,
+            dropped: setting.status.dropped,
+            failed: setting.status.failed,
+            last_success_at: setting.status.last_success_at,
+            last_error_at: setting.status.last_error_at,
+            last_error: setting.status.last_error,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct UpdateDsnForwardingRequest {
+    /// The other tracker's DSN (`https://<key>@<host>/<project id>`), on a
+    /// public host; `null` or empty stops forwarding.
+    pub forward_dsn: Option<String>,
+}
+
+impl From<DsnForwardingError> for Problem {
+    fn from(error: DsnForwardingError) -> Self {
+        let detail = error.to_string();
+        match error {
+            DsnForwardingError::DsnNotFound { project_id, dsn_id } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_title("DSN Not Found")
+                    .with_detail(detail)
+                    .with_value("project_id", project_id)
+                    .with_value("dsn_id", dsn_id)
+            }
+            DsnForwardingError::InvalidTarget { .. }
+            | DsnForwardingError::UnreachableTarget { .. }
+            | DsnForwardingError::SelfTarget { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid Forward DSN")
+                .with_detail(detail),
+            DsnForwardingError::Encryption { dsn_id, .. } => {
+                error!(dsn_id, error = %detail, "DSN forwarding encryption failed");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Forward DSN Unreadable")
+                    .with_detail(format!(
+                        "the stored forward DSN of DSN {dsn_id} cannot be read; set it again"
+                    ))
+            }
+            DsnForwardingError::Database { dsn_id, .. } => {
+                error!(dsn_id, error = %detail, "DSN forwarding database error");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Database Error")
+                    .with_detail(format!(
+                        "reading or writing the forwarding of DSN {dsn_id} failed"
+                    ))
+            }
+        }
+    }
+}
+
+/// Read a DSN's forwarding to another tracker
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+    tag = "dsn",
+    operation_id = "getDsnForwarding",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("dsn_id" = i32, Path, description = "DSN ID")
+    ),
+    responses(
+        (status = 200, description = "The forwarding, with its target masked", body = DsnForwardingResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "DSN not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_dsn_forwarding(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<DSNAppState>>,
+    Path((project_id, dsn_id)): Path<(i32, i32)>,
+) -> Result<Json<DsnForwardingResponse>, Problem> {
+    permission_guard!(auth, ErrorTrackingRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    let setting = state.forwarding.get(project_id, dsn_id).await?;
+    Ok(Json(setting.into()))
+}
+
+/// Keep sending a DSN's envelopes to another Sentry-compatible DSN, or stop
+#[utoipa::path(
+    put,
+    path = "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+    tag = "dsn",
+    operation_id = "updateDsnForwarding",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("dsn_id" = i32, Path, description = "DSN ID")
+    ),
+    request_body = UpdateDsnForwardingRequest,
+    responses(
+        (status = 200, description = "The saved forwarding, with its target masked", body = DsnForwardingResponse),
+        (status = 400, description = "The forward DSN is malformed, private, unresolvable or this DSN itself"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "DSN not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn update_dsn_forwarding(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<DSNAppState>>,
+    Path((project_id, dsn_id)): Path<(i32, i32)>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Json(request): Json<UpdateDsnForwardingRequest>,
+) -> Result<Json<DsnForwardingResponse>, Problem> {
+    permission_guard!(auth, ErrorTrackingWrite);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    let setting = state
+        .forwarding
+        .set(project_id, dsn_id, request.forward_dsn.as_deref())
+        .await?;
+    let audit = DsnForwardingUpdatedAudit {
+        context: audit_context(&auth, &metadata),
+        project_id,
+        dsn_id,
+        enabled: setting.target.is_some(),
+        target_host: setting.host.clone(),
+    };
+    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+        error!(
+            project_id,
+            dsn_id, "Failed to create DSN forwarding audit log: {}", e
+        );
+    }
+    Ok(Json(setting.into()))
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -459,12 +637,32 @@ mod tests {
             )
             .expect("failed to build test ServerConfig"),
         );
+        let dsn_service = Arc::new(DSNService::new(db.clone()));
         Arc::new(DSNAppState {
-            dsn_service: Arc::new(DSNService::new(db.clone())),
+            forwarding: forwarding_service(db.clone(), dsn_service.clone()),
+            dsn_service,
             audit_service: Arc::new(NoopAuditLogger),
             config_service: Arc::new(temps_config::ConfigService::new(server_config, db)),
             project_access_checker: None,
         })
+    }
+
+    fn forwarding_service(
+        db: Arc<sea_orm::DatabaseConnection>,
+        dsn_service: Arc<DSNService>,
+    ) -> Arc<DsnForwardingService> {
+        Arc::new(DsnForwardingService::new(
+            db,
+            Arc::new(
+                temps_core::EncryptionService::new(
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                )
+                .expect("encryption"),
+            ),
+            dsn_service,
+            Arc::new(crate::sentry::forwarding::EnvelopeForwarder::new().0),
+            Arc::new(crate::sentry::forwarding::AcceptingTransport),
+        ))
     }
 
     fn test_user(id: i32) -> users::Model {
@@ -547,6 +745,153 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn forwarding_without_a_token_is_401_and_a_reader_cannot_change_it() {
+        use tower::ServiceExt;
+        let state = test_state();
+        for method in ["GET", "PUT"] {
+            let response = configure_dsn_routes()
+                .with_state(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/projects/1/dsns/2/forwarding")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"forward_dsn":null}"#))
+                        .expect("request"),
+                )
+                .await
+                .expect("the router answers");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+        }
+        let refused = update_dsn_forwarding(
+            user_auth(Role::Reader),
+            State(state),
+            Path((1, 2)),
+            Extension(metadata()),
+            Json(UpdateDsnForwardingRequest { forward_dsn: None }),
+        )
+        .await
+        .expect_err("a reader cannot change forwarding");
+        assert_eq!(refused.status_code, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn forwarding_is_saved_masked_audited_without_the_key_and_refused_as_problems() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping DSN forwarding handler test: {error}");
+                return;
+            }
+            Err(error) => panic!("DSN forwarding handler test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let now = Utc::now();
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Forwarding Project".to_string()),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            slug: Set(format!("forwarding-{}", uuid::Uuid::new_v4())),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let recorder = Arc::new(RecordingAuditLogger::default());
+        let server_config = Arc::new(
+            temps_config::ServerConfig::new(
+                "127.0.0.1:3000".to_string(),
+                "postgres://test:test@localhost/test".to_string(),
+                None,
+                None,
+            )
+            .expect("failed to build test ServerConfig"),
+        );
+        let dsn_service = Arc::new(DSNService::new(db.clone()));
+        let dsn = dsn_service
+            .create_project_dsn(project.id, None, None, None, "https://temps.test")
+            .await
+            .expect("dsn");
+        let state = Arc::new(DSNAppState {
+            forwarding: forwarding_service(db.clone(), dsn_service.clone()),
+            dsn_service,
+            audit_service: recorder.clone(),
+            config_service: Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
+            project_access_checker: None,
+        });
+        let key = "fedcba9876543210fedcba9876543210";
+        let update = |forward_dsn: Option<String>| {
+            update_dsn_forwarding(
+                user_auth(Role::Admin),
+                State(state.clone()),
+                Path((project.id, dsn.id)),
+                Extension(metadata()),
+                Json(UpdateDsnForwardingRequest { forward_dsn }),
+            )
+        };
+
+        let Json(saved) = update(Some(format!("https://{key}@errors.example.com/42")))
+            .await
+            .expect("save");
+        assert!(saved.enabled);
+        assert_eq!(
+            saved.target.as_deref(),
+            Some("https://***@errors.example.com/42")
+        );
+        assert_eq!(saved.target_host.as_deref(), Some("errors.example.com"));
+        let body = serde_json::to_string(&saved).expect("json");
+        assert!(!body.contains(key), "{body}");
+
+        let Json(read) = get_dsn_forwarding(
+            user_auth(Role::Reader),
+            State(state.clone()),
+            Path((project.id, dsn.id)),
+        )
+        .await
+        .expect("a reader can read");
+        assert_eq!(read.target, saved.target);
+
+        let private = update(Some("https://k@10.1.2.3/1".into()))
+            .await
+            .expect_err("a private host");
+        assert_eq!(private.status_code, StatusCode::BAD_REQUEST);
+        assert!(private.body.contains_key("detail"), "{:?}", private.body);
+        let missing = get_dsn_forwarding(
+            user_auth(Role::Admin),
+            State(state.clone()),
+            Path((project.id, dsn.id + 1000)),
+        )
+        .await
+        .expect_err("no such DSN");
+        assert_eq!(missing.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing.body.get("dsn_id").and_then(|v| v.as_i64()),
+            Some(i64::from(dsn.id + 1000))
+        );
+
+        let Json(cleared) = update(None).await.expect("clear");
+        assert!(!cleared.enabled);
+
+        let entries = recorder.entries.lock().expect("lock");
+        let ops: Vec<&str> = entries.iter().map(|(op, _, _)| op.as_str()).collect();
+        assert_eq!(ops, ["DSN_FORWARDING_UPDATED", "DSN_FORWARDING_UPDATED"]);
+        assert_eq!(entries[0].2["enabled"], true);
+        assert_eq!(entries[0].2["target_host"], "errors.example.com");
+        assert!(
+            !entries[0].2.to_string().contains(key),
+            "the key is never audited"
+        );
+        assert_eq!(entries[1].2["enabled"], false);
+    }
+
     /// Covers the whole DSN credential lifecycle against a real database:
     /// create, get-or-create (audited only when it mints), regenerate, and
     /// revoke each emit exactly one audit event carrying ids and never the
@@ -593,8 +938,10 @@ mod tests {
             )
             .expect("failed to build test ServerConfig"),
         );
+        let dsn_service = Arc::new(DSNService::new(db.clone()));
         let state = Arc::new(DSNAppState {
-            dsn_service: Arc::new(DSNService::new(db.clone())),
+            forwarding: forwarding_service(db.clone(), dsn_service.clone()),
+            dsn_service,
             audit_service: recorder.clone(),
             config_service: Arc::new(temps_config::ConfigService::new(server_config, db.clone())),
             project_access_checker: None,

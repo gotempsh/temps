@@ -28,6 +28,22 @@ struct SpoolDigesterSlot {
     settings: temps_config::ErrorIngestSettings,
 }
 
+/// Holds the forwarding worker's queue between service registration and
+/// initialisation, where the encryption service it decrypts targets with is
+/// available.
+struct ForwardWorkerSlot {
+    #[allow(
+        clippy::type_complexity,
+        reason = "a one-off slot for the worker's two handles"
+    )]
+    worker: std::sync::Mutex<
+        Option<(
+            tokio::sync::mpsc::Receiver<crate::sentry::forwarding::ForwardJob>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+    >,
+}
+
 impl ErrorTrackingPlugin {
     pub fn new() -> Self {
         Self
@@ -171,6 +187,26 @@ impl ErrorTrackingPlugin {
 }
 
 impl ErrorTrackingPlugin {
+    /// Forwarding to another tracker: ingest hands envelopes over without
+    /// waiting; the worker starts at initialisation.
+    fn register_forwarding(context: &ServiceRegistrationContext) -> Result<(), PluginError> {
+        let (forwarder, forward_queue, forward_inflight) =
+            crate::sentry::forwarding::EnvelopeForwarder::new();
+        context.register_service(Arc::new(forwarder));
+        let transport =
+            crate::sentry::forwarding::ReqwestForwardTransport::new().map_err(|error| {
+                PluginError::PluginRegistrationFailed {
+                    plugin_name: "error-tracking".to_string(),
+                    error,
+                }
+            })?;
+        context.register_service(Arc::new(transport));
+        context.register_service(Arc::new(ForwardWorkerSlot {
+            worker: std::sync::Mutex::new(Some((forward_queue, forward_inflight))),
+        }));
+        Ok(())
+    }
+
     /// Open the error spool under the data directory with the caps of the
     /// `error_ingest` settings, and register it and its digester.
     async fn open_error_spool(context: &ServiceRegistrationContext) -> Result<(), PluginError> {
@@ -422,6 +458,8 @@ impl TempsPlugin for ErrorTrackingPlugin {
             let sentry_provider = Arc::new(SentryProvider::new(dsn_service.clone()));
             context.register_service(sentry_provider);
 
+            Self::register_forwarding(context)?;
+
             // A project deletion (or any other route-table-affecting change)
             // does not touch `project_dsns` at all — `active_dsn_query`'s
             // `projects` join is what stops a deleted project's DSN from
@@ -542,6 +580,22 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 tokio::spawn(digester.with_writer(writer).run());
                 tracing::debug!("Error event spool digester started");
             }
+            let forward_slot = context.require_service::<ForwardWorkerSlot>();
+            let forward_worker = forward_slot
+                .worker
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some((queue, inflight)) = forward_worker {
+                let worker = crate::sentry::forwarding::ForwardWorker::new(
+                    queue,
+                    inflight,
+                    context.require_service::<temps_core::EncryptionService>(),
+                    context.require_service::<crate::sentry::forwarding::ReqwestForwardTransport>(),
+                );
+                tokio::spawn(worker.run());
+                tracing::debug!("Envelope forwarding worker started");
+            }
             if let Some(alarm_service) = context.get_service::<AlarmService>() {
                 let alarm_service_slot = context.require_service::<OnceLock<Arc<AlarmService>>>();
                 let _ = alarm_service_slot.set(alarm_service);
@@ -654,7 +708,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 .with_state(error_tracking_state);
 
         // Admin: DSN management
+        let forwarding = Arc::new(crate::sentry::forwarding::DsnForwardingService::new(
+            context.require_service::<sea_orm::DatabaseConnection>(),
+            context.require_service::<temps_core::EncryptionService>(),
+            dsn_service.clone(),
+            context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+            context.require_service::<crate::sentry::forwarding::ReqwestForwardTransport>(),
+        ));
         let dsn_state = Arc::new(crate::sentry::dsn_handlers::DSNAppState {
+            forwarding,
             dsn_service: dsn_service.clone(),
             audit_service: audit_service.clone(),
             config_service: config_service.clone(),
@@ -724,6 +786,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
             rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
             cookieless_identity: context
                 .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
+            forwarder: context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
         });
         let sentry_routes = crate::sentry::handlers::configure_routes().with_state(sentry_state);
 
@@ -873,6 +936,7 @@ mod tests {
             "/projects/{project_id}/error-auto-resolve",
             "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
             "/projects/{project_id}/performance-issues/thresholds",
+            "/projects/{project_id}/dsns/{dsn_id}/forwarding",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

@@ -43,6 +43,7 @@ pub mod attachments;
 pub mod dsn_handlers;
 pub mod dsn_service;
 pub mod envelope;
+pub mod forwarding;
 pub mod handlers;
 pub mod logs;
 pub mod mapper;

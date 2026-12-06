@@ -41,6 +41,7 @@ http = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 url = { workspace = true }
+reqwest = { workspace = true }
 moka = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }

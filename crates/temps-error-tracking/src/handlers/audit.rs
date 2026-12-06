@@ -517,6 +517,18 @@ pub struct DsnRevokedAudit {
 }
 impl_user_audit_operation!(DsnRevokedAudit, "DSN_REVOKED");
 
+/// Audit event for turning a DSN's forwarding on, changing or off. Records
+/// the target's host only, never its key.
+#[derive(Debug, Clone, Serialize)]
+pub struct DsnForwardingUpdatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub dsn_id: i32,
+    pub enabled: bool,
+    pub target_host: Option<String>,
+}
+impl_user_audit_operation!(DsnForwardingUpdatedAudit, "DSN_FORWARDING_UPDATED");
+
 // ===== sentry-cli compatible API (token-authenticated, no user) =====
 
 /// Which credential authenticated a sentry-cli request. Only the row id is

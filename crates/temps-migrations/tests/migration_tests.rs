@@ -12593,3 +12593,63 @@ async fn test_performance_detection_thresholds_default_and_are_checked() -> anyh
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_dsn_forwarding_column_is_added_and_removed() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping DSN forwarding migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping DSN forwarding migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000005_dsn_forwarding";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let column = || {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT is_nullable FROM information_schema.columns \
+             WHERE table_name = 'project_dsns' AND column_name = 'forward_dsn_encrypted'"
+                .to_string(),
+        ))
+    };
+    assert!(column().await?.is_empty());
+    Migrator::up(&db, Some(1)).await?;
+    let rows = column().await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].try_get::<String>("", "is_nullable")?,
+        "YES",
+        "off by default"
+    );
+    Migrator::down(&db, Some(1)).await?;
+    assert!(column().await?.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

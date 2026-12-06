@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A DSN's forward target: set, cleared and read, encrypted at rest and
+//! masked when shown.
+
+use std::sync::Arc;
+
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
+use thiserror::Error;
+
+use super::{
+    parse_forward_dsn, EnvelopeForwarder, ForwardDsnError, ForwardStatus, ForwardTransport,
+};
+use crate::sentry::DSNService;
+
+/// Why a DSN's forwarding could not be read or changed.
+#[derive(Debug, Error)]
+pub enum DsnForwardingError {
+    #[error("DSN {dsn_id} of project {project_id} not found")]
+    DsnNotFound { project_id: i32, dsn_id: i32 },
+    #[error("forward DSN for DSN {dsn_id} refused: {source}")]
+    InvalidTarget {
+        dsn_id: i32,
+        #[source]
+        source: ForwardDsnError,
+    },
+    #[error("forward DSN for DSN {dsn_id} refused: {reason}")]
+    UnreachableTarget { dsn_id: i32, reason: String },
+    #[error("DSN {dsn_id} cannot forward to itself")]
+    SelfTarget { dsn_id: i32 },
+    #[error("forward DSN for DSN {dsn_id} could not be encrypted or decrypted: {detail}")]
+    Encryption { dsn_id: i32, detail: String },
+    #[error("database error reading or writing forwarding of DSN {dsn_id}: {source}")]
+    Database {
+        dsn_id: i32,
+        #[source]
+        source: DbErr,
+    },
+}
+
+/// A DSN's forwarding, as shown: the target with its key masked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardingSetting {
+    pub project_id: i32,
+    pub dsn_id: i32,
+    /// `https://***@host/<project id>`; `None` when not forwarding.
+    pub target: Option<String>,
+    pub host: Option<String>,
+    pub status: ForwardStatus,
+}
+
+pub struct DsnForwardingService {
+    db: Arc<DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+    dsn_service: Arc<DSNService>,
+    forwarder: Arc<EnvelopeForwarder>,
+    transport: Arc<dyn ForwardTransport>,
+}
+
+impl DsnForwardingService {
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        encryption: Arc<temps_core::EncryptionService>,
+        dsn_service: Arc<DSNService>,
+        forwarder: Arc<EnvelopeForwarder>,
+        transport: Arc<dyn ForwardTransport>,
+    ) -> Self {
+        Self {
+            db,
+            encryption,
+            dsn_service,
+            forwarder,
+            transport,
+        }
+    }
+
+    /// The DSN's forwarding and what it did since the server started.
+    pub async fn get(
+        &self,
+        project_id: i32,
+        dsn_id: i32,
+    ) -> Result<ForwardingSetting, DsnForwardingError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT forward_dsn_encrypted FROM project_dsns WHERE id = $1 AND project_id = $2",
+                [dsn_id.into(), project_id.into()],
+            ))
+            .await
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?
+            .ok_or(DsnForwardingError::DsnNotFound { project_id, dsn_id })?;
+        let encrypted: Option<String> = row
+            .try_get("", "forward_dsn_encrypted")
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        let target = match encrypted {
+            Some(encrypted) => {
+                let dsn = self
+                    .encryption
+                    .decrypt_string(&encrypted)
+                    .map_err(|error| DsnForwardingError::Encryption {
+                        dsn_id,
+                        detail: error.to_string(),
+                    })?;
+                Some(
+                    parse_forward_dsn(&dsn)
+                        .map_err(|source| DsnForwardingError::InvalidTarget { dsn_id, source })?,
+                )
+            }
+            None => None,
+        };
+        Ok(ForwardingSetting {
+            project_id,
+            dsn_id,
+            host: target.as_ref().map(|target| target.host.clone()),
+            target: target.as_ref().map(|target| target.masked()),
+            status: self.forwarder.status(dsn_id),
+        })
+    }
+
+    /// Forward the DSN's envelopes to `forward_dsn`, or stop with `None`.
+    /// The target must be a public host that resolves to public addresses.
+    pub async fn set(
+        &self,
+        project_id: i32,
+        dsn_id: i32,
+        forward_dsn: Option<&str>,
+    ) -> Result<ForwardingSetting, DsnForwardingError> {
+        let encrypted = match forward_dsn.map(str::trim).filter(|dsn| !dsn.is_empty()) {
+            Some(dsn) => {
+                let target = parse_forward_dsn(dsn)
+                    .map_err(|source| DsnForwardingError::InvalidTarget { dsn_id, source })?;
+                self.transport
+                    .check_target(&target)
+                    .await
+                    .map_err(|reason| DsnForwardingError::UnreachableTarget { dsn_id, reason })?;
+                Some((
+                    self.encryption
+                        .encrypt_string(&target.dsn)
+                        .map_err(|error| DsnForwardingError::Encryption {
+                            dsn_id,
+                            detail: error.to_string(),
+                        })?,
+                    target.public_key,
+                ))
+            }
+            None => None,
+        };
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT public_key FROM project_dsns WHERE id = $1 AND project_id = $2",
+                [dsn_id.into(), project_id.into()],
+            ))
+            .await
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?
+            .ok_or(DsnForwardingError::DsnNotFound { project_id, dsn_id })?;
+        let public_key: String = row
+            .try_get("", "public_key")
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        if encrypted
+            .as_ref()
+            .is_some_and(|(_, target_key)| *target_key == public_key)
+        {
+            return Err(DsnForwardingError::SelfTarget { dsn_id });
+        }
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE project_dsns SET forward_dsn_encrypted = $1, updated_at = NOW() \
+                 WHERE id = $2 AND project_id = $3",
+                [
+                    encrypted.map(|(ciphertext, _)| ciphertext).into(),
+                    dsn_id.into(),
+                    project_id.into(),
+                ],
+            ))
+            .await
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        // Ingest reads the target from the cached DSN row.
+        self.dsn_service.invalidate_public_key(&public_key).await;
+        self.get(project_id, dsn_id).await
+    }
+}

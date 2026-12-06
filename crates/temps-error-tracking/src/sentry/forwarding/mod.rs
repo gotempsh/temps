@@ -1,0 +1,392 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Forward a DSN's envelopes to another Sentry-compatible DSN, so a team can
+//! keep its current error tracker running while it tries Temps.
+//!
+//! The target is a column on the Temps DSN, encrypted at rest, and never
+//! returned in full: responses show it with its key masked.
+//!
+//! **Off the request path.** The envelope is handed over only after ingest
+//! has acknowledged it (error events are durable in the spool), and the
+//! handover is a `try_send` into a bounded queue: the SDK never waits for
+//! the other tracker.
+//!
+//! **Expected load.** Every envelope of every DSN that forwards; the same
+//! rate as ingest for those DSNs.
+//!
+//! **Memory bound.** Envelopes waiting to be forwarded or being sent hold at
+//! most [`FORWARD_INFLIGHT_BUDGET_BYTES`] across the process, in at most
+//! [`FORWARD_QUEUE`] queued envelopes.
+//!
+//! **At saturation.** An envelope that does not fit the byte budget or the
+//! queue is not forwarded, and is counted as dropped on its DSN. Ingest into
+//! Temps is unaffected. A failed send is not retried: forwarding is best
+//! effort, and the last error is shown on the DSN.
+//!
+//! **Loops.** Forwarded requests carry [`FORWARDED_HEADER`]; an envelope
+//! that arrives with it is ingested but never forwarded again, so two
+//! instances pointed at each other do not bounce envelopes forever.
+
+mod settings;
+mod worker;
+
+pub use settings::{DsnForwardingError, DsnForwardingService, ForwardingSetting};
+pub use worker::{ForwardTransport, ForwardWorker, ReqwestForwardTransport};
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use axum::body::Bytes;
+use chrono::{DateTime, TimeZone, Utc};
+use http::HeaderMap;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use url::Url;
+
+/// Set on every forwarded request; an envelope that arrives with it is never
+/// forwarded again.
+pub const FORWARDED_HEADER: &str = "x-temps-forwarded";
+/// Bytes of envelopes queued or being sent, across the process.
+pub const FORWARD_INFLIGHT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+/// Envelopes queued for the forwarding worker.
+pub const FORWARD_QUEUE: usize = 1024;
+/// Longest forward DSN accepted.
+pub const MAX_FORWARD_DSN_CHARS: usize = 500;
+
+/// Where a DSN's envelopes are forwarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardTarget {
+    /// The DSN written into each forwarded envelope's header, without a
+    /// legacy secret key.
+    pub dsn: String,
+    /// The target's envelope endpoint.
+    pub envelope_url: Url,
+    pub public_key: String,
+    pub host: String,
+}
+
+impl ForwardTarget {
+    /// The DSN with its key hidden, for responses and logs.
+    pub fn masked(&self) -> String {
+        self.dsn
+            .replacen(&format!("://{}@", self.public_key), "://***@", 1)
+    }
+
+    /// The `X-Sentry-Auth` header the target authenticates with.
+    pub fn auth_header(&self) -> String {
+        format!(
+            "Sentry sentry_version=7, sentry_client=temps-forwarder/1.0, sentry_key={}",
+            self.public_key
+        )
+    }
+}
+
+/// Why a forward DSN cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ForwardDsnError {
+    #[error("the forward DSN is longer than {max} characters")]
+    TooLong { max: usize },
+    #[error("the forward DSN is not a URL: {detail}")]
+    NotAUrl { detail: String },
+    #[error("the forward DSN must use https or http, not '{scheme}'")]
+    Scheme { scheme: String },
+    #[error("the forward DSN has no public key; it reads https://<key>@<host>/<project id>")]
+    MissingKey,
+    #[error("the forward DSN must end with a numeric project id, not '{path}'")]
+    MissingProject { path: String },
+    #[error("the forward DSN's host {host} is not allowed: {reason}")]
+    BlockedHost { host: String, reason: String },
+}
+
+/// Parse a Sentry DSN (`https://<key>@<host>[:port][/<path>]/<project id>`)
+/// into the target it forwards to. The host must be a public address: a
+/// loopback, private, link-local or metadata address is refused. A domain is
+/// resolved and checked again before every send.
+pub fn parse_forward_dsn(dsn: &str) -> Result<ForwardTarget, ForwardDsnError> {
+    let dsn = dsn.trim();
+    if dsn.chars().count() > MAX_FORWARD_DSN_CHARS {
+        return Err(ForwardDsnError::TooLong {
+            max: MAX_FORWARD_DSN_CHARS,
+        });
+    }
+    let parsed = Url::parse(dsn).map_err(|error| ForwardDsnError::NotAUrl {
+        detail: error.to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ForwardDsnError::Scheme {
+            scheme: parsed.scheme().to_string(),
+        });
+    }
+    let public_key = parsed.username().to_string();
+    if public_key.is_empty() || !public_key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ForwardDsnError::MissingKey);
+    }
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| ForwardDsnError::NotAUrl {
+            detail: "no host".to_string(),
+        })?
+        .to_string();
+    let path = parsed.path().trim_matches('/');
+    let (prefix, project) = match path.rsplit_once('/') {
+        Some((prefix, project)) => (prefix, project),
+        None => ("", path),
+    };
+    if project.is_empty() || !project.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ForwardDsnError::MissingProject {
+            path: parsed.path().to_string(),
+        });
+    }
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}/")
+    };
+    let scheme = parsed.scheme();
+    let envelope = format!("{scheme}://{authority}/{prefix}api/{project}/envelope/");
+    let envelope_url =
+        temps_core::url_validation::validate_external_url(&envelope).map_err(|error| {
+            ForwardDsnError::BlockedHost {
+                host: host.clone(),
+                reason: error.to_string(),
+            }
+        })?;
+    Ok(ForwardTarget {
+        dsn: format!("{scheme}://{public_key}@{authority}/{prefix}{project}"),
+        envelope_url,
+        public_key,
+        host,
+    })
+}
+
+/// Why an envelope could not be rewritten for the target.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EnvelopeRewriteError {
+    #[error("the envelope header is not a JSON object: {detail}")]
+    Header { detail: String },
+}
+
+/// The envelope with its header's `dsn` set to `dsn`; the items are kept
+/// byte for byte.
+pub fn rewrite_envelope_dsn(body: &[u8], dsn: &str) -> Result<Bytes, EnvelopeRewriteError> {
+    let (header, rest) = match body.iter().position(|b| *b == b'\n') {
+        Some(newline) => (&body[..newline], &body[newline..]),
+        None => (body, &[][..]),
+    };
+    let mut header: serde_json::Map<String, serde_json::Value> = if header.is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_slice(header).map_err(|error| EnvelopeRewriteError::Header {
+            detail: error.to_string(),
+        })?
+    };
+    header.insert(
+        "dsn".to_string(),
+        serde_json::Value::String(dsn.to_string()),
+    );
+    let mut out = serde_json::to_vec(&header).map_err(|error| EnvelopeRewriteError::Header {
+        detail: error.to_string(),
+    })?;
+    out.extend_from_slice(rest);
+    Ok(Bytes::from(out))
+}
+
+/// Whether an incoming envelope was itself forwarded by an instance.
+pub fn was_forwarded(headers: &HeaderMap) -> bool {
+    headers.contains_key(FORWARDED_HEADER)
+}
+
+/// What forwarding did for one DSN since the server started.
+#[derive(Debug, Default)]
+pub struct DsnForwardStats {
+    forwarded: AtomicU64,
+    dropped: AtomicU64,
+    failed: AtomicU64,
+    /// Unix milliseconds of the last accepted send; 0 before the first.
+    last_success_ms: AtomicI64,
+    /// Written only by the forwarding worker.
+    last_error: Mutex<Option<(DateTime<Utc>, String)>>,
+}
+
+impl DsnForwardStats {
+    pub(crate) fn record_success(&self, at: DateTime<Utc>) {
+        self.forwarded.fetch_add(1, Ordering::Relaxed);
+        self.last_success_ms
+            .store(at.timestamp_millis(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_failure(&self, at: DateTime<Utc>, error: String) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut last) = self.last_error.lock() {
+            *last = Some((at, error));
+        }
+    }
+
+    fn snapshot(&self) -> ForwardStatus {
+        let last_success_ms = self.last_success_ms.load(Ordering::Relaxed);
+        let last_error = self.last_error.lock().ok().and_then(|last| last.clone());
+        ForwardStatus {
+            forwarded: self.forwarded.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            last_success_at: (last_success_ms > 0)
+                .then(|| Utc.timestamp_millis_opt(last_success_ms).single())
+                .flatten(),
+            last_error_at: last_error.as_ref().map(|(at, _)| *at),
+            last_error: last_error.map(|(_, error)| error),
+        }
+    }
+}
+
+/// A DSN's forwarding counters, since the server started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardStatus {
+    /// Envelopes the target accepted.
+    pub forwarded: u64,
+    /// Envelopes not forwarded because the queue or byte budget was full.
+    pub dropped: u64,
+    /// Sends that failed or that the target refused.
+    pub failed: u64,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_error_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+/// One envelope waiting to be forwarded.
+pub struct ForwardJob {
+    pub dsn_id: i32,
+    /// The target as stored: encrypted. The worker decrypts it.
+    pub encrypted_target: Arc<str>,
+    pub body: Bytes,
+    pub(crate) stats: Arc<DsnForwardStats>,
+}
+
+/// What happened to an envelope offered for forwarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardOffer {
+    Queued,
+    /// Over the byte budget or the queue was full; counted on the DSN.
+    Dropped,
+}
+
+/// The ingest side of forwarding: hands envelopes to the worker without
+/// waiting. Cheap to share.
+pub struct EnvelopeForwarder {
+    tx: mpsc::Sender<ForwardJob>,
+    inflight: Arc<AtomicUsize>,
+    budget: usize,
+    stats: ArcSwap<HashMap<i32, Arc<DsnForwardStats>>>,
+}
+
+impl EnvelopeForwarder {
+    /// A forwarder with the default budget and queue, and the receiving end
+    /// for [`ForwardWorker`].
+    pub fn new() -> (Self, mpsc::Receiver<ForwardJob>, Arc<AtomicUsize>) {
+        Self::with_limits(FORWARD_INFLIGHT_BUDGET_BYTES, FORWARD_QUEUE)
+    }
+
+    pub fn with_limits(
+        budget: usize,
+        queue: usize,
+    ) -> (Self, mpsc::Receiver<ForwardJob>, Arc<AtomicUsize>) {
+        let (tx, rx) = mpsc::channel(queue.max(1));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                tx,
+                inflight: inflight.clone(),
+                budget,
+                stats: ArcSwap::from_pointee(HashMap::new()),
+            },
+            rx,
+            inflight,
+        )
+    }
+
+    fn stats_for(&self, dsn_id: i32) -> Arc<DsnForwardStats> {
+        if let Some(stats) = self.stats.load().get(&dsn_id) {
+            return stats.clone();
+        }
+        // Once per forwarding DSN per process: copy the small map.
+        let mut created = None;
+        self.stats.rcu(|current| {
+            let mut next = HashMap::clone(current);
+            let stats = next.entry(dsn_id).or_default().clone();
+            created = Some(stats);
+            next
+        });
+        created.unwrap_or_default()
+    }
+
+    /// Queue `body` for the DSN's target without waiting. Never fails the
+    /// caller: what does not fit is counted and dropped.
+    pub fn offer(&self, dsn_id: i32, encrypted_target: Arc<str>, body: Bytes) -> ForwardOffer {
+        let stats = self.stats_for(dsn_id);
+        let size = body.len();
+        let reserved = self
+            .inflight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current.saturating_add(size) <= self.budget).then_some(current + size)
+            })
+            .is_ok();
+        if !reserved {
+            stats.dropped.fetch_add(1, Ordering::Relaxed);
+            return ForwardOffer::Dropped;
+        }
+        let job = ForwardJob {
+            dsn_id,
+            encrypted_target,
+            body,
+            stats: stats.clone(),
+        };
+        match self.tx.try_send(job) {
+            Ok(()) => ForwardOffer::Queued,
+            Err(_) => {
+                self.inflight.fetch_sub(size, Ordering::AcqRel);
+                stats.dropped.fetch_add(1, Ordering::Relaxed);
+                ForwardOffer::Dropped
+            }
+        }
+    }
+
+    /// The DSN's counters since the server started.
+    pub fn status(&self, dsn_id: i32) -> ForwardStatus {
+        self.stats
+            .load()
+            .get(&dsn_id)
+            .map(|stats| stats.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Bytes queued or being sent.
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight.load(Ordering::Acquire)
+    }
+}
+
+/// A transport that accepts every target and every envelope; for tests.
+#[cfg(test)]
+pub(crate) struct AcceptingTransport;
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ForwardTransport for AcceptingTransport {
+    async fn check_target(&self, _target: &ForwardTarget) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send(&self, _url: &Url, _auth: &str, _body: Bytes) -> Result<u16, String> {
+        Ok(200)
+    }
+}
+
+#[cfg(test)]
+mod tests;
