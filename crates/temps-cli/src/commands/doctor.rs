@@ -17,8 +17,10 @@ use crate::server_secrets::SecretsEnvironment;
 use crate::service_definition::{self, ServiceDefinition, ServiceLocations, ServiceProbe};
 
 mod agent_service;
+mod docker_pools;
 mod firecracker;
 mod mesh;
+pub use docker_pools::DockerPoolsDoctorArgs;
 pub use mesh::MeshDoctorArgs;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +51,9 @@ pub enum DoctorScope {
     /// Check this host's end of the WireGuard mesh (a node or the control
     /// plane), with the fix for each failing check
     Mesh(MeshDoctorArgs),
+    /// Check how many networks Docker can still create (its
+    /// `default-address-pools`), and with `--fix` add Temps' pool
+    DockerPools(DockerPoolsDoctorArgs),
 }
 
 /// Result of a single diagnostic check
@@ -207,6 +212,9 @@ impl DoctorCommand {
                 .map(ResolvedDatabaseUrl::url)
                 .map_err(ToString::to_string);
             return mesh::run(args, database_url, &data_dir).await;
+        }
+        if let Some(DoctorScope::DockerPools(args)) = &self.scope {
+            return docker_pools::run(args).await;
         }
         println!();
         println!(
@@ -666,6 +674,8 @@ impl DoctorCommand {
                 report.add("Network", CheckResult::Warn("Check timed out".to_string()));
             }
         }
+
+        docker_pools::check(&docker, report).await;
     }
 
     // ── Database checks ─────────────────────────────────────────────

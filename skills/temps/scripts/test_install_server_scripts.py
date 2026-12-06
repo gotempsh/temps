@@ -10,6 +10,7 @@ before closing the public ports reports, and the order of the ufw rules the user
 is given.
 """
 
+import json
 import os
 import re
 import stat
@@ -67,6 +68,40 @@ class Sandbox:
             text=True,
             timeout=60,
         )
+
+
+class DockerAddressPoolTests(unittest.TestCase):
+    """Step 2: the address pool written before Docker is installed."""
+
+    def setUp(self) -> None:
+        self.sandbox = Sandbox()
+        self.addCleanup(self.sandbox.close)
+        (body,) = [
+            block
+            for block in blocks(section("2. Docker and Compose"), "sh")
+            if "default-address-pools" in block
+        ]
+        self.directory = self.sandbox.root / "etc-docker"
+        self.config = self.directory / "daemon.json"
+        self.script = body.replace("/etc/docker", str(self.directory))
+
+    def test_a_host_without_daemon_json_gets_the_pool(self):
+        result = self.sandbox.run(self.script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pools=set", result.stdout)
+        self.assertEqual(
+            json.loads(self.config.read_text()),
+            {"default-address-pools": [{"base": "10.204.0.0/14", "size": 24}]},
+        )
+
+    def test_an_existing_daemon_json_is_never_replaced(self):
+        self.directory.mkdir()
+        original = '{"log-driver": "journald"}\n'
+        self.config.write_text(original)
+        result = self.sandbox.run(self.script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pools=later", result.stdout)
+        self.assertEqual(self.config.read_text(), original)
 
 
 class ServiceUnitTests(unittest.TestCase):
