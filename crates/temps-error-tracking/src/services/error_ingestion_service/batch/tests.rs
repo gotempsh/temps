@@ -446,3 +446,37 @@ async fn a_failed_batch_returns_the_events_it_had_already_committed() {
     assert!(!stored(&results, 0).inserted);
     assert!(stored(&results, 1).inserted);
 }
+
+/// Two events share a new fingerprint but their old ones name different
+/// groups: the first event's group takes both, as one at a time, where the
+/// first registers the new fingerprint for its group.
+#[tokio::test]
+async fn a_new_fingerprint_shared_by_two_groups_goes_to_the_first_events_group() {
+    let Some(test_db) = database("batch shared new fingerprint test").await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let project_id = create_project(db.as_ref()).await;
+    let service = ErrorIngestionService::new(db.clone());
+    let with = |n: usize, fingerprint: &str, previous: Option<&str>| PreparedEvent {
+        data: event(project_id, KINDS[n % 3], n),
+        fingerprint: fingerprint.to_string(),
+        previous_fingerprint: previous.map(str::to_string),
+    };
+    let seeded = service
+        .process_batch(vec![with(1, "old-one", None), with(2, "old-two", None)])
+        .await
+        .expect("seed");
+    let (first, second) = (stored(&seeded, 0).group_id, stored(&seeded, 1).group_id);
+    assert_ne!(first, second);
+
+    let results = service
+        .process_batch(vec![
+            with(3, "new", Some("old-one")),
+            with(4, "new", Some("old-two")),
+        ])
+        .await
+        .expect("store");
+    assert_eq!(stored(&results, 0).group_id, first);
+    assert_eq!(stored(&results, 1).group_id, first);
+}

@@ -548,8 +548,13 @@ impl ErrorIngestionService {
                         .as_ref()
                         .and_then(|previous| found.get(&(project_id, previous.clone())))
                 });
+            // The first event to name a new fingerprint decides its group,
+            // as one at a time: the per-event path registers the fingerprint
+            // for that event's group, and later events find it there.
             if let Some(group) = group {
-                groups.insert((project_id, event.fingerprint.clone()), *group);
+                groups
+                    .entry((project_id, event.fingerprint.clone()))
+                    .or_insert(*group);
             }
         }
         Ok(groups)
