@@ -3329,8 +3329,11 @@ mod tests {
         );
 
         // Right after a restart no node is silent yet: heartbeats were not
-        // being recorded while the process was down.
-        let restarted = CachedPeerTable::new(test_db.db.clone());
+        // being recorded while the process was down. The process-wide epoch
+        // may have been set long ago by another test: the restart is
+        // simulated with an explicit one.
+        let mut restarted = CachedPeerTable::new(test_db.db.clone());
+        restarted.watching_since = chrono::Utc::now();
         assert!(restarted.silent_node_ids().await?.is_empty());
 
         test_db.cleanup().await?;
