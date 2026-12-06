@@ -1380,7 +1380,9 @@ impl WorkloadPlane {
             &handle.name,
         );
         let security = template.security;
-        let attach = self.local_attachments(&template.attachments);
+        let attach = self
+            .local_attachments(&template.attachments, security, instance.node_id)
+            .await;
         let mut instance_spec = template.into_spec(prepared.local_ref.clone(), resolved.env);
         instance_spec.secret_files = resolved.secret_files;
         let created = match driver.create(&instance_spec, &attach).await {
@@ -2808,6 +2810,36 @@ mod tests {
             primary.created().is_empty(),
             "nothing fell back to a container"
         );
+    }
+
+    /// The control plane's own host entries go to an instance it runs, and
+    /// a worker placement does not wait on them: its node adds its own.
+    #[tokio::test]
+    async fn only_instances_placed_here_ask_for_this_nodes_host_entries() {
+        let Some(db) = test_db().await else { return };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let (plane, _audit) = crate::testing::plane_configured(
+            &db,
+            NodeDriver(Some(FakeDriver::new())),
+            Vec::new(),
+            move |config| {
+                config.node_hosts = Some(temps_workload::HostsSource::new(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { vec!["temps-node.internal:172.18.0.1".to_string()] }
+                }))
+            },
+        );
+        let template = temps_workload::Attachments::default();
+        let trusted = temps_workload::SecurityProfile::Trusted;
+
+        let on_worker = plane.local_attachments(&template, trusted, Some(3)).await;
+        assert!(on_worker.network.hosts.is_empty());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let here = plane.local_attachments(&template, trusted, None).await;
+        assert_eq!(here.network.hosts, ["temps-node.internal:172.18.0.1"]);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

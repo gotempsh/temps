@@ -12,6 +12,7 @@ mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
+mod cluster_superuser;
 mod crud;
 mod env_overrides;
 mod env_vars;
@@ -56,7 +57,9 @@ pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
-pub use s3_reach::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
+pub use s3_reach::{
+    BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
+};
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

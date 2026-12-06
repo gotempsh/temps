@@ -60,6 +60,27 @@ pub(super) fn start_node_control(
             }
         };
 
+    // Where workers' PostgreSQL HA primary endpoints forward to, from the
+    // table the providers plugin's role reconcilers keep.
+    let node_routes = match service_context
+        .get_service::<temps_network::primary_endpoint::PrimaryEndpointTable>()
+    {
+        Some(table) => node_routes.merge(
+            temps_deployments::handlers::primary_endpoints::configure_routes().with_state(
+                Arc::new(
+                    temps_deployments::handlers::primary_endpoints::PrimaryEndpointsAppState {
+                        node_service: node_service.clone(),
+                        table,
+                    },
+                ),
+            ),
+        ),
+        None => {
+            warn!("No PostgreSQL HA primary endpoint table is registered; workers serve none");
+            node_routes
+        }
+    };
+
     // Start periodic node health check with failover (every 60s)
     {
         let health_node_service = node_service.clone();

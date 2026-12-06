@@ -6,9 +6,11 @@
 //! Used by `ExternalServiceManager` to route service operations (create, start,
 //! stop, remove) through a worker node's agent when `node_id` is set.
 
+use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tracing::{error, info};
 
@@ -22,16 +24,17 @@ pub use temps_service_protocol::{
     MariadbPhysicalBackupRequest, MariadbPhysicalBackupResult, MariadbRestoreRequest,
     MariadbRestoreResult, MongodbBackupMode, MongodbBackupRequest, MongodbBackupResult,
     MongodbRestoreRequest, MongodbRestoreResult, PostgresClusterWalgBackupRequest,
-    PostgresWalgArchiveRequest, PostgresWalgArchiveResult, PostgresWalgBackupOutcomeRequest,
-    PostgresWalgBackupProgress, PostgresWalgBackupRequest, PostgresWalgBackupResult,
-    PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult, PostgresWalgRestoreRequest,
-    PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest, RedisRdbBackupResult,
-    RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
-    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
-    RemoteRuntimeEnvResponse, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
-    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, RemoteWalHealthRequest,
-    RemoteWalHealthResponse, ServiceContainerRuntime, ServiceContainerStats, WorkerRestoreEngine,
-    WorkerRestoreOutcomeRequest, WorkerRestoreProgress, WorkerRestoreResult, WorkerS3Destination,
+    PostgresWalgArchiveRequest, PostgresWalgArchiveResult, PostgresWalgBackupCancel,
+    PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress, PostgresWalgBackupRequest,
+    PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
+    PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecoveryTarget, RedisRdbBackupRequest,
+    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
+    RedisWalgBackupResult, RemoteHealthProbeRequest, RemoteHealthProbeResponse,
+    RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse, RemoteServiceBackupRequest,
+    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
+    RemoteWalHealthRequest, RemoteWalHealthResponse, ServiceContainerRuntime,
+    ServiceContainerStats, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
+    WorkerRestoreResult, WorkerS3Destination,
 };
 
 /// Whether a node's agent has a route this release added. An agent that
@@ -49,6 +52,39 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+}
+
+/// The agent path that starts or stops (`verb`) service container
+/// `container_name`, issued at `issued_at_ms` (see [`next_issue_time_ms`]).
+/// The agent orders one container's starts and stops by this time, so a
+/// start whose wait timed out here and that reaches the node after a later
+/// stop is refused instead of running the container again.
+fn lifecycle_path(container_name: &str, verb: &str, issued_at_ms: i64) -> String {
+    format!("/agent/services/{container_name}/{verb}?issued_at_ms={issued_at_ms}")
+}
+
+/// The last issue time handed out by [`next_issue_time_ms`] in this process.
+static LAST_ISSUE_TIME_MS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// The issue time of a start or stop sent now: this clock's time in
+/// milliseconds, but always later than the one before it in this process.
+/// A clock stepped back (an NTP correction) after a stop then cannot make
+/// a newer start look older than that stop to the agent.
+fn next_issue_time_ms(now: DateTime<Utc>) -> i64 {
+    let now_ms = now.timestamp_millis();
+    let mut last = LAST_ISSUE_TIME_MS.load(Ordering::Relaxed);
+    loop {
+        let issued = now_ms.max(last.saturating_add(1));
+        match LAST_ISSUE_TIME_MS.compare_exchange_weak(
+            last,
+            issued,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return issued,
+            Err(current) => last = current,
+        }
+    }
 }
 
 const MAX_AGENT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -349,25 +385,37 @@ impl RemoteServiceClient {
     }
 
     /// Start an existing service container on the remote node.
+    ///
+    /// Sent with the time it was issued, so the agent refuses it if it
+    /// arrives after a stop issued later (see [`lifecycle_path`]).
     pub async fn start_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
         info!(
             "Starting service '{}' on remote node '{}'",
             container_name, self.node_name
         );
         let _: serde_json::Value = self
-            .agent_post_no_body(&format!("/agent/services/{}/start", container_name))
+            .agent_post_no_body(&lifecycle_path(
+                container_name,
+                "start",
+                next_issue_time_ms(Utc::now()),
+            ))
             .await?;
         Ok(())
     }
 
-    /// Stop a service container on the remote node.
+    /// Stop a service container on the remote node, sent with the time it
+    /// was issued (see [`lifecycle_path`]).
     pub async fn stop_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
         info!(
             "Stopping service '{}' on remote node '{}'",
             container_name, self.node_name
         );
         let _: serde_json::Value = self
-            .agent_post_no_body(&format!("/agent/services/{}/stop", container_name))
+            .agent_post_no_body(&lifecycle_path(
+                container_name,
+                "stop",
+                next_issue_time_ms(Utc::now()),
+            ))
             .await?;
         Ok(())
     }
@@ -559,6 +607,21 @@ impl RemoteServiceClient {
     ) -> Result<PostgresWalgBackupProgress, ExternalServiceError> {
         self.agent_post_with_timeout(
             "/agent/services/postgres/walg-backup/outcome",
+            request,
+            RESTORE_OUTCOME_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Stop the WAL-G base backup a backup request started under
+    /// `backup_uuid` on the remote node, when its engine can be stopped (an
+    /// HA cluster's). Its task then ends and frees the node's slot.
+    pub async fn postgres_walg_backup_cancel(
+        &self,
+        request: &PostgresWalgBackupOutcomeRequest,
+    ) -> Result<PostgresWalgBackupCancel, ExternalServiceError> {
+        self.agent_post_with_timeout(
+            "/agent/services/postgres/walg-backup/cancel",
             request,
             RESTORE_OUTCOME_TIMEOUT,
         )
@@ -1977,6 +2040,66 @@ mod tests {
             Some("postgres://app:secret@postgres-orders-db:5432/storefront_production")
         );
         server.abort();
+    }
+
+    /// CodeRabbit on #2267: a start whose wait timed out here could still
+    /// run on the worker after a later Stop. Every start and stop carries
+    /// the time it was issued, which the agent orders them by.
+    #[tokio::test]
+    async fn starts_and_stops_carry_the_time_they_were_issued() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<i64>)>>>;
+        #[derive(serde::Deserialize)]
+        struct Order {
+            issued_at_ms: Option<i64>,
+        }
+        async fn handler(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            axum::extract::Path((name, verb)): axum::extract::Path<(String, String)>,
+            axum::extract::Query(order): axum::extract::Query<Order>,
+        ) -> Json<serde_json::Value> {
+            seen.lock()
+                .unwrap()
+                .push((format!("{name}/{verb}"), order.issued_at_ms));
+            Json(serde_json::json!({"success": true, "data": "ok", "error": null}))
+        }
+        let seen: Seen = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/agent/services/{name}/{verb}", post(handler))
+            .with_state(seen.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = client_at(format!("http://{address}"), test_sealing());
+
+        let before = Utc::now().timestamp_millis();
+        client.stop_service("postgres-ha-1").await.unwrap();
+        client.start_service("postgres-ha-1").await.unwrap();
+        server.abort();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].0, "postgres-ha-1/stop");
+        assert_eq!(seen[1].0, "postgres-ha-1/start");
+        let (stop, start) = (seen[0].1.unwrap(), seen[1].1.unwrap());
+        assert!(before <= stop && stop < start, "{seen:?}");
+        assert_eq!(
+            lifecycle_path("pg", "start", 1_000),
+            "/agent/services/pg/start?issued_at_ms=1000"
+        );
+    }
+
+    /// CodeRabbit on #2293: with the raw clock, a clock stepped back after a
+    /// stop gave a newer start an earlier issue time, which the agent then
+    /// refused until the clock caught up. Issue times only go forward.
+    #[test]
+    fn issue_times_keep_increasing_when_the_clock_steps_back() {
+        let now = Utc::now();
+        let stop = next_issue_time_ms(now);
+        let start = next_issue_time_ms(now - chrono::Duration::minutes(5));
+        assert!(start > stop, "{start} > {stop}");
+        assert!(next_issue_time_ms(now) > start);
     }
 
     /// The console's per-environment preview of a worker service reaches the

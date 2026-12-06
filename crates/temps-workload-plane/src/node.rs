@@ -387,6 +387,7 @@ impl WorkloadPlane {
                     required: spec.network.extra_networks.clone(),
                     optional: Vec::new(),
                     dns: None,
+                    hosts: Vec::new(),
                 },
                 // Admission gave this profile only to an ADR-045 granted
                 // project; every other workload never gets the socket. Then

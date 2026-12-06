@@ -4,6 +4,7 @@
 //! Cluster creation: member placement, local member containers and cluster
 //! initialization.
 
+use super::cluster_superuser::SuperuserGate;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberResult, ClusterMemberSpec,
     ExternalService, ServiceConfig, ServiceType,
@@ -16,7 +17,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
-use temps_entities::{external_services, nodes, service_members, settings};
+use temps_entities::{external_services, nodes, service_members};
 use tracing::{debug, error, info, warn};
 
 /// Whether a cluster member's container is ready: running, and healthy when
@@ -226,25 +227,8 @@ impl ExternalServiceManager {
         &self,
         cluster_name: &str,
     ) -> Result<std::net::IpAddr, ExternalServiceError> {
-        let private_address = settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
+        let address = load_control_plane_member_address(self.db.as_ref())
             .await?
-            .and_then(|row| {
-                temps_config::AppSettings::from_json(row.data)
-                    .multi_node
-                    .private_address
-            });
-        let mesh_address = temps_entities::network_config::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?
-            .filter(|cfg| cfg.wireguard_enabled)
-            .map(|cfg| {
-                std::net::IpAddr::V4(temps_network::mesh::control_plane_mesh_address(
-                    temps_network::mesh::reserved_mesh_pool(&cfg.wireguard_cidr),
-                ))
-            });
-
-        let address = select_control_plane_member_address(private_address.as_deref(), mesh_address)
             .map_err(|reason| ExternalServiceError::ControlPlaneAddressRequired {
                 name: cluster_name.to_string(),
                 reason,
@@ -462,11 +446,25 @@ impl ExternalServiceManager {
     }
 
     /// Initialize a cluster service: create member containers across nodes,
-    /// then record them in the service_members table.
+    /// then record them in the service_members table. The cluster is only
+    /// marked running once its managed superuser logs in (see
+    /// [`SuperuserGate::Required`]).
     pub(super) async fn initialize_cluster(
         &self,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
+    ) -> Result<(), ExternalServiceError> {
+        self.initialize_cluster_with_gate(service_id, member_requests, SuperuserGate::Required)
+            .await
+    }
+
+    /// [`Self::initialize_cluster`] with an explicit superuser gate: the
+    /// rebuild after a restore passes [`SuperuserGate::BestEffort`].
+    pub(super) async fn initialize_cluster_with_gate(
+        &self,
+        service_id: i32,
+        member_requests: &[ClusterMemberRequest],
+        superuser_gate: SuperuserGate,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing cluster for service {}", service_id);
         let service = self.get_service(service_id).await?;
@@ -1161,6 +1159,20 @@ impl ExternalServiceManager {
 
         // Capture name before we move `service` into the ActiveModel below.
         let service_name = service.name.clone();
+
+        // Readiness gate: containers running and registered with the monitor
+        // is not enough. Linked apps log in as the managed superuser, whose
+        // password each data node sets from a background loop once
+        // PostgreSQL accepts connections. Only mark the cluster running once
+        // that login works on the primary (re-applying the password if the
+        // primary refuses it); otherwise the error fails the cluster with
+        // the service, the member and the reason. Members are kept so their
+        // logs can be read; Retry rebuilds them. After a restore the gate
+        // only warns (see `SuperuserGate::BestEffort`).
+        let gate = self
+            .gate_cluster_on_superuser_login(service_id, &service_name)
+            .await;
+        superuser_gate.verdict(service_id, gate)?;
 
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();

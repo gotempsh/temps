@@ -49,6 +49,27 @@ fn format_pg_error<E: std::error::Error>(err: &E) -> String {
     out
 }
 
+/// Fold the managed-superuser check into a cluster's probe result: a
+/// refused login degrades an otherwise operational cluster and is reported
+/// next to any member problem. A cluster that is already down stays down.
+fn with_superuser_verdict(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    superuser_refused: Option<String>,
+) -> (HealthProbeStatus, Option<String>) {
+    let Some(refused) = superuser_refused else {
+        return (status, error_message);
+    };
+    if matches!(status, HealthProbeStatus::Down) {
+        return (status, error_message);
+    }
+    let message = match error_message {
+        Some(existing) => format!("{existing}; {refused}"),
+        None => refused,
+    };
+    (HealthProbeStatus::Degraded, Some(message))
+}
+
 fn compute_uptime_percent(entries: &[HealthCheckEntry], window_hours: i64) -> Option<f64> {
     if entries.is_empty() {
         return None;
@@ -377,6 +398,24 @@ impl ExternalServiceManager {
             .collect();
 
         let (status, error_message) = classify_cluster_states(service.id, &states);
+
+        // The monitor only proves the cluster's members are alive. Linked
+        // apps also need the managed superuser to log in on the primary;
+        // check that, re-apply the password when it is refused (bounded
+        // backoff), and report the cluster degraded until it works.
+        // The primary comes from the monitor rows just read, so the check
+        // costs one login. No unique healthy primary: skip it this cycle
+        // (the member states above already explain why).
+        let primary = if matches!(status, HealthProbeStatus::Down) {
+            None
+        } else {
+            super::cluster_superuser::primary_from_monitor_states(&states, &members)
+        };
+        let superuser = match primary {
+            Some(primary) => self.heal_cluster_superuser(service, primary).await,
+            None => None,
+        };
+        let (status, error_message) = with_superuser_verdict(status, error_message, superuser);
         ClusterProbeResult {
             status,
             response_time_ms,
@@ -802,6 +841,7 @@ impl ExternalServiceManager {
 
 #[cfg(test)]
 mod tests {
+    use crate::externalsvc::HealthProbeStatus;
     use crate::services::test_support::*;
 
     #[test]
@@ -826,6 +866,40 @@ mod tests {
                 down("app-ha-5", true)
             ]
         );
+    }
+
+    /// A cluster whose monitor is fine but whose primary refuses the managed
+    /// superuser is degraded, not operational: apps linked to it cannot log
+    /// in. A cluster that is down stays down.
+    #[test]
+    fn a_refused_superuser_degrades_an_operational_cluster() {
+        let refused = || Some("Apps cannot log in: primary member 'm-1' refuses ...".to_string());
+        let (status, message) =
+            super::with_superuser_verdict(HealthProbeStatus::Operational, None, refused());
+        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert!(message.unwrap().contains("Apps cannot log in"));
+
+        let (status, message) = super::with_superuser_verdict(
+            HealthProbeStatus::Degraded,
+            Some("standby 'm-2' is catchingup".into()),
+            refused(),
+        );
+        assert_eq!(status, HealthProbeStatus::Degraded);
+        let message = message.unwrap();
+        assert!(message.contains("catchingup") && message.contains("Apps cannot log in"));
+
+        let (status, message) = super::with_superuser_verdict(
+            HealthProbeStatus::Down,
+            Some("monitor down".into()),
+            refused(),
+        );
+        assert_eq!(status, HealthProbeStatus::Down);
+        assert_eq!(message.as_deref(), Some("monitor down"));
+
+        let (status, message) =
+            super::with_superuser_verdict(HealthProbeStatus::Operational, None, None);
+        assert_eq!(status, HealthProbeStatus::Operational);
+        assert_eq!(message, None);
     }
 
     /// `check_service_health` backed `GET /external-services/{id}/health` with

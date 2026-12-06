@@ -17,6 +17,8 @@ default = []
 ebpf = ["temps-workload-netpol/ebpf"]
 
 [dependencies]
+# Stops a cancelled cluster WAL-G backup this node runs.
+tokio-util = { workspace = true }
 temps-docker-util = { path = "../temps-docker-util" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 temps-uptime-probe = { path = "../temps-uptime-probe" }
@@ -92,8 +94,6 @@ temps-docker-capture = { path = "../temps-docker-capture" }
 temps-entities = { path = "../temps-entities" }
 # Lists the bucket of the worker WAL-G proof.
 aws-sdk-s3 = { workspace = true }
-# The cancellation token of the control-plane WAL-G backup in the same proof.
-tokio-util = { workspace = true }
 tempfile = { workspace = true }
 rcgen = { workspace = true }
 # `test-util` provides the paused clock the build-queue tests use.

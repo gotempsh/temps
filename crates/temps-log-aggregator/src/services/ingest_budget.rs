@@ -1723,6 +1723,8 @@ mod tests {
             healthcheck_start_period_secs: Set(None),
             healthcheck_timeout_secs: Set(None),
             healthcheck_retries: Set(None),
+            claim_token: Set(None),
+            claim_heartbeat_at: Set(None),
             ..Default::default()
         }
         .insert(conn.as_ref())

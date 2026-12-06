@@ -39,7 +39,17 @@ impl Worker {
             println!("Docker Compose is unavailable; skipping runtime test");
             return None;
         }
-        let data_dir = tempfile::tempdir().unwrap();
+        let Some(root) = daemon_visible_root() else {
+            println!(
+                "The Docker daemon cannot see this host's temporary or home directory, so a \
+                 worker's bind-mounted volumes cannot be tested; skipping runtime test"
+            );
+            return None;
+        };
+        let data_dir = tempfile::Builder::new()
+            .prefix("temps-compose-it-")
+            .tempdir_in(root)
+            .unwrap();
         let (private, public) = temps_core::worker_ingress::generate_ingress_key().unwrap();
         let state = ComposeHostState::new(
             Some(docker),
@@ -227,6 +237,169 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
+}
+
+/// A directory on this host that the Docker daemon sees at the same path, to
+/// hold the worker's data directory: its volumes are bind mounts.
+///
+/// The host's temporary directory first, which is the daemon's own on Linux.
+/// A daemon in a VM (Colima, a remote context) shares only some host paths:
+/// Colima shares the home directory but not macOS's `/var/folders`, where the
+/// daemon then creates an empty, root-owned directory for every bind mount
+/// and the stack's user cannot write its volume. So when the daemon does not
+/// see a file written under the temporary directory, a directory under the
+/// home directory is tried. `None` when the daemon sees neither.
+fn daemon_visible_root() -> Option<&'static Path> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        // Docker answers (the caller checked), so a probe that cannot run is
+        // a failure to report, not a reason to skip every test.
+        if let Err(error) = ensure_image() {
+            panic!("preparing the bind-mount probe: {error}");
+        }
+        let home = std::env::home_dir().map(|home| home.join(".cache").join("temps-tests"));
+        [Some(std::env::temp_dir()), home]
+            .into_iter()
+            .flatten()
+            .find(|root| match daemon_sees(root) {
+                Ok(seen) => seen,
+                Err(error) => panic!(
+                    "probing whether the Docker daemon sees {}: {error}",
+                    root.display()
+                ),
+            })
+    })
+    .as_deref()
+}
+
+/// How long pulling the probe's image may take, and one probe.
+const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pulls [`IMAGE`] unless the daemon has it, so a probe never pulls and a
+/// failed pull is reported as one.
+fn ensure_image() -> Result<(), String> {
+    let inspect = run_within(
+        std::process::Command::new("docker").args(["image", "inspect", IMAGE]),
+        PROBE_TIMEOUT,
+    )?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+    let pull = run_within(
+        std::process::Command::new("docker").args(["pull", IMAGE]),
+        PULL_TIMEOUT,
+    )?;
+    if pull.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "docker pull {IMAGE} exited with {}: {}",
+            pull.status,
+            String::from_utf8_lossy(&pull.stderr).trim()
+        ))
+    }
+}
+
+/// Whether a file written under `root` shows up in a container that
+/// bind-mounts its directory. `Ok(false)` when it does not, or when the
+/// daemon refuses to mount it; `Err` when the probe itself fails.
+fn daemon_sees(root: &Path) -> Result<bool, String> {
+    if std::fs::create_dir_all(root).is_err() {
+        return Ok(false);
+    }
+    let Ok(probe) = tempfile::Builder::new()
+        .prefix("temps-bind-probe-")
+        .tempdir_in(root)
+    else {
+        return Ok(false);
+    };
+    if std::fs::write(probe.path().join("marker"), b"seen").is_err() {
+        return Ok(false);
+    }
+    let mount = format!("{}:/probe:ro", probe.path().display());
+    let output = run_within(
+        std::process::Command::new("docker").args([
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "-v",
+            &mount,
+            IMAGE,
+            "test",
+            "-f",
+            "/probe/marker",
+        ]),
+        PROBE_TIMEOUT,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+        Some(0) => Ok(true),
+        // `test -f` found no file: the daemon mounted a directory of its own.
+        Some(1) => Ok(false),
+        // The daemon refused this path: Docker's own wording when a VM does
+        // not share it. Any other daemon error (exit 125) is reported.
+        Some(125) if refuses_the_path(&stderr) => Ok(false),
+        _ => Err(format!(
+            "docker run exited with {}: {}",
+            output.status,
+            stderr.trim()
+        )),
+    }
+}
+
+/// Whether `docker run` failed because the daemon will not mount a host
+/// path it does not share, as Docker Desktop reports it.
+fn refuses_the_path(stderr: &str) -> bool {
+    stderr.contains("Mounts denied") || stderr.contains("is not shared from the host")
+}
+
+#[test]
+fn only_a_refused_path_counts_as_unseen() {
+    assert!(refuses_the_path(
+        "docker: Error response from daemon: Mounts denied: \nThe path /var/folders/x \
+         is not shared from the host and is not known to Docker."
+    ));
+    assert!(!refuses_the_path(
+        "docker: Error response from daemon: error while mounting volume: no space left on device"
+    ));
+    assert!(!refuses_the_path(
+        "docker: Error response from daemon: failed to create task: mount propagation failed"
+    ));
+}
+
+/// Runs `command` to completion, killing it if it takes longer than
+/// `timeout`. Its output is small (an image pull's progress at most), so
+/// the pipes are read once it exits.
+fn run_within(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("starting {command:?}: {error}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{command:?} did not finish within {timeout:?}"));
+            }
+            Err(error) => return Err(format!("waiting for {command:?}: {error}")),
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|error| format!("reading the output of {command:?}: {error}"))
 }
 
 /// Runs as this test's user, so what it writes can be removed with the test's

@@ -263,6 +263,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "attach_application_workspace_terminal",
             "attach_global_workspace_terminal",
             "get_dns_changes",
+            "list_primary_endpoints",
             "mesh_enroll",
             "node_heartbeat",
             "node_instance_env",

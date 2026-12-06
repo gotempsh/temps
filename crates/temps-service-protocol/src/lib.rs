@@ -682,6 +682,22 @@ pub enum PostgresWalgBackupProgress {
     Unknown,
 }
 
+/// What `POST /agent/services/postgres/walg-backup/cancel` did for the
+/// backup a [`PostgresWalgBackupOutcomeRequest`] names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PostgresWalgBackupCancel {
+    /// It is being stopped, inside its container too; its outcome is
+    /// recorded once it ends, which frees the node's slot.
+    Cancelling,
+    /// It runs an engine that cannot be stopped safely mid-way (a
+    /// standalone backup may be recreating the container), so it runs to
+    /// its end.
+    NotCancellable { reason: String },
+    /// The node runs no backup of the service under this id.
+    NotRunning,
+}
+
 /// What a [`PostgresWalgBackupRequest`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1510,10 +1526,12 @@ pub trait NodeServiceRuntime: Send + Sync {
     /// Run the control plane's WAL-G base backup of an HA cluster's primary,
     /// a data member this node runs (see
     /// [`PostgresClusterWalgBackupRequest`]). Never recreates or restarts it.
+    /// `cancel` stops it, inside the member's container too.
     async fn postgres_cluster_walg_backup(
         &self,
         request: PostgresClusterWalgBackupRequest,
         docker: Arc<Docker>,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PostgresWalgBackupResult, NodeServiceError>;
 
     /// Point continuous archiving at a destination on this node (see

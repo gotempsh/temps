@@ -255,7 +255,7 @@ services:
   postgres:
     image: postgres:17-alpine
 "#;
-    let override_yaml = executor.generate_network_override(compose);
+    let override_yaml = executor.generate_network_override(compose, &[]);
     let parsed: yaml_serde::Value = yaml_serde::from_str(&override_yaml).unwrap();
 
     let network_name = temps_core::NETWORK_NAME.as_str();
@@ -295,7 +295,8 @@ fn network_override_repeats_default_network_aliases_but_never_shares_them() {
         )
         .unwrap();
     let parsed: yaml_serde::Value =
-        yaml_serde::from_str(&executor.generate_network_override(&normalized.content)).unwrap();
+        yaml_serde::from_str(&executor.generate_network_override(&normalized.content, &[]))
+            .unwrap();
     let network_name = temps_core::NETWORK_NAME.as_str();
 
     let db = &parsed["services"]["db"]["networks"];
@@ -326,7 +327,7 @@ fn test_generate_network_override_empty_for_no_services() {
     let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
 
     let compose = "version: '3'\n";
-    let override_yaml = executor.generate_network_override(compose);
+    let override_yaml = executor.generate_network_override(compose, &[]);
     assert!(override_yaml.is_empty());
 }
 
@@ -1132,10 +1133,48 @@ fn allowed_host_network_does_not_receive_a_conflicting_network_override() {
     let executor = executor_with_checks_disabled(&[PolicyCheck::HostNetwork]);
     let yaml: Value = yaml_serde::from_str(&executor.generate_network_override(
         "services: {host: {image: nginx, network_mode: host}, web: {image: nginx}}",
+        &[],
     ))
     .unwrap();
     assert!(yaml["services"].get("host").is_none());
     assert!(yaml["services"].get("web").is_some());
+}
+
+/// Compose services get the node's PostgreSQL HA primary endpoint name, as
+/// single-container deployments do, since their variables may name it; a
+/// service on another network mode gets no override at all.
+#[test]
+fn services_on_the_temps_network_get_the_nodes_host_entries() {
+    let executor = executor_with_checks_disabled(&[PolicyCheck::HostNetwork]);
+    let entry = "temps-node.internal:172.18.0.1".to_string();
+    let yaml: Value = yaml_serde::from_str(&executor.generate_network_override(
+        "services: {host: {image: nginx, network_mode: host}, sidecar: {image: nginx, network_mode: \"service:web\"}, web: {image: nginx, extra_hosts: [\"a:10.0.0.9\"]}}",
+        std::slice::from_ref(&entry),
+    ))
+    .unwrap();
+    assert_eq!(
+        yaml["services"]["web"]["extra_hosts"],
+        Value::Sequence(vec![Value::String(entry.clone())]),
+        "Compose appends this to the service's own extra_hosts"
+    );
+    assert_eq!(
+        yaml["services"]["host"]["extra_hosts"],
+        Value::Sequence(vec![Value::String(entry)]),
+        "a host-network service reaches the gateway address and needs the name"
+    );
+    assert!(yaml["services"]["host"].get("networks").is_none());
+    assert!(
+        yaml["services"].get("sidecar").is_none(),
+        "a service in another's namespace takes no hosts of its own"
+    );
+
+    let without: Value = yaml_serde::from_str(&executor.generate_network_override(
+        "services: {host: {image: nginx, network_mode: host}, web: {image: nginx}}",
+        &[],
+    ))
+    .unwrap();
+    assert!(without["services"]["web"].get("extra_hosts").is_none());
+    assert!(without["services"].get("host").is_none());
 }
 
 #[test]

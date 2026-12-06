@@ -21,6 +21,7 @@ mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
 mod manager;
+pub(crate) mod primary_endpoint_policy;
 pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
@@ -54,8 +55,10 @@ pub use manager::{
     ServiceHealthcheckUpdate,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use manager::{
+    BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
+};
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
-pub use manager::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
@@ -173,6 +176,12 @@ pub struct ExternalServiceManager {
     /// containers, so pollers caching a container's CPU limit
     /// (`stats_poll`) re-read it on their next tick. Shared by every clone.
     cpu_limits_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Where each cluster's role reconciler records the member the monitor
+    /// reports writable, for the nodes' stable primary endpoints
+    /// ([`temps_network::primary_endpoint`]). Each constructor makes its own;
+    /// the plugin replaces it with the process's shared one, which the
+    /// control plane's forwarder and the node API read.
+    primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
 }
 
 impl ExternalServiceManager {
@@ -211,6 +220,7 @@ impl ExternalServiceManager {
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            primary_endpoints: Arc::default(),
         }
     }
 
@@ -238,6 +248,7 @@ impl ExternalServiceManager {
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            primary_endpoints: Arc::default(),
         }
     }
 
@@ -247,6 +258,15 @@ impl ExternalServiceManager {
         scoper: Arc<crate::worker_s3_scope::WorkerCredentialScoper>,
     ) -> Self {
         self.worker_credentials = scoper;
+        self
+    }
+
+    /// Record cluster primaries in `table`, the process's shared one.
+    pub fn with_primary_endpoints(
+        mut self,
+        table: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    ) -> Self {
+        self.primary_endpoints = table;
         self
     }
 

@@ -520,7 +520,7 @@ impl ExternalServiceHealthMonitor {
                     if abandoned_cluster_claim(
                         &service.topology,
                         &service.status,
-                        service.updated_at,
+                        crate::services::cluster_claim_refreshed_at(service),
                         Utc::now(),
                     )
                     .is_some()

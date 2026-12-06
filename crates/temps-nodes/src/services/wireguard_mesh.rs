@@ -11,6 +11,7 @@
 //! `temps serve` notices the setting change and brings its end up without a
 //! restart.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -28,6 +29,9 @@ use temps_network::mesh_links::{self as ml, Hub, LinkState, Member};
 use utoipa::ToSchema;
 
 use crate::services::node_service::{NodeError, NodeService};
+
+/// `nodes.status` of a node whose agent stopped reporting.
+const NODE_STATUS_OFFLINE: &str = "offline";
 
 /// CLI equivalent of the enable action, run on the control-plane host.
 pub const ENABLE_MESH_COMMAND: &str = "temps network setup-multi-node --wireguard";
@@ -348,12 +352,20 @@ impl WireguardMeshService {
         };
 
         let now = SystemTime::now();
+        let all_nodes = self.node_service.list_all().await?;
+        // An offline node's links are down because the node is, not
+        // because of the mesh: they are reported as such, never as pairs
+        // that need a hub.
+        let offline: HashSet<i32> = all_nodes
+            .iter()
+            .filter(|node| node.status == NODE_STATUS_OFFLINE)
+            .map(|node| node.id)
+            .collect();
         let (hub, links) = if state == WireguardMeshState::Ready {
-            self.links_view(peers.as_deref()).await?
+            self.links_view(peers.as_deref(), &offline).await?
         } else {
             (None, Vec::new())
         };
-        let all_nodes = self.node_service.list_all().await?;
         let connections: Vec<WireguardMeshNodeConnection> = all_nodes
             .iter()
             .map(|node| {
@@ -414,7 +426,7 @@ impl WireguardMeshService {
                 if let Some((target, result)) = agent_probe {
                     checks.push(agent_api_check(&node.name, &target, result));
                 }
-                checks.extend(links_check(node.id, &links, hub.as_ref()));
+                checks.extend(links_check(node.id, &links, hub.as_ref(), &offline));
                 WireguardMeshNodeStatus {
                     node_id: node.id,
                     registered_on_private_network: is_private_node_address(&node.private_address),
@@ -526,6 +538,7 @@ impl WireguardMeshService {
     async fn links_view(
         &self,
         control_plane_peers: Option<&[MeshPeerStatus]>,
+        offline: &HashSet<i32>,
     ) -> Result<(Option<WireguardMeshHub>, Vec<WireguardMeshLink>), WireguardMeshError> {
         let db = self.db.as_ref();
         let handshakes = control_plane_peers
@@ -564,20 +577,7 @@ impl WireguardMeshService {
                 let (key_a, key_b) = ml::pair(&a.key, &b.key);
                 let link = links.get(&(key_a.to_string(), key_b.to_string()));
                 let state = ml::state(link, a, b, now);
-                let detail = match state {
-                    LinkState::Direct => None,
-                    LinkState::ViaHub => Some(match hub_member {
-                        Some(hub) => format!("relayed by {}", hub.name),
-                        None => "relayed by a hub that is no longer on the mesh".to_string(),
-                    }),
-                    LinkState::Connecting => Some(if hub.is_some() {
-                        "trying the direct path; if it does not come up, the hub carries it"
-                            .to_string()
-                    } else {
-                        "trying the direct path".to_string()
-                    }),
-                    LinkState::Unreachable => Some(unreachable_detail(a, b, &members, hub, now)),
-                };
+                let detail = link_detail(state, a, b, offline, &members, hub, hub_member, now);
                 view.push(WireguardMeshLink {
                     a: a.name.clone(),
                     b: b.name.clone(),
@@ -902,6 +902,71 @@ fn state_of(
     }
 }
 
+/// Why a pair with an offline end is down: the node is offline, which no
+/// hub fixes. `None` when both ends are online.
+fn offline_detail(a: &Member, b: &Member, offline: &HashSet<i32>) -> Option<String> {
+    let down: Vec<&str> = [a, b]
+        .into_iter()
+        .filter(|member| member.node_id.is_some_and(|id| offline.contains(&id)))
+        .map(|member| member.name.as_str())
+        .collect();
+    match down.as_slice() {
+        [] => None,
+        [name] => Some(format!(
+            "{name} is offline, so its link is down until its agent reports again. Bring \
+             `temps agent` back on {name}, or remove the node if it is gone."
+        )),
+        _ => Some(format!(
+            "{} are offline, so their link is down until their agents report again.",
+            down.join(" and ")
+        )),
+    }
+}
+
+/// What a pair's link row explains beside its state. A pair with an
+/// offline end names that node whatever the state says short of direct: the
+/// state comes from the link row and handshakes, which a node going offline
+/// does not change at once, so a relayed or connecting pair would otherwise
+/// suggest the hub or the direct path for a node that is simply down. A
+/// direct pair explains nothing: a recent direct handshake is fresher than
+/// the node's offline status.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pair, its context and the clock; grouping them would only rename them"
+)]
+fn link_detail(
+    state: LinkState,
+    a: &Member,
+    b: &Member,
+    offline: &HashSet<i32>,
+    members: &[Member],
+    hub: Option<Hub>,
+    hub_member: Option<&Member>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if state == LinkState::Direct {
+        return None;
+    }
+    if let Some(down) = offline_detail(a, b, offline) {
+        return Some(down);
+    }
+    Some(match state {
+        LinkState::Direct => return None,
+        LinkState::ViaHub => match hub_member {
+            Some(hub) => format!("relayed by {}", hub.name),
+            None => "relayed by a hub that is no longer on the mesh".to_string(),
+        },
+        LinkState::Connecting => {
+            if hub.is_some() {
+                "trying the direct path; if it does not come up, the hub carries it".to_string()
+            } else {
+                "trying the direct path".to_string()
+            }
+        }
+        LinkState::Unreachable => unreachable_detail(a, b, members, hub, now),
+    })
+}
+
 /// Why a pair stays disconnected, and what fixes it.
 fn unreachable_detail(
     a: &Member,
@@ -997,26 +1062,51 @@ fn unreachable_detail(
     )
 }
 
-/// A node's links to the other members, in one check.
+/// A node's links to the other members, in one check. Links to an offline
+/// node are not counted against this one: they are named as offline. An
+/// offline node gets no links check; its agent check already says why.
 fn links_check(
     node_id: i32,
     links: &[WireguardMeshLink],
     hub: Option<&WireguardMeshHub>,
+    offline: &HashSet<i32>,
 ) -> Option<WireguardMeshCheck> {
+    if offline.contains(&node_id) {
+        return None;
+    }
+    let is_offline = |id: Option<i32>| id.is_some_and(|id| offline.contains(&id));
+    let mut offline_peers: Vec<&str> = Vec::new();
     let mine: Vec<(&str, &WireguardMeshLink)> = links
         .iter()
         .filter_map(|link| {
-            if link.a_node_id == Some(node_id) {
-                Some((link.b.as_str(), link))
+            let (other, other_id) = if link.a_node_id == Some(node_id) {
+                (link.b.as_str(), link.b_node_id)
             } else if link.b_node_id == Some(node_id) {
-                Some((link.a.as_str(), link))
+                (link.a.as_str(), link.a_node_id)
             } else {
-                None
+                return None;
+            };
+            if is_offline(other_id) && link.state != WireguardMeshLinkState::Direct {
+                offline_peers.push(other);
+                return None;
             }
+            Some((other, link))
         })
         .collect();
+    let offline_note = match offline_peers.as_slice() {
+        [] => String::new(),
+        [name] => format!("; {name} is offline"),
+        names => format!("; {} are offline", names.join(", ")),
+    };
     if mine.is_empty() {
-        return None;
+        return (!offline_peers.is_empty()).then(|| WireguardMeshCheck {
+            label: "Links".into(),
+            status: WireguardMeshCheckStatus::Info,
+            detail: format!(
+                "no other member is online{offline_note}; links are checked again once it reports"
+            ),
+            fix: None,
+        });
     }
     let with = |state: WireguardMeshLinkState| -> Vec<&str> {
         mine.iter()
@@ -1035,7 +1125,7 @@ fn links_check(
         WireguardMeshCheck {
             label: "Links".into(),
             status: WireguardMeshCheckStatus::Fail,
-            detail: format!("cannot reach {}", unreachable.join(", ")),
+            detail: format!("cannot reach {}{offline_note}", unreachable.join(", ")),
             fix,
         }
     } else if !relayed.is_empty() {
@@ -1043,7 +1133,7 @@ fn links_check(
             label: "Links".into(),
             status: WireguardMeshCheckStatus::Info,
             detail: format!(
-                "reaches {} through the hub{}",
+                "reaches {} through the hub{}{offline_note}",
                 relayed.join(", "),
                 hub.map(|hub| format!(" ({})", hub.name))
                     .unwrap_or_default()
@@ -1054,14 +1144,18 @@ fn links_check(
         WireguardMeshCheck {
             label: "Links".into(),
             status: WireguardMeshCheckStatus::Info,
-            detail: format!("connecting to {}", connecting.join(", ")),
+            detail: format!("connecting to {}{offline_note}", connecting.join(", ")),
             fix: None,
         }
     } else {
         WireguardMeshCheck {
             label: "Links".into(),
             status: WireguardMeshCheckStatus::Pass,
-            detail: "reaches every member directly".into(),
+            detail: if offline_peers.is_empty() {
+                "reaches every member directly".into()
+            } else {
+                format!("reaches every online member directly{offline_note}")
+            },
             fix: None,
         }
     })
@@ -1388,32 +1482,150 @@ mod tests {
             link("worker-4", 4, Unreachable),
         ];
 
-        let check = links_check(1, &links, Some(&hub)).unwrap();
+        let check = links_check(1, &links, Some(&hub), &HashSet::new()).unwrap();
         assert_eq!(check.status, WireguardMeshCheckStatus::Fail);
         assert_eq!(check.detail, "cannot reach worker-4");
         assert_eq!(check.fix.as_deref(), Some("fix for worker-4"));
 
-        let check = links_check(1, &links[..2], Some(&hub)).unwrap();
+        let check = links_check(1, &links[..2], Some(&hub), &HashSet::new()).unwrap();
         assert_eq!(check.status, WireguardMeshCheckStatus::Info);
         assert_eq!(
             check.detail,
             "reaches worker-3 through the hub (control-plane)"
         );
 
-        let check = links_check(1, &links[..1], None).unwrap();
+        let check = links_check(1, &links[..1], None, &HashSet::new()).unwrap();
         assert_eq!(check.status, WireguardMeshCheckStatus::Pass);
 
-        let check = links_check(1, &[link("worker-5", 5, Connecting)], None).unwrap();
+        let check =
+            links_check(1, &[link("worker-5", 5, Connecting)], None, &HashSet::new()).unwrap();
         assert_eq!(check.detail, "connecting to worker-5");
 
         // Seen from the other end of the pair.
-        let check = links_check(4, &links, Some(&hub)).unwrap();
+        let check = links_check(4, &links, Some(&hub), &HashSet::new()).unwrap();
         assert_eq!(check.detail, "cannot reach worker-1");
 
         assert!(
-            links_check(9, &links, None).is_none(),
+            links_check(9, &links, None, &HashSet::new()).is_none(),
             "not a member of any pair"
         );
+    }
+
+    /// A healthy worker is not told to set a hub because a peer is offline,
+    /// and the offline node gets no links check of its own.
+    #[test]
+    fn an_offline_peer_does_not_fail_a_healthy_nodes_links() {
+        use WireguardMeshLinkState::*;
+        let offline = HashSet::from([4]);
+        let links = [
+            link("worker-2", 2, Direct),
+            link("worker-4", 4, Unreachable),
+        ];
+
+        let check = links_check(1, &links, None, &offline).unwrap();
+        assert_eq!(check.status, WireguardMeshCheckStatus::Pass);
+        assert_eq!(
+            check.detail,
+            "reaches every online member directly; worker-4 is offline"
+        );
+        assert_eq!(check.fix, None);
+
+        // A real problem with an online peer still fails, and names the
+        // offline one separately.
+        let links = [
+            link("worker-3", 3, Unreachable),
+            link("worker-4", 4, Unreachable),
+        ];
+        let check = links_check(1, &links, None, &offline).unwrap();
+        assert_eq!(check.status, WireguardMeshCheckStatus::Fail);
+        assert_eq!(check.detail, "cannot reach worker-3; worker-4 is offline");
+        assert_eq!(check.fix.as_deref(), Some("fix for worker-3"));
+
+        // Its only peer is offline: nothing to fix here.
+        let check = links_check(1, &links[1..], None, &offline).unwrap();
+        assert_eq!(check.status, WireguardMeshCheckStatus::Info);
+        assert!(
+            check.detail.contains("worker-4 is offline"),
+            "{}",
+            check.detail
+        );
+
+        // The offline node itself: its agent check says it is offline.
+        assert!(links_check(4, &links, None, &offline).is_none());
+    }
+
+    #[test]
+    fn an_offline_end_is_named_instead_of_a_hub() {
+        let member = |name: &str, node_id: Option<i32>| Member {
+            key: format!("key-{name}"),
+            name: name.into(),
+            node_id,
+            address: std::net::Ipv4Addr::new(10, 201, 0, 2),
+            endpoint: None,
+            handshakes: None,
+            reported_at: None,
+        };
+        let (a, b) = (member("worker-1", Some(1)), member("worker-4", Some(4)));
+        let detail = offline_detail(&a, &b, &HashSet::from([4])).unwrap();
+        assert!(detail.starts_with("worker-4 is offline"), "{detail}");
+        assert!(!detail.contains("hub"), "{detail}");
+        assert_eq!(offline_detail(&a, &b, &HashSet::new()), None);
+        let cp = member("control-plane", None);
+        assert_eq!(offline_detail(&cp, &a, &HashSet::from([4])), None);
+        assert!(!detail.contains("  "), "one sentence, no gap: {detail}");
+    }
+
+    /// Going offline does not change a pair's link row at once, so a pair
+    /// with an offline end may still read relayed or connecting: it names
+    /// the offline node in every state short of direct, and the hub and
+    /// direct-path explanations stay for pairs whose ends are both online.
+    #[test]
+    fn every_state_short_of_direct_names_an_offline_end() {
+        let member = |name: &str, node_id: Option<i32>| Member {
+            key: format!("key-{name}"),
+            name: name.into(),
+            node_id,
+            address: std::net::Ipv4Addr::new(10, 201, 0, 2),
+            endpoint: None,
+            handshakes: None,
+            reported_at: None,
+        };
+        let (a, b) = (member("worker-1", Some(1)), member("worker-4", Some(4)));
+        let hub_member = member("worker-9", Some(9));
+        let members = vec![a.clone(), b.clone(), hub_member.clone()];
+        let now = chrono::Utc::now();
+        let detail = |state, offline: &HashSet<i32>| {
+            link_detail(
+                state,
+                &a,
+                &b,
+                offline,
+                &members,
+                Some(Hub::Node(9)),
+                Some(&hub_member),
+                now,
+            )
+        };
+        let down = HashSet::from([4]);
+        for state in [
+            LinkState::ViaHub,
+            LinkState::Connecting,
+            LinkState::Unreachable,
+        ] {
+            let text = detail(state, &down).expect("explained");
+            assert!(text.starts_with("worker-4 is offline"), "{state:?}: {text}");
+        }
+        assert_eq!(detail(LinkState::Direct, &down), None);
+
+        let up = HashSet::new();
+        assert_eq!(
+            detail(LinkState::ViaHub, &up).as_deref(),
+            Some("relayed by worker-9")
+        );
+        assert!(detail(LinkState::Connecting, &up)
+            .expect("explained")
+            .contains("the hub carries it"));
+        assert_eq!(detail(LinkState::Direct, &up), None);
     }
 
     #[test]

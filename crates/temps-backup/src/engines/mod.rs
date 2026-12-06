@@ -48,5 +48,6 @@ pub mod s3_mirror;
 pub mod sidecar;
 pub mod v2_common;
 pub(crate) mod walg_size;
+pub(crate) mod walg_wal_range;
 pub mod worker_agent;
 pub mod workload_job;

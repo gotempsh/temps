@@ -28,6 +28,7 @@ pub(crate) mod executor;
 pub(crate) mod notifier;
 pub(crate) mod processor;
 pub(crate) mod queue;
+pub(crate) mod stop_on_drop;
 
 pub use engine_v2::{BackupContext, BackupEngine, BackupError, BackupOutcome};
 pub(crate) use executor::{BackupExecutor, BackupExecutorBuilder};

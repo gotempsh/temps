@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod agent;
+pub mod agent_dns_standby;
 pub mod agent_edge;
 pub mod agent_ingress;
 pub mod agent_labels;
@@ -19,6 +20,7 @@ pub mod ch_backfill_domains;
 pub mod cloud_telemetry_backfill;
 pub mod data_dir_discovery;
 pub mod deploy;
+pub mod docker_pools;
 pub mod doctor;
 pub mod domain;
 pub mod edge;
