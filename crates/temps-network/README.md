@@ -47,10 +47,11 @@ Each container ends up with two interfaces:
 │                       │                                          │
 │                  (this crate owns everything below)              │
 │                       │                                          │
-│   br-temps0 (172.20.1.1/24)  ◄── docker network "temps-overlay"  │
-│       │                          pinned via bridge.name driver opt
-│   vxlan-temps0 (vni 42, port 4789, nolearning)                   │
-│       │ FDB: 00:00:00:00:00:00 → 10.0.0.2                        │
+│   br-temps0 (172.20.1.1/24, MAC 02:74:ac:14:01:00)               │
+│       │  ◄── docker network "temps-overlay", pinned via bridge.name
+│   vxlan-temps0 (vni 42, port 4789, nolearning, bridge flood off) │
+│       │ FDB: 02:74:ac:14:02:00 → 10.0.0.2  (B's bridge: unicast) │
+│       │      00:00:00:00:00:00 → 10.0.0.2  (broadcast, ARP)      │
 │       │ MTU: 1450  (underlay 1500 - VXLAN 50)                    │
 │   eth0 (underlay) ───────────────────┐                           │
 └──────────────────────────────────────┼───────────────────────────┘
@@ -65,9 +66,16 @@ Each container ends up with two interfaces:
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-Routes installed by `bootstrap`:
-- on A: `172.20.2.0/24 dev vxlan-temps0`  (peer's compute_cidr)
-- on B: `172.20.1.0/24 dev vxlan-temps0`
+Routes installed by `bootstrap`, each through the peer's gateway:
+- on A: `172.20.2.0/24 via 172.20.2.1 dev br-temps0 onlink`  (peer's compute_cidr)
+- on B: `172.20.1.0/24 via 172.20.1.1 dev br-temps0 onlink`
+
+Every bridge has a fixed MAC derived from its node's subnet, so every frame
+a node sends towards a peer is addressed to that peer's bridge, which has a
+static FDB entry for its underlay address: it reaches that one node, which
+routes it to the container. Container churn changes nothing here; peers
+joining, moving or leaving change their own entries only. See
+`src/overlay_unicast/`.
 
 The Docker network `temps-app-network` is left entirely alone. Existing
 containers see no behavior change. New containers that opt into the
@@ -79,6 +87,7 @@ overlay get an additional `eth1`.
 |---|---|
 | `src/config.rs` | `NetworkConfig`, `NodeAlloc`, `Peer`, `Transport` — pure data, serde-able. |
 | `src/diff.rs` | `PeerDiff` / `RouteDiff` — pure-logic reconciliation algorithm. |
+| `src/overlay_unicast/` | Per-peer route and FDB plans that send unicast to one node only, and the fixed bridge MAC. |
 | `src/error.rs` | `NetworkError` — typed errors with full context. |
 | `src/manager.rs` | `NetworkManager` — public lifecycle (`bootstrap`, `reconcile_peers`, `teardown`). |
 | `src/docker.rs` | `bollard`-based Docker network creation pinned to our bridge. |
@@ -214,7 +223,9 @@ will add:
   `Transport::Native`.
 - **Why FDB via `bridge fdb` shell instead of netlink?** rtnetlink's FDB
   surface is awkward for the all-zero-MAC multicast trick we need.
-  `bridge` is part of `iproute2` which is universal.
+  `bridge` is part of `iproute2` which is universal. The unicast plans are
+  `ip`/`bridge` command lines too, so the real-kernel test runs exactly
+  what the agent runs.
 - **Why nftables shell-out instead of `rustables`?** Our rule set is six
   lines. The crate dependency would be larger than the rule body. We use
   one dedicated table (`temps_network`) so cleanup is trivially atomic.

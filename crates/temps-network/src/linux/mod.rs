@@ -11,6 +11,7 @@
 use crate::config::{NetworkConfig, NodeAlloc, Peer, Transport};
 use crate::diff::{PeerDiff, RouteDiff};
 use crate::error::NetworkError;
+use crate::overlay_unicast;
 use std::net::IpAddr;
 use tracing::{debug, info};
 
@@ -19,6 +20,7 @@ pub mod firewall;
 pub mod inspect;
 pub mod route;
 pub mod sysctl;
+pub mod unicast;
 pub mod vxlan;
 
 /// Full bring-up: ip_forward, bridge, transport device, peer FDB, routes,
@@ -33,6 +35,10 @@ pub async fn bootstrap(
     let (handle, _conn) = open_handle().await?;
 
     bridge::ensure(&handle, &config.bridge_name, alloc, config).await?;
+    // A fixed MAC, on every transport: left to the kernel, the bridge's MAC
+    // follows its lowest-numbered port and changes when that container goes,
+    // cutting every container on the node off from its gateway.
+    unicast::ensure_bridge_mac(overlay_devices(config), alloc.compute_cidr).await?;
 
     match config.transport {
         Transport::Vxlan { vni, port } => {
@@ -47,38 +53,21 @@ pub async fn bootstrap(
             )
             .await?;
             vxlan::enslave_to_bridge(&handle, &config.vxlan_dev_name, &config.bridge_name).await?;
-            // Initial FDB population.
-            for peer in peers {
-                vxlan::add_fdb(&handle, &config.vxlan_dev_name, peer.underlay_address).await?;
-            }
+            // Per peer: the broadcast entry, the unicast entries for its
+            // bridge MAC and the route through its gateway. Rewritten in full
+            // on every bootstrap, so a VXLAN device just replaced gets them
+            // back. See `crate::overlay_unicast`.
+            unicast::apply(&overlay_unicast::bootstrap(
+                overlay_devices(config),
+                local_source(alloc),
+                peers,
+            ))
+            .await?;
         }
         Transport::Native => {
-            // Nothing to do — packets flow over the underlay directly.
-        }
-    }
-
-    // Routes for each peer's compute CIDR. We point them at the
-    // *bridge* interface, not the VXLAN device. The bridge has the
-    // L3 address (the gateway IP) so the kernel sources ARP from
-    // there; routing via the VXLAN device directly leaves the kernel
-    // with no IPv4 address on the chosen egress interface and it
-    // falls back to the underlay IP for ARP source — which peer
-    // workers then drop because it's in the wrong subnet.
-    //
-    // Traffic still goes over VXLAN: br-temps0 has vxlan-temps0
-    // enslaved to it, so packets that hit the bridge with no local
-    // veth match egress through the VXLAN device by L2 forwarding.
-    let pref_src_v4 = match alloc.bridge_address {
-        std::net::IpAddr::V4(v4) => Some(v4),
-        std::net::IpAddr::V6(_) => None,
-    };
-    for peer in peers {
-        match config.transport {
-            Transport::Vxlan { .. } => {
-                route::add_via_dev(&handle, peer.compute_cidr, &config.bridge_name, pref_src_v4)
-                    .await?;
-            }
-            Transport::Native => {
+            // Packets flow over the underlay directly: each peer's subnet is
+            // routed to its underlay address.
+            for peer in peers {
                 route::add_via_gateway(&handle, peer.compute_cidr, peer.underlay_address).await?;
             }
         }
@@ -119,42 +108,22 @@ pub async fn reconcile_peers(
         return Ok(false);
     }
 
-    let (handle, _conn) = open_handle().await?;
-
-    if let Transport::Vxlan { .. } = config.transport {
-        // Remove FDB entries for fully-removed peers.
-        for underlay in &peer_diff.fdb_to_remove {
-            vxlan::remove_fdb(&handle, &config.vxlan_dev_name, *underlay).await?;
+    match config.transport {
+        Transport::Vxlan { .. } => {
+            unicast::apply(&overlay_unicast::reconcile(
+                overlay_devices(config),
+                local_source(alloc),
+                current,
+                desired,
+            ))
+            .await?;
         }
-        // Replace = remove old, add new.
-        for (have, want) in &peer_diff.to_replace {
-            if have.underlay_address != want.underlay_address {
-                vxlan::remove_fdb(&handle, &config.vxlan_dev_name, have.underlay_address).await?;
-                vxlan::add_fdb(&handle, &config.vxlan_dev_name, want.underlay_address).await?;
+        Transport::Native => {
+            let (handle, _conn) = open_handle().await?;
+            for cidr in &route_diff.to_remove {
+                route::remove(&handle, *cidr).await?;
             }
-        }
-        // Add FDB for net-new peers.
-        for peer in &peer_diff.to_add {
-            vxlan::add_fdb(&handle, &config.vxlan_dev_name, peer.underlay_address).await?;
-        }
-    }
-
-    // Routes.
-    for cidr in &route_diff.to_remove {
-        route::remove(&handle, *cidr).await?;
-    }
-    let pref_src_v4 = match alloc.bridge_address {
-        std::net::IpAddr::V4(v4) => Some(v4),
-        std::net::IpAddr::V6(_) => None,
-    };
-    for cidr in &route_diff.to_add {
-        match config.transport {
-            Transport::Vxlan { .. } => {
-                // See bootstrap() for why we route via the bridge,
-                // not the VXLAN device directly.
-                route::add_via_dev(&handle, *cidr, &config.bridge_name, pref_src_v4).await?;
-            }
-            Transport::Native => {
+            for cidr in &route_diff.to_add {
                 let gateway = desired
                     .iter()
                     .find(|p| p.compute_cidr == *cidr)
@@ -178,6 +147,23 @@ pub async fn reconcile_peers(
         "reconcile_peers applied"
     );
     Ok(true)
+}
+
+/// The bridge and VXLAN device names the unicast plans address.
+fn overlay_devices(config: &NetworkConfig) -> overlay_unicast::Devices<'_> {
+    overlay_unicast::Devices {
+        bridge: &config.bridge_name,
+        vxlan: &config.vxlan_dev_name,
+    }
+}
+
+/// The source of packets this host sends to a peer's subnet: its bridge
+/// address, the gateway its containers use, which the peer routes back.
+fn local_source(alloc: &NodeAlloc) -> Option<std::net::Ipv4Addr> {
+    match alloc.bridge_address {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    }
 }
 
 /// Tear down everything bootstrap created. Idempotent: each step succeeds

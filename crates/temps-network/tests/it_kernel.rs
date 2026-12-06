@@ -418,6 +418,37 @@ async fn bootstrap_creates_all_kernel_state() {
         fdb_has_entry("vxlan-temps0", &env.peer_underlay.to_string()).await,
         "fdb entry for peer underlay must exist"
     );
+    // Unicast to the peer goes to the peer only (crate::overlay_unicast).
+    let peer_mac = temps_network::overlay_unicast::bridge_mac(env.peer_cidr).to_string();
+    let fdb = Command::new("bridge")
+        .args(["fdb", "show", "dev", "vxlan-temps0"])
+        .output()
+        .await
+        .expect("bridge fdb show");
+    let fdb = String::from_utf8_lossy(&fdb.stdout);
+    assert!(
+        fdb.contains(&format!("{peer_mac} dst {}", env.peer_underlay)),
+        "the peer's bridge MAC is pinned to its underlay:\n{fdb}"
+    );
+    let route = Command::new("ip")
+        .args(["-4", "route", "show", &env.peer_cidr.to_string()])
+        .output()
+        .await
+        .expect("ip route show");
+    let route = String::from_utf8_lossy(&route.stdout);
+    let peer_gateway = temps_network::overlay_unicast::gateway(env.peer_cidr);
+    assert!(
+        route.contains(&format!("via {peer_gateway} dev br-temps0")),
+        "the peer's subnet is routed through its gateway: {route}"
+    );
+    let bridge_address = tokio::fs::read_to_string("/sys/class/net/br-temps0/address")
+        .await
+        .expect("bridge address");
+    assert_eq!(
+        bridge_address.trim(),
+        temps_network::overlay_unicast::bridge_mac(env.local_cidr).to_string(),
+        "the bridge has its fixed, subnet-derived MAC"
+    );
 
     assert!(
         nft_table_exists("inet", "temps_network").await,
@@ -432,9 +463,7 @@ async fn bootstrap_creates_all_kernel_state() {
         iptables_chain_contains(
             "TEMPS_OVERLAY_FORWARD",
             &[
-                "-m physdev",
-                "--physdev-is-bridged",
-                "--physdev-in vxlan-temps0",
+                "-m physdev --physdev-in vxlan-temps0",
                 &env.peer_cidr.to_string(),
                 &env.local_cidr.to_string(),
             ]
@@ -1357,7 +1386,6 @@ async fn bootstrap_migrates_the_exact_legacy_forwarding_rule() {
         "TEMPS_OVERLAY_FORWARD",
         "-m",
         "physdev",
-        "--physdev-is-bridged",
         "--physdev-in",
         "vxlan-temps0",
         "-s",
@@ -1400,6 +1428,32 @@ async fn bootstrap_migrates_the_exact_legacy_forwarding_rule() {
         .await
         .expect("append legacy forwarding rule");
     assert!(appended.status.success());
+    // The shape before routed ingress: it matched bridged frames only.
+    let bridged_only_rule = [
+        "-A",
+        "TEMPS_OVERLAY_FORWARD",
+        "-m",
+        "physdev",
+        "--physdev-is-bridged",
+        "--physdev-in",
+        "vxlan-temps0",
+        "-s",
+        &peer_cidr,
+        "-d",
+        &local_cidr,
+        "-m",
+        "comment",
+        "--comment",
+        "temps-overlay-forward-rule-v1",
+        "-j",
+        "ACCEPT",
+    ];
+    let appended = Command::new("iptables")
+        .args(bridged_only_rule)
+        .output()
+        .await
+        .expect("append bridged-only forwarding rule");
+    assert!(appended.status.success());
 
     mgr.bootstrap(alloc, vec![peer])
         .await
@@ -1412,8 +1466,12 @@ async fn bootstrap_migrates_the_exact_legacy_forwarding_rule() {
         .expect("inspect migrated forwarding rules");
     assert!(output.status.success());
     let rules = String::from_utf8_lossy(&output.stdout);
-    assert!(rules.contains("--physdev-in vxlan-temps0"));
+    assert!(rules.contains("-m physdev --physdev-in vxlan-temps0"));
     assert!(!rules.contains(" -i vxlan-temps0"));
+    assert!(
+        !rules.contains("--physdev-is-bridged"),
+        "the bridged-only rule is replaced: {rules}"
+    );
 }
 
 #[tokio::test]

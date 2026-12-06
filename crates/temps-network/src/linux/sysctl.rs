@@ -49,6 +49,12 @@ pub fn enable_interface_forwarding(interface: &str) -> crate::Result<InterfaceFo
     Ok(InterfaceForwarding::Enabled)
 }
 
+/// Make the kernel send a gratuitous ARP when `interface` changes its MAC
+/// (`arp_notify`). Idempotent; writes only when it differs.
+pub fn enable_arp_notify(interface: &str) -> crate::Result<()> {
+    write_proc_if_changed(&crate::overlay_unicast::arp_notify_path(interface), b"1\n")
+}
+
 fn interface_conf_dir(interface: &str) -> String {
     format!("/proc/sys/net/ipv4/conf/{interface}")
 }
