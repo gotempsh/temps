@@ -746,3 +746,41 @@ async fn a_health_result_is_stored_when_the_counter_is_unchanged() {
         .await
         .expect("write runs"));
 }
+
+/// Greptile on #2287: a background and an on-demand check of one service
+/// share its lock, so they cannot interleave their read, alarm and write of
+/// the failure counter. Other services are not held up.
+#[tokio::test]
+async fn checks_of_one_service_share_its_lock() {
+    let locks = ServiceCheckLocks::default();
+    let first = locks.for_service(7).await;
+    let held = first.lock().await;
+    let again = locks.for_service(7).await;
+    assert!(again.try_lock().is_err(), "a second check of 7 waits");
+    assert!(locks.for_service(8).await.try_lock().is_ok());
+
+    // A held lock outlives a cycle that no longer lists its service.
+    locks.retain(&std::collections::HashSet::new()).await;
+    assert!(locks.for_service(7).await.try_lock().is_err());
+    drop(held);
+    drop((first, again));
+    locks.retain(&std::collections::HashSet::new()).await;
+    assert!(locks.services.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn the_failure_count_is_read_fresh_and_a_deleted_service_has_none() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "consecutive_health_failures".to_string(),
+            sea_orm::Value::Int(Some(4)),
+        )])]])
+        .append_query_results([Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new()])
+        .into_connection();
+    assert_eq!(
+        current_health_failures(&db, 7).await.expect("read"),
+        Some(4)
+    );
+    assert_eq!(current_health_failures(&db, 7).await.expect("read"), None);
+}

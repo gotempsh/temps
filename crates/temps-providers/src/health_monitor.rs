@@ -207,6 +207,9 @@ pub struct ExternalServiceHealthMonitor {
     /// Each cluster's member watch, run off the health cycle (see
     /// [`MemberWatches`]).
     member_watches: Arc<MemberWatches>,
+    /// One lock per service, held for a whole check (see
+    /// [`ServiceCheckLocks`]).
+    check_locks: Arc<ServiceCheckLocks>,
 }
 
 /// The clusters' member watches, which run on their own tasks: reading
@@ -356,6 +359,7 @@ impl ExternalServiceHealthMonitor {
             stats_baselines: Arc::new(StatsBaselines::default()),
             member_restarts: Arc::new(MemberRestartBackoff::default()),
             member_watches: Arc::new(MemberWatches::default()),
+            check_locks: Arc::new(ServiceCheckLocks::default()),
         }
     }
 
@@ -421,6 +425,7 @@ impl ExternalServiceHealthMonitor {
             .collect();
 
         let watched_clusters = member_watched_clusters(&services);
+        let checked_ids: std::collections::HashSet<i32> = services.iter().map(|s| s.id).collect();
 
         const MAX_CONCURRENT_HEALTH_CHECKS: usize = 8;
         stream::iter(services)
@@ -435,6 +440,7 @@ impl ExternalServiceHealthMonitor {
             .await;
 
         self.stats_baselines.retain(&sampled_ids).await;
+        self.check_locks.retain(&checked_ids).await;
         self.member_restarts.prune(Instant::now());
         self.member_watches.retain(&watched_clusters);
 
@@ -470,8 +476,21 @@ impl ExternalServiceHealthMonitor {
         }))
     }
 
-    /// Check one service and record the result.
+    /// Check one service and record the result, holding the service's
+    /// check lock: the background loop and an on-demand check of the same
+    /// service never interleave their read, alarm and write of its failure
+    /// counter.
     async fn check_service(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<(), HealthMonitorError> {
+        let lock = self.check_locks.for_service(service.id).await;
+        let _held = lock.lock().await;
+        self.check_service_locked(service).await
+    }
+
+    /// [`Self::check_service`], with the service's check lock held.
+    async fn check_service_locked(
         &self,
         service: &external_services::Model,
     ) -> Result<(), HealthMonitorError> {
@@ -619,8 +638,27 @@ impl ExternalServiceHealthMonitor {
             );
         }
 
-        // 2. Update denormalized fields on external_services
-        let was_failing = service.consecutive_health_failures;
+        // 2. Update denormalized fields on external_services. The counter
+        // is read now, under the check lock, not from the cycle's snapshot:
+        // an on-demand check may have moved it since, and closing the alarm
+        // on a stale count would leave a failing service with no alarm.
+        let was_failing = match current_health_failures(self.db.as_ref(), service.id).await {
+            Ok(Some(failures)) => failures,
+            Ok(None) => {
+                debug!(
+                    service_id = service.id,
+                    "Service deleted during its health check"
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(
+                    service_id = service.id,
+                    "Failed to read the health failure count, using the cycle's: {}", e
+                );
+                service.consecutive_health_failures
+            }
+        };
         let recovering = !matches!(status, HealthProbeStatus::Down)
             && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
         let alarm_resolved = !recovering || self.send_recovered_alert(service).await;
@@ -1474,6 +1512,39 @@ enum LifecycleProbe {
     Down,
 }
 
+/// One lock per service, held for the whole of a health check.
+///
+/// The background loop and an on-demand check (`run_check_for`) can check
+/// the same service at once. Each reads the failure counter, may close the
+/// down alarm, then writes the counter; interleaved, a healthy check could
+/// close the alarm on a count a failing check had already raised past the
+/// alert threshold, and no alarm would fire again. The outer lock is only
+/// held to look the entry up.
+#[derive(Default)]
+struct ServiceCheckLocks {
+    services: Mutex<HashMap<i32, Arc<Mutex<()>>>>,
+}
+
+impl ServiceCheckLocks {
+    /// The check lock of `service_id`, created on first use.
+    async fn for_service(&self, service_id: i32) -> Arc<Mutex<()>> {
+        self.services
+            .lock()
+            .await
+            .entry(service_id)
+            .or_default()
+            .clone()
+    }
+
+    /// Keep the locks of the services in `checked`, and any still held.
+    async fn retain(&self, checked: &std::collections::HashSet<i32>) {
+        self.services
+            .lock()
+            .await
+            .retain(|id, lock| checked.contains(id) || Arc::strong_count(lock) > 1);
+    }
+}
+
 /// One service's stats baselines (`container_name` → previous tick).
 type ServiceStatsBaselines = Arc<Mutex<HashMap<String, ContainerStatsBaseline>>>;
 
@@ -1664,6 +1735,21 @@ fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> 
             })
         })
         .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// Service `service_id`'s `consecutive_health_failures` now; `None` when it
+/// no longer exists.
+async fn current_health_failures(
+    db: &DatabaseConnection,
+    service_id: i32,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+    use sea_orm::QuerySelect;
+    external_services::Entity::find_by_id(service_id)
+        .select_only()
+        .column(external_services::Column::ConsecutiveHealthFailures)
+        .into_tuple::<i32>()
+        .one(db)
+        .await
 }
 
 /// One probe's verdict for a service, as [`write_health_result`] stores it.
