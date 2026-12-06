@@ -385,6 +385,58 @@ impl SourceMapService {
         }
         deobfuscate_event(event, &mappings)
     }
+
+    /// Deobfuscate a stored crash whose mapping was uploaded after it
+    /// arrived: its frames still say the mapping is missing. A crash
+    /// stored deobfuscated carries no such note and is left alone, so
+    /// nothing is mapped twice. True when it was deobfuscated now.
+    pub(super) async fn refresh_stored_proguard(&self, project_id: i32, event: &mut Value) -> bool {
+        if !says_mapping_missing(event) {
+            return false;
+        }
+        let mut mappings = Vec::new();
+        for uuid in proguard_uuids(event) {
+            if let Some(mapping) = self.proguard_mapping(project_id, uuid).await {
+                mappings.push(mapping);
+            }
+        }
+        if mappings.is_empty() {
+            return false;
+        }
+        clear_missing(event);
+        deobfuscate_event(event, &mappings);
+        true
+    }
+}
+
+/// The reason a frame gives when no mapping it names was uploaded.
+const MISSING_MAPPING: &str = "missing_proguard_mapping";
+
+fn is_missing_note(frame: &Value) -> bool {
+    frame
+        .pointer("/symbolication_error/reason")
+        .and_then(Value::as_str)
+        == Some(MISSING_MAPPING)
+}
+
+/// Whether a frame of the event says its mapping is missing.
+fn says_mapping_missing(event: &mut Value) -> bool {
+    stacks(event)
+        .iter()
+        .any(|frames| frames.iter().any(is_missing_note))
+}
+
+/// Drop the missing-mapping notes [`mark_missing`] left.
+fn clear_missing(event: &mut Value) {
+    for frames in stacks(event) {
+        for frame in frames.iter_mut() {
+            if is_missing_note(frame) {
+                if let Some(object) = frame.as_object_mut() {
+                    object.remove("symbolication_error");
+                }
+            }
+        }
+    }
 }
 
 /// The ProGuard UUIDs `debug_meta.images` names.
@@ -482,7 +534,7 @@ pub fn mark_missing(event: &mut Value, missing: &[uuid::Uuid]) {
                 object.insert(
                     "symbolication_error".into(),
                     serde_json::json!({
-                        "reason": "missing_proguard_mapping",
+                        "reason": MISSING_MAPPING,
                         "source_map": names,
                         "detail": detail,
                         "setup_path": SETUP_PATH,

@@ -523,9 +523,15 @@ impl SourceMapService {
     /// The data structure is: `{ "sentry": { "release": "...", "exception": { "values": [{ "stacktrace": { "frames": [...] } }] } } }`
     ///
     /// Frames already marked with `"symbolicated": true` are skipped.
+    ///
+    /// A crash stored before its ProGuard mapping was uploaded is
+    /// deobfuscated here: `stack_trace` and `exception_type` are set to
+    /// what the mapping says.
     pub async fn symbolicate_stored_event(&self, project_id: i32, data: &mut serde_json::Value) {
+        let mut deobfuscated = false;
         if let Some(event) = data.get_mut("sentry") {
             self.symbolicate_debug_ids(project_id, event).await;
+            deobfuscated = self.refresh_stored_proguard(project_id, event).await;
         }
         let debug_frames = data
             .get("sentry")
@@ -538,19 +544,31 @@ impl SourceMapService {
                     .or_else(|| event.pointer("/stacktrace/frames"))
             })
             .filter(|frames| {
-                frames.as_array().is_some_and(|frames| {
-                    frames.iter().any(|frame| {
-                        frame.get("debug_id").is_some()
-                            && frame
-                                .get("symbolicated")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
+                deobfuscated
+                    || frames.as_array().is_some_and(|frames| {
+                        frames.iter().any(|frame| {
+                            frame.get("debug_id").is_some()
+                                && frame
+                                    .get("symbolicated")
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                        })
                     })
-                })
             })
             .cloned();
         if let Some(frames) = debug_frames {
             data["stack_trace"] = frames;
+        }
+        if deobfuscated {
+            let exception_type = data
+                .pointer("/sentry/exception/values")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|exceptions| exceptions.last())
+                .and_then(|exception| exception.get("type"))
+                .cloned();
+            if let Some(exception_type) = exception_type {
+                data["exception_type"] = exception_type;
+            }
         }
         // Extract the release from the sentry data
         let release = match data

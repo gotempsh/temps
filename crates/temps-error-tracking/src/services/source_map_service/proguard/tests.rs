@@ -295,6 +295,101 @@ mod database {
         ));
     }
 
+    /// A crash that arrived before its mapping was uploaded is shown
+    /// deobfuscated once the mapping is: the stored event is mapped when
+    /// it is read, and its missing-mapping note goes.
+    #[tokio::test]
+    async fn a_crash_stored_before_its_mapping_is_deobfuscated_when_read() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping ProGuard late mapping test: {error}");
+                return;
+            }
+            Err(error) => panic!("ProGuard late mapping test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = project(db.as_ref()).await;
+        let maps = Arc::new(SourceMapService::new(db.clone()));
+        let tracking = ErrorTrackingService::new(db.clone());
+        tracking.set_source_map_service(maps.clone());
+        let raw = obfuscated_event();
+        let stack = raw["exception"]["values"][0]["stacktrace"].clone();
+        let crash = CreateErrorEventData {
+            project_id: project,
+            source: Some("sentry".into()),
+            raw_sentry_event: Some(raw),
+            exception_type: Some("c".into()),
+            exception_value: Some("Card declined".into()),
+            stack_trace: Some(stack.clone()),
+            exceptions: vec![ExceptionData {
+                exception_type: "c".into(),
+                exception_value: Some("Card declined".into()),
+                stack_trace: Some(stack),
+                mechanism: None,
+                module: Some("a".into()),
+                thread_id: None,
+            }],
+            ..Default::default()
+        };
+        let group = tracking.process_error_event(crash).await.expect("ingest");
+        let (events, _) = tracking
+            .crud
+            .list_error_events(group, project, None, None)
+            .await
+            .expect("events");
+        let event_id = events[0].id;
+
+        // Read before the upload: still obfuscated, and it says why.
+        let before = tracking
+            .get_error_event(event_id, group, project)
+            .await
+            .expect("read");
+        assert_eq!(before.exception_type, "c");
+        let frames = &before.data.as_ref().expect("data")["sentry"]["exception"]["values"][0]
+            ["stacktrace"]["frames"];
+        assert_eq!(
+            frames[1]["symbolication_error"]["reason"],
+            "missing_proguard_mapping"
+        );
+
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(BUILD_UUID).expect("uuid")),
+            "mapping.txt",
+            MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+
+        for after in [
+            tracking
+                .get_error_event(event_id, group, project)
+                .await
+                .expect("read"),
+            tracking
+                .list_error_events_filtered(group, project, None, None, &Default::default())
+                .await
+                .expect("list")
+                .0
+                .remove(0),
+        ] {
+            assert_eq!(after.exception_type, "PaymentFailed");
+            let stack = after.stack_trace.as_ref().expect("stack");
+            let frames = stack.as_array().expect("frames");
+            assert_eq!(frames.len(), 3, "{stack}");
+            assert_eq!(frames[2]["function"], "total");
+            assert!(frames
+                .iter()
+                .all(|frame| frame.get("symbolication_error").is_none()));
+            let exception = &after.data.as_ref().expect("data")["sentry"]["exception"]["values"][0];
+            assert_eq!(exception["type"], "PaymentFailed");
+            assert_eq!(exception["module"], "com.example.shop");
+        }
+    }
+
     #[tokio::test]
     async fn a_project_keeps_its_newest_mappings() {
         use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};

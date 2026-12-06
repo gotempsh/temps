@@ -731,6 +731,12 @@ impl ErrorTrackingService {
                     if let Some(frames) = data.get("stack_trace") {
                         event.stack_trace = Some(frames.clone());
                     }
+                    if let Some(ty) = data
+                        .get("exception_type")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        event.exception_type = ty.to_string();
+                    }
                 }
             }
         }
@@ -813,6 +819,12 @@ impl ErrorTrackingService {
                 sm_service.symbolicate_stored_event(project_id, data).await;
                 if let Some(frames) = data.get("stack_trace") {
                     event.stack_trace = Some(frames.clone());
+                }
+                if let Some(ty) = data
+                    .get("exception_type")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    event.exception_type = ty.to_string();
                 }
             }
         }
