@@ -2812,6 +2812,36 @@ mod tests {
         );
     }
 
+    /// The control plane's own host entries go to an instance it runs, and
+    /// a worker placement does not wait on them: its node adds its own.
+    #[tokio::test]
+    async fn only_instances_placed_here_ask_for_this_nodes_host_entries() {
+        let Some(db) = test_db().await else { return };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let (plane, _audit) = crate::testing::plane_configured(
+            &db,
+            NodeDriver(Some(FakeDriver::new())),
+            Vec::new(),
+            move |config| {
+                config.node_hosts = Some(temps_workload::HostsSource::new(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { vec!["temps-node.internal:172.18.0.1".to_string()] }
+                }))
+            },
+        );
+        let template = temps_workload::Attachments::default();
+        let trusted = temps_workload::SecurityProfile::Trusted;
+
+        let on_worker = plane.local_attachments(&template, trusted, Some(3)).await;
+        assert!(on_worker.network.hosts.is_empty());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let here = plane.local_attachments(&template, trusted, None).await;
+        assert_eq!(here.network.hosts, ["temps-node.internal:172.18.0.1"]);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn instances_created_here_get_the_cluster_resolver() {
         let Some(db) = test_db().await else { return };
