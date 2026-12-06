@@ -165,10 +165,19 @@ export function SandboxRuntimeSettings() {
     setIsDirty(true)
   }
   // "Load latest" after a refused save takes the other admin's values, as
-  // the refusal says, so the change is applied again on top of them.
+  // the refusal says, so the change is applied again on top of them. An edit
+  // typed while that read was out is kept instead, still based on the old
+  // revision: the next save is refused again rather than applied over the
+  // values the form never showed.
+  const editsAtLoadLatest = useRef(0)
   const updateSettings = useUpdateSettings({
     baseRevision,
-    onLatestLoaded: () => setIsDirty(false),
+    onLoadLatestStarted: () => {
+      editsAtLoadLatest.current = edits.current
+    },
+    onLatestLoaded: () => {
+      if (edits.current === editsAtLoadLatest.current) setIsDirty(false)
+    },
   })
 
   const [rebuilding, setRebuilding] = useState(false)
