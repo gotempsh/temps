@@ -321,6 +321,14 @@ impl SandboxProvider for DriverSandboxProvider {
         self.product.default_resource_limits(backend)
     }
 
+    fn temps_api_url(
+        &self,
+        node_id: Option<i32>,
+        backend: Option<SandboxBackend>,
+    ) -> Option<String> {
+        self.product.temps_api_url(node_id, backend)
+    }
+
     async fn service_access(
         &self,
         handle: &SandboxHandle,

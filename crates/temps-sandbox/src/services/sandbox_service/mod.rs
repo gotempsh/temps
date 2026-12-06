@@ -64,6 +64,7 @@ mod reconcile;
 mod records;
 mod retention;
 mod source_import;
+mod temps_api;
 
 use agent_run::{ensure_not_agent_run, run_status_is_terminal};
 pub use application_workspace::{
@@ -232,6 +233,11 @@ pub struct CreateSandboxRequest {
     /// Project to derive the repo from when `source` is absent, and to
     /// attribute the sandbox to. `None` → unattached sandbox.
     pub project_id: Option<i32>,
+    /// The caller may create deployment tokens, so a workspace attached to
+    /// `project_id` gets a `TEMPS_API_TOKEN` of its own. Set by the HTTP
+    /// create handler from the caller's permissions; internal callers leave
+    /// it `false` and their sandboxes get no token.
+    pub issue_temps_api_token: bool,
     /// Pre-resolved snapshot artifact (ADR-037). When `Some`, the sandbox
     /// is created via `provider.create_from_snapshot` instead of
     /// `provider.create`. Mutually exclusive with `image`; validated in the
@@ -500,6 +506,10 @@ pub struct SandboxService {
     /// Who may reach which project, when a plugin restricts that. Set once,
     /// after every plugin has registered its services.
     project_access: Arc<std::sync::OnceLock<Arc<dyn temps_core::ProjectAccessChecker>>>,
+    /// Mints the `TEMPS_API_TOKEN` of a workspace attached to a project. Set
+    /// once, after every plugin has registered its services; while unset a
+    /// workspace is created without one and its timeline says why.
+    api_tokens: Arc<std::sync::OnceLock<Arc<dyn temps_core::SandboxApiTokenIssuer>>>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -631,6 +641,7 @@ impl SandboxService {
             control_plane_runs_no_workloads: false,
             egress_observer: Arc::new(std::sync::OnceLock::new()),
             project_access: Arc::new(std::sync::OnceLock::new()),
+            api_tokens: Arc::new(std::sync::OnceLock::new()),
         }
     }
 

@@ -475,6 +475,23 @@ impl SandboxService {
 
         let container_label = container_label_for(&public_id_value).to_string();
 
+        // A workspace attached to a project reaches the Temps API as the
+        // project's deployed containers do. The token is the sandbox's own,
+        // bound to this row, so it is revoked with it on every failure path
+        // below (each marks the row destroyed).
+        let mut env_vars = req.env;
+        env_vars.extend(
+            self.temps_api_environment(temps_api::TempsApiRequest {
+                row: &row,
+                user_id,
+                lifecycle,
+                caller_may_mint: req.issue_temps_api_token,
+                node_id,
+                backend,
+            })
+            .await,
+        );
+
         let mut config = SandboxCreateConfig {
             node_id,
             owner_user_id: None,
@@ -490,7 +507,7 @@ impl SandboxService {
             allow_docker: req.allow_docker,
             egress_policy,
             network_mode: None,
-            env_vars: req.env,
+            env_vars,
             idle_timeout: Duration::from_secs(timeout),
             backend,
         };

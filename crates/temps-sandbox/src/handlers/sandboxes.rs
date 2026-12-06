@@ -761,6 +761,8 @@ impl From<CreateSandboxBody> for CreateSandboxRequest {
             // operator's maximums and per-user cap; the service applies them
             // once it knows which node the sandbox lands on.
             enforce_operator_limits: true,
+            // Decided by the handler from the caller's permissions.
+            issue_temps_api_token: false,
             from_snapshot_artifact: None,
             host_work_dir_override: None,
             node: b.node,
@@ -1421,6 +1423,9 @@ pub async fn create_sandbox(
     let from_snapshot_id = body.from_snapshot.clone();
     let mut req: crate::services::sandbox_service::CreateSandboxRequest = body.into();
     validate_resource_limits(&req)?;
+    // A project-attached workspace gets a deployment token of its own only
+    // when its creator could have created one directly.
+    req.issue_temps_api_token = auth.has_permission(&Permission::DeploymentTokensCreate);
     // Held through provider restore so a concurrent delete cannot remove the
     // verified artifact after resolution but before it is consumed.
     let mut artifact_lifecycle_guard = None;
