@@ -92,9 +92,10 @@ pub struct DeploymentDnsPublisher {
     watching_since: chrono::DateTime<chrono::Utc>,
     /// Held across each reconcile, from reading the nodes to the last
     /// publish, and across a removal: every route reload starts one, and
-    /// without it a run that read a worker as silent could publish after a
-    /// later run that read it back, leaving it out of the names.
-    publish_lock: tokio::sync::Mutex<()>,
+    /// without it a run that read the nodes earlier could publish after a
+    /// later one. Holds the silent workers the resolvers were last told
+    /// about (`None` until the first reconcile).
+    publish_lock: tokio::sync::Mutex<Option<Vec<i32>>>,
 }
 
 /// Where one environment's name points: a node's bridge gateway, or the
@@ -194,11 +195,22 @@ fn is_internal_proxy_name(record: &service_endpoints::Model) -> bool {
 /// record is kept as it is: a service member or role legitimately lives on
 /// one node and is reached across the overlay.
 ///
+/// Workers in `silent` (sorted), whose heartbeat is stale
+/// ([`temps_core::node_liveness::heartbeat_is_stale`]), are left out of that
+/// fallback while another worker can answer: their proxy is unreachable, and
+/// the caller would otherwise get an address nothing answers on. A silent
+/// worker keeps its own entry in its own view: its containers still reach
+/// their own proxy, the only one that can identify them, and a heartbeat that
+/// stopped arriving does not mean its node's network did. When every worker
+/// with the name is silent, they are all kept: withdrawing every address
+/// would turn a lost network path into NXDOMAIN, which clients cache.
+///
 /// Pure, and applied to a full snapshot: the sync endpoint always serves the
 /// whole zone, so a name's records are always all present together.
 pub fn scope_internal_names(
     records: Vec<service_endpoints::Model>,
     scope: ResolverScope,
+    silent: &[i32],
 ) -> Vec<service_endpoints::Model> {
     let gateway = match scope {
         ResolverScope::ControlPlane { gateway } => gateway.map(|gateway| gateway.to_string()),
@@ -210,6 +222,15 @@ pub fn scope_internal_names(
         .filter(|record| is_internal_proxy_name(record) && scope.owns(record, gateway))
         .map(|record| record.fqdn.clone())
         .collect();
+    let is_silent = |node_id: i32| silent.binary_search(&node_id).is_ok();
+    // Names some worker that is not silent can answer.
+    let answered: HashSet<String> = records
+        .iter()
+        .filter(|record| {
+            is_internal_proxy_name(record) && record.node_id.is_some_and(|id| !is_silent(id))
+        })
+        .map(|record| record.fqdn.clone())
+        .collect();
     records
         .into_iter()
         .filter(|record| {
@@ -219,11 +240,15 @@ pub fn scope_internal_names(
             if served_here.contains(&record.fqdn) {
                 return scope.owns(record, gateway);
             }
-            // Not served here: the workers' addresses. A control-plane
-            // record (`node_id` `NULL`) is left out too: with a serving
-            // gateway every one is served here, so this one points at a
-            // gateway whose proxy stopped, and a worker cannot route to it.
-            record.node_id.is_some()
+            // Not served here: the workers' addresses, but a silent
+            // worker's only while no other worker has the name. A
+            // control-plane record (`node_id` `NULL`) is left out too: with
+            // a serving gateway every one is served here, so this one points
+            // at a gateway whose proxy stopped, and a worker cannot route to
+            // it.
+            record
+                .node_id
+                .is_some_and(|id| !is_silent(id) || !answered.contains(&record.fqdn))
         })
         .collect()
 }
@@ -235,7 +260,7 @@ impl DeploymentDnsPublisher {
             registry,
             control_plane_gateway: None,
             watching_since: temps_core::node_liveness::process_watching_since(),
-            publish_lock: tokio::sync::Mutex::new(()),
+            publish_lock: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -311,8 +336,48 @@ impl DeploymentDnsPublisher {
     /// reconciled. Failures for individual environments are logged
     /// and skipped — one bad row (or a name another owner holds) doesn't
     /// poison the rest.
+    ///
+    /// Every worker's address is published, silent or not: a silent worker's
+    /// own resolver still answers with it, and the others leave it out of
+    /// their fallback ([`scope_internal_names`]). That is not stored in the
+    /// zone, so when the set of silent workers changes, the generation is
+    /// advanced for every resolver to fetch the zone again and scope it with
+    /// the new set.
     pub async fn reconcile_all(&self) -> Result<usize, DnsRegistryError> {
-        let _publishing = self.publish_lock.lock().await;
+        let mut announced_silence = self.publish_lock.lock().await;
+        let published = self.publish_names().await;
+        self.announce_silence(&mut announced_silence).await;
+        published
+    }
+
+    /// Advance the generation when the silent workers changed since the
+    /// resolvers were last told. A failure is logged and retried by the next
+    /// reconcile, which every route reload runs.
+    async fn announce_silence(&self, announced: &mut Option<Vec<i32>>) {
+        let silent = match self.registry.silent_worker_ids(self.watching_since).await {
+            Ok(silent) => silent,
+            Err(error) => {
+                warn!(%error, "could not read which workers stopped sending heartbeats; internal names keep the fallback they had");
+                return;
+            }
+        };
+        if announced.as_ref() == Some(&silent) {
+            return;
+        }
+        // The first reconcile has nothing to announce: every resolver reads
+        // the silent workers when it scopes the zone it fetches.
+        if announced.is_some() {
+            if let Err(error) = self.registry.bump_generation().await {
+                warn!(%error, silent = ?silent, "could not tell resolvers that a worker's heartbeat changed; retrying on the next reconcile");
+                return;
+            }
+            info!(silent = ?silent, "workers that stopped sending heartbeats changed; resolvers refresh their internal names");
+        }
+        *announced = Some(silent);
+    }
+
+    /// [`Self::reconcile_all`]'s publish, run under its lock.
+    async fn publish_names(&self) -> Result<usize, DnsRegistryError> {
         let bridge_ips = name_targets(
             self.collect_bridge_gateway_ips().await?,
             self.current_control_plane_gateway(),
@@ -519,52 +584,26 @@ impl DeploymentDnsPublisher {
     /// Nodes without a `compute_cidr` (not yet provisioned) are
     /// skipped silently; they'll appear once their agent registers.
     async fn collect_bridge_gateway_ips(&self) -> Result<Vec<(i32, String)>, DnsRegistryError> {
-        Ok(worker_bridge_gateways(self.db.as_ref(), self.watching_since).await?)
+        Ok(worker_bridge_gateways(self.db.as_ref()).await?)
     }
 }
 
-/// Every answering worker's bridge gateway, from its `compute_cidr`: where
-/// the names point while any is known. Empty on a single-server install,
-/// which is when the control plane serves its own containers' names
-/// (ADR-104 D1, D3). See [`answering_bridges`] for which workers answer.
+/// Every worker's bridge gateway, from its `compute_cidr`: where the names
+/// point while any is known. Empty on a single-server install, which is when
+/// the control plane serves its own containers' names (ADR-104 D1, D3). A
+/// worker that stopped sending heartbeats keeps its record: who is answered
+/// with it is decided per resolver ([`scope_internal_names`]).
 pub async fn worker_bridge_gateways<C: sea_orm::ConnectionTrait>(
     db: &C,
-    watching_since: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(i32, String)>, sea_orm::DbErr> {
     let nodes = nodes::Entity::find().all(db).await?;
-    Ok(answering_bridges(nodes, watching_since, chrono::Utc::now()))
-}
-
-/// The bridge gateways of `nodes` an environment's name may point at.
-///
-/// A worker that stopped sending heartbeats
-/// ([`temps_core::node_liveness::heartbeat_is_stale`]) is left out while any
-/// other worker answers: its proxy is unreachable, and a resolver that has no
-/// entry of its own (the control plane's while it serves no names, a new
-/// worker) would otherwise hand callers its address until the node was
-/// removed. The record comes back with the reload that sees the node's next
-/// heartbeat. When every worker is silent the set is kept as it is: there is
-/// nothing better to answer with, and withdrawing every address would turn a
-/// lost network path into NXDOMAIN, which clients cache.
-fn answering_bridges(
-    nodes: Vec<nodes::Model>,
-    watching_since: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Vec<(i32, String)> {
     let mut bridges = Vec::with_capacity(nodes.len());
     for node in nodes {
         let Some(cidr) = node.compute_cidr.as_deref() else {
             continue;
         };
         match bridge_gateway_from_cidr(cidr) {
-            Some(ip) => {
-                let silent = temps_core::node_liveness::heartbeat_is_stale(
-                    node.last_heartbeat,
-                    watching_since,
-                    now,
-                );
-                bridges.push((node.id, ip, silent));
-            }
+            Some(ip) => bridges.push((node.id, ip)),
             None => {
                 warn!(
                     node_id = node.id,
@@ -574,21 +613,7 @@ fn answering_bridges(
             }
         }
     }
-    let any_answering = bridges.iter().any(|(_, _, silent)| !silent);
-    bridges
-        .into_iter()
-        .filter(|(node_id, _, silent)| {
-            if *silent && any_answering {
-                debug!(
-                    node_id,
-                    "node stopped sending heartbeats; its internal names are withdrawn until it is back"
-                );
-                return false;
-            }
-            true
-        })
-        .map(|(node_id, ip, _)| (node_id, ip))
-        .collect()
+    Ok(bridges)
 }
 
 /// The multi-A record set for one environment's stable name: one record
@@ -783,15 +808,15 @@ mod tests {
     /// that can identify them, whatever their resolver library would pick.
     #[test]
     fn each_resolver_answers_an_environment_name_with_its_own_proxy() {
-        let worker_3 = scope_internal_names(zone(), ResolverScope::Worker(3));
+        let worker_3 = scope_internal_names(zone(), ResolverScope::Worker(3), &[]);
         assert_eq!(answers(&worker_3, NAME), ["10.205.0.1"]);
         assert_eq!(answers(&worker_3, "shop.temps.local"), ["10.205.0.1"]);
 
-        let worker_4 = scope_internal_names(zone(), ResolverScope::Worker(4));
+        let worker_4 = scope_internal_names(zone(), ResolverScope::Worker(4), &[]);
         assert_eq!(answers(&worker_4, NAME), ["10.206.0.1"]);
 
         let control_plane =
-            scope_internal_names(zone(), ResolverScope::ControlPlane { gateway: cp() });
+            scope_internal_names(zone(), ResolverScope::ControlPlane { gateway: cp() }, &[]);
         assert_eq!(answers(&control_plane, NAME), ["172.20.0.1"]);
         assert_eq!(answers(&control_plane, "shop.temps.local"), ["172.20.0.1"]);
     }
@@ -805,7 +830,7 @@ mod tests {
             ResolverScope::Worker(4),
             ResolverScope::ControlPlane { gateway: cp() },
         ] {
-            let view = scope_internal_names(zone(), scope);
+            let view = scope_internal_names(zone(), scope, &[]);
             assert_eq!(
                 answers(&view, "db-0.db.temps.local"),
                 ["10.206.0.5"],
@@ -819,7 +844,7 @@ mod tests {
     /// gateway, which it cannot route to.
     #[test]
     fn a_node_without_its_own_entry_gets_the_other_workers() {
-        let view = scope_internal_names(zone(), ResolverScope::Worker(9));
+        let view = scope_internal_names(zone(), ResolverScope::Worker(9), &[]);
         assert_eq!(answers(&view, NAME), ["10.205.0.1", "10.206.0.1"]);
     }
 
@@ -831,7 +856,7 @@ mod tests {
             .into_iter()
             .filter(|record| record.node_id.is_some())
             .collect();
-        let view = scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
+        let view = scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() }, &[]);
         assert_eq!(answers(&view, NAME), ["10.205.0.1", "10.206.0.1"]);
     }
 
@@ -861,10 +886,10 @@ mod tests {
             record(1, NAME, "environment", "172.20.0.1", Some(3)),
             record(2, NAME, "environment", "10.206.0.1", Some(4)),
         ];
-        let worker = scope_internal_names(zone.clone(), ResolverScope::Worker(3));
+        let worker = scope_internal_names(zone.clone(), ResolverScope::Worker(3), &[]);
         assert_eq!(answers(&worker, NAME), ["172.20.0.1"]);
         let control_plane =
-            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
+            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() }, &[]);
         assert_eq!(answers(&control_plane, NAME), ["172.20.0.1"]);
     }
 
@@ -874,7 +899,11 @@ mod tests {
     fn a_single_server_zone_is_unchanged() {
         let zone = vec![record(1, NAME, "environment", "172.20.0.1", None)];
         assert_eq!(
-            scope_internal_names(zone.clone(), ResolverScope::ControlPlane { gateway: cp() }),
+            scope_internal_names(
+                zone.clone(),
+                ResolverScope::ControlPlane { gateway: cp() },
+                &[]
+            ),
             zone
         );
     }
@@ -1044,18 +1073,18 @@ mod tests {
         expected.sort();
         assert_eq!(stored, expected, "no record lost its worker to NULL");
 
-        let worker_a = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[0]));
+        let worker_a = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[0]), &[]);
         assert_eq!(
             answers(&worker_a, "production.shop.temps.local"),
             ["172.20.0.1"]
         );
-        let worker_b = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[1]));
+        let worker_b = scope_internal_names(zone.clone(), ResolverScope::Worker(workers[1]), &[]);
         assert_eq!(
             answers(&worker_b, "production.shop.temps.local"),
             ["10.206.0.1"]
         );
         let control_plane =
-            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() });
+            scope_internal_names(zone, ResolverScope::ControlPlane { gateway: cp() }, &[]);
         assert_eq!(
             answers(&control_plane, "production.shop.temps.local"),
             ["172.20.0.1"]
@@ -1090,56 +1119,40 @@ mod tests {
         node
     }
 
+    /// F-dns-3: a worker that stopped sending heartbeats is not handed to a
+    /// resolver without an entry of its own while another worker has the
+    /// name, and keeps its own entry in its own view: its containers still
+    /// reach the only proxy that can identify them.
     #[test]
-    fn a_silent_worker_gets_no_name_while_another_answers() {
-        let now = chrono::Utc::now();
-        let since = now - chrono::Duration::hours(1);
-        let stale = Some(now - chrono::Duration::minutes(10));
-        let bridges = answering_bridges(
-            vec![
-                worker(1, "172.20.0.0/24", Some(now)),
-                worker(2, "10.206.0.0/24", stale),
-                worker(3, "10.207.0.0/24", None),
-            ],
-            since,
-            now,
-        );
-        assert_eq!(bridges, vec![(1, "172.20.0.1".to_string())]);
+    fn a_silent_worker_is_left_out_of_the_fallback_but_keeps_its_own_name() {
+        let fallback = scope_internal_names(zone(), ResolverScope::Worker(9), &[4]);
+        assert_eq!(answers(&fallback, NAME), ["10.205.0.1"]);
+        assert_eq!(answers(&fallback, "shop.temps.local"), ["10.205.0.1"]);
+        let control_plane =
+            scope_internal_names(zone(), ResolverScope::ControlPlane { gateway: None }, &[4]);
+        assert_eq!(answers(&control_plane, NAME), ["10.205.0.1"]);
+
+        let own = scope_internal_names(zone(), ResolverScope::Worker(4), &[4]);
+        assert_eq!(answers(&own, NAME), ["10.206.0.1"]);
+        assert_eq!(answers(&own, "shop.temps.local"), ["10.206.0.1"]);
+
+        // A member on the silent worker is not a proxy address: kept.
+        assert_eq!(answers(&fallback, "db-0.db.temps.local"), ["10.206.0.5"]);
     }
 
+    /// When every worker with the name is silent there is nothing better to
+    /// answer with, and no answer would be cached as NXDOMAIN.
     #[test]
-    fn every_worker_keeps_its_name_when_all_are_silent() {
-        let now = chrono::Utc::now();
-        let stale = Some(now - chrono::Duration::minutes(10));
-        let bridges = answering_bridges(
-            vec![
-                worker(1, "172.20.0.0/24", stale),
-                worker(2, "10.206.0.0/24", stale),
-            ],
-            now - chrono::Duration::hours(1),
-            now,
-        );
-        assert_eq!(bridges.len(), 2, "nothing better to answer with");
+    fn every_worker_stays_in_the_fallback_when_all_are_silent() {
+        let view = scope_internal_names(zone(), ResolverScope::Worker(9), &[3, 4]);
+        assert_eq!(answers(&view, NAME), ["10.205.0.1", "10.206.0.1"]);
     }
 
-    #[test]
-    fn right_after_a_restart_no_worker_is_silent_yet() {
-        let now = chrono::Utc::now();
-        let bridges = answering_bridges(
-            vec![
-                worker(1, "172.20.0.0/24", Some(now)),
-                worker(2, "10.206.0.0/24", Some(now - chrono::Duration::hours(2))),
-            ],
-            now - chrono::Duration::seconds(30),
-            now,
-        );
-        assert_eq!(bridges.len(), 2);
-    }
-
-    /// An app's internal name stops pointing at a worker that went silent
-    /// and points at it again once the worker is back.
+    /// An app's internal name stops being handed out for a worker that went
+    /// silent, except to that worker's own containers, and is again once the
+    /// worker is back.
     #[tokio::test]
-    async fn an_environment_name_withdraws_a_silent_worker_and_restores_it() {
+    async fn a_silent_workers_name_leaves_the_fallback_and_comes_back() {
         use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
         use temps_entities::{preset::Preset, upstream_config::UpstreamList};
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
@@ -1211,23 +1224,47 @@ mod tests {
         let registry = Arc::new(DnsRegistry::new(db.clone()));
         let mut publisher = DeploymentDnsPublisher::new(db.clone(), registry.clone());
         // Watching for longer than the stale threshold.
-        publisher.watching_since = now - chrono::Duration::hours(1);
-        let name_targets = || async {
-            let zone = registry.get_full_zone().await.unwrap().records;
-            // The control plane's resolver while it serves no names answers
-            // with the workers' addresses: what a caller there gets.
-            let view = scope_internal_names(zone, ResolverScope::ControlPlane { gateway: None });
-            let mut ips = answers(&view, "production.shop.temps.local");
-            ips.sort();
-            ips
+        let watching_since = now - chrono::Duration::hours(1);
+        publisher.watching_since = watching_since;
+        // What the resolver of `scope` answers the name with, as it would
+        // scope the zone right now.
+        let resolved = |scope: ResolverScope| {
+            let registry = registry.clone();
+            async move {
+                let zone = registry.get_full_zone().await.unwrap().records;
+                let silent = registry.silent_worker_ids(watching_since).await.unwrap();
+                let mut ips = answers(
+                    &scope_internal_names(zone, scope, &silent),
+                    "production.shop.temps.local",
+                );
+                ips.sort();
+                ips
+            }
         };
+        let generation = || {
+            let registry = registry.clone();
+            async move { registry.get_full_zone().await.unwrap().generation }
+        };
+        // The control plane's resolver while it serves no names answers
+        // with the workers' addresses.
+        let control_plane = ResolverScope::ControlPlane { gateway: None };
 
         publisher.reconcile_all().await.unwrap();
         assert_eq!(
-            name_targets().await,
-            ["172.20.0.1"],
-            "the silent worker is withdrawn"
+            registry.silent_worker_ids(watching_since).await.unwrap(),
+            [workers[1]]
         );
+        assert_eq!(
+            resolved(control_plane).await,
+            ["172.20.0.1"],
+            "the silent worker is left out of the fallback"
+        );
+        assert_eq!(
+            resolved(ResolverScope::Worker(workers[1])).await,
+            ["10.206.0.1"],
+            "the silent worker's own containers keep their own proxy"
+        );
+        let silent_generation = generation().await;
 
         // The worker is back.
         nodes::Entity::update_many()
@@ -1239,8 +1276,8 @@ mod tests {
             .exec(db.as_ref())
             .await
             .unwrap();
-        // A reconcile waits for the one in flight, so the one that read the
-        // worker back always publishes last.
+        // A reconcile waits for the one in flight, so runs publish in the
+        // order they read the nodes.
         {
             let _in_flight = publisher.publish_lock.lock().await;
             assert!(
@@ -1252,10 +1289,18 @@ mod tests {
                 .is_err(),
                 "a reconcile ran beside another"
             );
-            assert_eq!(name_targets().await, ["172.20.0.1"]);
         }
         publisher.reconcile_all().await.unwrap();
-        assert_eq!(name_targets().await, ["10.206.0.1", "172.20.0.1"]);
+        assert!(
+            generation().await > silent_generation,
+            "resolvers are told to fetch the zone again, though no record changed"
+        );
+        assert_eq!(resolved(control_plane).await, ["10.206.0.1", "172.20.0.1"]);
+
+        // Nothing changed since: nothing for resolvers to fetch.
+        let back_generation = generation().await;
+        publisher.reconcile_all().await.unwrap();
+        assert_eq!(generation().await, back_generation);
     }
 
     #[tokio::test]

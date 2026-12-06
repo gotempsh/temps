@@ -169,7 +169,18 @@ pub async fn get_dns_changes(
     // Each node's resolver answers an environment's name with that node's
     // own internal proxy (ADR-104 D6). Done here, not in the agent, so an
     // agent that predates it gets the right answer too.
-    let records = scope_internal_names(change_set.records, ResolverScope::Worker(node_id));
+    // A worker that stopped sending heartbeats is left out of the names'
+    // fallback; when this cannot be read, every worker stays in it, as
+    // before silence was counted.
+    let silent = app_state
+        .registry
+        .silent_worker_ids(temps_core::node_liveness::process_watching_since())
+        .await
+        .unwrap_or_else(|error| {
+            warn!(node_id, %error, "could not read which workers stopped sending heartbeats; scoping internal names without it");
+            Vec::new()
+        });
+    let records = scope_internal_names(change_set.records, ResolverScope::Worker(node_id), &silent);
     Ok(Json(DnsChangesResponse {
         generation: change_set.generation,
         full_snapshot: change_set.full_snapshot,
