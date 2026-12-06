@@ -544,3 +544,111 @@ async fn a_deadlock_retries_the_batch_without_stopping_ingest() {
     assert!(spool.status().database_available);
     assert_eq!(writer.stored(), vec!["a", "b"]);
 }
+
+/// The bytes a record is stored as, as the digester reads them back.
+fn frame_of(record: &SpoolRecord) -> Vec<u8> {
+    serde_json::to_vec(record).unwrap()
+}
+
+#[test]
+fn an_event_without_an_sdk_identity_gets_a_stable_replay_key() {
+    let mut with_id = event(1, "with id");
+    with_id.raw_sentry_event = Some(serde_json::json!({
+        "event_id": "0123456789abcdef0123456789abcdef"
+    }));
+    let mut stored = record(&["first", "second"]);
+    stored.events.push(with_id);
+    let frame = frame_of(&stored);
+
+    let first = super::digester::spooled_events(stored.clone(), &frame);
+    let replay = super::digester::spooled_events(stored.clone(), &frame);
+    let keys = |events: &[SpooledEvent]| -> Vec<Option<String>> {
+        events.iter().map(|e| e.event.dedup_key.clone()).collect()
+    };
+    assert_eq!(
+        keys(&first),
+        keys(&replay),
+        "a replay derives the same keys"
+    );
+    assert!(first[0].event.dedup_key.is_some());
+    assert_ne!(
+        first[0].event.dedup_key, first[1].event.dedup_key,
+        "two events of one record are two occurrences"
+    );
+    assert_eq!(
+        first[2].event.dedup_key, None,
+        "a valid SDK event id stays the identity"
+    );
+
+    // The same payload accepted again is another occurrence, not a replay.
+    let mut resent = stored.clone();
+    resent.received_at += chrono::Duration::milliseconds(1);
+    let again = super::digester::spooled_events(resent.clone(), &frame_of(&resent));
+    assert_ne!(first[0].event.dedup_key, again[0].event.dedup_key);
+}
+
+#[test]
+fn spooled_events_carry_the_time_the_server_accepted_them() {
+    let mut stored = record(&["late"]);
+    stored.received_at = Utc::now() - chrono::Duration::hours(2);
+    let events = super::digester::spooled_events(stored.clone(), &frame_of(&stored));
+    assert_eq!(events[0].event.received_at, Some(stored.received_at));
+    // Never taken from a payload: the field does not serialize.
+    let wire = serde_json::to_value(&events[0].event).unwrap();
+    assert!(wire.get("received_at").is_none());
+}
+
+/// A segment replayed after a crash, before its cursor or deletion was
+/// durable, stores each event without an SDK id once, at the time the
+/// server accepted it rather than the time the backlog drained.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_replayed_record_is_stored_once_at_its_receive_time() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let test_db = temps_test_utils::setup_test_db().await;
+    let db = test_db.connection_arc();
+    let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+    let ingestion =
+        crate::services::error_ingestion_service::ErrorIngestionService::new(db.clone());
+
+    let accepted = Utc::now() - chrono::Duration::hours(3);
+    let mut stored = SpoolRecord::new(
+        project_id,
+        None,
+        vec![event(project_id, "replayed"), event(project_id, "replayed")],
+    );
+    stored.received_at = accepted;
+    let frame = frame_of(&stored);
+
+    for pass in 0..2 {
+        for spooled in super::digester::spooled_events(stored.clone(), &frame) {
+            let outcome = ingestion
+                .process_with_outcome(spooled.event)
+                .await
+                .expect("store a spooled event");
+            assert_eq!(outcome.inserted, pass == 0, "pass {pass}");
+        }
+    }
+
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS events, MIN(e.timestamp) AS first_at, MAX(e.timestamp) AS last_at, \
+                    MAX(g.last_seen) AS last_seen, MAX(g.total_count) AS total \
+             FROM error_events e JOIN error_groups g ON g.id = e.error_group_id \
+             WHERE e.project_id = $1",
+            [project_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let events: i64 = row.try_get("", "events").unwrap();
+    let total: i32 = row.try_get("", "total").unwrap();
+    assert_eq!(events, 2, "two occurrences, each stored once");
+    assert_eq!(total, 2);
+    let close = |at: chrono::DateTime<Utc>| (at - accepted).num_milliseconds().abs() < 1;
+    for column in ["first_at", "last_at", "last_seen"] {
+        let at: chrono::DateTime<Utc> = row.try_get("", column).unwrap();
+        assert!(close(at), "{column} is {at}, accepted at {accepted}");
+    }
+}

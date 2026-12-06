@@ -404,6 +404,12 @@ pub struct CreateErrorEventData {
     /// is stored once.
     #[serde(default)]
     pub dedup_key: Option<String>,
+    /// When the server accepted the event, for an event digested from the
+    /// ingest spool, so a backlog does not shift `last_seen` and the trends
+    /// to the time it was drained. `None` means now. Never read from a
+    /// payload: only the spool digester sets it, from the record it stored.
+    #[serde(skip)]
+    pub received_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Grouping key used instead of the computed fingerprint: occurrences
     /// with the same key land in the same group.
     #[serde(default)]

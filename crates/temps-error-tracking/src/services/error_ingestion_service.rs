@@ -85,6 +85,26 @@ pub(crate) fn keyed_hex(value: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Whether the event carries an identity a retry or a replay is
+/// deduplicated by: a dedup key or a valid Sentry event id.
+pub(crate) fn has_sdk_event_id(data: &CreateErrorEventData) -> bool {
+    sdk_event_id(data).is_some()
+}
+
+/// How far back a spooled event's receive time is honoured. The dedup window
+/// and the chunk lookups cover a week; an older time (a clock that jumped, a
+/// spool restored from an old disk) is stored as the oldest allowed instead.
+const MAX_RECEIVE_AGE_DAYS: i64 = 7;
+
+/// The time an event is stored and counted at: when the server accepted it,
+/// never in the future and never older than [`MAX_RECEIVE_AGE_DAYS`].
+fn receive_time(data: &CreateErrorEventData, now: DateTime<Utc>) -> DateTime<Utc> {
+    match data.received_at {
+        Some(at) => at.clamp(now - chrono::Duration::days(MAX_RECEIVE_AGE_DAYS), now),
+        None => now,
+    }
+}
+
 fn sdk_event_id(data: &CreateErrorEventData) -> Option<String> {
     if let Some(key) = data.dedup_key.as_deref() {
         return Some(keyed_hex(&format!("dedup:{key}"))[..32].to_string());
@@ -312,7 +332,7 @@ impl ErrorIngestionService {
         fingerprint: &str,
         previous_fingerprint: Option<&str>,
     ) -> Result<IngestedError, ErrorTrackingError> {
-        let event_time = Utc::now();
+        let event_time = receive_time(error_data, Utc::now());
         let tx = self.db.begin().await?;
         let source_id = sdk_event_id(error_data);
         if let Some(id) = &source_id {
@@ -2232,6 +2252,25 @@ mod trace_id_extraction_tests {
 mod sdk_grouping_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_spooled_event_keeps_its_receive_time_within_the_dedup_window() {
+        let now = Utc::now();
+        let at = |offset: chrono::Duration| CreateErrorEventData {
+            received_at: Some(now + offset),
+            ..Default::default()
+        };
+        assert_eq!(receive_time(&CreateErrorEventData::default(), now), now);
+        let hour_ago = chrono::Duration::hours(-1);
+        assert_eq!(receive_time(&at(hour_ago), now), now + hour_ago);
+        // A clock that ran ahead never stores an event in the future.
+        assert_eq!(receive_time(&at(chrono::Duration::minutes(5)), now), now);
+        // Nothing older than the dedup window.
+        assert_eq!(
+            receive_time(&at(chrono::Duration::days(-30)), now),
+            now - chrono::Duration::days(MAX_RECEIVE_AGE_DAYS)
+        );
+    }
 
     fn data() -> CreateErrorEventData {
         CreateErrorEventData {

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::segment;
 use super::{SpoolRecord, SpoolShared, SpoolStatus};
+use crate::services::error_ingestion_service::has_sdk_event_id;
 use crate::services::types::CreateErrorEventData;
 
 /// One event to write, with what the digester knows about where it came
@@ -21,6 +22,34 @@ use crate::services::types::CreateErrorEventData;
 pub struct SpooledEvent {
     pub client_ip: Option<String>,
     pub event: CreateErrorEventData,
+}
+
+/// The events of one spool record, ready to store: each carries the time
+/// the server accepted the record, and one without an SDK identity gets a
+/// dedup key derived from the record's bytes and its position in it. A
+/// segment replayed after a crash between storing and advancing the cursor
+/// is then stored once, not twice. The key is a content hash rather than
+/// the segment number, so two servers sharing a database never collide.
+pub(super) fn spooled_events(record: SpoolRecord, frame: &[u8]) -> Vec<SpooledEvent> {
+    use sha2::Digest;
+    let frame_hash = hex::encode(sha2::Sha256::digest(frame));
+    let received_at = record.received_at;
+    let client_ip = record.client_ip;
+    record
+        .events
+        .into_iter()
+        .enumerate()
+        .map(|(position, mut event)| {
+            event.received_at = Some(received_at);
+            if !has_sdk_event_id(&event) {
+                event.dedup_key = Some(format!("spool:{frame_hash}:{position}"));
+            }
+            SpooledEvent {
+                client_ip: client_ip.clone(),
+                event,
+            }
+        })
+        .collect()
 }
 
 /// What became of an event the writer accepted.
@@ -327,11 +356,7 @@ impl SpoolDigester {
         for (index, frame) in contents.frames.iter().enumerate().skip(start) {
             match serde_json::from_slice::<SpoolRecord>(frame) {
                 Ok(record) => {
-                    let client_ip = record.client_ip;
-                    pending.extend(record.events.into_iter().map(|event| SpooledEvent {
-                        client_ip: client_ip.clone(),
-                        event,
-                    }));
+                    pending.extend(spooled_events(record, frame));
                 }
                 Err(error) => {
                     let raw = String::from_utf8_lossy(frame).into_owned();
