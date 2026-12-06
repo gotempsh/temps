@@ -88,7 +88,8 @@ export function EnvironmentReachabilityList({
    * Opens the page's Add domain form, from an environment whose only
    * address opens on this computer.
    */
-  onAddDomain?: () => void
+  /** Opens Add domain for the environment whose button was pressed. */
+  onAddDomain?: (environmentId: number) => void
   /**
    * The project's custom domains, each shown on the address it is. Leave it
    * out while they are unknown (their request failed): every address then
@@ -182,7 +183,8 @@ function EnvironmentAddresses({
   domainsKnown: boolean
   domainsPending: boolean
   domainMenu?: DomainMenu
-  onAddDomain?: () => void
+  /** Opens Add domain for the environment whose button was pressed. */
+  onAddDomain?: (environmentId: number) => void
 }) {
   const href = reachabilityPath(projectSlug, environment.id)
   const runs = useQuery({
@@ -315,7 +317,11 @@ function EnvironmentAddresses({
             up for anyone else to get in.
           </p>
           {onAddDomain && (
-            <Button size="sm" variant="outline" onClick={onAddDomain}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onAddDomain(environment.id)}
+            >
               Add domain
             </Button>
           )}

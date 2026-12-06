@@ -56,6 +56,12 @@ interface DomainsSettingsProps {
 
 export function DomainsSettings({ project }: DomainsSettingsProps) {
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
+  // The environment Add domain was opened from, when it was opened from one.
+  const [addToEnvironment, setAddToEnvironment] = useState<number>()
+  const openAddDialog = (environmentId?: number) => {
+    setAddToEnvironment(environmentId)
+    setIsAddDialogOpen(true)
+  }
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false)
   const [editingDomain, setEditingDomain] = useState<
     CustomDomainResponse | undefined
@@ -83,7 +89,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
 
   useKeyboardShortcut({
     key: 'n',
-    callback: () => setIsAddDialogOpen(true),
+    callback: () => openAddDialog(),
   })
 
   const {
@@ -206,7 +212,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
                 ['delivery-bindings', project.id],
               ]}
             />
-            <Button onClick={() => setIsAddDialogOpen(true)}>
+            <Button onClick={() => openAddDialog()}>
               Add domain
               <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
             </Button>
@@ -233,7 +239,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
           domains={customDomains ? domains : undefined}
           domainsPending={isPending}
           domainMenu={domainMenu}
-          onAddDomain={() => setIsAddDialogOpen(true)}
+          onAddDomain={openAddDialog}
         />
       ) : isPending ? (
         <Skeleton className="h-24 w-full" />
@@ -257,7 +263,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
             title="No domains configured yet"
             description="Add a domain to get started."
             action={
-              <Button onClick={() => setIsAddDialogOpen(true)}>
+              <Button onClick={() => openAddDialog()}>
                 Add domain
                 <KbdBadge keys={['N']} className="ml-2 hidden sm:inline-flex" />
               </Button>
@@ -298,6 +304,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
         onOpenChange={setIsAddDialogOpen}
         project={project}
         onSuccess={handleAddSuccess}
+        environmentId={addToEnvironment}
       />
 
       <DomainDeliverySetup

@@ -50,7 +50,7 @@ const domain = (id: number, host: string, environmentId: number | null) => ({
 })
 
 /** What is asked of the page from an environment's onboarding line. */
-const added: string[] = []
+const added: number[] = []
 afterEach(() => {
   added.length = 0
 })
@@ -92,7 +92,7 @@ function renderList(
           domainMenu={(d) => (
             <button type="button">Actions for {d.domain}</button>
           )}
-          onAddDomain={() => added.push('add domain')}
+          onAddDomain={(environmentId) => added.push(environmentId)}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -361,7 +361,8 @@ test('an app with only a local address and no domain shows what it has, what is 
       name: 'Add domain',
     })
   )
-  expect(added).toEqual(['add domain'])
+  // For the environment whose button it is.
+  expect(added).toEqual([3])
 })
 
 test('with a custom domain the page is past onboarding, and a local address is still not a failure', async () => {

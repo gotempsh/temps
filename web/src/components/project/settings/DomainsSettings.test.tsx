@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
@@ -152,6 +158,55 @@ test("deleting a domain refreshes this project's reachability with it", async ()
     expect(api.called('DELETE', '/projects/7/custom-domains/4')).toBe(true)
   )
   await waitFor(() => expect(reachabilityReads()).toBeGreaterThan(before))
+})
+
+test('Add domain opens on the environment whose button was pressed', async () => {
+  const local = 'shop-staging.localho.st'
+  mockProject({
+    'GET /projects/7/environments': () =>
+      jsonResponse([
+        { id: 3, name: 'production', slug: 'production' },
+        { id: 9, name: 'staging', slug: 'staging' },
+      ]),
+    // Staging has only the address a local install gives it.
+    'GET /projects/7/environments/9/reachability': () =>
+      jsonResponse({
+        state: 'not_reachable',
+        summary: '',
+        addresses: [
+          {
+            address: local,
+            audience: 'public',
+            source: 'generated',
+            custom_domain_id: null,
+            way_in: null,
+            state: 'not_reachable',
+            reason: `${local} only resolves to this computer.`,
+            action: null,
+            network: null,
+            nothing_set_up: true,
+            findings: [],
+          },
+        ],
+      }),
+    'GET /projects/7/environments/9/reachability/runs': () => jsonResponse([]),
+    'GET /projects/7/custom-domains': () =>
+      jsonResponse({ domains: [appDomain], total: 1 }),
+  })
+  const view = renderServed()
+
+  const staging = await view.findByText(/opens on this computer only/)
+  fireEvent.click(
+    within(staging.parentElement as HTMLElement).getByRole('button', {
+      name: 'Add domain',
+    })
+  )
+
+  // Staging is the second environment; the form used to start on the first.
+  const dialog = await view.findByRole('dialog')
+  const environment = await within(dialog).findByLabelText('Environment')
+  await waitFor(() => expect(environment.textContent).toContain('staging'))
+  expect(environment.textContent).not.toContain('production')
 })
 
 test('a project with no domains shows the compact empty state', () => {
