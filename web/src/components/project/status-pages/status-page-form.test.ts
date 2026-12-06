@@ -14,6 +14,7 @@ import {
   buildMonitorChoices,
   choiceLabel,
   componentRow,
+  countsUnreachableByDefault,
   componentRowsFromPage,
   createDefaults,
   createStatusPageSchema,
@@ -38,6 +39,7 @@ import {
   switchComponent,
   toSelection,
   type ComponentRow,
+  type MonitorChoice,
 } from './status-page-form'
 
 function monitor(id: number, name: string): MonitorResponse {
@@ -111,6 +113,7 @@ function row(overrides: Partial<ComponentRow> = {}): ComponentRow {
     environment_name: 'production',
     display_name: 'API',
     group_name: '',
+    counts_unreachable: null,
     ...overrides,
   }
 }
@@ -139,6 +142,86 @@ describe('toSelection', () => {
       { monitor_id: 1, display_name: 'API', group_name: 'Cloud' },
       { monitor_id: 2, display_name: 'Web', group_name: null },
     ])
+  })
+
+  it('says whether an unreachable address counts only where that applies', () => {
+    expect(
+      toSelection([
+        row({ monitor_id: 1, counts_unreachable: true }),
+        row({ monitor_id: 2, counts_unreachable: false }),
+        // A monitor created by hand: left out, the server decides.
+        row({ monitor_id: 3, counts_unreachable: null }),
+      ]).map((selected) => [
+        selected.monitor_id,
+        'counts_unreachable' in selected
+          ? selected.counts_unreachable
+          : 'left out',
+      ])
+    ).toEqual([
+      [1, true],
+      [2, false],
+      [3, 'left out'],
+    ])
+  })
+})
+
+describe('counts_unreachable', () => {
+  it('is read from the page, and absent where it does not apply', () => {
+    const rows = componentRowsFromPage({
+      monitors: [
+        { ...page.monitors[0], position: 0, counts_unreachable: false },
+        { ...page.monitors[1], position: 1, counts_unreachable: null },
+      ],
+    })
+    expect(rows.map((r) => r.counts_unreachable)).toEqual([false, null])
+  })
+
+  it('starts on for the monitor Temps manages for an environment, and applies to no other', () => {
+    expect(
+      countsUnreachableByDefault({
+        is_managed: true,
+        check_kind: 'environment',
+      })
+    ).toBe(true)
+    expect(
+      countsUnreachableByDefault({
+        is_managed: false,
+        check_kind: 'environment',
+      })
+    ).toBeNull()
+    expect(
+      countsUnreachableByDefault({ is_managed: false, check_kind: 'http' })
+    ).toBeNull()
+  })
+
+  it('keeps the choice when the component moves to another managed monitor', () => {
+    const project = { id: 7, name: 'billing-api' }
+    const managed = (id: number): MonitorChoice => ({
+      monitor: {
+        ...monitor(id, `m${id}`),
+        is_managed: true,
+      },
+      environment_name: 'production',
+      is_preview: false,
+    })
+    const byHand: MonitorChoice = {
+      monitor: { ...monitor(30, 'm30'), is_managed: false },
+      environment_name: 'staging',
+      is_preview: false,
+    }
+    const off = {
+      ...componentRow(project, managed(20)),
+      counts_unreachable: false,
+    }
+    expect(switchComponent(off, project, managed(21)).counts_unreachable).toBe(
+      false
+    )
+    // To a monitor it does not apply to, and back: the default again.
+    const moved = switchComponent(off, project, byHand)
+    expect(moved.counts_unreachable).toBeNull()
+    expect(
+      switchComponent(moved, project, managed(21)).counts_unreachable
+    ).toBe(true)
   })
 })
 

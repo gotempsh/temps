@@ -297,6 +297,9 @@ pub struct MonitorService {
     /// Tells whether the project's own IP access policy refuses the managed
     /// monitor. Attached by the plugin; filled by the proxy plugin.
     monitor_ip_access: OnceLock<Arc<UptimeMonitorIpAccessSlot>>,
+    /// Whether visitors can get to an environment, as reachability last
+    /// judged it. Attached by the plugin; filled by the ingress plugin.
+    environment_addresses: OnceLock<Arc<temps_core::environment_address::EnvironmentAddressSlot>>,
 }
 
 /// Cut newest-first rows down to `limit`, saying whether any were left out.
@@ -339,6 +342,7 @@ impl MonitorService {
             config_service,
             job_queue: None,
             monitor_ip_access: OnceLock::new(),
+            environment_addresses: OnceLock::new(),
         }
     }
 
@@ -353,6 +357,7 @@ impl MonitorService {
             config_service,
             job_queue: Some(job_queue),
             monitor_ip_access: OnceLock::new(),
+            environment_addresses: OnceLock::new(),
         }
     }
 
@@ -360,6 +365,28 @@ impl MonitorService {
     /// managed monitor. Later calls are ignored.
     pub fn attach_monitor_ip_access(&self, slot: Arc<UptimeMonitorIpAccessSlot>) {
         let _ = self.monitor_ip_access.set(slot);
+    }
+
+    /// Say beside each project's uptime whether visitors can get to it.
+    pub fn attach_environment_addresses(
+        &self,
+        slot: Arc<temps_core::environment_address::EnvironmentAddressSlot>,
+    ) {
+        let _ = self.environment_addresses.set(slot);
+    }
+
+    /// Whether visitors can get to the environment, from the last judgment
+    /// reachability kept: never a DNS lookup per row. `None` when nothing
+    /// judged it recently, or in a binary without the ingress plugin.
+    fn reach_of(
+        &self,
+        environment_id: i32,
+    ) -> Option<temps_core::environment_address::ReachSummary> {
+        self.environment_addresses
+            .get()?
+            .get()?
+            .cached(environment_id)?
+            .reach
     }
 
     /// The IP access block behind `monitor`'s latest check, when that check
@@ -948,6 +975,7 @@ impl MonitorService {
         #[derive(FromQueryResult)]
         struct ProjectHealth {
             project_id: i32,
+            environment_id: i32,
             monitor_count: i64,
             undeployed_count: i64,
             operational_count: i64,
@@ -998,6 +1026,7 @@ impl MonitorService {
             r#"
             SELECT
                 sm.project_id,
+                MIN(e.id) as environment_id,
                 COUNT(sm.id) as monitor_count,
                 COUNT(sm.id) FILTER (WHERE e.current_deployment_id IS NULL) as undeployed_count,
                 COUNT(lc.status) FILTER (
@@ -1137,6 +1166,7 @@ impl MonitorService {
                         .as_deref()
                         .map(worker_failure_detail)
                         .map(str::to_string),
+                    reachable: self.reach_of(r.environment_id),
                 },
             );
         }
@@ -1152,6 +1182,7 @@ impl MonitorService {
                         status: "no_monitors".to_string(),
                         runtime_status: None,
                         runtime_reason: None,
+                        reachable: None,
                     })
             })
             .collect();
