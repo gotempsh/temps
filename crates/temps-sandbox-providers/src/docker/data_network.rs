@@ -354,16 +354,30 @@ impl DockerSandboxProvider {
             return DataNetworkRemoval::NotManaged;
         }
         let name = network.name.clone().unwrap_or_else(|| target.to_string());
+        // Detaching and removing go by the ID of the network just checked,
+        // never by `target`: a name could by now point at a network created
+        // since under the same name, which this check did not cover.
+        let Some(id) = network.id.clone() else {
+            let reason = format!("Docker reported no ID for sandbox data network '{name}'");
+            tracing::warn!(
+                network = %name,
+                "Could not remove a sandbox data network: {reason}"
+            );
+            return DataNetworkRemoval::Failed(reason);
+        };
 
         // Stopped containers keep their endpoint configuration, and are not
-        // in the network's own list, so ask for every container on it.
+        // in the network's own list, so ask for every container on it. Docker
+        // matches a stopped container by the network's name only, a running
+        // one by name or ID: ask for both (either matches), so the answer
+        // covers the network just checked and errs towards keeping it.
         let members = match self
             .docker
             .list_containers(Some(bollard::query_parameters::ListContainersOptions {
                 all: true,
                 filters: Some(HashMap::from([(
                     "network".to_string(),
-                    vec![target.to_string()],
+                    vec![name.clone(), id.clone()],
                 )])),
                 ..Default::default()
             }))
@@ -421,7 +435,7 @@ impl DockerSandboxProvider {
             match self
                 .docker
                 .disconnect_network(
-                    target,
+                    &id,
                     bollard::models::NetworkDisconnectRequest {
                         container: container.clone(),
                         force: Some(true),
@@ -443,7 +457,7 @@ impl DockerSandboxProvider {
             }
         }
 
-        match self.docker.remove_network(target).await {
+        match self.docker.remove_network(&id).await {
             Ok(()) => {
                 tracing::info!(
                     network = %name,

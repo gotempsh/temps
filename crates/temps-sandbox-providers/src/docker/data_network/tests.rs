@@ -23,6 +23,9 @@ struct Daemon {
     /// `GET /networks/{name or ID}`, by name.
     networks: HashMap<String, serde_json::Value>,
     /// `GET /containers/json`: the containers on the network asked about.
+    /// As in Docker, a stopped one ([`stopped`]) is listed only when stopped
+    /// containers are asked for and the network is named, not just given by
+    /// ID.
     members: Vec<serde_json::Value>,
     /// The volumes that exist, by name.
     volumes: Vec<String>,
@@ -95,13 +98,43 @@ fn service(id: &str) -> serde_json::Value {
     json!({ "Id": id, "Names": [format!("/{id}")], "Labels": {} })
 }
 
-/// A sandbox container on the network, such as a stopped one.
+/// A sandbox container on the network.
 fn other_sandbox() -> serde_json::Value {
     json!({
         "Id": "other-sandbox-id",
         "Names": ["/temps-sandbox-other"],
         "Labels": { SANDBOX_CONTAINER_LABEL: "true" },
     })
+}
+
+/// `container`, stopped: Docker lists it only when asked for every container.
+fn stopped(mut container: serde_json::Value) -> serde_json::Value {
+    container["State"] = json!("exited");
+    container
+}
+
+/// What `GET /containers/json?{query}` lists, as Docker does: a running
+/// member when the query filters by its network's name or ID, a stopped one
+/// only with `all=true` and the network's name (its endpoint configuration
+/// keeps no network ID).
+fn listed(daemon: &Daemon, query: &str) -> Vec<serde_json::Value> {
+    let query = query.replace("%22", "\"");
+    let asks_for = |value: &str| query.contains(&format!("\"{value}\""));
+    let by_name = daemon.networks.keys().any(|name| asks_for(name));
+    let by_id = daemon.networks.keys().any(|name| asks_for(&id_of(name)));
+    let every_container = query.split('&').any(|pair| pair == "all=true");
+    daemon
+        .members
+        .iter()
+        .filter(|container| {
+            if container["State"] == json!("exited") {
+                every_container && by_name
+            } else {
+                by_name || by_id
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// Run a scripted daemon; returns a provider talking to it and the requests
@@ -153,7 +186,7 @@ async fn provider_for(
                 let mut parts = line.split_whitespace();
                 let method = parts.next().unwrap_or_default().to_string();
                 let target = parts.next().unwrap_or_default();
-                let path = target.split('?').next().unwrap_or_default();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
                 // Drop the `/v1.xx` API version prefix.
                 let path = match path.strip_prefix("/v") {
                     Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
@@ -169,7 +202,7 @@ async fn provider_for(
                     )
                 };
                 let (status, answer) = match (method.as_str(), path.as_str()) {
-                    ("GET", "/containers/json") => (200, json!(daemon.members).to_string()),
+                    ("GET", "/containers/json") => (200, json!(listed(&daemon, query)).to_string()),
                     ("GET", "/networks") => (
                         200,
                         json!(daemon.networks.values().collect::<Vec<_>>()).to_string(),
@@ -334,7 +367,7 @@ async fn deleting_a_sandbox_removes_its_data_network() {
     let (provider, requests) = provider_for(Daemon {
         sandbox: Some(sandbox_on_its_network()),
         networks: HashMap::from([(NETWORK.to_string(), ours())]),
-        members: vec![service("postgres-id"), service("stopped-redis-id")],
+        members: vec![service("postgres-id"), stopped(service("stopped-redis-id"))],
         ..Default::default()
     })
     .await;
@@ -348,7 +381,7 @@ async fn deleting_a_sandbox_removes_its_data_network() {
         .expect("the container is removed");
     let network_removed = requests
         .iter()
-        .position(|request| request == &format!("DELETE /networks/{NETWORK}"))
+        .position(|request| request == &format!("DELETE /networks/{}", id_of(NETWORK)))
         .unwrap_or_else(|| panic!("the data network is removed: {requests:?}"));
     assert!(
         container_removed < network_removed,
@@ -358,7 +391,7 @@ async fn deleting_a_sandbox_removes_its_data_network() {
         let detached = requests
             .iter()
             .position(|request| {
-                request == &format!("POST /networks/{NETWORK}/disconnect {service}")
+                request == &format!("POST /networks/{}/disconnect {service}", id_of(NETWORK))
             })
             .unwrap_or_else(|| panic!("{service} is taken off: {requests:?}"));
         assert!(
@@ -406,7 +439,7 @@ async fn a_failed_create_releases_its_data_network() {
 
     let requests = sent(&requests);
     assert!(
-        requests.contains(&format!("DELETE /networks/{NETWORK}")),
+        requests.contains(&format!("DELETE /networks/{}", id_of(NETWORK))),
         "{requests:?}"
     );
 }
@@ -453,7 +486,7 @@ async fn deleting_a_sandbox_without_a_container_removes_its_data_network() {
 
     let requests = sent(&requests);
     assert!(
-        requests.contains(&format!("DELETE /networks/{NETWORK}")),
+        requests.contains(&format!("DELETE /networks/{}", id_of(NETWORK))),
         "{requests:?}"
     );
 }
@@ -534,7 +567,7 @@ async fn a_data_network_a_sandbox_is_still_on_is_left_alone() {
     let (provider, requests) = provider_for(Daemon {
         sandbox: Some(sandbox_on_its_network()),
         networks: HashMap::from([(NETWORK.to_string(), ours())]),
-        members: vec![service("postgres-id"), other_sandbox()],
+        members: vec![service("postgres-id"), stopped(other_sandbox())],
         ..Default::default()
     })
     .await;
@@ -575,7 +608,7 @@ async fn deleting_a_sandbox_removes_its_data_network_after_a_gateway_rename() {
     provider.destroy(&handle(), true).await.expect("destroy");
     let requests = sent(&requests);
     assert!(
-        requests.contains(&format!("DELETE /networks/{NETWORK}")),
+        requests.contains(&format!("DELETE /networks/{}", id_of(NETWORK))),
         "{requests:?}"
     );
 }
@@ -635,21 +668,27 @@ async fn a_membership_change_waits_out_a_sweep_of_its_sandbox() {
     );
     assert_eq!(sent(&requests).len(), before);
 
-    // A claim that frees up only at the deadline is not taken: the change
-    // is refused rather than applied late.
+    // A claim that frees up only after the deadline is not taken: the change
+    // is refused rather than applied late. The waiter tries once while the
+    // sweep holds the sandbox, is not polled again until its deadline has
+    // passed and the sweep is done, and must then give up instead of taking
+    // the now free claim.
+    let deadline = std::time::Duration::from_millis(100);
     let claim = ReapClaim::try_new(&provider.creates_in_flight, SANDBOX).expect("no create");
-    let late = tokio::spawn({
-        let provider = provider.clone();
-        async move {
-            provider
-                .claim_for_membership_change(SANDBOX, std::time::Duration::from_millis(100))
-                .await
-                .is_ok()
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let mut late = Box::pin(provider.claim_for_membership_change(SANDBOX, deadline));
+    let first = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(late.as_mut(), cx).is_pending())
+    })
+    .await;
+    assert!(first, "the waiter waits while the sweep holds the sandbox");
+    tokio::time::sleep(deadline * 2).await;
     drop(claim);
-    assert!(!late.await.expect("the claim task"));
+    let late = late.await;
+    assert!(
+        matches!(&late, Err(AgentError::SandboxConflictOnNode { sandbox, .. }) if sandbox == SANDBOX),
+        "a claim freed after the deadline is refused: {:?}",
+        late.err()
+    );
 
     // And a sweep skips a sandbox whose membership is changing.
     let changing = CreateInFlight::try_new(&provider.creates_in_flight, SANDBOX).expect("no reap");
@@ -689,7 +728,7 @@ async fn deleting_a_sandbox_is_serialized_with_a_membership_change() {
         .expect("the delete goes ahead once the change is done")
         .expect("the delete task")
         .expect("destroy");
-    assert!(sent(&requests).contains(&format!("DELETE /networks/{NETWORK}")));
+    assert!(sent(&requests).contains(&format!("DELETE /networks/{}", id_of(NETWORK))));
 
     let (gone, requests) = provider_for(Daemon {
         sandbox: None,
