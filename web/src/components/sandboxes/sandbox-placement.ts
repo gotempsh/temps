@@ -127,7 +127,9 @@ export function automaticPlacementPreview(
   const allowed = values.allowAll
     ? nodes
     : nodes.filter((node) => values.selected.includes(node.id))
-  if (allowed.some((node) => node.takes_unrequested_sandboxes)) {
+  // A server older than this console does not send the field: not knowing
+  // is not a failure, so such a node is not warned about.
+  if (allowed.some((node) => node.takes_unrequested_sandboxes ?? true)) {
     return { available: true }
   }
   const dedicated = allowed.filter((node) => node.dedicated === true).length

@@ -207,9 +207,7 @@ describe('SandboxNodesCard', () => {
     expect(row?.[1].split(' ')).toEqual(
       expect.arrayContaining(['flex-col', 'sm:flex-row'])
     )
-    const count = html.match(
-      /data-testid="sandbox-node-count" class="([^"]*)"/
-    )
+    const count = html.match(/data-testid="sandbox-node-count" class="([^"]*)"/)
     // Never refuses to shrink at phone width.
     expect(count?.[1].split(' ')).not.toContain('shrink-0')
     expect(count?.[1].split(' ')).toContain('sm:shrink-0')
@@ -346,6 +344,25 @@ describe('automatic placement preview', () => {
         selected: [3],
       })
     ).toEqual({ available: false, cause: 'dedicated' })
+  })
+
+  test('a server that does not report the capability gets no warning', () => {
+    // An older server's response has no takes_unrequested_sandboxes.
+    const { takes_unrequested_sandboxes: _, ...olderControlPlane } =
+      controlPlane
+    const { takes_unrequested_sandboxes: __, ...olderWorker } = worker
+    expect(
+      automaticPlacementPreview([olderControlPlane, olderWorker], {
+        allowAll: true,
+        selected: [],
+      })
+    ).toEqual({ available: true })
+    expect(
+      automaticPlacementPreview([olderControlPlane, olderWorker], {
+        allowAll: false,
+        selected: [3],
+      })
+    ).toEqual({ available: true })
   })
 
   test('the control plane or an ordinary worker takes them', () => {
