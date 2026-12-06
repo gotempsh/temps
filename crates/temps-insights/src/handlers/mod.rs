@@ -9,6 +9,7 @@
 
 pub mod audit;
 pub mod capabilities;
+pub mod funnels;
 pub mod impact;
 pub mod persons;
 
@@ -22,6 +23,7 @@ use utoipa::OpenApi;
 
 use crate::capabilities::CapabilityService;
 use crate::error::InsightsError;
+use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
 
@@ -30,6 +32,7 @@ pub struct InsightsAppState {
     pub deletions: Arc<PersonDeletionService>,
     pub capabilities: Arc<CapabilityService>,
     pub impact: Arc<ImpactService>,
+    pub drop_off: Arc<DropOffService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -51,6 +54,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(persons::PersonsApiDoc::openapi());
     doc.merge(capabilities::CapabilitiesApiDoc::openapi());
     doc.merge(impact::ImpactApiDoc::openapi());
+    doc.merge(funnels::FunnelsApiDoc::openapi());
     doc
 }
 
@@ -59,6 +63,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(persons::routes())
         .merge(capabilities::routes())
         .merge(impact::routes())
+        .merge(funnels::routes())
 }
 
 pub(crate) fn audit_context(
@@ -214,6 +219,13 @@ pub(crate) mod test_support {
                 goals.clone(),
                 events,
                 Arc::new(StubTraffic),
+            )),
+            drop_off: Arc::new(DropOffService::new(
+                db.clone(),
+                Arc::new(temps_analytics_funnels::services::FunnelService::new(
+                    db.clone(),
+                )),
+                StorageProfile::postgres_only(),
             )),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),

@@ -391,6 +391,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_change_impact",
     "get_deployment_impact",
     "list_deployment_impacts",
+    // Funnel drop-off (ADR-126 D6): counts and shares per side, error group
+    // ids and titles (as list_error_groups returns them), browser and
+    // device names, latency percentiles, and replay ids only, never their
+    // DOM capture.
+    "explain_funnel_drop_off",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs

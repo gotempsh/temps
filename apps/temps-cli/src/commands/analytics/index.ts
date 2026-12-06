@@ -25,6 +25,7 @@ import { registerAnalyticsConversionsCommands } from './conversions.js'
 import { registerAnalyticsIdentityCommands } from './identity.js'
 import { registerAnalyticsPersonsCommands } from './persons.js'
 import { registerAnalyticsImpactCommands } from './impact.js'
+import { registerAnalyticsDropOffCommands } from './drop-off.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -43,6 +44,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsIdentityCommands(analytics)
   registerAnalyticsPersonsCommands(analytics)
   registerAnalyticsImpactCommands(analytics)
+  registerAnalyticsDropOffCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -504,6 +506,9 @@ Examples:
   $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency
   $ temps analytics impact -p my-site --at 2026-11-20T10:00:00Z --metrics conversion --goal-id 3
   $ temps analytics deploy-impact -p my-site --metric conversion --goal-id 3
+
+  Why sessions leave a funnel at a step:
+  $ temps analytics drop-off 3 -p my-site --step 2
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

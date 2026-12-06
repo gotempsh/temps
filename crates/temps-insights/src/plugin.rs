@@ -17,6 +17,7 @@ use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsEventsService, ClickHouseEventsBackend,
 };
 use temps_analytics_funnels::goals::AnalyticsGoalService;
+use temps_analytics_funnels::services::FunnelService;
 use temps_core::analytics_series::AnalyticsSeriesSource;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
@@ -27,6 +28,7 @@ use utoipa::openapi::OpenApi;
 
 use crate::capabilities::CapabilityService;
 use crate::common::StorageProfile;
+use crate::funnels::DropOffService;
 use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
@@ -102,6 +104,11 @@ impl TempsPlugin for InsightsPlugin {
                 goals.clone(),
                 events,
             )) as Arc<dyn AnalyticsSeriesSource>);
+            context.register_service(Arc::new(DropOffService::new(
+                db.clone(),
+                context.require_service::<FunnelService>(),
+                profile,
+            )));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -126,6 +133,7 @@ impl TempsPlugin for InsightsPlugin {
             deletions: context.require_service::<PersonDeletionService>(),
             capabilities: context.require_service::<CapabilityService>(),
             impact: context.require_service::<ImpactService>(),
+            drop_off: context.require_service::<DropOffService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

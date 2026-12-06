@@ -348,6 +348,19 @@ pub struct FunnelFilter {
     pub end_date: Option<UtcDateTime>,
 }
 
+/// A funnel's per-session step times as SQL; see
+/// [`FunnelService::funnel_sessions_sql`].
+#[derive(Debug, Clone)]
+pub struct FunnelSessionsSql {
+    pub funnel_name: String,
+    /// Event name of each step, in order.
+    pub step_names: Vec<String>,
+    /// `WITH ..., funnel_sessions AS (...)`; empty when the funnel has no steps.
+    pub with: String,
+    /// Values bound as `$1..$n` by `with`.
+    pub values: Vec<sea_orm::Value>,
+}
+
 /// Default cache TTL in minutes (5 minutes)
 const METRICS_CACHE_TTL_MINUTES: i64 = 5;
 
@@ -725,6 +738,18 @@ impl FunnelService {
         steps_data: &[(i32, String, Option<String>)],
         filter: &FunnelFilter,
     ) -> Result<(String, Vec<sea_orm::Value>), DbErr> {
+        let (with, values) = self.build_funnel_sessions_query(project_id, steps_data, filter)?;
+        let aggregation = self.build_aggregation_select(steps_data.len());
+        Ok((format!("{with}\n{aggregation}"), values))
+    }
+
+    /// The step CTEs and `funnel_sessions`, without a final `SELECT`.
+    fn build_funnel_sessions_query(
+        &self,
+        project_id: i32,
+        steps_data: &[(i32, String, Option<String>)],
+        filter: &FunnelFilter,
+    ) -> Result<(String, Vec<sea_orm::Value>), DbErr> {
         let mut values: Vec<sea_orm::Value> = vec![project_id.into()];
         let mut param_index = 2;
 
@@ -804,17 +829,61 @@ impl FunnelService {
         // Each step is joined with temporal ordering (step N must happen after step N-1)
         let funnel_join = self.build_funnel_join_query(steps_data.len());
 
-        // Build the aggregation query
-        let aggregation = self.build_aggregation_select(steps_data.len());
-
-        let query = format!(
-            "WITH {ctes},\n{funnel_join}\n{aggregation}",
+        let with = format!(
+            "WITH {ctes},\n{funnel_join}",
             ctes = ctes.join(",\n"),
             funnel_join = funnel_join,
-            aggregation = aggregation
         );
+        Ok((with, values))
+    }
 
-        Ok((query, values))
+    /// The funnel's per-session step times as SQL, for analyses that reuse
+    /// this crate's step matching (ADR-126 D6, drop-off).
+    ///
+    /// `None` when the funnel is not in `project_id`. Otherwise a
+    /// `WITH ..., funnel_sessions AS (...)` prefix whose `funnel_sessions`
+    /// has `session_id` and `step{N}_time` for every session that reached
+    /// step 1 (later steps `NULL` when not reached, in order), and the
+    /// values it binds as `$1..$n`. The caller appends its own `SELECT` and
+    /// binds from `$n+1`.
+    pub async fn funnel_sessions_sql(
+        &self,
+        project_id: i32,
+        funnel_id: i32,
+        filter: &FunnelFilter,
+    ) -> Result<Option<FunnelSessionsSql>, DbErr> {
+        let db = self.db.as_ref();
+        let Some(funnel) = funnels::Entity::find_by_id(funnel_id)
+            .filter(funnels::Column::ProjectId.eq(project_id))
+            .one(db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let steps = funnel_steps::Entity::find()
+            .filter(funnel_steps::Column::FunnelId.eq(funnel.id))
+            .order_by_asc(funnel_steps::Column::StepOrder)
+            .all(db)
+            .await?;
+        let steps_data: Vec<(i32, String, Option<String>)> = steps
+            .iter()
+            .map(|s| (s.step_order, s.event_name.clone(), s.event_filter.clone()))
+            .collect();
+        if steps_data.is_empty() {
+            return Ok(Some(FunnelSessionsSql {
+                funnel_name: funnel.name,
+                step_names: Vec::new(),
+                with: String::new(),
+                values: Vec::new(),
+            }));
+        }
+        let (with, values) = self.build_funnel_sessions_query(project_id, &steps_data, filter)?;
+        Ok(Some(FunnelSessionsSql {
+            funnel_name: funnel.name,
+            step_names: steps_data.into_iter().map(|(_, name, _)| name).collect(),
+            with,
+            values,
+        }))
     }
 
     /// Build step-specific filter conditions from event_filter JSON

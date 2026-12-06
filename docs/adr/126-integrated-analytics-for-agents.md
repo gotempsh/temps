@@ -177,7 +177,11 @@ bounded query per rule per tick, never on ingest.
   bounded period (at most 90 days) and a sample of at most 2,000 sessions
   per side. The two groups are compared on the top error groups they hit,
   the latency of their requests, the share on each browser and device, and
-  the replay sessions available (ids only).
+  the replay sessions available (ids only). Steps are matched by the funnels
+  crate's own SQL, which it exposes for this. An error or replay belongs to
+  a session when it falls between the session's first event and five
+  minutes after its last. Latency reads PostgreSQL request logs; when
+  ClickHouse holds them the section is reported unavailable.
 - **Errors by impact.** Per error group: affected visitors, identified
   persons, paying customers (an active subscription under their
   `customer_ref`), and revenue at risk (their monthly recurring revenue plus

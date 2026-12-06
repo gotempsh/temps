@@ -39,6 +39,11 @@ pub enum InsightsFeature {
     RevenueImpact,
     /// Metric alert rules on visitors or conversions per window.
     AnalyticsAlerts,
+    /// Why sessions leave a funnel at a step.
+    FunnelDropOff,
+    /// Request latency of the sessions compared in a drop-off; needs the
+    /// request logs in PostgreSQL.
+    FunnelDropOffLatency,
 }
 
 /// Whether one feature works for this project now.
@@ -172,6 +177,22 @@ impl CapabilityService {
             )
         });
         features.push(ready(InsightsFeature::AnalyticsAlerts));
+        features.push(ready(InsightsFeature::FunnelDropOff));
+        features.push(if self.storage.request_logs_in_clickhouse {
+            FeatureCapability {
+                feature: InsightsFeature::FunnelDropOffLatency,
+                configured: false,
+                supported_on_backend: false,
+                reason: Some(
+                    "Request logs are stored in ClickHouse; latency per funnel session is only \
+                     computed from PostgreSQL request logs"
+                        .into(),
+                ),
+                setup_path: None,
+            }
+        } else {
+            ready(InsightsFeature::FunnelDropOffLatency)
+        });
         let backend = |in_clickhouse: bool| {
             if in_clickhouse {
                 "clickhouse"
@@ -263,10 +284,19 @@ mod tests {
             .for_project(7)
             .await
             .unwrap();
-        assert!(caps
-            .features
-            .iter()
-            .all(|f| f.configured && f.reason.is_none()));
+        // Everything is set up; only drop-off latency needs PostgreSQL
+        // request logs, and says so instead of reading as unconfigured.
+        for feature in &caps.features {
+            if feature.feature == InsightsFeature::FunnelDropOffLatency {
+                assert!(!feature.configured && !feature.supported_on_backend);
+                assert!(feature.reason.as_deref().unwrap().contains("ClickHouse"));
+            } else {
+                assert!(
+                    feature.configured && feature.reason.is_none(),
+                    "{feature:?}"
+                );
+            }
+        }
         assert_eq!(caps.request_logs_backend, "clickhouse");
     }
 

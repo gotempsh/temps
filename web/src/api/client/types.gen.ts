@@ -14617,6 +14617,32 @@ export type DropInspectionResponse = {
 };
 
 /**
+ * An error group hit by sampled sessions while they were on the site.
+ */
+export type DropOffErrorGroup = {
+    api_path: string;
+    continued_sessions: number;
+    continued_share: number;
+    difference: number;
+    dropped_sessions: number;
+    dropped_share: number;
+    error_group_id: number;
+    title: string;
+};
+
+/**
+ * Response times of the requests sampled sessions made.
+ */
+export type DropOffLatency = {
+    continued_p50_ms?: number | null;
+    continued_p95_ms?: number | null;
+    continued_requests: number;
+    dropped_p50_ms?: number | null;
+    dropped_p95_ms?: number | null;
+    dropped_requests: number;
+};
+
+/**
  * Drop-off point: pages where visitors leave the site
  */
 export type DropOffPoint = {
@@ -14636,6 +14662,59 @@ export type DropOffPoint = {
      * Total views of this page
      */
     total_views: number;
+};
+
+/**
+ * Replays recorded during sampled sessions, ids only, most recent first.
+ */
+export type DropOffReplays = {
+    continued: Array<string>;
+    dropped: Array<string>;
+};
+
+export type DropOffResponse = {
+    browsers: Array<ShareDifference>;
+    /**
+     * Of those, sessions that went on to the next step.
+     */
+    continued: number;
+    devices: Array<ShareDifference>;
+    /**
+     * Of those, sessions that stopped.
+     */
+    dropped: number;
+    /**
+     * At most 10 error groups, largest over-representation among dropped
+     * sessions first.
+     */
+    errors: Array<DropOffErrorGroup>;
+    /**
+     * The largest differences, in plain sentences, most telling first.
+     */
+    findings: Array<string>;
+    funnel_id: number;
+    funnel_name: string;
+    latency?: DropOffLatency | null;
+    next_step_name: string;
+    project_id: number;
+    /**
+     * Sessions that reached `step` in the window.
+     */
+    reached: number;
+    replays: DropOffReplays;
+    /**
+     * Sessions compared on each side: the most recent, at most 2,000.
+     */
+    sampled_continued: number;
+    sampled_dropped: number;
+    /**
+     * The step compared, from 1.
+     */
+    step: number;
+    step_name: string;
+    unavailable: Array<UnavailableSection>;
+    window_end: string;
+    window_start: string;
 };
 
 export type DropPresetCandidate = {
@@ -22119,7 +22198,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency';
 
 export type InsightsResponse = {
     count: number;
@@ -38639,6 +38718,26 @@ export type SetupMfaRequest = {
 };
 
 /**
+ * One value (a browser, a device type) and how common it is on each side.
+ */
+export type ShareDifference = {
+    /**
+     * Share of sampled sessions that went on to the next step.
+     */
+    continued_share: number;
+    /**
+     * `dropped_share - continued_share`: positive means over-represented
+     * among sessions that dropped.
+     */
+    difference: number;
+    /**
+     * Share of sampled sessions that stopped at this step.
+     */
+    dropped_share: number;
+    value: string;
+};
+
+/**
  * Challenges in the window.
  */
 export type ShieldChallengeCounts = {
@@ -42800,6 +42899,17 @@ export type UnavailableMetric = {
     metric: ImpactMetric;
     reason: string;
     setup_path?: string | null;
+};
+
+/**
+ * A part of the comparison that could not be computed, and why.
+ */
+export type UnavailableSection = {
+    reason: string;
+    /**
+     * `errors`, `latency`, `browsers`, `devices` or `replays`.
+     */
+    section: string;
 };
 
 /**
@@ -99411,6 +99521,72 @@ export type GetDeploymentImpactResponses = {
 };
 
 export type GetDeploymentImpactResponse = GetDeploymentImpactResponses[keyof GetDeploymentImpactResponses];
+
+export type ExplainFunnelDropOffData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Funnel ID
+         */
+        funnel_id: number;
+    };
+    query: {
+        /**
+         * The step sessions reached, from 1; they are split on whether they
+         * went on to the next step. Must not be the last step.
+         */
+        step: number;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only this environment's events.
+         */
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/insights/funnels/{funnel_id}/drop-off';
+};
+
+export type ExplainFunnelDropOffErrors = {
+    /**
+     * Invalid step or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExplainFunnelDropOffResponses = {
+    /**
+     * The two sides of the step compared
+     */
+    200: DropOffResponse;
+};
+
+export type ExplainFunnelDropOffResponse = ExplainFunnelDropOffResponses[keyof ExplainFunnelDropOffResponses];
 
 export type GetChangeImpactData = {
     body?: never;
