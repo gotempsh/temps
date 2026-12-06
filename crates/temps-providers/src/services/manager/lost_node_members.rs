@@ -12,11 +12,14 @@
 //! Each member goes through the one member-removal path,
 //! [`ExternalServiceManager::remove_cluster_member`], so it gets that path's
 //! safety rules (never the confirmed primary, the quorum check under the
-//! cluster's lock), its monitor drop, and its record of the container left
-//! on the lost host. On top of that, the node must still be lost by a read
-//! taken right before each member's irreversible steps: a worker that comes
-//! back while an earlier member is retired, or while the removal cleaned up
-//! containers, keeps its members, and the removal stops there.
+//! cluster's lock), its time-bounded forced monitor drop, and its record of
+//! the container left on the lost host. On top of that, the node must still
+//! be lost by a read taken right before each member's removal is admitted: a
+//! worker that comes back while an earlier member is retired, or while the
+//! removal cleaned up containers, keeps its members, and the removal stops
+//! there. A removal already admitted finishes like any other; the member's
+//! node is read again before its container step, so a node back by then has
+//! the container removed rather than left running without a member row.
 //!
 //! A cluster's monitor that ran on the node is not retired: the cluster
 //! cannot run without it.
@@ -187,7 +190,7 @@ mod tests {
 
     /// A worker that heartbeats again while its forced removal is under
     /// way keeps its members: the node is read again right before each
-    /// member's monitor drop and row deletion, and found back.
+    /// member's removal is admitted, and found back.
     #[tokio::test]
     async fn a_node_that_came_back_keeps_its_members() {
         let mut replica = service_member_model(8, 3, "replica");
@@ -204,11 +207,15 @@ mod tests {
                 .append_query_results([vec![replica.clone()]])
                 .append_query_results([vec![service.clone()]])
                 // The member removal: the service, the member, the
-                // cluster's members for its health (no monitor), and the
-                // node, which reports again.
+                // cluster's members for its health (no monitor) and for
+                // their standings, the members' nodes for which failed
+                // over, and the member's own node, read right before the
+                // removal is admitted, which reports again.
                 .append_query_results([vec![service]])
                 .append_query_results([vec![replica.clone()]])
+                .append_query_results([vec![replica.clone()]])
                 .append_query_results([vec![replica]])
+                .append_query_results([vec![node.clone()]])
                 .append_query_results([vec![node]])
                 .into_connection(),
         );

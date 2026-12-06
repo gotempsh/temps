@@ -38,7 +38,7 @@ pub const MEMBER_STATUS_UNREACHABLE: &str = "unreachable";
 const SERVING_SERVICE_STATUSES: [&str; 3] = ["running", "starting", "restarting"];
 
 /// `nodes.status` of a node with no recent heartbeat.
-const NODE_STATUS_OFFLINE: &str = "offline";
+pub(crate) const NODE_STATUS_OFFLINE: &str = "offline";
 
 /// How recent a node's last heartbeat must be for its lost services to be
 /// restored: the window after which a node counts as stale

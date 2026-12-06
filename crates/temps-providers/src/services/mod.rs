@@ -17,6 +17,7 @@ use temps_entities::{external_services, nodes};
 use temps_core::EncryptionService;
 
 mod cluster_state;
+pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
@@ -43,6 +44,7 @@ pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
 pub(crate) use manager::record_wal_outcome;
+pub use manager::FinishedMemberRemovals;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
@@ -69,6 +71,7 @@ pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use manager::{LostClusterMember, LostMemberSweep};
 pub use manager::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
