@@ -278,6 +278,10 @@ impl SafetyChecker {
     /// One pass over running experiments, or `None` when another process
     /// holds the checker's leader lock.
     pub async fn tick(&self, now: DateTime<Utc>) -> Result<Option<TickOutcome>, InsightsError> {
+        // Every process refreshes what its ingest records, leader or not:
+        // an experiment started or stopped through another server reaches
+        // this one's exposure recorder here.
+        self.service.refresh_running().await;
         let db = self.service.db.clone();
         // The lock lives as long as this transaction, which only holds it:
         // the checks run on their own connections.
@@ -311,7 +315,6 @@ impl SafetyChecker {
 
     async fn check_running(&self, now: DateTime<Utc>) -> Result<TickOutcome, InsightsError> {
         let db = self.service.db.clone();
-        self.service.refresh_running().await;
         let running = experiments::Entity::find()
             .filter(experiments::Column::Status.eq(ExperimentStatus::Running.as_str()))
             .order_by(

@@ -22,7 +22,7 @@ use temps_flags::services::flag_service::{parse_rules, CreateFlag, SetRules};
 use temps_flags::{FlagRule, FlagService, FlagValueType, FlagVariant, RuleServe, VariantWeight};
 use tokio::sync::mpsc;
 
-use super::exposure::{write_batch, ExposureRecorder, ExposureRow};
+use super::exposure::{write_batch, ExposureRecorder, ExposureRow, RunningIndex};
 use super::safety::SafetyChecker;
 use super::service::ExperimentService;
 use super::types::*;
@@ -853,4 +853,48 @@ async fn only_the_process_holding_the_leader_lock_checks() {
         .expect("tick")
         .expect("leader");
     assert_eq!(outcome.checked, vec![id]);
+}
+
+#[tokio::test]
+async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (project_id, _, service, _) = running_experiment(&db, "follower", real).await;
+    // This process has not seen the experiment start (another server
+    // started it), so it records none of its exposures yet.
+    service.recorder().replace(RunningIndex::new());
+    let checker = SafetyChecker::new(
+        service.clone(),
+        Arc::new(Notifications::default()),
+        Arc::new(NoopAuditLogger),
+    );
+    let other = db.begin().await.expect("begin");
+    other
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [super::safety::SAFETY_CHECKER_LOCK.into()],
+        ))
+        .await
+        .expect("lock");
+    assert_eq!(checker.tick(Utc::now()).await.expect("tick"), None);
+    other.commit().await.expect("release");
+
+    let recorder = service.recorder();
+    let offered = recorder.accepted() + recorder.dropped();
+    recorder.offer(FlagExposure {
+        project_id,
+        visitor_id: 1,
+        flag_key: "checkout-button",
+        variant: "test",
+        at: Utc::now(),
+    });
+    assert_eq!(
+        recorder.accepted() + recorder.dropped(),
+        offered + 1,
+        "the tick refreshed the running experiments though it did not lead"
+    );
 }
