@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use temps_analytics_funnels::goals::{AnalyticsGoalError, AnalyticsGoalService};
@@ -40,7 +40,14 @@ const MAX_NAME_LEN: usize = 200;
 const MAX_TEXT_LEN: usize = 2_000;
 /// How long a stop holds its claim before another may take it over, for a
 /// process that died mid-stop.
-const STOP_CLAIM_SECS: i64 = 300;
+pub(super) const STOP_CLAIM_SECS: i64 = 300;
+
+/// What a stop sets out to do, recorded when it claims the experiment.
+struct StopIntent {
+    outcome: ExperimentStatus,
+    reason: Option<String>,
+    serve_control: bool,
+}
 
 pub struct ExperimentService {
     pub(super) db: Arc<DatabaseConnection>,
@@ -744,18 +751,26 @@ impl ExperimentService {
 
     /// Move a running experiment (or one whose earlier stop failed or whose
     /// stopper died) to `stopping`. Only one stop holds the claim.
+    /// Claim the experiment and record what the stop sets out to do, so a
+    /// stop that fails part way can be resumed the same way.
     async fn claim_stop(
         &self,
         project_id: i32,
         experiment_id: i32,
+        intent: &StopIntent,
         now: DateTime<Utc>,
     ) -> Result<(), InsightsError> {
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE experiments SET status = 'stopping', stop_claimed_at = {now}, updated_at = {now} \
+            "UPDATE experiments SET status = 'stopping', stop_claimed_at = {now}, \
+                 stop_outcome = {outcome}, stop_reason = {reason}, \
+                 stop_serve_control = stop_serve_control OR {serve}, updated_at = {now} \
              WHERE id = {id} AND project_id = {p} AND (status = 'running' OR ( \
                  status = 'stopping' AND (stop_claimed_at IS NULL OR stop_claimed_at < {stale})))",
             now = b.push(now),
+            outcome = b.push(intent.outcome.as_str()),
+            reason = b.push(intent.reason.clone()),
+            serve = b.push(intent.serve_control),
             id = b.push(experiment_id),
             p = b.push(project_id),
             stale = b.push(now - Duration::seconds(STOP_CLAIM_SECS)),
@@ -910,7 +925,16 @@ impl ExperimentService {
                 ));
             }
         }
-        self.claim_stop(project_id, experiment_id, now).await?;
+        // A stop that was asked to serve the control keeps doing so when
+        // resumed, whoever resumes it.
+        let serve_control = serve_control || model.stop_serve_control;
+        let intent = StopIntent {
+            outcome,
+            reason: reason.clone(),
+            serve_control,
+        };
+        self.claim_stop(project_id, experiment_id, &intent, now)
+            .await?;
         let finished = self
             .finish_stop(
                 project_id,
@@ -935,6 +959,29 @@ impl ExperimentService {
             "Experiment ended"
         );
         self.get(project_id, experiment_id).await
+    }
+
+    /// Stops that failed part way and are no longer claimed (released, or
+    /// claimed longer ago than a stop can take), oldest first.
+    pub(super) async fn stalled_stops(
+        &self,
+        now: DateTime<Utc>,
+        limit: u64,
+    ) -> Result<Vec<experiments::Model>, InsightsError> {
+        let stale = now - Duration::seconds(STOP_CLAIM_SECS);
+        experiments::Entity::find()
+            .filter(experiments::Column::Status.eq(ExperimentStatus::Stopping.as_str()))
+            .filter(
+                Condition::any()
+                    .add(experiments::Column::StopClaimedAt.is_null())
+                    .add(experiments::Column::StopClaimedAt.lt(stale)),
+            )
+            .order_by_asc(experiments::Column::UpdatedAt)
+            .order_by_asc(experiments::Column::Id)
+            .limit(limit)
+            .all(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(0, "list stalled experiment stops"))
     }
 
     /// Delete an experiment that is not running, with its exposures.
@@ -1084,6 +1131,8 @@ mod tests {
             stop_reason: None,
             replaced_rules: None,
             stop_claimed_at: None,
+            stop_outcome: None,
+            stop_serve_control: false,
             breach_notified_at: None,
             safety_checked_at: None,
             created_by: None,

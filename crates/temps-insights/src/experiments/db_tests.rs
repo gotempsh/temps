@@ -481,6 +481,9 @@ async fn a_definition_must_name_what_the_project_has() {
 struct FailingFlags {
     inner: Arc<FlagService>,
     fail: std::sync::atomic::AtomicBool,
+    /// Reading the flag fails too: a stop that fails before it records or
+    /// changes anything.
+    fail_get: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -491,6 +494,12 @@ impl super::flags::ExperimentFlags for FailingFlags {
         key: &str,
     ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
     {
+        if self.fail_get.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(temps_flags::FlagError::NotFound {
+                project_id,
+                key: format!("{key} (injected failure)"),
+            });
+        }
         self.inner.get(project_id, key).await
     }
 
@@ -664,6 +673,7 @@ async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
     let failing = Arc::new(FailingFlags {
         inner: real.clone(),
         fail: std::sync::atomic::AtomicBool::new(true),
+        fail_get: std::sync::atomic::AtomicBool::new(false),
     });
     let (project_id, experiment_id, service, split) =
         running_experiment(&db, "stop-retry", failing.clone()).await;
@@ -1015,4 +1025,69 @@ async fn an_update_does_not_change_an_experiment_started_since_its_check() {
     let now = service.get(project_id, id).await.expect("get");
     assert_eq!(now.status, ExperimentStatus::Running);
     assert_eq!(now.name, "Checkout button");
+}
+
+#[tokio::test]
+async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let failing = Arc::new(FailingFlags {
+        inner: real.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        fail_get: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (project_id, experiment_id, service, _) =
+        running_experiment(&db, "stop-resume", failing.clone()).await;
+    let now = Utc::now();
+
+    // The stop fails before it records or switches anything.
+    failing
+        .fail_get
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    service
+        .end(
+            project_id,
+            experiment_id,
+            ExperimentStatus::Stopped,
+            Some("Automatic stop: error rate up".into()),
+            true,
+            now,
+        )
+        .await
+        .expect_err("injected failure");
+    let midway = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(midway.status, ExperimentStatus::Stopping);
+    assert!(midway.replaced_rules.unwrap_or_default().is_empty());
+    failing
+        .fail_get
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // The next tick finishes it as it set out to: stopped, on the control.
+    let checker = SafetyChecker::new(
+        service.clone(),
+        Arc::new(Notifications::default()),
+        Arc::new(NoopAuditLogger),
+    );
+    let outcome = checker
+        .tick(now + Duration::minutes(1))
+        .await
+        .expect("tick")
+        .expect("leader");
+    assert_eq!(outcome.resumed, vec![experiment_id]);
+    let stopped = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(stopped.status, ExperimentStatus::Stopped);
+    assert_eq!(
+        stopped.stop_reason.as_deref(),
+        Some("Automatic stop: error rate up")
+    );
+    assert_eq!(stopped.replaced_rules.unwrap_or_default().len(), 1);
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(
+        flag.environments[0].value,
+        Some(serde_json::json!("control"))
+    );
+    assert_eq!(parse_rules(&flag.environments[0]), Some(vec![]));
 }

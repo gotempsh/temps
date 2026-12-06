@@ -40,6 +40,12 @@ pub struct Model {
     /// When a stop claimed the experiment; `None` once it ended, or when a
     /// stop failed part way and released it for a retry.
     pub stop_claimed_at: Option<DBDateTime>,
+    /// The outcome a stop set out to record, `stopped` or `completed`,
+    /// kept while it is `stopping` so a resumed stop finishes the same way.
+    pub stop_outcome: Option<String>,
+    /// Whether the stop serves the control in every environment; once set
+    /// it stays set, so a resumed stop never leaves a variant on.
+    pub stop_serve_control: bool,
     /// When a safety breach was last notified, so it is notified once.
     pub breach_notified_at: Option<DBDateTime>,
     /// When the safety checker last looked at it; each tick takes the

@@ -85,6 +85,43 @@ pub struct TickOutcome {
     pub completed: Vec<i32>,
     pub stopped: Vec<i32>,
     pub notified: Vec<i32>,
+    /// Stops that had failed part way, finished by this tick.
+    pub resumed: Vec<i32>,
+}
+
+/// The audit entry for a stop the checker finished after it failed part
+/// way. There is no user: the checker acted, on the stop's recorded intent.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExperimentStopResumedAudit {
+    pub project_id: i32,
+    pub experiment_id: i32,
+    pub flag_key: String,
+    pub outcome: &'static str,
+    pub reason: Option<String>,
+    pub served_control: bool,
+    pub environments_replaced: Vec<i32>,
+}
+
+impl AuditOperation for ExperimentStopResumedAudit {
+    fn operation_type(&self) -> String {
+        "EXPERIMENT_STOP_RESUMED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        None
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        None
+    }
+
+    fn user_agent(&self) -> &str {
+        "temps-experiment-safety-checker"
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
 }
 
 fn settings_response(
@@ -315,6 +352,11 @@ impl SafetyChecker {
 
     async fn check_running(&self, now: DateTime<Utc>) -> Result<TickOutcome, InsightsError> {
         let db = self.service.db.clone();
+        let mut outcome = TickOutcome::default();
+        // A failure to list them does not keep the running ones unchecked.
+        if let Err(e) = self.resume_stalled_stops(now, &mut outcome).await {
+            error!(error = %e, "Failed to resume stalled experiment stops");
+        }
         let running = experiments::Entity::find()
             .filter(experiments::Column::Status.eq(ExperimentStatus::Running.as_str()))
             .order_by(
@@ -327,7 +369,6 @@ impl SafetyChecker {
             .all(db.as_ref())
             .await
             .map_err(InsightsError::db(0, "list running experiments"))?;
-        let mut outcome = TickOutcome::default();
         for model in running {
             let (project_id, experiment_id) = (model.project_id, model.id);
             outcome.checked.push(experiment_id);
@@ -366,6 +407,89 @@ impl SafetyChecker {
             }
         }
         Ok(outcome)
+    }
+
+    /// Finish the stops that failed part way (a flag write that failed, a
+    /// process that died) and are no longer claimed, as each set out to:
+    /// otherwise an environment could keep serving a variant the stop was
+    /// switching off, with nothing retrying it.
+    async fn resume_stalled_stops(
+        &self,
+        now: DateTime<Utc>,
+        outcome: &mut TickOutcome,
+    ) -> Result<(), InsightsError> {
+        for model in self.service.stalled_stops(now, self.per_tick).await? {
+            let (project_id, experiment_id) = (model.project_id, model.id);
+            let ended_as = model
+                .stop_outcome
+                .as_deref()
+                .and_then(ExperimentStatus::parse)
+                .unwrap_or(ExperimentStatus::Stopped);
+            let stopped = match self
+                .service
+                .end(
+                    project_id,
+                    experiment_id,
+                    ended_as,
+                    model.stop_reason.clone(),
+                    model.stop_serve_control,
+                    now,
+                )
+                .await
+            {
+                Ok(stopped) => stopped,
+                Err(e) => {
+                    error!(project_id, experiment_id, error = %e, "Failed to resume a stalled experiment stop");
+                    continue;
+                }
+            };
+            let audit = ExperimentStopResumedAudit {
+                project_id,
+                experiment_id,
+                flag_key: stopped.flag_key.clone(),
+                outcome: ended_as.as_str(),
+                reason: model.stop_reason.clone(),
+                served_control: model.stop_serve_control,
+                environments_replaced: stopped
+                    .replaced_rules
+                    .iter()
+                    .flatten()
+                    .map(|r| r.environment_id)
+                    .collect(),
+            };
+            if let Err(e) = self.audit.create_audit_log(&audit).await {
+                warn!(project_id, experiment_id, error = %e, "Failed to audit a resumed experiment stop");
+            }
+            let served = if model.stop_serve_control {
+                format!(
+                    " Flag '{}' now serves '{}' in every environment; the replaced rules are kept on the experiment.",
+                    stopped.flag_key, stopped.control_variant
+                )
+            } else {
+                String::new()
+            };
+            self.notify(
+                format!("Experiment '{}' finished stopping", stopped.name),
+                format!(
+                    "An earlier stop failed part way and was retried: {}.{served}",
+                    model.stop_reason.as_deref().unwrap_or("planned end reached")
+                ),
+                HashMap::from([
+                    ("project_id".to_string(), project_id.to_string()),
+                    ("experiment_id".to_string(), experiment_id.to_string()),
+                    ("action".to_string(), "stop_resumed".to_string()),
+                ]),
+            )
+            .await;
+            info!(
+                project_id,
+                experiment_id,
+                outcome = ended_as.as_str(),
+                "Resumed an experiment stop that had failed part way"
+            );
+            outcome.resumed.push(experiment_id);
+        }
+        Ok(())
     }
 
     async fn check_one(

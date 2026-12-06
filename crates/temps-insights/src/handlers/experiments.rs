@@ -694,6 +694,8 @@ mod tests {
                 {"environment_id": 7, "rules": [], "value_json": "\"green\""}
             ])),
             stop_claimed_at: None,
+            stop_outcome: None,
+            stop_serve_control: false,
             breach_notified_at: None,
             safety_checked_at: None,
             created_by: None,

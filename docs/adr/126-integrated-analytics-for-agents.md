@@ -330,9 +330,18 @@ bounded query per rule per tick, never on ingest.
   per process and reported in every experiment's results. The safety
   checker runs every five minutes in one process at a time (it holds a
   PostgreSQL advisory lock for the tick, `pg_try_advisory_xact_lock`, and a
-  process that cannot take it skips the tick), and takes at most 200
+  process that cannot take it skips the tick; every process still reloads
+  its running experiments each tick, so its recorder sees experiments
+  started through another server), and takes at most 200
   running experiments per tick, least recently checked first
-  (`safety_checked_at`), so every one is reached however many run. "Enough data" for a safety breach is the project's
+  (`safety_checked_at`), so every one is reached however many run. A stop
+  claims the experiment (`stopping`) and records what it set out to do
+  (`stop_outcome`, `stop_reason`, `stop_serve_control`); one that fails
+  part way releases its claim, and each tick first finishes such stops
+  (released, or claimed more than five minutes ago) as recorded, with an
+  `EXPERIMENT_STOP_RESUMED` audit entry and a notification. Update and
+  delete write only while the experiment is still a draft (or, for
+  delete, not running), so a start between the check and the write wins. "Enough data" for a safety breach is the project's
   `min_exposed_per_variant` (default and lowest 100) on both sides. An
   error-rate breach also needs at least 5 visitors with an error on the
   treatment and the lower bound of Newcombe's hybrid score interval of the
@@ -347,7 +356,7 @@ bounded query per rule per tick, never on ingest.
   `flags:write` (`flags:delete` to delete) because they change the flag;
   reads need `analytics:read`, except the flag rules a stop replaced
   (`replaced_rules`), which are the flag's targeting and come back `null`
-  without `flags:read`. The AI cost check is reported unavailable,
+  without `flags:read`, in write responses too. The AI cost check is reported unavailable,
   pointing at the cost per person of D8; comparing it per variant needs its
   own threshold column and is left for later. A funnel as the
   primary metric counts a visitor who completed it in a session that
