@@ -464,6 +464,31 @@ struct BucketRow {
     count: u64,
 }
 
+/// One exported event; see [`crate::types::ExportEvent`].
+#[derive(Row, Deserialize)]
+struct EventPageRow {
+    event_id: i64,
+    ts_ms: i64,
+    environment_id: Option<i32>,
+    session_id: String,
+    visitor_id: Option<i32>,
+    event_type: String,
+    event_name: String,
+    pathname: String,
+    page_title: String,
+    referrer_hostname: String,
+    channel: String,
+    utm_source: String,
+    utm_medium: String,
+    utm_campaign: String,
+    browser: String,
+    operating_system: String,
+    device_type: String,
+    country: String,
+    language: String,
+    props: String,
+}
+
 #[derive(Row, Deserialize)]
 struct ScalarU64 {
     value: u64,
@@ -1069,6 +1094,83 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .map(|r| VisitorBucket {
                 bucket_start_secs: r.b.saturating_mul(q.bucket_secs),
                 visitors: r.visitors as i64,
+            })
+            .collect())
+    }
+
+    async fn query_event_page(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+    ) -> Result<Vec<crate::types::ExportEvent>, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        // The sort key is (project_id, timestamp, event_name, event_id), so
+        // a page is a range read in order; FINAL folds re-ingested rows.
+        let sql = format!(
+            "SELECT event_id, toUnixTimestamp64Milli(timestamp) AS ts_ms, environment_id, \
+                    session_id, visitor_id, toString(event_type) AS event_type, \
+                    toString(event_name) AS event_name, pathname, page_title, referrer_hostname, \
+                    toString(channel) AS channel, toString(utm_source) AS utm_source, \
+                    toString(utm_medium) AS utm_medium, toString(utm_campaign) AS utm_campaign, \
+                    toString(browser) AS browser, toString(operating_system) AS operating_system, \
+                    toString(device_type) AS device_type, toString(country) AS country, \
+                    toString(language) AS language, props \
+             FROM events FINAL \
+             WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+               AND timestamp < fromUnixTimestamp64Milli(?) \
+               AND (? = 0 OR environment_id = ?) AND (? = 0 OR event_name = ?) \
+               AND (? = 1 OR is_crawler = 0) \
+               AND (? = 0 OR (timestamp, event_id) > (fromUnixTimestamp64Milli(?), ?)) \
+             ORDER BY timestamp, event_id \
+             LIMIT {}",
+            q.limit
+        );
+        let (after_flag, after_ms, after_id) = match q.after {
+            Some((at, id)) => (1i32, to_unix_milli(at), id),
+            None => (0, 0, 0),
+        };
+        let rows = self
+            .client
+            .query(&sql)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.start))
+            .bind(to_unix_milli(q.end))
+            .bind(i32::from(q.scope.environment_id.is_some()))
+            .bind(q.scope.environment_id.unwrap_or(0))
+            .bind(i32::from(q.event_name.is_some()))
+            .bind(q.event_name.clone().unwrap_or_default())
+            .bind(i32::from(q.include_crawlers))
+            .bind(after_flag)
+            .bind(after_ms)
+            .bind(after_id)
+            .fetch_all::<EventPageRow>()
+            .await
+            .map_err(|e| ch_err("query_event_page", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                crate::types::ExportEvent {
+                    id: r.event_id,
+                    timestamp: from_unix_milli(r.ts_ms),
+                    environment_id: r.environment_id,
+                    session_id: Some(r.session_id),
+                    visitor_id: r.visitor_id,
+                    event_type: r.event_type,
+                    event_name: Some(r.event_name),
+                    pathname: r.pathname,
+                    page_title: Some(r.page_title),
+                    referrer_hostname: Some(r.referrer_hostname),
+                    channel: Some(r.channel),
+                    utm_source: Some(r.utm_source),
+                    utm_medium: Some(r.utm_medium),
+                    utm_campaign: Some(r.utm_campaign),
+                    browser: Some(r.browser),
+                    operating_system: Some(r.operating_system),
+                    device_type: Some(r.device_type),
+                    country: Some(r.country),
+                    language: Some(r.language),
+                    properties: Some(r.props),
+                }
+                .normalized()
             })
             .collect())
     }
@@ -2910,6 +3012,59 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode} mode: second pass failed: {e}"));
             assert!(again.applied.is_empty(), "{mode} mode");
         }
+    }
+
+    /// Same seed and expectations as
+    /// `event_pages_resume_after_the_last_event_without_gaps` on Timescale.
+    #[tokio::test]
+    async fn ch_event_pages_match_the_timescale_export() {
+        use crate::services::events_service::tests::{
+            all_event_pages, assert_event_page_expectations, EVENT_PAGE_SEED,
+        };
+        use crate::services::queries::EventPageSpec;
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let start = now - Duration::hours(1);
+        let rows: Vec<SeedRow> = EVENT_PAGE_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (session, secs, name, crawler, props))| {
+                let mut row = make_row(
+                    n as i64 + 1,
+                    41,
+                    session,
+                    None,
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    (start + Duration::seconds(*secs)).timestamp_millis(),
+                );
+                row.is_crawler = u8::from(*crawler);
+                if let Some(p) = props {
+                    row.props = p.to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let spec = |event_name: Option<&str>| EventPageSpec {
+            scope: AnalyticsScope::project(41),
+            start,
+            end: now,
+            event_name: event_name.map(str::to_string),
+            include_crawlers: false,
+            after: None,
+            limit: 2,
+        };
+        let all = all_event_pages(&backend, spec(None)).await;
+        let page_views = all_event_pages(&backend, spec(Some("page_view"))).await;
+        assert_event_page_expectations(&all, &page_views);
     }
 
     /// Same seed and expectations as

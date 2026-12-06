@@ -18,10 +18,11 @@ pub use clickhouse_backend::ClickHouseEventsBackend;
 pub use events_service::*;
 pub use queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, AnalyticsScope, DashboardProjectsSpec,
-    EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec,
-    PropertyBreakdownSpec, PropertyTimelineSpec, RetentionSpec, RetentionSplit, SessionBounceSpec,
-    SessionEventsSpec, TimeRange, UniqueCountsSpec, VisitorBucketsSpec, MAX_RETENTION_COHORTS,
-    MAX_RETENTION_PERIODS, RETENTION_PERIOD_SECS,
+    EventPageSpec, EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec,
+    HourlyVisitsSpec, PropertyBreakdownSpec, PropertyTimelineSpec, RetentionSpec, RetentionSplit,
+    SessionBounceSpec, SessionEventsSpec, TimeRange, UniqueCountsSpec, VisitorBucketsSpec,
+    MAX_EVENT_PAGE_DAYS, MAX_EVENT_PAGE_ROWS, MAX_RETENTION_COHORTS, MAX_RETENTION_PERIODS,
+    RETENTION_PERIOD_SECS,
 };
 pub use traits::AnalyticsEvents;
 pub use user_agent::*;

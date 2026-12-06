@@ -4550,6 +4550,7 @@ View project analytics
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
 - `retention` - Weekly cohorts and the share of visitors returning each week after
 - `saved` - Analytics questions kept to run again, each with the path that answers it now
+- `export` - Download events, a breakdown or a funnel as CSV
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -5290,6 +5291,64 @@ Delete a saved insight (no data is deleted)
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
+
+### `analytics export`
+
+Download events, a breakdown or a funnel as CSV
+
+**Subcommands:**
+
+- `events` - Every event, oldest first, streamed (at most 1,000,000)
+- `breakdown` - Top values of a property (country, browser, utm_source, pathname, ...)
+- `funnel` - A funnel's steps: completions, conversion, drop-off
+
+#### `analytics export events`
+
+Every event, oldest first, streamed (at most 1,000,000)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start <iso>` | Period start (default 30 days before --end; at most 366 days) | - | No |
+| `--end <iso>` | Period end (default now) | - | No |
+| `--environment <id>` | Only this environment | - | No |
+| `-o, --output <file>` | Write the CSV to a file instead of stdout | - | No |
+| `--event <name>` | Only events with this name | - | No |
+| `--crawlers` | Include crawler traffic | - | No |
+| `--max-rows <n>` | Stop after this many events (default and most 1000000) | - | No |
+
+#### `analytics export breakdown <property>`
+
+Top values of a property (country, browser, utm_source, pathname, ...)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start <iso>` | Period start (default 30 days before --end; at most 366 days) | - | No |
+| `--end <iso>` | Period end (default now) | - | No |
+| `--environment <id>` | Only this environment | - | No |
+| `-o, --output <file>` | Write the CSV to a file instead of stdout | - | No |
+| `--event <name>` | Only events with this name | - | No |
+| `--level <level>` | Count events, sessions, visitors (default events) | - | No |
+| `--limit <n>` | Values, 1 to 100 (default 100) | - | No |
+
+#### `analytics export funnel <funnel-id>`
+
+A funnel's steps: completions, conversion, drop-off
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start <iso>` | Period start (default 30 days before --end; at most 366 days) | - | No |
+| `--end <iso>` | Period end (default now) | - | No |
+| `--environment <id>` | Only this environment | - | No |
+| `-o, --output <file>` | Write the CSV to a file instead of stdout | - | No |
 
 ### `analytics overview` (alias: `o`)
 

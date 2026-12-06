@@ -22519,7 +22519,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split' | 'saved_insights';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split' | 'saved_insights' | 'csv_export';
 
 export type InsightsResponse = {
     count: number;
@@ -97753,6 +97753,201 @@ export type StopExperimentResponses = {
 };
 
 export type StopExperimentResponse = StopExperimentResponses[keyof StopExperimentResponses];
+
+export type ExportBreakdownCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * The property to group by, e.g. `country` or `utm_source`.
+         */
+        group_by: PropertyColumn;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        event_name?: string;
+        /**
+         * `events` (default), `sessions` or `visitors`.
+         */
+        aggregation_level?: AggregationLevel;
+        environment_id?: number;
+        /**
+         * Values, 1 to 100. Default 100.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/exports/breakdown.csv';
+};
+
+export type ExportBreakdownCsvErrors = {
+    /**
+     * Invalid window or limit
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportBreakdownCsvResponses = {
+    /**
+     * The breakdown, as CSV
+     */
+    200: string;
+};
+
+export type ExportBreakdownCsvResponse = ExportBreakdownCsvResponses[keyof ExportBreakdownCsvResponses];
+
+export type ExportEventsCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only events with this name, e.g. `signup` or `page_view`.
+         */
+        event_name?: string;
+        environment_id?: number;
+        /**
+         * Include crawler traffic. Default false.
+         */
+        include_crawlers?: boolean;
+        /**
+         * Stop after this many events, 1 to 1,000,000. Default 1,000,000.
+         */
+        max_rows?: number;
+    };
+    url: '/projects/{project_id}/exports/events.csv';
+};
+
+export type ExportEventsCsvErrors = {
+    /**
+     * Invalid window, max_rows or event_name
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Two event exports are already running on this server
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportEventsCsvResponses = {
+    /**
+     * The events, as CSV
+     */
+    200: string;
+};
+
+export type ExportEventsCsvResponse = ExportEventsCsvResponses[keyof ExportEventsCsvResponses];
+
+export type ExportFunnelCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Funnel ID
+         */
+        funnel_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/exports/funnels/{funnel_id}';
+};
+
+export type ExportFunnelCsvErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No funnel with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportFunnelCsvResponses = {
+    /**
+     * The funnel's steps, as CSV
+     */
+    200: string;
+};
+
+export type ExportFunnelCsvResponse = ExportFunnelCsvResponses[keyof ExportFunnelCsvResponses];
 
 export type ListRemoteExternalImagesData = {
     body?: never;

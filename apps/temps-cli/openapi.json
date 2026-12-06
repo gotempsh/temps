@@ -47651,7 +47651,8 @@
           "what_changed",
           "retention",
           "retention_error_split",
-          "saved_insights"
+          "saved_insights",
+          "csv_export"
         ],
         "type": "string"
       },
@@ -184726,6 +184727,335 @@
         "tags": [
           "Experiments"
         ]
+      }
+    },
+    "/projects/{project_id}/exports/breakdown.csv": {
+      "get": {
+        "description": "The top values (1 to 100, default 100) of one property over at most 366\ndays (default the last 30), with their count and percentage: the same\nnumbers as `get_property_breakdown`. Example:\n`GET /projects/12/exports/breakdown.csv?group_by=country&aggregation_level=visitors`.",
+        "operationId": "export_breakdown_csv",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The property to group by, e.g. `country` or `utm_source`.",
+            "in": "query",
+            "name": "group_by",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PropertyColumn"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 30 days before `end`. At most 366 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "event_name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`events` (default), `sessions` or `visitors`.",
+            "in": "query",
+            "name": "aggregation_level",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AggregationLevel"
+            }
+          },
+          {
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Values, 1 to 100. Default 100.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The breakdown, as CSV"
+          },
+          "400": {
+            "description": "Invalid window or limit"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download a property breakdown as CSV.",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/exports/events.csv": {
+      "get": {
+        "description": "One row per event, oldest first, in pages of 5,000, over at most 366\ndays (default the last 30) and at most `max_rows` events (default and\nmost 1,000,000). If the file has exactly `max_rows` rows, more events\nremain: export again from the last row's timestamp. Columns: id,\ntimestamp, environment_id, session_id, visitor_id, event_type,\nevent_name, pathname, page_title, referrer_hostname, channel,\nutm_source, utm_medium, utm_campaign, browser, operating_system,\ndevice_type, country, language, properties (JSON). Query strings, full\nURLs and user agents are left out. Text a spreadsheet would run as a\nformula is prefixed with `'`. Two exports run at once per server; a\nthird gets 429. A failure after the first page ends the body early\ninstead of finishing it. Example:\n`GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.",
+        "operationId": "export_events_csv",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 30 days before `end`. At most 366 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only events with this name, e.g. `signup` or `page_view`.",
+            "in": "query",
+            "name": "event_name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Include crawler traffic. Default false.",
+            "in": "query",
+            "name": "include_crawlers",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Stop after this many events, 1 to 1,000,000. Default 1,000,000.",
+            "in": "query",
+            "name": "max_rows",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The events, as CSV"
+          },
+          "400": {
+            "description": "Invalid window, max_rows or event_name"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "429": {
+            "description": "Two event exports are already running on this server"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download the project's events as CSV, streamed.",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/exports/funnels/{funnel_id}": {
+      "get": {
+        "description": "One row per step over at most 366 days (default the last 30):\ncompletions, conversion from the previous step, drop-off and average\ntime to complete. Example: `GET /projects/12/exports/funnels/3`.",
+        "operationId": "export_funnel_csv",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Funnel ID",
+            "in": "path",
+            "name": "funnel_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 30 days before `end`. At most 366 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The funnel's steps, as CSV"
+          },
+          "400": {
+            "description": "Invalid window"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "No funnel with this id in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download a funnel's steps as CSV.",
+        "tags": [
+          "Insights"
+        ],
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/external-images": {

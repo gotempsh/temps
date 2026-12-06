@@ -365,6 +365,22 @@ its method and a stable hash, never by its path.
 - **CSV export:** breakdowns, event lists and funnels, streamed in pages of
   5,000 rows, bounded by a period of at most 366 days and at most 1,000,000
   rows, with the permission of the view it exports.
+  *Implemented:* `export_events_csv`, `export_breakdown_csv` and
+  `export_funnel_csv` (`analytics:read`, deployment tokens refused). Events
+  come from a new `AnalyticsEvents::query_event_page` with a Timescale and
+  a ClickHouse implementation checked against one seed: pages of 5,000 in
+  `(timestamp, id)` order, each resumed strictly after the last row, so
+  events sharing a timestamp are neither skipped nor repeated. The first
+  page is read before the response starts, so a bad request or an
+  unreachable store is a Problem; a later failure ends the body early. The
+  next page is read only once the client has taken the previous one, so
+  memory holds one page and a slow reader slows only its own export. Two
+  event exports run at once per server; a third gets 429. Query strings,
+  full URLs and user agents are not exported, and text a spreadsheet would
+  run as a formula is prefixed with `'`. Breakdowns (at most 100 values)
+  and funnels are written in one chunk; a funnel is checked to belong to
+  the project before its metrics are read. The exports are not offered to
+  the assistant.
 
 ### D11. What stays out
 

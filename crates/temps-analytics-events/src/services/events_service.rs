@@ -2758,6 +2758,101 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
             .collect())
     }
 
+    async fn query_event_page(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+    ) -> Result<Vec<crate::types::ExportEvent>, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            id: i64,
+            timestamp: UtcDateTime,
+            environment_id: Option<i32>,
+            session_id: Option<String>,
+            visitor_id: Option<i32>,
+            event_type: String,
+            event_name: Option<String>,
+            pathname: String,
+            page_title: Option<String>,
+            referrer_hostname: Option<String>,
+            channel: Option<String>,
+            utm_source: Option<String>,
+            utm_medium: Option<String>,
+            utm_campaign: Option<String>,
+            browser: Option<String>,
+            operating_system: Option<String>,
+            device_type: Option<String>,
+            country: Option<String>,
+            language: Option<String>,
+            properties: Option<String>,
+        }
+        // `(timestamp, id) > (after)` resumes after the previous page; the
+        // `(project_id, timestamp)` index keeps each page a range read.
+        let sql = format!(
+            r#"
+            SELECT e.id, e.timestamp, e.environment_id, e.session_id, e.visitor_id,
+                   e.event_type, e.event_name, e.pathname, e.page_title, e.referrer_hostname,
+                   e.channel, e.utm_source, e.utm_medium, e.utm_campaign, e.browser,
+                   e.operating_system, e.device_type, ig.country, e.language,
+                   e.props::text AS properties
+            FROM events e
+            LEFT JOIN ip_geolocations ig ON ig.id = e.ip_geolocation_id
+            WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+              AND ($4::int IS NULL OR e.environment_id = $4)
+              AND ($5::text IS NULL OR e.event_name = $5)
+              AND ($6 OR e.is_crawler = false)
+              AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+            ORDER BY e.timestamp, e.id
+            LIMIT {}
+            "#,
+            q.limit
+        );
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                crate::types::ExportEvent {
+                    id: r.id,
+                    timestamp: r.timestamp,
+                    environment_id: r.environment_id,
+                    session_id: r.session_id,
+                    visitor_id: r.visitor_id,
+                    event_type: r.event_type,
+                    event_name: r.event_name,
+                    pathname: r.pathname,
+                    page_title: r.page_title,
+                    referrer_hostname: r.referrer_hostname,
+                    channel: r.channel,
+                    utm_source: r.utm_source,
+                    utm_medium: r.utm_medium,
+                    utm_campaign: r.utm_campaign,
+                    browser: r.browser,
+                    operating_system: r.operating_system,
+                    device_type: r.device_type,
+                    country: r.country,
+                    language: r.language,
+                    properties: r.properties,
+                }
+                .normalized()
+            })
+            .collect())
+    }
+
     async fn query_retention(
         &self,
         q: crate::services::queries::RetentionSpec,
@@ -7540,6 +7635,64 @@ pub(crate) mod tests {
     /// flag variant). Visitor 1 returns in weeks 1 and 2, visitor 2 never
     /// returns, visitor 3 joins in week 1 and returns the week after; the
     /// crawler is left out.
+    /// Events both backends export: `(session, seconds after start, name,
+    /// crawler, properties)`. Two share a timestamp, one is a crawler and
+    /// one falls before the range.
+    pub(crate) const EVENT_PAGE_SEED: [(&str, i64, &str, bool, Option<&str>); 6] = [
+        ("s-1", 10, "page_view", false, None),
+        ("s-2", 20, "signup", false, Some(r#"{"plan":"pro"}"#)),
+        ("s-3", 20, "page_view", false, None),
+        ("s-4", 30, "page_view", true, None),
+        ("s-5", 40, "page_view", false, None),
+        ("s-6", -10, "page_view", false, None),
+    ];
+
+    /// Read every page of `spec` two events at a time, as an export does.
+    pub(crate) async fn all_event_pages(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        spec: crate::services::queries::EventPageSpec,
+    ) -> Vec<crate::types::ExportEvent> {
+        let mut out: Vec<crate::types::ExportEvent> = Vec::new();
+        let mut after = None;
+        loop {
+            let page = events
+                .query_event_page(crate::services::queries::EventPageSpec {
+                    after,
+                    limit: 2,
+                    ..spec.clone()
+                })
+                .await
+                .expect("event page");
+            let done = page.len() < 2;
+            after = page.last().map(|e| (e.timestamp, e.id));
+            out.extend(page);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    /// What both backends must export for [`EVENT_PAGE_SEED`]: every event,
+    /// then page views only.
+    pub(crate) fn assert_event_page_expectations(
+        all: &[crate::types::ExportEvent],
+        page_views: &[crate::types::ExportEvent],
+    ) {
+        let sessions = |events: &[crate::types::ExportEvent]| {
+            events
+                .iter()
+                .map(|e| e.session_id.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sessions(all), ["s-1", "s-2", "s-3", "s-5"]);
+        assert_eq!(sessions(page_views), ["s-1", "s-3", "s-5"]);
+        assert_eq!(all[1].event_name.as_deref(), Some("signup"));
+        assert_eq!(all[1].properties.as_deref(), Some(r#"{"plan":"pro"}"#));
+        assert_eq!(all[0].properties, None);
+        assert_eq!(all[0].pathname, "/");
+        assert!(all[1].id < all[2].id, "ties are ordered by id");
+    }
+
     pub(crate) const RETENTION_SEED: [(u8, &str, i64, bool, Option<&str>); 9] = [
         (1, "page_view", 1, false, None),
         (1, "flag_exposure", 1, false, Some("test")),
@@ -7600,6 +7753,103 @@ pub(crate) mod tests {
                 cell(1, None, 1, 1),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn event_pages_resume_after_the_last_event_without_gaps() {
+        use crate::services::queries::{AnalyticsScope, EventPageSpec};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::hours(1);
+        let project = projects::ActiveModel {
+            name: Set("event-pages".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("event-pages".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        for (session, secs, name, crawler, props) in EVENT_PAGE_SEED {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(props.map(|p| serde_json::from_str(p).expect("props"))),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/?token=secret".to_string()),
+                timestamp: Set(start + chrono::Duration::seconds(secs)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |event_name: Option<&str>| EventPageSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            end: now,
+            event_name: event_name.map(str::to_string),
+            include_crawlers: false,
+            after: None,
+            limit: 2,
+        };
+        let all = all_event_pages(&service, spec(None)).await;
+        let page_views = all_event_pages(&service, spec(Some("page_view"))).await;
+        assert_event_page_expectations(&all, &page_views);
+
+        let with_crawlers = all_event_pages(
+            &service,
+            EventPageSpec {
+                include_crawlers: true,
+                ..spec(None)
+            },
+        )
+        .await;
+        assert_eq!(with_crawlers.len(), 5);
+        let too_long = service
+            .query_event_page(EventPageSpec {
+                start: now - chrono::Duration::days(367),
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_long, Err(EventsError::Validation(m)) if m.contains("366 days")));
+        let too_big = service
+            .query_event_page(EventPageSpec {
+                limit: 5_001,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_big, Err(EventsError::Validation(_))));
     }
 
     #[tokio::test]

@@ -18,14 +18,14 @@ use async_trait::async_trait;
 
 use crate::services::events_service::EventsError;
 use crate::services::queries::{
-    ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
-    EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, RetentionSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
-    VisitorBucketsSpec,
+    ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventPageSpec,
+    EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec,
+    PropertyBreakdownSpec, PropertyTimelineSpec, RetentionSpec, SessionBounceSpec,
+    SessionEventsSpec, UniqueCountsSpec, VisitorBucketsSpec,
 };
 use crate::types::{
     AggregatedBucketsResponse, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
-    EventCount, EventTimeline, EventTypeBreakdown, PropertyBreakdownResponse,
+    EventCount, EventTimeline, EventTypeBreakdown, ExportEvent, PropertyBreakdownResponse,
     PropertyTimelineResponse, RetentionMatrix, SessionBounceCounts, UniqueCountsResponse,
     VisitorBucket,
 };
@@ -115,4 +115,9 @@ pub trait AnalyticsEvents: Send + Sync {
 
     /// Weekly retention cohorts (ADR-126 D10); see [`RetentionSpec`].
     async fn query_retention(&self, q: RetentionSpec) -> Result<RetentionMatrix, EventsError>;
+
+    /// One page of raw events in `(timestamp, id)` order, for export
+    /// (ADR-126 D10); see [`EventPageSpec`]. Rows come back through
+    /// [`ExportEvent::normalized`], so both backends print the same CSV.
+    async fn query_event_page(&self, q: EventPageSpec) -> Result<Vec<ExportEvent>, EventsError>;
 }

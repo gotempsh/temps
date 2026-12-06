@@ -32,6 +32,7 @@ import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
 import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
 import { registerAnalyticsRetentionCommands } from './retention.js'
 import { registerAnalyticsSavedCommands } from './saved.js'
+import { registerAnalyticsExportCommands } from './export.js'
 import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
@@ -59,6 +60,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsWhatChangedCommands(analytics)
   registerAnalyticsRetentionCommands(analytics)
   registerAnalyticsSavedCommands(analytics)
+  registerAnalyticsExportCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -544,6 +546,10 @@ Examples:
   Save a question to run again, then read the path that answers it now:
   $ temps analytics saved create -p my-site --name "Errors this week" --definition '{"kind":"what_changed","metric":"error_rate","window_hours":168}'
   $ temps analytics saved list -p my-site
+
+  Download as CSV (streamed, safe to open in a spreadsheet):
+  $ temps analytics export events -p my-site --start 2026-11-01T00:00:00Z -o events.csv
+  $ temps analytics export breakdown country -p my-site --level visitors -o countries.csv
 
   AI cost per customer and plan (gateway requests tagged user:<user id>):
   $ temps analytics ai-cost -p my-site --plan pro

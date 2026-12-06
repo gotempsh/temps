@@ -14648,6 +14648,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clickhouse",
+ "futures-util",
  "hex",
  "sea-orm 1.1.20",
  "serde",

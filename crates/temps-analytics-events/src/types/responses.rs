@@ -195,3 +195,71 @@ pub struct DashboardProjectsAnalyticsResponse {
     /// Map of project_id -> analytics data
     pub projects: HashMap<String, ProjectDashboardAnalytics>,
 }
+
+/// One raw event as exported (ADR-126 D10). Query strings, full URLs, user
+/// agents and IP-derived detail finer than the country are left out: they
+/// can carry tokens or identify a person beyond what analytics shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExportEvent {
+    pub id: i64,
+    pub timestamp: UtcDateTime,
+    pub environment_id: Option<i32>,
+    pub session_id: Option<String>,
+    pub visitor_id: Option<i32>,
+    pub event_type: String,
+    pub event_name: Option<String>,
+    pub pathname: String,
+    pub page_title: Option<String>,
+    pub referrer_hostname: Option<String>,
+    pub channel: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub browser: Option<String>,
+    pub operating_system: Option<String>,
+    pub device_type: Option<String>,
+    pub country: Option<String>,
+    pub language: Option<String>,
+    /// The event's custom properties as compact JSON.
+    pub properties: Option<String>,
+}
+
+impl ExportEvent {
+    /// The same row whichever backend read it: an empty string is no value
+    /// (ClickHouse stores `''` where PostgreSQL stores `NULL`), and
+    /// properties are re-encoded as compact JSON (`{}` is none).
+    pub fn normalized(mut self) -> Self {
+        fn some(value: &mut Option<String>) {
+            if value.as_deref().is_some_and(|v| v.is_empty()) {
+                *value = None;
+            }
+        }
+        for field in [
+            &mut self.session_id,
+            &mut self.event_name,
+            &mut self.page_title,
+            &mut self.referrer_hostname,
+            &mut self.channel,
+            &mut self.utm_source,
+            &mut self.utm_medium,
+            &mut self.utm_campaign,
+            &mut self.browser,
+            &mut self.operating_system,
+            &mut self.device_type,
+            &mut self.country,
+            &mut self.language,
+        ] {
+            some(field);
+        }
+        self.properties = self.properties.and_then(|raw| {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Null) => None,
+                Ok(serde_json::Value::Object(map)) if map.is_empty() => None,
+                Ok(value) => Some(value.to_string()),
+                // Not JSON: kept as stored rather than dropped.
+                Err(_) => (!raw.is_empty()).then_some(raw),
+            }
+        });
+        self
+    }
+}

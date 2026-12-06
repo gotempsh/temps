@@ -12,6 +12,7 @@ pub mod audit;
 pub mod capabilities;
 pub mod errors;
 pub mod experiments;
+pub mod exports;
 pub mod funnels;
 pub mod impact;
 pub mod incidents;
@@ -33,6 +34,7 @@ use crate::capabilities::CapabilityService;
 use crate::error::InsightsError;
 use crate::errors::ErrorImpactService;
 use crate::experiments::ExperimentService;
+use crate::exports::ExportService;
 use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
 use crate::incidents::IncidentImpactService;
@@ -54,6 +56,7 @@ pub struct InsightsAppState {
     pub what_changed: Arc<WhatChangedService>,
     pub retention: Arc<RetentionService>,
     pub saved_insights: Arc<SavedInsightService>,
+    pub exports: Arc<ExportService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -84,6 +87,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(what_changed::WhatChangedApiDoc::openapi());
     doc.merge(retention::RetentionApiDoc::openapi());
     doc.merge(saved_insights::SavedInsightsApiDoc::openapi());
+    doc.merge(exports::ExportsApiDoc::openapi());
     doc
 }
 
@@ -100,6 +104,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(what_changed::routes())
         .merge(retention::routes())
         .merge(saved_insights::routes())
+        .merge(exports::routes())
 }
 
 pub(crate) fn audit_context(
@@ -159,6 +164,9 @@ impl From<InsightsError> for Problem {
                     .with_title("Unavailable In Cookieless Mode")
                     .with_detail(error.to_string())
             }
+            InsightsError::Busy { .. } => problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
+                .with_title("Too Many Exports Running")
+                .with_detail(error.to_string()),
             InsightsError::Database { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
@@ -268,7 +276,7 @@ pub(crate) mod test_support {
             )),
             retention: Arc::new(RetentionService::new(
                 db.clone(),
-                events,
+                events.clone(),
                 StorageProfile::postgres_only(),
             )),
             incidents: Arc::new(IncidentImpactService::new(db.clone(), impact.clone())),
@@ -293,6 +301,13 @@ pub(crate) mod test_support {
             )),
             ai_cost: Arc::new(AiCostService::new(db.clone())),
             saved_insights: Arc::new(SavedInsightService::new(db.clone())),
+            exports: Arc::new(ExportService::new(
+                db.clone(),
+                events.clone(),
+                Arc::new(temps_analytics_funnels::services::FunnelService::new(
+                    db.clone(),
+                )),
+            )),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
             capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),

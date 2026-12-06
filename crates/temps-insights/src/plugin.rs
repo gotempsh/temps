@@ -33,6 +33,7 @@ use crate::errors::ErrorImpactService;
 use crate::experiments::{
     exposure::run_writer, spawn_safety_checker, ExperimentService, ExposureRecorder, SafetyChecker,
 };
+use crate::exports::ExportService;
 use crate::funnels::DropOffService;
 use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
@@ -120,6 +121,11 @@ impl TempsPlugin for InsightsPlugin {
                 events.clone(),
                 profile,
             )));
+            context.register_service(Arc::new(ExportService::new(
+                db.clone(),
+                events.clone(),
+                context.require_service::<FunnelService>(),
+            )));
             context.register_service(impact);
             // Visitors and conversions per window for metric alert rules
             // (ADR-126 D5); the OTel plugin picks it up once every plugin
@@ -194,6 +200,7 @@ impl TempsPlugin for InsightsPlugin {
             what_changed: context.require_service::<WhatChangedService>(),
             retention: context.require_service::<RetentionService>(),
             saved_insights: context.require_service::<SavedInsightService>(),
+            exports: context.require_service::<ExportService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

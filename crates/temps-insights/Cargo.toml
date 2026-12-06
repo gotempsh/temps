@@ -54,6 +54,9 @@ async-trait.workspace = true
 # Running experiments, read by the exposure hot path without a lock
 arc-swap.workspace = true
 
+# CSV export (ADR-126 D10): a response body streamed page by page
+futures-util.workspace = true
+
 # Background workers
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 

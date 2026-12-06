@@ -325,6 +325,52 @@ impl RetentionSpec {
     }
 }
 
+/// Most events one [`EventPageSpec`] page returns.
+pub const MAX_EVENT_PAGE_ROWS: u32 = 5_000;
+/// Longest range an event page may read, in days.
+pub const MAX_EVENT_PAGE_DAYS: i64 = 366;
+
+/// One page of raw events for export (ADR-126 D10), ordered by
+/// `(timestamp, id)` and resumed strictly after `after`, so paging never
+/// skips or repeats an event that shares a timestamp with another.
+#[derive(Debug, Clone)]
+pub struct EventPageSpec {
+    pub scope: AnalyticsScope,
+    pub start: UtcDateTime,
+    pub end: UtcDateTime,
+    /// Only events with this name.
+    pub event_name: Option<String>,
+    pub include_crawlers: bool,
+    /// `(timestamp, id)` of the last event of the previous page.
+    pub after: Option<(UtcDateTime, i64)>,
+    /// 1 to [`MAX_EVENT_PAGE_ROWS`].
+    pub limit: u32,
+}
+
+impl EventPageSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_EVENT_PAGE_ROWS).contains(&self.limit) {
+            return Err(format!(
+                "an event page holds 1 to {MAX_EVENT_PAGE_ROWS} events (asked for {})",
+                self.limit
+            ));
+        }
+        if self.start >= self.end {
+            return Err(format!(
+                "the range starts at {} which is not before its end {}",
+                self.start, self.end
+            ));
+        }
+        if self.end - self.start > chrono::Duration::days(MAX_EVENT_PAGE_DAYS) {
+            return Err(format!(
+                "the range from {} to {} is longer than {MAX_EVENT_PAGE_DAYS} days",
+                self.start, self.end
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// How each cohort is split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetentionSplit {

@@ -82,6 +82,14 @@ pub enum InsightsError {
         reason: String,
     },
 
+    /// Too many of these run at once on this server; try again shortly.
+    #[error("{operation} for project {project_id} is refused: {limit} are already running on this server; try again in a minute")]
+    Busy {
+        project_id: i32,
+        operation: &'static str,
+        limit: usize,
+    },
+
     /// A service this feature reads through (goals, funnels, flags, traffic)
     /// failed; its own message says why.
     #[error("{service} failed during {operation} for project {project_id}: {reason}")]

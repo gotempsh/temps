@@ -74,6 +74,8 @@ pub enum InsightsFeature {
     RetentionErrorSplit,
     /// Named analytics questions kept to run again.
     SavedInsights,
+    /// Events, breakdowns and funnels downloaded as CSV.
+    CsvExport,
 }
 
 /// Whether one feature works for this project now.
@@ -276,6 +278,7 @@ impl CapabilityService {
         features.push(ready(InsightsFeature::IncidentImpact));
         features.push(ready(InsightsFeature::WhatChanged));
         features.push(ready(InsightsFeature::SavedInsights));
+        features.push(ready(InsightsFeature::CsvExport));
         features.push(if facts.identity_mode == "cookieless" {
             missing(
                 InsightsFeature::Retention,

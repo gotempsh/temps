@@ -439,6 +439,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // run path is answered under that endpoint's own permission.
     "list_saved_insights",
     "get_saved_insight",
+    // Excluded on purpose: export_events_csv, export_breakdown_csv and
+    // export_funnel_csv (ADR-126 D10) stream CSV for people to download:
+    // up to a million raw rows of visitor-written text and custom
+    // properties, not a typed answer an assistant can read.
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
