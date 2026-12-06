@@ -30,7 +30,11 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
       return 'commented'
     case 'status_changed': {
       const word = STATUS_WORDS[details.status ?? ''] ?? 'changed the status of'
-      const suffix = details.in_next_release ? ' in the next release' : ''
+      const suffix = details.in_next_release
+        ? ' in the next release'
+        : details.status === 'resolved' && details.release
+          ? ` in release ${details.release}`
+          : ''
       const bulk = details.bulk ? ' (bulk action)' : ''
       return `${word} the group${suffix}${bulk}`
     }
@@ -58,6 +62,21 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
       return `linked ${details.issue_title ?? details.issue_url ?? 'an issue'}`
     case 'issue_unlinked':
       return `unlinked ${details.issue_title ?? details.issue_url ?? 'an issue'}`
+    case 'resolved_by_commit': {
+      const commit = details.commit
+        ? `Commit ${details.commit.slice(0, 7)}`
+        : 'A commit'
+      const named = details.short_id ? ` (it names ${details.short_id})` : ''
+      return `${commit} resolved this group${named}`
+    }
+    case 'auto_resolved': {
+      const hours = details.inactive_hours
+      const window =
+        hours === null || hours === undefined
+          ? 'a period'
+          : `${hours} hour${hours === 1 ? '' : 's'}`
+      return `Resolved automatically after ${window} without events`
+    }
     default:
       return 'changed the group'
   }
@@ -67,7 +86,13 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
 export function activityActor(
   entry: ErrorGroupActivityResponse
 ): string | null {
-  if (entry.kind === 'regressed') return null
+  // An event, a commit or the auto-resolve setting did it, not a person.
+  if (
+    entry.kind === 'regressed' ||
+    entry.kind === 'resolved_by_commit' ||
+    entry.kind === 'auto_resolved'
+  )
+    return null
   // An ownership rule, not a person, assigned the group.
   if (entry.kind === 'assigned' && entry.details?.ownership_rule) return null
   return entry.actor_name ?? 'Someone'

@@ -176,6 +176,7 @@ test('a page that holds several is a tab that opens a menu, not a second row', a
     ['Inbound filters', '/projects/synthetic-api/errors/inbound-filters'],
     ['Attachments', '/projects/synthetic-api/errors/attachments'],
     ['Ownership', '/projects/synthetic-api/errors/ownership'],
+    ['Automation', '/projects/synthetic-api/errors/automation'],
     ['SDK health', '/projects/synthetic-api/client-outcomes'],
     ['Setup', '/projects/synthetic-api/errors/setup'],
   ])

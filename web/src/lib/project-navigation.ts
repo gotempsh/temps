@@ -257,6 +257,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
             url: 'errors/attachments',
           },
           { title: 'Ownership', icon: UserCheck, url: 'errors/ownership' },
+          { title: 'Automation', icon: Workflow, url: 'errors/automation' },
           { title: 'SDK health', icon: HeartPulse, url: 'client-outcomes' },
           { title: 'Setup', icon: Plug, url: 'errors/setup' },
         ],

@@ -67,6 +67,7 @@ import { SourceMapArtifacts, SourceMapCredentials } from './SourceMapArtifacts'
 import { InboundFilters } from '@/components/error-tracking/InboundFilters'
 import { ErrorAttachmentsSettings } from '@/components/error-tracking/ErrorAttachmentsSettings'
 import { OwnershipRulesSettings } from '@/components/error-tracking/OwnershipRulesSettings'
+import { ErrorAutomationSettings } from '@/components/error-tracking/ErrorAutomationSettings'
 import { ProjectMonitors } from '@/components/project/ProjectMonitors'
 import {
   LegacyStatusPageRedirect,
@@ -617,6 +618,10 @@ export function ProjectDetail() {
                     element={<OwnershipRulesSettings projectId={project.id} />}
                   />
                   <Route
+                    path="errors/automation"
+                    element={<ErrorAutomationSettings projectId={project.id} />}
+                  />
+                  <Route
                     path="errors/:errorGroupId"
                     element={<ErrorGroupDetail project={project} />}
                   />
@@ -1130,6 +1135,10 @@ export function ProjectDetail() {
                 <Route
                   path="errors/ownership"
                   element={<OwnershipRulesSettings projectId={project.id} />}
+                />
+                <Route
+                  path="errors/automation"
+                  element={<ErrorAutomationSettings projectId={project.id} />}
                 />
                 <Route
                   path="errors/:errorGroupId"

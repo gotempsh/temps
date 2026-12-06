@@ -4,6 +4,15 @@
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { ProjectResponse } from '@/api/client'
+import { getErrorEventBySdkId, listErrorGroups } from '@/api/client/sdk.gen'
+import {
+  matchShortId,
+  parseSearchShortcut,
+} from '@/components/error-tracking/search-shortcut'
+import {
+  resolveReleaseFields,
+  type ResolveTarget,
+} from '@/components/error-tracking/resolve-target'
 import {
   getEnvironmentsOptions,
   getPerformanceIssueStatusOptions,
@@ -300,6 +309,9 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     onSuccess: (response) => {
       setSelectedGroupIds([])
       const updated = response.updated
+      const inRelease = response.resolved_in_release
+        ? ` in ${response.resolved_in_release}`
+        : ''
       const verb =
         response.action === 'resolve'
           ? 'resolved'
@@ -308,8 +320,8 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             : 'reopened'
       toast.success(
         updated === 1
-          ? `1 error group ${verb}`
-          : `${updated.toLocaleString()} error groups ${verb}`,
+          ? `1 error group ${verb}${inRelease}`
+          : `${updated.toLocaleString()} error groups ${verb}${inRelease}`,
         response.skipped > 0
           ? {
               description: `${response.skipped.toLocaleString()} already ${verb}.`,
@@ -356,7 +368,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   const applyBulkAction = (
     action: 'resolve' | 'unresolve' | 'ignore',
     ignore?: IgnoreConditions,
-    inNextRelease?: boolean
+    resolveTarget?: ResolveTarget
   ) =>
     bulkMutation.mutate({
       path: { project_id: project.id },
@@ -364,7 +376,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
         action,
         group_ids: selectedGroupIds,
         ignore,
-        in_next_release: inNextRelease ?? false,
+        ...resolveReleaseFields(resolveTarget ?? { kind: 'now' }),
       },
     })
 
@@ -424,6 +436,44 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
 
   const handleErrorGroupClick = (groupId: string) => {
     navigate(`/projects/${project.slug}/errors/${groupId}`)
+  }
+
+  // Enter on a pasted event ID or short ID jumps straight to it, across every
+  // status and time range; anything else stays a text search.
+  const [jumping, setJumping] = useState(false)
+  const handleSearchEnter = async () => {
+    const shortcut = parseSearchShortcut(searchText)
+    if (!shortcut || jumping) return
+    setJumping(true)
+    try {
+      if (shortcut.kind === 'event') {
+        const { data } = await getErrorEventBySdkId({
+          path: { project_id: project.id, event_id: shortcut.eventId },
+        })
+        if (data) {
+          navigate(
+            `/projects/${project.slug}/errors/${data.group.id}/event/${data.event.id}`
+          )
+        } else {
+          toast.error(`No event ${shortcut.eventId} in this project`)
+        }
+        return
+      }
+      const { data } = await listErrorGroups({
+        path: { project_id: project.id },
+        query: { search: shortcut.value, page_size: 5 },
+      })
+      const group = data ? matchShortId(data.data, shortcut.value) : null
+      if (group) {
+        navigate(`/projects/${project.slug}/errors/${group.id}`)
+      } else {
+        toast.error(`No error group ${shortcut.value} in this project`)
+      }
+    } catch {
+      toast.error('Could not look that ID up. Try again.')
+    } finally {
+      setJumping(false)
+    }
   }
 
   const getSeverityColor = (level: string) => {
@@ -592,6 +642,11 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             </p>
           )}
           <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
+            {group.short_id && (
+              <span className="font-mono" title="Short ID">
+                {group.short_id}
+              </span>
+            )}
             {group.last_seen && (
               <span>
                 Last <TimeAgo date={group.last_seen} />
@@ -778,8 +833,13 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
               <Input
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="Search title or message"
-                aria-label="Search error groups by title, type or message"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleSearchEnter()
+                }}
+                placeholder="Search, or paste an ID"
+                aria-label="Search error groups by title, type or message; press Enter on a short ID or event ID to open it"
+                title="Press Enter on a short ID (SHOP-12) or an event ID to open it"
+                aria-busy={jumping}
                 className="h-9 w-[200px]"
                 maxLength={256}
               />

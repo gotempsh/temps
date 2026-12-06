@@ -247,6 +247,7 @@ export function ErrorEventDetail({ project }: { project: ProjectResponse }) {
           event={sentryEvent}
           showRawData={true}
           showHeader={false}
+          projectSlug={project.slug}
         />
       ) : (
         <Card>

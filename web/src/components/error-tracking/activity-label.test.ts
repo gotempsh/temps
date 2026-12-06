@@ -27,6 +27,51 @@ function entry(
 }
 
 describe('describeActivity', () => {
+  it('names a resolve in a given release', () => {
+    expect(
+      describeActivity(
+        entry({ details: { status: 'resolved', release: '2.4.0' } })
+      )
+    ).toBe('resolved the group in release 2.4.0')
+  })
+
+  it('says which commit resolved the group, without a person', () => {
+    const resolved = entry({
+      kind: 'resolved_by_commit',
+      actor_user_id: null,
+      actor_name: null,
+      details: {
+        commit: '9f3c2a1b7e6d5c4b3a291807f6e5d4c3b2a19087',
+        short_id: 'SHOP-12',
+        release: '9f3c2a1b7e6d5c4b3a291807f6e5d4c3b2a19087',
+      },
+    })
+    expect(describeActivity(resolved)).toBe(
+      'Commit 9f3c2a1 resolved this group (it names SHOP-12)'
+    )
+    expect(activityActor(resolved)).toBeNull()
+    expect(
+      describeActivity(entry({ kind: 'resolved_by_commit', details: {} }))
+    ).toBe('A commit resolved this group')
+  })
+
+  it('says an inactive group was resolved automatically', () => {
+    const auto = entry({
+      kind: 'auto_resolved',
+      actor_user_id: null,
+      details: { inactive_hours: 24 },
+    })
+    expect(describeActivity(auto)).toBe(
+      'Resolved automatically after 24 hours without events'
+    )
+    expect(activityActor(auto)).toBeNull()
+    expect(
+      describeActivity(
+        entry({ kind: 'auto_resolved', details: { inactive_hours: 1 } })
+      )
+    ).toBe('Resolved automatically after 1 hour without events')
+  })
+
   it('names a status change, its next-release variant and a bulk action', () => {
     expect(describeActivity(entry({ details: { status: 'resolved' } }))).toBe(
       'resolved the group'

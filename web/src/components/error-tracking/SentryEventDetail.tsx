@@ -30,6 +30,8 @@ interface SentryEventDetailProps {
   showRawData?: boolean
   defaultDetailedStackTrace?: boolean
   showHeader?: boolean
+  /** Links symbolication problems to the page that fixes them. */
+  projectSlug?: string
 }
 
 export function SentryEventDetail({
@@ -37,6 +39,7 @@ export function SentryEventDetail({
   showRawData = true,
   defaultDetailedStackTrace = false,
   showHeader = true,
+  projectSlug,
 }: SentryEventDetailProps) {
   const [showDetailedStackTrace, setShowDetailedStackTrace] = useState(
     defaultDetailedStackTrace
@@ -112,6 +115,7 @@ export function SentryEventDetail({
         original_filename: frame.original_filename,
         original_lineno: frame.original_lineno,
         original_colno: frame.original_colno,
+        symbolication_error: frame.symbolication_error,
       })) || []
     )
   }
@@ -467,6 +471,7 @@ export function SentryEventDetail({
                         <StackTrace
                           frames={stackFrames}
                           detailed={showDetailedStackTrace}
+                          projectSlug={projectSlug}
                         />
                       </ScrollArea>
                     </CardContent>

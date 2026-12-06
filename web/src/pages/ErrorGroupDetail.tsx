@@ -22,6 +22,10 @@ import {
 import { GroupMergeActions } from '@/components/error-tracking/GroupMergeActions'
 import { IgnoreMenu } from '@/components/error-tracking/IgnoreMenu'
 import { ResolveMenu } from '@/components/error-tracking/ResolveMenu'
+import {
+  resolveReleaseFields,
+  type ResolveTarget,
+} from '@/components/error-tracking/resolve-target'
 import { AssigneeMenu } from '@/components/error-tracking/AssigneeMenu'
 import { GroupActivity } from '@/components/error-tracking/GroupActivity'
 import { GroupIssues } from '@/components/error-tracking/GroupIssues'
@@ -134,11 +138,11 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
   const updateStatus = (
     status: string,
     ignore?: IgnoreConditions,
-    inNextRelease = false
+    resolveTarget: ResolveTarget = { kind: 'now' }
   ) => {
     statusMutation.mutate({
       path: { group_id: parseInt(errorGroupId!), project_id: project.id },
-      body: { status, ignore, in_next_release: inNextRelease },
+      body: { status, ignore, ...resolveReleaseFields(resolveTarget) },
     })
   }
 
@@ -307,6 +311,15 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                 {(errorGroup as any).status}
               </Badge>
             )}
+          {errorGroup.short_id && (
+            <Badge
+              variant="outline"
+              className="font-mono text-xs"
+              title="Short ID: paste it in the errors search to come back here"
+            >
+              {errorGroup.short_id}
+            </Badge>
+          )}
           {errorGroup.environment_id != null && (
             <Badge variant="outline" className="capitalize text-xs">
               {environments?.find((e) => e.id === errorGroup.environment_id)
@@ -332,6 +345,13 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               errorGroup.ignore,
               errorGroup.total_count ?? 0
             )}
+          </p>
+        )}
+
+        {errorGroup.resolution?.in_release && (
+          <p className="text-sm text-muted-foreground">
+            Resolved in {errorGroup.resolution.in_release}: events from it or a
+            newer release reopen it; older releases keep it resolved.
           </p>
         )}
 
@@ -401,8 +421,8 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
             <div className="hidden items-center gap-2 sm:flex">
               {(errorGroup as any).status !== 'resolved' && (
                 <ResolveMenu
-                  onResolve={(inNextRelease) =>
-                    updateStatus('resolved', undefined, inNextRelease)
+                  onResolve={(target) =>
+                    updateStatus('resolved', undefined, target)
                   }
                   disabled={statusMutation.isPending}
                 />
@@ -449,7 +469,11 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                   )}
                   {(errorGroup as any).status !== 'resolved' && (
                     <DropdownMenuItem
-                      onClick={() => updateStatus('resolved', undefined, true)}
+                      onClick={() =>
+                        updateStatus('resolved', undefined, {
+                          kind: 'next_release',
+                        })
+                      }
                     >
                       <Check className="mr-2 h-4 w-4" />
                       Resolve in next release
@@ -550,6 +574,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               event={sentryEvent}
               showRawData={false}
               showHeader={false}
+              projectSlug={project.slug}
             />
           ) : latestEvent ? (
             <Card>

@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import {
+  NO_RULE_ACTIONS,
+  parseMinEventCount,
+  ruleActionsFromRule,
+  ruleActionsSchema,
+} from './alert-rule-actions'
+
+describe('ruleActionsSchema', () => {
+  test('no actions is valid', () => {
+    expect(ruleActionsSchema.parse(NO_RULE_ACTIONS)).toEqual(NO_RULE_ACTIONS)
+  })
+
+  test('the event count is 1 to 1,000,000', () => {
+    const at = (n: number) =>
+      ruleActionsSchema.safeParse({ ...NO_RULE_ACTIONS, min_event_count: n })
+        .success
+    expect(at(1)).toBe(true)
+    expect(at(1_000_000)).toBe(true)
+    expect(at(0)).toBe(false)
+    expect(at(1_000_001)).toBe(false)
+    expect(at(2.5)).toBe(false)
+    expect(at(Number.NaN)).toBe(false)
+  })
+
+  test('only known levels are accepted', () => {
+    expect(
+      ruleActionsSchema.safeParse({ ...NO_RULE_ACTIONS, min_level: 'warning' })
+        .success
+    ).toBe(true)
+    expect(
+      ruleActionsSchema.safeParse({ ...NO_RULE_ACTIONS, min_level: 'loud' })
+        .success
+    ).toBe(false)
+  })
+})
+
+describe('ruleActionsFromRule', () => {
+  test('a saved rule fills the form; an unknown level reads as every level', () => {
+    expect(
+      ruleActionsFromRule({
+        open_issue: true,
+        min_event_count: 10,
+        min_level: 'error',
+      })
+    ).toEqual({ open_issue: true, min_event_count: 10, min_level: 'error' })
+    expect(ruleActionsFromRule({ min_level: 'loud' })).toEqual(NO_RULE_ACTIONS)
+  })
+})
+
+test('an empty count means any count', () => {
+  expect(parseMinEventCount('  ')).toBeNull()
+  expect(parseMinEventCount('25')).toBe(25)
+})
