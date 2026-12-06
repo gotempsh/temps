@@ -157,7 +157,7 @@ async fn run(config: ShieldSyncConfig, shield: Arc<WorkerShield>, shutdown: Arc<
             // by their account: the refusal raced a change of its traffic,
             // and an unchanged revision would not wake this loop again.
             Ok(Fetched::NotServed) if wanted.is_some() => {
-                debug!(
+                warn!(
                     retry_in = ?backoff,
                     "refused the Shield snapshot the routes name; asking again"
                 );
