@@ -39,7 +39,14 @@
 //!
 //! A caller who cannot read a sandbox gets the same `NotFound` a missing one
 //! gives, so its existence is not disclosed. A caller who can read it but not
-//! perform the action gets [`SandboxError::ActionNotGranted`] (403).
+//! perform the action gets [`SandboxError::ActionNotGranted`] (403). When the
+//! grant check itself fails the request fails
+//! ([`SandboxError::AccessCheckFailed`], 500, cause in the server log only)
+//! instead of answering "not found" for a workspace that is still there.
+//!
+//! A stream a project member opened (a job's log tail, a terminal) was
+//! authorized when it opened; [`SandboxService::access_ended`] re-checks it
+//! while it runs, so revoking the grant ends it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -96,7 +103,8 @@ pub enum SandboxAction {
     /// See it, read its files, logs, jobs and events, get its preview URLs.
     Read,
     /// Change its files and its compute: write files, pause, resume,
-    /// restart, extend its timeout, snapshot it.
+    /// restart, extend its timeout, snapshot it. Also mint an expiring
+    /// preview link, which lets someone else past its preview password.
     Write,
     /// Run commands in it (exec, detached commands, the terminal).
     Exec,
@@ -265,15 +273,17 @@ impl SandboxService {
         caller: impl Into<SandboxCaller>,
         action: SandboxAction,
     ) -> Result<AccessibleSandbox, SandboxError> {
-        let found = self
-            .find_accessible_history(public_id_value, caller, action)
-            .await?;
-        if found.row.status == "destroyed" {
+        // A destroyed sandbox is gone for every action, so it answers "not
+        // found" before the action is weighed: refusing an action on it as
+        // "not granted" would point at the caller's role instead.
+        let row = self.load_row(public_id_value).await?;
+        if row.status == "destroyed" {
             return Err(SandboxError::NotFound {
                 sandbox_id: public_id_value.to_string(),
             });
         }
-        Ok(found)
+        let access = self.authorize_row(&row, caller.into(), action).await?;
+        Ok(AccessibleSandbox { row, access })
     }
 
     /// [`Self::find_accessible`] without refusing a destroyed sandbox, for
@@ -284,19 +294,58 @@ impl SandboxService {
         caller: impl Into<SandboxCaller>,
         action: SandboxAction,
     ) -> Result<AccessibleSandbox, SandboxError> {
+        let row = self.load_row(public_id_value).await?;
+        let access = self.authorize_row(&row, caller.into(), action).await?;
+        Ok(AccessibleSandbox { row, access })
+    }
+
+    async fn load_row(&self, public_id_value: &str) -> Result<sandboxes::Model, SandboxError> {
         let not_found = || SandboxError::NotFound {
             sandbox_id: public_id_value.to_string(),
         };
         if !public_id::is_valid(public_id_value) {
             return Err(not_found());
         }
-        let row = sandboxes::Entity::find()
+        sandboxes::Entity::find()
             .filter(sandboxes::Column::PublicId.eq(public_id_value))
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(not_found)?;
-        let access = self.authorize_row(&row, caller.into(), action).await?;
-        Ok(AccessibleSandbox { row, access })
+            .ok_or_else(not_found)
+    }
+
+    /// Resolves once `caller` may no longer `action` the sandbox, with the
+    /// error a new request would get, checking every `every`. For a stream
+    /// opened by someone the workspace is shared with (a log tail, a
+    /// terminal): the grant was checked when it opened, and revoking it, or
+    /// the check failing, must end it rather than wait for the client to
+    /// disconnect. Never resolves for the sandbox's creator, whose access
+    /// no grant gives or takes away; the stream ends with the sandbox.
+    pub async fn access_ended(
+        &self,
+        public_id_value: &str,
+        caller: SandboxCaller,
+        action: SandboxAction,
+        every: Duration,
+    ) -> SandboxError {
+        loop {
+            tokio::time::sleep(every).await;
+            match self.find_accessible(public_id_value, caller, action).await {
+                Ok(found) if !found.access.shared => {
+                    return std::future::pending().await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::info!(
+                        sandbox_id = public_id_value,
+                        user_id = ?caller.user_id(),
+                        action = action.as_str(),
+                        error = %error,
+                        "sandbox access: ending an open stream, the caller's access ended"
+                    );
+                    return error;
+                }
+            }
+        }
     }
 
     /// Decide whether `caller` may perform `action` on `row`.
@@ -428,9 +477,12 @@ impl SandboxService {
                     error = %error,
                     "sandbox listing: project permission check failed, refusing"
                 );
+                // The checker's own error stays in the log above: it may
+                // name internals the caller has no business seeing.
                 SandboxError::Unavailable {
                     reason: format!(
-                        "could not check user {user_id}'s access to the projects of shared workspaces: {error}"
+                        "could not check user {user_id}'s access to the projects of shared \
+                         workspaces; try again"
                     ),
                 }
             })?;
@@ -1139,5 +1191,157 @@ mod tests {
             !statements.iter().any(|sql| sql.contains("DISTINCT")),
             "{statements:?}"
         );
+    }
+
+    /// A checker whose grant is revoked after `granted_answers` answers.
+    struct RevokedAfter {
+        granted_answers: usize,
+        answered: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for RevokedAfter {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(true)
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            let answered = self
+                .answered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(if answered < self.granted_answers {
+                viewer()
+            } else {
+                Some(Vec::new())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_destroyed_workspace_is_not_found_even_for_an_action_the_viewer_lacks() {
+        let destroyed = sandboxes::Model {
+            status: "destroyed".into(),
+            ..workspace()
+        };
+        let (service, _) = service_with(
+            vec![vec![destroyed]],
+            Some(Grants::with(MEMBER, PROJECT, viewer())),
+        );
+        match service
+            .find_accessible(PUBLIC_ID, member(), SandboxAction::Write)
+            .await
+        {
+            Err(SandboxError::NotFound { sandbox_id }) => assert_eq!(sandbox_id, PUBLIC_ID),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_stream_ends_once_the_members_grant_is_revoked() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![workspace()], vec![workspace()]])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db);
+        service.set_project_access(Arc::new(RevokedAfter {
+            granted_answers: 1,
+            answered: Default::default(),
+        }));
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.access_ended(
+                PUBLIC_ID,
+                member(),
+                SandboxAction::Read,
+                Duration::from_millis(1),
+            ),
+        )
+        .await
+        .expect("the stream must end once the grant is gone");
+        match ended {
+            SandboxError::NotFound { sandbox_id } => assert_eq!(sandbox_id, PUBLIC_ID),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_creators_stream_is_never_ended_by_a_grant_check() {
+        // One row: after the first re-check confirms the creator, nothing
+        // else is read (a second read would fail on the empty mock).
+        let (service, _) = service_with(vec![vec![workspace()]], Some(Grants::default()));
+        let creator = SandboxCaller::User {
+            user_id: CREATOR,
+            credential_project: None,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(100),
+            service.access_ended(
+                PUBLIC_ID,
+                creator,
+                SandboxAction::Exec,
+                Duration::from_millis(1),
+            ),
+        )
+        .await;
+        assert!(outcome.is_err(), "the creator's stream ended: {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn a_viewer_may_not_mint_a_preview_link_for_others() {
+        let protected = sandboxes::Model {
+            preview_access: temps_entities::ingress_mode::SandboxPreviewAccess::Password,
+            preview_password_hash: Some("stored-password-hash".into()),
+            ..workspace()
+        };
+        let (service, audits) = service_with(
+            vec![vec![protected]],
+            Some(Grants::with(MEMBER, PROJECT, viewer())),
+        );
+        let refused = service
+            .preview_share_link(PUBLIC_ID, member(), 3000, "/", Duration::from_secs(60))
+            .await
+            .map(|_| ());
+        match refused {
+            Err(SandboxError::ActionNotGranted { action, .. }) => assert_eq!(action, "write"),
+            other => panic!("expected ActionNotGranted(write), got {other:?}"),
+        }
+        assert!(audits.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_listing_check_keeps_the_checkers_error_out_of_the_reply() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row_values(&[(
+                    "project_id",
+                    sea_orm::Value::Int(Some(PROJECT)),
+                )])]])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db);
+        service.set_project_access(Arc::new(Grants {
+            fail: true,
+            ..Grants::default()
+        }));
+        match service
+            .list_for_user(member(), None, None, None, None)
+            .await
+        {
+            Err(error @ SandboxError::Unavailable { .. }) => {
+                let text = error.to_string();
+                assert!(!text.contains("membership"), "{text}");
+                assert!(text.contains("user 2"), "{text}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
     }
 }

@@ -11,6 +11,7 @@ pub mod image_preparation;
 pub mod placement;
 pub mod preview_access;
 pub mod sandboxes;
+pub(crate) mod shared_streams;
 pub mod snapshots;
 pub mod terminal;
 pub mod version_header;

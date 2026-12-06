@@ -231,8 +231,11 @@ impl SandboxService {
             });
         }
         // No wake: minting a share link reads the row's password hash.
+        // Write, not read: the link lets someone else past the preview
+        // password, so a project viewer may open the preview but not hand it
+        // on (the handler's instance-level gate is `sandboxes:write` too).
         let AccessibleSandbox { row, access } = self
-            .find_accessible(public_id_value, caller, SandboxAction::Read)
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
             .await?;
         // A share link stands in for the password, so it only exists while
         // the password wall is the sandbox's access mode.

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use temps_sandbox_providers::{ExecStream, KillSignal, OnStreamEventCallback, SandboxExecResult};
 
 use crate::error::SandboxError;
-use crate::services::job_tracker::{Job, JobLogEvent, JobState, JobStatus, JobTracker};
+use crate::services::job_tracker::{Job, JobLogEvent, JobState, JobStatus, JobSummary, JobTracker};
 use crate::services::sandbox_service::{SandboxAction, SandboxCaller, SandboxService};
 
 /// Options accepted by both `exec` and `exec_detached`.
@@ -126,6 +126,18 @@ impl SandboxService {
         caller: impl Into<SandboxCaller>,
         options: ExecOptions,
     ) -> Result<String, SandboxError> {
+        Ok(self.start_detached(public_id, caller, options).await?.id)
+    }
+
+    /// [`Self::exec_detached`], returning the started job's summary. The
+    /// caller was authorized once, before the command started; nothing after
+    /// the start re-checks it, so a started command is always reported.
+    pub async fn start_detached(
+        &self,
+        public_id: &str,
+        caller: impl Into<SandboxCaller>,
+        options: ExecOptions,
+    ) -> Result<JobSummary, SandboxError> {
         options.validate()?;
         let (row, internal_id) = self
             .resolve_for(public_id, caller, SandboxAction::Exec)
@@ -214,8 +226,14 @@ impl SandboxService {
             cmd_display: options.cmd.join(" "),
             started_at: chrono::Utc::now(),
         };
-        let id = self.jobs().insert(internal_id, job).await;
-        Ok(id)
+        let started = JobSummary {
+            id: job.id.clone(),
+            status: JobStatus::Running,
+            cmd: job.cmd_display.clone(),
+            started_at: job.started_at,
+        };
+        self.jobs().insert(internal_id, job).await;
+        Ok(started)
     }
 
     /// Terminate a detached job. Aborts the tokio task AND sends
@@ -311,7 +329,7 @@ impl SandboxService {
         &self,
         public_id: &str,
         caller: impl Into<SandboxCaller>,
-    ) -> Result<Vec<crate::services::job_tracker::JobSummary>, SandboxError> {
+    ) -> Result<Vec<JobSummary>, SandboxError> {
         let (_row, internal_id) = self
             .resolve_for_no_wake(public_id, caller, SandboxAction::Read)
             .await?;
