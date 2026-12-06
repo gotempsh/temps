@@ -269,6 +269,14 @@ pub(super) async fn upload_debug_file_archive(
         &state.source_map_service,
     )
     .await?;
+    // Before the body is read: a busy worker refuses the upload without
+    // buffering up to 50 MiB of it.
+    let _permit = ARTIFACT_WORKERS.try_acquire().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Debug file upload busy; retry shortly".into(),
+        )
+    })?;
     let mut archive: Option<Vec<u8>> = None;
     while let Some(mut field) = multipart.next_field().await.map_err(|_| {
         (
@@ -299,12 +307,6 @@ pub(super) async fn upload_debug_file_archive(
         StatusCode::BAD_REQUEST,
         "Missing the `file` field".to_string(),
     ))?;
-    let _permit = ARTIFACT_WORKERS.try_acquire().map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Debug file upload busy; retry shortly".into(),
-        )
-    })?;
     let mappings = tokio::task::spawn_blocking(move || read_archive(&archive))
         .await
         .map_err(|_| {
@@ -475,6 +477,45 @@ mod tests {
         .into_bytes();
         multipart.extend_from_slice(&zip);
         multipart.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        // While another upload is being stored, one is refused before its
+        // body is read.
+        {
+            let held = ARTIFACT_WORKERS.try_acquire().expect("the worker is free");
+            let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let body = {
+                let read = read.clone();
+                let multipart = multipart.clone();
+                futures::stream::once(async move {
+                    read.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(multipart))
+                })
+            };
+            let response = routes()
+                .with_state(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/0/projects/acme/{}/files/dsyms/", shop.slug))
+                        .header("authorization", format!("Bearer {token}"))
+                        .header(
+                            "content-type",
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .extension(crate::handlers::group_workflow_handler::tests::metadata())
+                        .body(axum::body::Body::from_stream(body))
+                        .expect("request"),
+                )
+                .await
+                .expect("the router answers");
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                !read.load(std::sync::atomic::Ordering::SeqCst),
+                "the archive was not read"
+            );
+            drop(held);
+        }
+
         let (status, body) = send(
             format!("/0/projects/acme/{}/files/dsyms/", shop.slug),
             format!("multipart/form-data; boundary={boundary}"),
