@@ -96,6 +96,7 @@ pub fn is_worker_api_path(path: &str) -> bool {
                 | "shield/snapshot"
                 | "shield/events"
                 | "egress-records"
+                | "postgres/primary-endpoints"
         ) || route
             .strip_prefix("instances/")
             .and_then(|rest| rest.strip_suffix("/env"))
@@ -956,6 +957,7 @@ mod dns_sync_tests {
             "/api/internal/nodes/1/ingress/prewarm/2",
             "/api/internal/nodes/1/network-policy",
             "/api/internal/nodes/1/instances/4294967296/env",
+            "/api/internal/nodes/1/postgres/primary-endpoints",
         ] {
             assert!(is_worker_api_path(path), "{path}");
         }
@@ -986,6 +988,8 @@ mod dns_sync_tests {
             "/api/internal/nodes/1/instances/x/env",
             "/api/internal/nodes/1/s3-credentials/3",
             "/api/internal/nodes/1/ingress/prewarm/2/3",
+            "/api/internal/nodes/1/postgres",
+            "/api/internal/nodes/1/postgres/primary-endpoints/",
             "/API/internal/nodes/register",
             "/internal/nodes/register",
             "/api/internal/edge/routes/",

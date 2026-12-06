@@ -12,5 +12,6 @@ pub mod node_public_ingress;
 pub mod node_ssh;
 pub mod node_state;
 pub mod nodes;
+pub mod primary_endpoints;
 pub mod types;
 pub mod wireguard_mesh;
