@@ -1803,3 +1803,154 @@ fn a_standby_may_go_while_a_primary_with_a_silent_agent_still_serves() {
         "no longer vouched for: it does not"
     );
 }
+
+/// Greptile on #2306 ("Newly lost peers still count"): the quorum a
+/// removal is admitted on comes from a monitor read taken under the
+/// removal's lock, right before anything irreversible, with one predicate:
+/// a peer counts while the monitor vouches for it (fresh and healthy),
+/// whatever its worker's heartbeat says. A peer whose standing changed
+/// since the request's own read is read once more; a monitor that cannot
+/// be read then refuses the removal, naming the peer.
+#[tokio::test]
+async fn a_removal_is_admitted_on_the_monitor_read_taken_under_its_lock() {
+    use super::super::lost_members::standing_of;
+    use super::{confirm_quorum, protecting_data_members, removal_quorum, QuorumRead};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32, status: &str| {
+        let mut member = cluster_member(ordinal, "replica", status);
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    // The primary's worker agent went silent: its node failed over and
+    // marked it, while its PostgreSQL keeps serving.
+    let primary = member(11, 1, MEMBER_STATUS_UNREACHABLE);
+    let standby = member(12, 2, "running");
+    let other = member(13, 3, "running");
+    let all = vec![
+        monitor_member,
+        primary.clone(),
+        standby.clone(),
+        other.clone(),
+    ];
+    let row = |m: &service_members::Model, state: &str, health: i32| {
+        let mut row = cluster_member_health(&m.container_name, state);
+        row.health = health;
+        row.seconds_since_report = 1;
+        row
+    };
+    // `other`'s monitor health, or no answer at all.
+    let health = |other_health: Option<i32>| ClusterHealthReport {
+        configured_standbys: 2,
+        down_members: Vec::new(),
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: other_health
+            .is_none()
+            .then(|| "connection refused".to_string()),
+        members: match other_health {
+            Some(other_health) => vec![
+                row(&primary, "primary", 1),
+                row(&standby, "secondary", 1),
+                row(&other, "secondary", other_health),
+            ],
+            None => Vec::new(),
+        },
+    };
+    // Removing `standby`, judged from one read.
+    let read_of = |other_health: Option<i32>| {
+        let health = health(other_health);
+        let standings: HashMap<i32, _> = [&primary, &standby, &other]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, m.id == primary.id, &health)))
+            .collect();
+        let standing = standings[&standby.id];
+        QuorumRead {
+            quorum: removal_quorum(&standby, standing, &standings, &all, &health),
+            standing,
+            readable: health.monitor_error.is_none(),
+        }
+    };
+    let admitted = |read: &QuorumRead| {
+        let counted = protecting_data_members(&all, standby.id, &read.quorum);
+        !member_removal_breaks_quorum(counted, read.quorum.member_out_of_quorum)
+    };
+    // Confirm under the lock against `earlier`, with the monitor answering
+    // `locked` in turn; how many reads it took.
+    let confirm = |earlier: Option<i32>, locked: Vec<Option<i32>>| {
+        let earlier = read_of(earlier).quorum;
+        let mut script = locked.into_iter();
+        let all = all.clone();
+        let read_of = &read_of;
+        async move {
+            let reads = std::cell::Cell::new(0);
+            let confirmed = confirm_quorum(7, standby.id, &earlier, &all, || {
+                reads.set(reads.get() + 1);
+                let next = script.next().expect("no more reads were scripted");
+                async move { Ok(read_of(next)) }
+            })
+            .await;
+            (confirmed, reads.get())
+        }
+    };
+
+    // (a) The primary's agent is silent but its PostgreSQL is healthy: it
+    // counts, so removing a standby is allowed, on one locked read.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(1)]).await;
+    let confirmed = confirmed.expect("an unchanged read confirms");
+    assert_eq!(reads, 1);
+    assert_eq!(
+        protecting_data_members(&all, standby.id, &confirmed.quorum),
+        3,
+        "the serving primary, whatever its agent says, and both standbys"
+    );
+    assert!(admitted(&confirmed));
+    assert!(!confirmed.standing.live_primary && !confirmed.standing.lost);
+
+    // (b) The other standby dies between the request's read and the locked
+    // one: its standing changed, it is read once more, still dead, and the
+    // removal is refused.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(0), Some(0)]).await;
+    let confirmed = confirmed.expect("the monitor answered");
+    assert_eq!(reads, 2, "a changed peer is read once more");
+    assert_eq!(
+        protecting_data_members(&all, standby.id, &confirmed.quorum),
+        2
+    );
+    assert!(!admitted(&confirmed), "only the primary would be left");
+
+    // ...the reverse: it was failing, and is back by the second read.
+    let (confirmed, reads) = confirm(Some(0), vec![Some(1), Some(1)]).await;
+    assert_eq!(reads, 2);
+    assert!(admitted(&confirmed.expect("the monitor answered")));
+
+    // ...and when the monitor cannot be read again, the removal is
+    // refused as retryable, naming the peer that changed.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(0), None]).await;
+    assert_eq!(reads, 2);
+    match confirmed {
+        Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed {
+            service_id: 7,
+            member_id,
+            peers,
+            ..
+        }) => {
+            assert_eq!(member_id, standby.id);
+            assert!(peers.contains(&other.container_name), "{peers}");
+            assert!(!peers.contains(&primary.container_name), "{peers}");
+        }
+        Err(other) => panic!("expected an unconfirmed removal, got {other}"),
+        Ok(_) => panic!("expected an unconfirmed removal, got an admission"),
+    }
+    // A monitor that stops answering under the lock changes every peer it
+    // counted before, so it is read once more too.
+    let (confirmed, reads) = confirm(Some(1), vec![None, None]).await;
+    assert_eq!(reads, 2);
+    assert!(matches!(
+        confirmed,
+        Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. })
+    ));
+}

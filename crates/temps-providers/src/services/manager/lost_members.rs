@@ -86,9 +86,14 @@ fn marked_lost(member: &service_members::Model) -> bool {
 
 /// The data members of a cluster to drop from its monitor: marked lost with
 /// a node that still failed over (`lost_nodes`, read now, as the mark lags a
-/// returning node; see [`failed_over_node`]), still listed by the monitor,
-/// and not reported healthy by it (a member the monitor still reaches, a
-/// serving primary above all, is never force-dropped).
+/// returning node; see [`failed_over_node`]), so lost by the one rule
+/// ([`lost_with_its_node`]: the monitor does not vouch for it), and still
+/// listed by the monitor. A forced drop cannot be undone, so on top of that
+/// rule a member whose PostgreSQL the monitor's check still reaches
+/// (health 1, even with its keeper silent) is never force-dropped: a
+/// serving primary above all.
+///
+/// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
 pub(crate) fn members_to_drop(
     members: &[service_members::Model],
     lost_nodes: &HashSet<i32>,
@@ -99,7 +104,12 @@ pub(crate) fn members_to_drop(
         .filter(|member| !is_role_monitor(&member.role) && marked_lost(member))
         .filter_map(|member| {
             let node_id = member.node_id.filter(|id| lost_nodes.contains(id))?;
-            let row = monitor_row(member, monitor).filter(|row| row.health != 1)?;
+            let row = monitor_row(member, monitor).filter(|row| {
+                crate::services::cluster_state::lost_with_its_node(
+                    true,
+                    crate::services::cluster_state::monitor_row_is_fresh(row),
+                ) && row.health != 1
+            })?;
             Some(LostClusterMember {
                 member_id: member.id,
                 container_name: member.container_name.clone(),
@@ -144,7 +154,7 @@ pub(crate) fn standing_of(
     // One predicate for "the monitor vouches for it": a fresh, healthy row
     // (a primary or a standby), whatever its worker's heartbeat says.
     let serving = row.is_some_and(crate::services::cluster_state::monitor_row_is_fresh);
-    let node_lost = node_failed_over && !serving;
+    let node_lost = crate::services::cluster_state::lost_with_its_node(node_failed_over, serving);
     let lost = node_lost || row.is_some_and(monitor_lost_member);
     // Silence alone is not proof the member stopped being the writer: with
     // its node still up, a primary cut off from the monitor keeps taking

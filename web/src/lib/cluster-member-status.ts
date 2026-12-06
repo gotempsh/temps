@@ -281,6 +281,27 @@ export function memberOnLostNode(
 }
 
 /**
+ * The one rule, shared with the server (`lost_with_its_node`), for whether
+ * a data member is lost with its node: its node failed over (offline past
+ * the grace period, its members marked `unreachable`) and the monitor does
+ * not vouch for it with a fresh, healthy row (`entry`). A worker whose
+ * agent stopped reporting while its PostgreSQL keeps serving does not make
+ * its member lost.
+ */
+export function memberLostWithItsNode(
+  member: QuorumMember,
+  nodes: ReadonlyArray<NodeState> | undefined,
+  entry: ClusterMemberHealthResponse | undefined
+): boolean {
+  const vouched = entry !== undefined && isFreshRow(entry)
+  return (
+    member.status === 'unreachable' &&
+    memberOnLostNode(member, nodes) &&
+    !vouched
+  )
+}
+
+/**
  * Whether `member` protects nothing, as the server's `in_quorum` says: its
  * node failed over (lost, and its members marked `unreachable` by the node
  * failover) while a readable monitor does not vouch for it (a fresh,
@@ -299,18 +320,28 @@ function outOfQuorum(
         isMemberNode(candidate.nodename, member)
       )
     : undefined
-  // The server's one predicate (`monitor_row_is_fresh`): the monitor
-  // vouches for a fresh, healthy member, primary or standby, whatever its
-  // worker's heartbeat says.
-  const serving = entry !== undefined && isFreshRow(entry)
-  if (
-    member.status === 'unreachable' &&
-    memberOnLostNode(member, nodes) &&
-    !serving
-  ) {
-    return true
-  }
+  if (memberLostWithItsNode(member, nodes, entry)) return true
   return readable && (!entry || monitorLostRow(entry))
+}
+
+/**
+ * Whether peer `member` counts towards the two data members a removal
+ * must leave, as on the server: it is in quorum (see `outOfQuorum`) and,
+ * with the monitor answered, the monitor vouches for it (a fresh, healthy
+ * row). A peer the monitor sees failing does not count, even before it is
+ * lost.
+ */
+function protectsCluster(
+  member: RemovalMember,
+  nodes: ReadonlyArray<NodeState> | undefined,
+  report: ClusterHealthReportResponse | undefined
+): boolean {
+  if (outOfQuorum(member, nodes, report)) return false
+  if (report === undefined || report.monitor_error) return true
+  const entry = report.members.find((candidate) =>
+    isMemberNode(candidate.nodename, member)
+  )
+  return entry !== undefined && isFreshRow(entry)
 }
 
 /**
@@ -341,20 +372,24 @@ export function memberRemovalBreaksQuorum(
       candidate.role !== 'monitor' &&
       (candidate.id === member.id ||
         (candidate.status !== 'removing' &&
-          !outOfQuorum(candidate, nodes, report)))
+          protectsCluster(candidate, nodes, report)))
   )
   const writer = confirmedWriter(report)
   // As on the server, only a member whose node failed over (marked
   // `unreachable`) may lean on a replacement.
+  const readable = report !== undefined && !report.monitor_error
+  const ownEntry = readable
+    ? report.members.find((candidate) =>
+        isMemberNode(candidate.nodename, member)
+      )
+    : undefined
   const replaced =
-    member.status === 'unreachable' &&
-    memberOnLostNode(member, nodes) &&
+    memberLostWithItsNode(member, nodes, ownEntry) &&
     writer !== undefined &&
     counted.some(
       (candidate) =>
         candidate.id !== member.id && isMemberNode(writer, candidate)
     )
-  const readable = report !== undefined && !report.monitor_error
   const protectsNothing =
     replaced || (readable && outOfQuorum(member, nodes, report))
   return protectsNothing ? counted.length < 2 : counted.length <= 2
@@ -485,11 +520,18 @@ export function describeClusterMember(
         confirmedNotPrimary: !isWritableState(entry.reported_state),
       }
     }
+    // Marked `unreachable` by a node failover, yet the monitor vouches for
+    // it (fresh, healthy): its worker's agent went silent while PostgreSQL
+    // serves, so it is shown as what it is, not "Node lost"
+    // (`memberLostWithItsNode`).
+    const servingDespiteMark =
+      member.status === 'unreachable' && isFreshRow(entry)
     return {
       role: roleFromState(entry.reported_state),
-      status: containerRunning
-        ? BUCKET_STATUS[bucketMemberHealth(entry)]
-        : containerStatus(member.status),
+      status:
+        containerRunning || servingDespiteMark
+          ? BUCKET_STATUS[bucketMemberHealth(entry)]
+          : containerStatus(member.status),
       registered: true,
       isPrimary: isPrimaryState(entry.reported_state),
       lost: false,

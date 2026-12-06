@@ -13,6 +13,7 @@ import {
   canOfferPromote,
   clusterHasNoWritablePrimary,
   describeClusterMember,
+  memberLostWithItsNode,
   memberOnLostNode,
   memberRemovalBreaksQuorum,
 } from './cluster-member-status'
@@ -900,4 +901,98 @@ test('a fresh healthy member on a failed-over node still counts', () => {
     ]),
   }
   expect(memberRemovalBreaksQuorum(trio[2], trio, nodes, stale)).toBe(true)
+})
+
+// Greptile on #2306: a worker whose agent stopped reporting has its member
+// marked `unreachable` by the node failover, but while the monitor hears
+// its PostgreSQL (healthy, reported within 30s) it serves. One rule, as on
+// the server: lost only when the node failed over and the monitor does not
+// vouch for it.
+test('a member the monitor hears serving is not lost while its agent is silent', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+    { id: 6, status: 'active' },
+  ]
+  const silentAgent = onNode(1, 4, 'unreachable')
+  const fresh = nodeHealth('postgres-orders-1', { reported_state: 'primary' })
+  expect(memberLostWithItsNode(silentAgent, nodes, fresh)).toBe(false)
+  for (const stale of [
+    { health: 0, seconds_since_report: 2 },
+    { health: 1, seconds_since_report: 45 },
+    { health: -1, seconds_since_report: 2 },
+  ]) {
+    const row = nodeHealth('postgres-orders-1', stale)
+    expect(memberLostWithItsNode(silentAgent, nodes, row)).toBe(true)
+  }
+  expect(memberLostWithItsNode(silentAgent, nodes, undefined)).toBe(true)
+  // A node that is up never makes its member lost, whatever its mark.
+  expect(
+    memberLostWithItsNode(onNode(2, 5, 'unreachable'), nodes, undefined)
+  ).toBe(false)
+
+  // Its badge says what the monitor hears, not "Node lost".
+  const view = describeClusterMember(
+    { ...dataNode(1, 'unreachable'), live_state: 'primary' },
+    { report: report([fresh]) }
+  )
+  expect(view.status.label).toBe('Healthy')
+  expect(view.lost).toBe(false)
+  expect(view.isPrimary).toBe(true)
+
+  // It counts for the quorum: with it serving as the primary and two
+  // healthy standbys, removing a standby is allowed.
+  const members = [silentAgent, onNode(2, 5), onNode(3, 6)]
+  const health = {
+    report: report([
+      fresh,
+      nodeHealth('postgres-orders-2'),
+      nodeHealth('postgres-orders-3'),
+    ]),
+  }
+  expect(memberRemovalBreaksQuorum(members[1], members, nodes, health)).toBe(
+    false
+  )
+  // Once the monitor stops hearing it, it no longer counts.
+  const silent = {
+    report: report([
+      nodeHealth('postgres-orders-1', { health: 0, seconds_since_report: 2 }),
+      nodeHealth('postgres-orders-2'),
+      nodeHealth('postgres-orders-3'),
+    ]),
+  }
+  expect(memberRemovalBreaksQuorum(members[1], members, nodes, silent)).toBe(
+    true
+  )
+})
+
+// Greptile on #2306: as on the server, a peer counts only while the monitor
+// vouches for it; one whose check just started failing does not, even
+// before it is lost.
+test('a peer the monitor sees failing does not count for a removal', () => {
+  const nodes = [
+    { id: 4, status: 'active' },
+    { id: 5, status: 'active' },
+    { id: 6, status: 'active' },
+  ]
+  const members = [onNode(1, 4), onNode(2, 5), onNode(3, 6)]
+  const rows = (third: Partial<ClusterMemberHealthResponse>) => ({
+    report: report([
+      nodeHealth('postgres-orders-1', { reported_state: 'primary' }),
+      nodeHealth('postgres-orders-2'),
+      nodeHealth('postgres-orders-3', third),
+    ]),
+  })
+  expect(memberRemovalBreaksQuorum(members[1], members, nodes, rows({}))).toBe(
+    false
+  )
+  expect(
+    memberRemovalBreaksQuorum(members[1], members, nodes, rows({ health: 0 }))
+  ).toBe(true)
+  // With the monitor unreadable, the usual floor counts every member.
+  expect(
+    memberRemovalBreaksQuorum(members[1], members, nodes, {
+      report: report([], 'connection refused'),
+    })
+  ).toBe(false)
 })

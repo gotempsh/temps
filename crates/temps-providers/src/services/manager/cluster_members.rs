@@ -19,7 +19,7 @@ use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use temps_entities::{external_services, nodes, service_members};
 use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
@@ -1547,10 +1547,11 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         member: &service_members::Model,
-        quorum: &RemovalQuorum<'_>,
-    ) -> Result<(), ExternalServiceError> {
+        source: impl Into<QuorumSource<'_>>,
+    ) -> Result<Option<MemberStanding>, ExternalServiceError> {
+        let source = source.into();
         let txn = self.db.begin().await?;
-        let held: Result<(), ExternalServiceError> = async {
+        let held: Result<Option<MemberStanding>, ExternalServiceError> = async {
             let service = external_services::Entity::find_by_id(service_id)
                 .lock_exclusive()
                 .one(&txn)
@@ -1573,8 +1574,33 @@ impl ExternalServiceManager {
             let already_admitted = members
                 .iter()
                 .any(|m| m.id == member.id && m.status == MEMBER_REMOVING_STATUS);
+            // The decision comes from a monitor read taken now, with the
+            // lock held, right before the irreversible steps, not from the
+            // one the request made before: a peer may have died or come
+            // back meanwhile (see `confirm_quorum`).
+            let confirmed;
+            let (quorum, fresh_standing) = match source {
+                QuorumSource::Given(quorum) => (quorum, None),
+                QuorumSource::Confirm(earlier) => {
+                    let read = || self.read_removal_quorum(&service, member, &members);
+                    confirmed =
+                        confirm_quorum(service_id, member.id, earlier, &members, read).await?;
+                    (&confirmed.quorum, Some(confirmed.standing))
+                }
+            };
+            if fresh_standing.is_some_and(|standing| standing.live_primary) {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason: format!(
+                        "Cannot remove member {}: the failover monitor now reports it as the \
+                         primary. Trigger a failover first, then remove it once it has been \
+                         demoted to a replica or has gone offline.",
+                        member.id
+                    ),
+                });
+            }
             let data_members = protecting_data_members(&members, member.id, quorum);
-            let lost_and_replaced = quorum.lost_replacement.is_some_and(|primary| {
+            let lost_and_replaced = quorum.lost_replacement.as_deref().is_some_and(|primary| {
                 members.iter().any(|m| {
                     m.id != member.id
                         && !is_role_monitor(&m.role)
@@ -1625,13 +1651,13 @@ impl ExternalServiceManager {
                 .filter(service_members::Column::Id.eq(member.id))
                 .exec(&txn)
                 .await?;
-            Ok(())
+            Ok(fresh_standing)
         }
         .await;
         match held {
-            Ok(()) => {
+            Ok(fresh_standing) => {
                 txn.commit().await?;
-                Ok(())
+                Ok(fresh_standing)
             }
             Err(error) => Err(rollback_before_error(txn, error).await),
         }
@@ -1775,8 +1801,12 @@ impl ExternalServiceManager {
         // so a container this removal fails to delete is never started
         // again by name after its row is gone. The quorum check runs under
         // the same lock, so concurrent removals cannot both pass it.
-        self.hold_member_for_removal(service_id, &member, &quorum)
-            .await?;
+        // The hold confirms the quorum and the member's own standing from a
+        // monitor read taken under its lock; what follows acts on that.
+        let standing = self
+            .hold_member_for_removal(service_id, &member, QuorumSource::Confirm(&quorum))
+            .await?
+            .unwrap_or(standing);
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat
@@ -2431,10 +2461,10 @@ pub(crate) fn live_member_state(
     // A member the monitor hears, healthy, is reported as what it is even
     // on a node marked lost: its worker's agent may only have stopped
     // reporting.
-    let serving = monitor
-        .as_ref()
-        .is_some_and(|row| row.health == 1 && row.seconds_since_report < KEEPER_SILENT_AFTER_SECS);
-    if node_lost && !serving {
+    let serving = monitor.as_ref().is_some_and(|row| {
+        crate::services::cluster_state::monitor_vouches(row.health, row.seconds_since_report)
+    });
+    if crate::services::cluster_state::lost_with_its_node(node_lost, serving) {
         return Some(MEMBER_LIVE_STATE_LOST.to_string());
     }
     let row = monitor?;
@@ -2522,12 +2552,13 @@ where
     }
 }
 
-/// What the removal of one member needs to know about the others, from the
-/// monitor read before taking the cluster's lock.
-pub(super) struct RemovalQuorum<'a> {
+/// What the removal of one member needs to know about the others, from one
+/// monitor read: the request's own, then the one taken under the cluster's
+/// lock that decides (see [`confirm_quorum`]).
+pub(super) struct RemovalQuorum {
     /// The monitor's confirmed primary, when the member is on a lost node
     /// and another member is the writer (see `confirmed_replacement`).
-    pub lost_replacement: Option<&'a str>,
+    pub lost_replacement: Option<String>,
     /// The monitor answered, and the member protects nothing: lost (its node,
     /// or a minute of silence) or no longer listed. Dropping it cannot lower
     /// the protection, and is what unblocks a failover waiting on it.
@@ -2550,14 +2581,26 @@ pub(super) struct RemovalQuorum<'a> {
 /// (`health`) and the standings it gave every data member: a single
 /// predicate for whether a peer protects the cluster (see
 /// [`RemovalQuorum`]).
-pub(super) fn removal_quorum<'a>(
+pub(super) fn removal_quorum(
     member: &service_members::Model,
     standing: MemberStanding,
     standings: &HashMap<i32, MemberStanding>,
     all_members: &[service_members::Model],
-    health: &'a ClusterHealthReport,
-) -> RemovalQuorum<'a> {
+    health: &ClusterHealthReport,
+) -> RemovalQuorum {
     let readable = health.monitor_error.is_none();
+    let vouched: HashSet<i32> = if readable {
+        all_members
+            .iter()
+            .filter(|m| {
+                super::lost_members::monitor_row(m, &health.members)
+                    .is_some_and(crate::services::cluster_state::monitor_row_is_fresh)
+            })
+            .map(|m| m.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     RemovalQuorum {
         // Only a member that is lost (its node failed over, the monitor not
         // hearing it write) may lean on a replacement: missed heartbeats
@@ -2565,42 +2608,150 @@ pub(super) fn removal_quorum<'a>(
         lost_replacement: standing
             .lost
             .then(|| ExternalServiceManager::confirmed_replacement(health, &monitor_names(member)))
-            .flatten(),
+            .flatten()
+            .map(str::to_string),
         member_out_of_quorum: !standing.in_quorum && readable,
         not_protecting: standings
             .iter()
             .filter(|(_, standing)| !standing.in_quorum)
             .map(|(id, _)| *id)
             .collect(),
+        // One predicate: with the monitor answered, a peer protects the
+        // cluster when the monitor vouches for it (fresh and healthy),
+        // whatever its worker's heartbeat says, and it is not lost. A peer
+        // the monitor sees failing does not, even before it is lost.
         protecting: readable.then(|| {
             standings
                 .iter()
-                .filter(|(_, standing)| standing.in_quorum)
+                .filter(|(id, standing)| standing.in_quorum && vouched.contains(id))
                 .map(|(id, _)| *id)
                 .collect()
         }),
-        vouched: if readable {
-            all_members
-                .iter()
-                .filter(|m| {
-                    super::lost_members::monitor_row(m, &health.members)
-                        .is_some_and(crate::services::cluster_state::monitor_row_is_fresh)
-                })
-                .map(|m| m.id)
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        },
+        vouched,
     }
 }
 
-#[cfg(test)]
-impl<'a> RemovalQuorum<'a> {
+/// Where [`ExternalServiceManager::hold_member_for_removal`] takes the
+/// quorum from.
+pub(super) enum QuorumSource<'a> {
+    /// As given, already judged.
+    #[cfg_attr(not(test), allow(dead_code, reason = "tests hold with a given quorum"))]
+    Given(&'a RemovalQuorum),
+    /// Read again from the monitor under the lock, the request's earlier
+    /// read only telling which peers changed (see [`confirm_quorum`]).
+    Confirm(&'a RemovalQuorum),
+}
+
+impl<'a> From<&'a RemovalQuorum> for QuorumSource<'a> {
+    fn from(quorum: &'a RemovalQuorum) -> Self {
+        Self::Given(quorum)
+    }
+}
+
+/// One monitor read made for a removal: the quorum it gives, the removed
+/// member's own standing, and whether the monitor answered.
+pub(super) struct QuorumRead {
+    pub quorum: RemovalQuorum,
+    pub standing: MemberStanding,
+    pub readable: bool,
+}
+
+impl ExternalServiceManager {
+    /// Read the monitor and the nodes of `members` now and judge removing
+    /// `member` from that read alone.
+    async fn read_removal_quorum(
+        &self,
+        service: &external_services::Model,
+        member: &service_members::Model,
+        members: &[service_members::Model],
+    ) -> Result<QuorumRead, ExternalServiceError> {
+        let health = self.cluster_health(service).await;
+        let standings = self.cluster_standings(members, &health).await?;
+        let (_, node_failed_over) = self.member_node_state(member).await?;
+        let standing = super::lost_members::standing_of(member, node_failed_over, &health);
+        Ok(QuorumRead {
+            quorum: removal_quorum(member, standing, &standings, members, &health),
+            standing,
+            readable: health.monitor_error.is_none(),
+        })
+    }
+}
+
+/// Whether `quorum` counts peer `id` as protecting the cluster.
+fn counts_peer(quorum: &RemovalQuorum, id: i32) -> bool {
+    match &quorum.protecting {
+        Some(protecting) => protecting.contains(&id),
+        None => !quorum.not_protecting.contains(&id),
+    }
+}
+
+/// The data members among `members`, other than `member_id`, whose standing
+/// differs between the `earlier` read and the `fresh` one: counted by one
+/// and not the other. A monitor that answered before and not now changes
+/// every peer the earlier read counted: none of them is confirmed.
+pub(super) fn changed_peers<'m>(
+    earlier: &RemovalQuorum,
+    fresh: &QuorumRead,
+    members: &'m [service_members::Model],
+    member_id: i32,
+) -> Vec<&'m service_members::Model> {
+    let lost_the_monitor = earlier.protecting.is_some() && !fresh.readable;
+    members
+        .iter()
+        .filter(|m| m.id != member_id && !is_role_monitor(&m.role))
+        .filter(|m| {
+            let before = counts_peer(earlier, m.id);
+            before != counts_peer(&fresh.quorum, m.id) || (lost_the_monitor && before)
+        })
+        .collect()
+}
+
+/// The quorum for removing `member_id` from `read`, a monitor read taken
+/// under the removal's lock. If a peer's standing changed since `earlier`
+/// (the request's own read), the monitor is read once more and that read
+/// decides, so a peer caught mid-change is judged as it settled. If the
+/// monitor answered earlier but not that last time, nothing confirms the
+/// peers it counted: refused as retryable, naming them.
+pub(super) async fn confirm_quorum<F, Fut>(
+    service_id: i32,
+    member_id: i32,
+    earlier: &RemovalQuorum,
+    members: &[service_members::Model],
+    mut read: F,
+) -> Result<QuorumRead, ExternalServiceError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<QuorumRead, ExternalServiceError>>,
+{
+    let fresh = read().await?;
+    let changed: Vec<String> = changed_peers(earlier, &fresh, members, member_id)
+        .into_iter()
+        .map(|m| format!("member '{}' (id {})", m.container_name, m.id))
+        .collect();
+    if changed.is_empty() {
+        return Ok(fresh);
+    }
+    let again = read().await?;
+    if earlier.protecting.is_some() && !again.readable {
+        return Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed {
+            service_id,
+            member_id,
+            peers: changed.join(", "),
+            reason: "the failover monitor did not answer when read again under the \
+                     removal's lock"
+                .to_string(),
+        });
+    }
+    Ok(again)
+}
+
+#[cfg(all(test, feature = "docker-tests"))]
+impl RemovalQuorum {
     /// Every other member protects the cluster; `replacement` is the
     /// confirmed primary that replaced the member, when it is lost.
-    pub(super) fn replaced_by(replacement: Option<&'a str>) -> Self {
+    pub(super) fn replaced_by(replacement: Option<&str>) -> Self {
         Self {
-            lost_replacement: replacement,
+            lost_replacement: replacement.map(str::to_string),
             member_out_of_quorum: false,
             not_protecting: std::collections::HashSet::new(),
             protecting: None,
@@ -2615,7 +2766,7 @@ impl<'a> RemovalQuorum<'a> {
 pub(super) fn protecting_data_members(
     members: &[service_members::Model],
     member_id: i32,
-    quorum: &RemovalQuorum<'_>,
+    quorum: &RemovalQuorum,
 ) -> usize {
     members
         .iter()
@@ -2638,12 +2789,14 @@ pub(super) fn protecting_data_members(
 /// vouched for as fresh and healthy is exempt, whatever its worker's
 /// heartbeat says: it serves (the sweep never drops a healthy row), and the
 /// mark only lags a returning node. The confirmed replacement is too.
-fn lost_since_the_read(m: &service_members::Model, quorum: &RemovalQuorum<'_>) -> bool {
-    m.status == MEMBER_STATUS_UNREACHABLE
-        && !quorum.vouched.contains(&m.id)
-        && !quorum
-            .lost_replacement
-            .is_some_and(|primary| monitor_names(m).iter().any(|name| name == primary))
+fn lost_since_the_read(m: &service_members::Model, quorum: &RemovalQuorum) -> bool {
+    crate::services::cluster_state::lost_with_its_node(
+        m.status == MEMBER_STATUS_UNREACHABLE,
+        quorum.vouched.contains(&m.id),
+    ) && !quorum
+        .lost_replacement
+        .as_deref()
+        .is_some_and(|primary| monitor_names(m).iter().any(|name| name == primary))
 }
 
 /// Every name the pg_auto_failover monitor may know `member` by: its

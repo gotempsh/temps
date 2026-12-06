@@ -47,7 +47,26 @@ const STALE_MONITOR_REPORT_SECS: i64 = 30;
 
 /// The monitor heard from this node recently and its health check passes.
 pub(crate) fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
-    member.health == 1 && member.seconds_since_report < STALE_MONITOR_REPORT_SECS
+    monitor_vouches(member.health, member.seconds_since_report)
+}
+
+/// Whether a monitor row with this `health` and report age vouches for its
+/// member: its health check passes and its keeper reported within
+/// [`STALE_MONITOR_REPORT_SECS`]. Such a member serves, primary or standby,
+/// whatever its worker's agent heartbeat says.
+pub(crate) fn monitor_vouches(health: i32, seconds_since_report: i64) -> bool {
+    health == 1 && seconds_since_report < STALE_MONITOR_REPORT_SECS
+}
+
+/// The one rule for whether a data member is lost with its node, used by
+/// the health verdict, the lost-member sweep, removal admission and the
+/// member list: its node was failed over (`node_failed_over`, either judged
+/// from the node now or by the node failover's `unreachable` mark) and the
+/// monitor does not vouch for it (`vouched`, see [`monitor_vouches`]). The
+/// mark lags a returning node, and a worker's agent may stop reporting
+/// while its PostgreSQL keeps serving: a fresh, healthy row overrides both.
+pub(crate) fn lost_with_its_node(node_failed_over: bool, vouched: bool) -> bool {
+    node_failed_over && !vouched
 }
 
 /// Whether the monitor has moved the primary role away from `nodename`

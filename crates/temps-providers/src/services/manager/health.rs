@@ -23,13 +23,22 @@ const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
 /// A member the node failover marked lost (`unreachable`, see
-/// `mark_services_on_lost_node`) is down and lost.
-fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownDataMember> {
+/// `mark_services_on_lost_node`) is down and lost, unless the monitor
+/// `rows` vouch for it (see [`member_lost_with_its_node`]).
+fn down_data_members(
+    members: &[ServiceMemberInfo],
+    rows: &[MonitorRow<'_>],
+) -> Vec<DownDataMember> {
     members
         .iter()
         .filter(|m| is_role_data_member(&m.role))
         .filter_map(|m| {
-            let lost = m.status == MEMBER_STATUS_UNREACHABLE;
+            let lost = member_lost_with_its_node(m, rows);
+            if m.status == MEMBER_STATUS_UNREACHABLE && !lost {
+                // Its worker's agent stopped reporting, but the monitor
+                // hears its PostgreSQL serving: not down.
+                return None;
+            }
             (lost || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| DownDataMember {
                 container_name: m.container_name.clone(),
                 provisioning_failed: !lost && m.status == "failed",
@@ -38,6 +47,36 @@ fn down_data_members(members: &[ServiceMemberInfo]) -> Vec<DownDataMember> {
             })
         })
         .collect()
+}
+
+/// One monitor row as the verdicts need it: the name the member registered
+/// under, its health (1 good, 0 failing, -1 not checked) and the seconds
+/// since its keeper last reported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MonitorRow<'a> {
+    pub name: &'a str,
+    pub health: i32,
+    pub seconds_since_report: i64,
+}
+
+/// Whether data member `member` is lost with its node, by the one rule
+/// shared with the sweep, removal admission and the member list
+/// ([`lost_with_its_node`]): the node failover marked it `unreachable` and
+/// no fresh, healthy monitor row among `rows` vouches for it. A worker
+/// whose agent stopped reporting while its PostgreSQL keeps serving does
+/// not make its member lost.
+///
+/// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
+fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
+    let legacy = format!("node-{}", member.ordinal);
+    let vouched = rows.iter().any(|row| {
+        (row.name == member.container_name || row.name == legacy)
+            && crate::services::cluster_state::monitor_vouches(row.health, row.seconds_since_report)
+    });
+    crate::services::cluster_state::lost_with_its_node(
+        member.status == MEMBER_STATUS_UNREACHABLE,
+        vouched,
+    )
 }
 
 /// A cluster whose members include one lost with its node is at best
@@ -265,10 +304,13 @@ impl ExternalServiceManager {
         }))
     }
 
-    /// [`with_lost_members`] for a cluster's `members`: those the node
-    /// failover marked lost (`unreachable`).
+    /// [`with_lost_members`] for a cluster's `members`: those lost with
+    /// their node ([`member_lost_with_its_node`]), judged against the monitor
+    /// `rows` just read, so a member the monitor hears serving is not lost
+    /// while its worker's agent is silent.
     fn with_lost_members_verdict(
         members: &[ServiceMemberInfo],
+        rows: &[MonitorRow<'_>],
         status: HealthProbeStatus,
         error_message: Option<String>,
     ) -> (HealthProbeStatus, Option<String>) {
@@ -278,7 +320,7 @@ impl ExternalServiceManager {
             .collect();
         let lost: Vec<String> = data
             .iter()
-            .filter(|m| m.status == MEMBER_STATUS_UNREACHABLE)
+            .filter(|m| member_lost_with_its_node(m, rows))
             .map(|m| m.container_name.clone())
             .collect();
         with_lost_members(status, error_message, &lost, data.len())
@@ -461,8 +503,16 @@ impl ExternalServiceManager {
             .collect();
 
         let (status, error_message) = classify_cluster_states(service.id, &states);
+        let rows: Vec<MonitorRow<'_>> = states
+            .iter()
+            .map(|state| MonitorRow {
+                name: &state.name,
+                health: state.health,
+                seconds_since_report: state.seconds_since_report,
+            })
+            .collect();
         let (status, error_message) =
-            Self::with_lost_members_verdict(&members, status, error_message);
+            Self::with_lost_members_verdict(&members, &rows, status, error_message);
 
         // The monitor only proves the cluster's members are alive. Linked
         // apps also need the managed superuser to log in on the primary;
@@ -531,7 +581,6 @@ impl ExternalServiceManager {
             .filter(|m| is_role_data_member(&m.role))
             .count()
             .saturating_sub(1);
-        let down_members = down_data_members(&members);
         let monitor = match members.iter().find(|m| is_role_monitor(&m.role)) {
             Some(m) => m,
             None => {
@@ -831,12 +880,24 @@ impl ExternalServiceManager {
 
         // Stable-order output: by candidate_priority desc, then nodename
         // ascending so the UI doesn't reshuffle on every poll.
-        let mut members: Vec<ClusterMemberHealth> = by_name.into_values().collect();
-        members.sort_by(|a, b| {
+        let mut rows: Vec<ClusterMemberHealth> = by_name.into_values().collect();
+        rows.sort_by(|a, b| {
             b.candidate_priority
                 .cmp(&a.candidate_priority)
                 .then(a.nodename.cmp(&b.nodename))
         });
+        // Judged against the rows just read: a member marked lost that the
+        // monitor hears serving is not down.
+        let monitor_rows: Vec<MonitorRow<'_>> = rows
+            .iter()
+            .map(|row| MonitorRow {
+                name: &row.nodename,
+                health: row.health,
+                seconds_since_report: row.seconds_since_report,
+            })
+            .collect();
+        let down_members = down_data_members(&members, &monitor_rows);
+        let members = rows;
 
         ClusterHealthReport {
             configured_standbys,
@@ -916,7 +977,7 @@ mod tests {
         on_lost.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
         let mut elsewhere = service_member_info(3, "app-ha-2", "replica", "running");
         elsewhere.node_id = Some(12);
-        let down = super::down_data_members(&[on_lost, elsewhere]);
+        let down = super::down_data_members(&[on_lost, elsewhere], &[]);
         assert_eq!(
             down,
             vec![crate::services::types::DownDataMember {
@@ -926,6 +987,85 @@ mod tests {
                 ordinal: 2,
             }]
         );
+    }
+
+    /// Greptile on #2306: a worker whose agent stopped reporting gets its
+    /// member marked `unreachable` by the node failover, but while the
+    /// monitor hears that member's PostgreSQL (healthy, reported within
+    /// 30s) it serves: the verdict does not call it lost or down. Once the
+    /// monitor stops vouching (its check fails, or its keeper is silent),
+    /// the same mark makes it lost.
+    #[test]
+    fn a_member_the_monitor_hears_serving_is_not_lost_while_its_agent_is_silent() {
+        let mut silent_agent = service_member_info(2, "app-ha-1", "replica", "running");
+        silent_agent.node_id = Some(11);
+        silent_agent.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
+        let mut other = service_member_info(3, "app-ha-2", "replica", "running");
+        other.node_id = Some(12);
+        let members = [silent_agent, other];
+        let row = |health, seconds_since_report| {
+            [
+                super::MonitorRow {
+                    name: "app-ha-1",
+                    health,
+                    seconds_since_report,
+                },
+                super::MonitorRow {
+                    name: "app-ha-2",
+                    health: 1,
+                    seconds_since_report: 1,
+                },
+            ]
+        };
+
+        // Agent silent, PostgreSQL healthy and heard from: not lost.
+        let serving = row(1, 2);
+        let (status, message) = super::ExternalServiceManager::with_lost_members_verdict(
+            &members,
+            &serving,
+            HealthProbeStatus::Operational,
+            None,
+        );
+        assert!(
+            matches!(status, HealthProbeStatus::Operational),
+            "{message:?}"
+        );
+        assert_eq!(message, None);
+        assert!(super::down_data_members(&members, &serving).is_empty());
+
+        // Listed under its legacy `node-<ordinal>` name: the same.
+        let legacy = [super::MonitorRow {
+            name: "node-2",
+            health: 1,
+            seconds_since_report: 2,
+        }];
+        assert!(super::down_data_members(&members, &legacy).is_empty());
+
+        // The monitor's check fails, or its keeper went silent: lost.
+        for (health, secs) in [(0, 2), (1, 45), (-1, 2)] {
+            let rows = row(health, secs);
+            let (status, message) = super::ExternalServiceManager::with_lost_members_verdict(
+                &members,
+                &rows,
+                HealthProbeStatus::Operational,
+                None,
+            );
+            assert!(
+                matches!(status, HealthProbeStatus::Degraded),
+                "health {health}, {secs}s: {message:?}"
+            );
+            let down = super::down_data_members(&members, &rows);
+            assert_eq!(down.len(), 1);
+            assert!(down[0].lost);
+        }
+        // No row at all (dropped from the monitor): lost.
+        let (status, _) = super::ExternalServiceManager::with_lost_members_verdict(
+            &members,
+            &[],
+            HealthProbeStatus::Operational,
+            None,
+        );
+        assert!(matches!(status, HealthProbeStatus::Degraded));
     }
 
     /// F-ha-12: a cluster whose monitor reads healthy after the lost member
@@ -982,7 +1122,7 @@ mod tests {
                 ordinal,
             };
         assert_eq!(
-            super::down_data_members(&members),
+            super::down_data_members(&members, &[]),
             vec![
                 down("app-ha-2", 3, false),
                 down("app-ha-3", 4, false),
