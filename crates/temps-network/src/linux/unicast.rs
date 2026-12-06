@@ -53,6 +53,40 @@ pub async fn ensure_bridge_mac(devices: Devices<'_>, local_cidr: Ipv4Net) -> cra
     Ok(())
 }
 
+/// This node's IPv4 ARP table, as the kernel prints it.
+pub async fn read_arp_table() -> crate::Result<String> {
+    const PATH: &str = "/proc/net/arp";
+    tokio::fs::read_to_string(PATH)
+        .await
+        .map_err(|e| NetworkError::Io {
+            op: "read_arp_table",
+            path: PATH.into(),
+            reason: e.to_string(),
+        })
+}
+
+/// Make the kernel resolve each of `gateways` by sending it an empty
+/// datagram to the discard port (9): resolving the address is the point,
+/// the datagram itself is dropped or answered with an ICMP error. Best
+/// effort; one packet per gateway not resolved yet, per reconcile.
+pub async fn resolve_gateways(gateways: &[std::net::Ipv4Addr]) {
+    if gateways.is_empty() {
+        return;
+    }
+    let socket = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            debug!(%error, "could not open a socket to resolve peer gateways");
+            return;
+        }
+    };
+    for gateway in gateways {
+        if let Err(error) = socket.send_to(&[], (*gateway, 9)).await {
+            debug!(%gateway, %error, "could not send a resolution datagram to a peer gateway");
+        }
+    }
+}
+
 async fn run(command: &KernelCommand) -> crate::Result<()> {
     run_program(command.program.as_str(), command, COMMAND_TIMEOUT).await
 }
@@ -106,25 +140,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_that_outlives_its_timeout_is_killed_and_reported() {
-        let command = overlay_unicast::flood_entry("vx-test0", "192.0.2.1".parse().unwrap());
-        // `sleep 5` stands in for a stuck `bridge`.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("still-running");
+        // Stands in for a stuck `bridge`: it would leave the marker behind if
+        // it were still running a second later.
         let stuck = KernelCommand {
-            args: vec!["5".to_string()],
-            ..command
+            args: vec![
+                "-c".to_string(),
+                format!("sleep 1; touch '{}'", marker.display()),
+            ],
+            ..overlay_unicast::flood_entry("vx-test0", "192.0.2.1".parse().unwrap())
         };
         let started = std::time::Instant::now();
-        let error = run_program("sleep", &stuck, Duration::from_millis(200))
+        let error = run_program("sh", &stuck, Duration::from_millis(200))
             .await
             .unwrap_err();
         assert!(
-            started.elapsed() < Duration::from_secs(4),
+            started.elapsed() < Duration::from_millis(900),
             "it was not waited for"
         );
         let message = error.to_string();
         assert!(message.contains("did not finish within 200ms"), "{message}");
         assert!(
-            message.contains("`bridge 5`"),
+            message.contains("`bridge -c"),
             "names the command: {message}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !marker.exists(),
+            "the timed-out command kept running after it was reported"
         );
     }
 

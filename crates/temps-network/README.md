@@ -77,6 +77,12 @@ routes it to the container. Container churn changes nothing here; peers
 joining, moving or leaving change their own entries only. See
 `src/overlay_unicast/`.
 
+During a rolling upgrade a peer still on an earlier version has neither
+that MAC nor the routing behind it. A node routes a peer through its
+gateway only once the gateway resolves to the derived MAC in its ARP table;
+until then the peer keeps the earlier route straight onto the bridge, and
+the VXLAN port keeps flooding unknown unicast until every peer is routed.
+
 The Docker network `temps-app-network` is left entirely alone. Existing
 containers see no behavior change. New containers that opt into the
 overlay get an additional `eth1`.

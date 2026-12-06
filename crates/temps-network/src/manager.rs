@@ -9,6 +9,7 @@
 
 use crate::config::{NetworkConfig, NodeAlloc, Peer};
 use crate::error::NetworkError;
+use std::collections::HashSet;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -17,6 +18,7 @@ use tokio::sync::Mutex;
 #[cfg(target_os = "linux")]
 use tracing::info;
 use tracing::instrument;
+use uuid::Uuid;
 
 /// High-level coordinator for the worker-side network plumbing.
 ///
@@ -67,6 +69,11 @@ struct State {
     /// against `peers` alone would take for a no-op.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     unsettled: Vec<Peer>,
+    /// Peers this node routes through their gateway: those seen with the
+    /// bridge MAC of the routed layout (`crate::overlay_unicast`). The rest
+    /// keep the bridged layout an earlier version expects.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    routed: HashSet<Uuid>,
 }
 
 /// What a reconcile has to do.
@@ -83,13 +90,18 @@ enum Step {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn next_step(state: &State, desired: &[Peer], firewall_check_due: bool) -> Step {
+fn next_step(
+    state: &State,
+    desired: &[Peer],
+    routed: &HashSet<Uuid>,
+    firewall_check_due: bool,
+) -> Step {
     if !state.unsettled.is_empty() {
         return Step::Repair {
             seen: union(&state.unsettled, &state.peers),
         };
     }
-    if state.peers == desired && !firewall_check_due {
+    if state.peers == desired && state.routed == *routed && !firewall_check_due {
         return Step::Skip;
     }
     Step::Diff
@@ -155,10 +167,13 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            crate::linux::bootstrap(&self.inner.config, &alloc, &peers).await?;
+            let previously = self.inner.state.lock().await.routed.clone();
+            let routed =
+                crate::linux::bootstrap(&self.inner.config, &alloc, &peers, &previously).await?;
             let mut state = self.inner.state.lock().await;
             state.alloc = Some(alloc);
             state.peers = peers;
+            state.routed = routed;
             state.last_firewall_check = Some(Instant::now());
             info!("network manager bootstrapped");
             Ok(())
@@ -188,20 +203,32 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
+            let config = &self.inner.config;
+            let routed_before = self.inner.state.lock().await.routed.clone();
+            let routed = crate::linux::observe_layout(config, &peers, &routed_before).await;
             let (current, step) = {
                 let state = self.inner.state.lock().await;
                 let due = state
                     .last_firewall_check
                     .is_none_or(|checked| checked.elapsed() >= FIREWALL_DRIFT_CHECK_INTERVAL);
-                (state.peers.clone(), next_step(&state, &peers, due))
+                (state.peers.clone(), next_step(&state, &peers, &routed, due))
             };
-            let config = &self.inner.config;
             let applied = match &step {
                 Step::Skip => return Ok(false),
-                Step::Diff => crate::linux::reconcile_peers(config, &alloc, &current, &peers).await,
-                Step::Repair { seen } => crate::linux::repair_peers(config, &alloc, seen, &peers)
+                Step::Diff => {
+                    crate::linux::reconcile_peers(
+                        config,
+                        &alloc,
+                        (&current, &routed_before),
+                        (&peers, &routed),
+                    )
                     .await
-                    .map(|()| true),
+                }
+                Step::Repair { seen } => {
+                    crate::linux::repair_peers(config, &alloc, seen, &peers, &routed)
+                        .await
+                        .map(|()| true)
+                }
             };
             let mut state = self.inner.state.lock().await;
             match applied {
@@ -213,6 +240,7 @@ impl NetworkManager {
                         );
                     }
                     state.peers = peers;
+                    state.routed = routed;
                     state.unsettled.clear();
                     state.last_firewall_check = Some(Instant::now());
                     Ok(changed)
@@ -242,6 +270,7 @@ impl NetworkManager {
             state.alloc = None;
             state.peers.clear();
             state.unsettled.clear();
+            state.routed.clear();
             state.last_firewall_check = None;
             Ok(())
         }
@@ -275,9 +304,23 @@ mod tests {
             ..State::default()
         };
         let same = state.peers.clone();
-        assert_eq!(next_step(&state, &same, false), Step::Skip);
-        assert_eq!(next_step(&state, &same, true), Step::Diff);
-        assert_eq!(next_step(&state, &[], false), Step::Diff);
+        assert_eq!(next_step(&state, &same, &HashSet::new(), false), Step::Skip);
+        assert_eq!(next_step(&state, &same, &HashSet::new(), true), Step::Diff);
+        assert_eq!(next_step(&state, &[], &HashSet::new(), false), Step::Diff);
+    }
+
+    #[test]
+    fn a_peer_newly_seen_routed_is_not_skipped() {
+        let p = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let state = State {
+            peers: vec![p.clone()],
+            ..State::default()
+        };
+        let routed: HashSet<Uuid> = [p.node_id].into_iter().collect();
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&p), &routed, false),
+            Step::Diff
+        );
     }
 
     #[test]
@@ -292,7 +335,7 @@ mod tests {
         // old list again, which a diff against `peers` calls a no-op.
         record_failure(&mut state, &[kept.clone(), added.clone()]);
         assert_eq!(
-            next_step(&state, std::slice::from_ref(&kept), false),
+            next_step(&state, std::slice::from_ref(&kept), &HashSet::new(), false),
             Step::Repair {
                 seen: vec![kept.clone(), added.clone()]
             }

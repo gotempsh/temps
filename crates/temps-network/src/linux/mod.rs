@@ -12,8 +12,10 @@ use crate::config::{NetworkConfig, NodeAlloc, Peer, Transport};
 use crate::diff::{PeerDiff, RouteDiff};
 use crate::error::NetworkError;
 use crate::overlay_unicast;
+use std::collections::HashSet;
 use std::net::IpAddr;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 pub mod bridge;
 pub mod firewall;
@@ -24,12 +26,15 @@ pub mod unicast;
 pub mod vxlan;
 
 /// Full bring-up: ip_forward, bridge, transport device, peer FDB, routes,
-/// firewall rules. Idempotent.
+/// firewall rules. Idempotent. Returns the peers laid out routed: those
+/// `previously` routed, updated by what this node's ARP table shows
+/// ([`observe_layout`]).
 pub async fn bootstrap(
     config: &NetworkConfig,
     alloc: &NodeAlloc,
     peers: &[Peer],
-) -> crate::Result<()> {
+    previously: &HashSet<Uuid>,
+) -> crate::Result<HashSet<Uuid>> {
     sysctl::enable_ip_forward()?;
 
     let (handle, _conn) = open_handle().await?;
@@ -40,9 +45,20 @@ pub async fn bootstrap(
     // cutting every container on the node off from its gateway.
     unicast::ensure_bridge_mac(overlay_devices(config), alloc.compute_cidr).await?;
 
-    match config.transport {
+    let routed = match config.transport {
         Transport::Vxlan { vni, port } => {
-            vxlan::ensure(
+            let routed = observe_layout(config, peers, previously).await;
+            // Per peer: the broadcast entry, the unicast entries for its
+            // bridge MAC and its route. Rewritten in full on every
+            // bootstrap, so a VXLAN device just replaced gets them back.
+            // See `crate::overlay_unicast`.
+            let plan = overlay_unicast::bootstrap(
+                overlay_devices(config),
+                local_source(alloc),
+                peers,
+                &routed,
+            );
+            let ensured = vxlan::ensure(
                 &handle,
                 &config.vxlan_dev_name,
                 &config.underlay_dev,
@@ -51,18 +67,11 @@ pub async fn bootstrap(
                 port,
                 config.transport.bridge_mtu(config.underlay_mtu),
             )
-            .await?;
+            .await;
+            restore_layout_on_failure(ensured, || unicast::apply(&plan)).await?;
             vxlan::enslave_to_bridge(&handle, &config.vxlan_dev_name, &config.bridge_name).await?;
-            // Per peer: the broadcast entry, the unicast entries for its
-            // bridge MAC and the route through its gateway. Rewritten in full
-            // on every bootstrap, so a VXLAN device just replaced gets them
-            // back. See `crate::overlay_unicast`.
-            unicast::apply(&overlay_unicast::bootstrap(
-                overlay_devices(config),
-                local_source(alloc),
-                peers,
-            ))
-            .await?;
+            unicast::apply(&plan).await?;
+            routed
         }
         Transport::Native => {
             // Packets flow over the underlay directly: each peer's subnet is
@@ -70,8 +79,9 @@ pub async fn bootstrap(
             for peer in peers {
                 route::add_via_gateway(&handle, peer.compute_cidr, peer.underlay_address).await?;
             }
+            HashSet::new()
         }
-    }
+    };
 
     firewall::install_baseline(config, alloc, peers).await?;
 
@@ -79,9 +89,66 @@ pub async fn bootstrap(
         bridge = %config.bridge_name,
         cidr = %alloc.compute_cidr,
         peers = peers.len(),
+        routed = routed.len(),
         "linux network bootstrap complete"
     );
-    Ok(())
+    Ok(routed)
+}
+
+/// When replacing the VXLAN device fails, `vxlan::ensure` puts the previous
+/// device back with its broadcast entries only. Write the unicast layout
+/// onto it too (`restore`) before reporting the failure, so the node does not
+/// fall back to flooding until the next bootstrap succeeds.
+async fn restore_layout_on_failure<T, F, Fut>(
+    ensured: crate::Result<T>,
+    restore: F,
+) -> crate::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = crate::Result<()>>,
+{
+    let error = match ensured {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if let Err(restore_error) = restore().await {
+        warn!(
+            error = %restore_error,
+            "could not restore the unicast layout on the previous VXLAN device"
+        );
+    }
+    Err(error)
+}
+
+/// The peers to lay out routed: `previously`, updated by what this node's ARP
+/// table shows ([`overlay_unicast::observe_routed`]). Peers not routed whose
+/// gateway is not resolved yet are sent a datagram so the kernel resolves it
+/// for the next call. Native transport has no layouts: empty. Never fails:
+/// an unreadable table keeps `previously`.
+pub async fn observe_layout(
+    config: &NetworkConfig,
+    peers: &[Peer],
+    previously: &HashSet<Uuid>,
+) -> HashSet<Uuid> {
+    if !matches!(config.transport, Transport::Vxlan { .. }) {
+        return HashSet::new();
+    }
+    let table = match unicast::read_arp_table().await {
+        Ok(table) => table,
+        Err(error) => {
+            warn!(%error, "could not read the ARP table; peer layouts left as they were");
+            return peers
+                .iter()
+                .filter(|peer| previously.contains(&peer.node_id))
+                .map(|peer| peer.node_id)
+                .collect();
+        }
+    };
+    let routed = overlay_unicast::observe_routed(&table, &config.bridge_name, peers, previously);
+    let unresolved =
+        overlay_unicast::gateways_to_resolve(&table, &config.bridge_name, peers, &routed);
+    unicast::resolve_gateways(&unresolved).await;
+    routed
 }
 
 /// Apply peer changes idempotently. Returns true when the kernel state
@@ -89,13 +156,13 @@ pub async fn bootstrap(
 pub async fn reconcile_peers(
     config: &NetworkConfig,
     alloc: &NodeAlloc,
-    current: &[Peer],
-    desired: &[Peer],
+    (current, routed_before): (&[Peer], &HashSet<Uuid>),
+    (desired, routed_after): (&[Peer], &HashSet<Uuid>),
 ) -> crate::Result<bool> {
     let peer_diff = PeerDiff::compute(current, desired);
     let route_diff = RouteDiff::compute(current, desired);
 
-    if peer_diff.is_noop() && route_diff.is_noop() {
+    if peer_diff.is_noop() && route_diff.is_noop() && routed_before == routed_after {
         // Do not rewrite nftables every five seconds in production. The
         // generation marker lets us cheaply detect a flushed/replaced owned
         // table and atomically restore it only when drift occurred.
@@ -113,8 +180,8 @@ pub async fn reconcile_peers(
             unicast::apply(&overlay_unicast::reconcile(
                 overlay_devices(config),
                 local_source(alloc),
-                current,
-                desired,
+                (current, routed_before),
+                (desired, routed_after),
             ))
             .await?;
         }
@@ -158,6 +225,7 @@ pub async fn repair_peers(
     alloc: &NodeAlloc,
     seen: &[Peer],
     desired: &[Peer],
+    routed: &HashSet<Uuid>,
 ) -> crate::Result<()> {
     match config.transport {
         Transport::Vxlan { .. } => {
@@ -166,6 +234,7 @@ pub async fn repair_peers(
                 local_source(alloc),
                 seen,
                 desired,
+                routed,
             ))
             .await?;
         }
@@ -700,5 +769,63 @@ mod tests {
         assert_eq!(route_overlapping(&[pool], &[]).await.unwrap(), None);
         // The occupied-range walk must also succeed without the ip binary.
         occupied_routes(&[]).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod layout_restore_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn a_failed_device_replacement_restores_the_layout_and_reports_the_failure() {
+        let restored = AtomicUsize::new(0);
+        let failure = NetworkError::Vxlan {
+            device: "vxlan-temps0".into(),
+            reason: "replacement refused".into(),
+        };
+        let result = restore_layout_on_failure(Err::<u32, _>(failure), || async {
+            restored.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            restored.load(Ordering::SeqCst),
+            1,
+            "the layout is written back"
+        );
+        assert!(
+            matches!(result, Err(NetworkError::Vxlan { ref reason, .. }) if reason == "replacement refused"),
+            "the original failure is reported: {result:?}"
+        );
+
+        // A restore that fails too still reports the original failure.
+        let result = restore_layout_on_failure(
+            Err::<u32, _>(NetworkError::Vxlan {
+                device: "vxlan-temps0".into(),
+                reason: "replacement refused".into(),
+            }),
+            || async {
+                Err(NetworkError::OverlayCommand {
+                    command: "bridge fdb replace".into(),
+                    reason: "no device".into(),
+                })
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(NetworkError::Vxlan { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_successful_ensure_restores_nothing() {
+        let restored = AtomicUsize::new(0);
+        let index = restore_layout_on_failure(Ok(7u32), || async {
+            restored.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(index, 7, "the device index is passed through");
+        assert_eq!(restored.load(Ordering::SeqCst), 0);
     }
 }

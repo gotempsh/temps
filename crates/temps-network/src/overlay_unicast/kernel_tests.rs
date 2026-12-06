@@ -18,8 +18,8 @@
 //! letting it pass without having run.
 
 use super::{
-    arp_notify_path, bootstrap, bridge_mac, bridge_mac_update, flood_entry, gateway, reconcile,
-    repair, Devices, KernelCommand,
+    arp_notify_path, bootstrap, bridge_mac, bridge_mac_update, flood_entry, gateway,
+    gateways_to_resolve, observe_routed, reconcile, repair, Devices, KernelCommand,
 };
 use crate::config::Peer;
 use bollard::container::LogOutput;
@@ -27,7 +27,9 @@ use bollard::exec::StartExecResults;
 use bollard::Docker;
 use futures::StreamExt;
 use ipnet::Ipv4Net;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
 use std::time::Duration;
 use temps_test_containers::TestContainerExt;
 use testcontainers::runners::AsyncRunner;
@@ -101,9 +103,67 @@ fn peers_of(node: Node, nodes: &[Node]) -> Vec<Peer> {
         .collect()
 }
 
+/// The Alpine release of the lab and its package helper.
+const LAB_IMAGE_TAG: &str = "3.22";
+
+/// Run `argv` in container `id`.
+async fn exec(docker: &Docker, id: &str, argv: &[&str]) -> Output {
+    let exec = docker
+        .create_exec(
+            id,
+            bollard::models::ExecConfig {
+                cmd: Some(argv.iter().map(|arg| (*arg).to_string()).collect()),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create exec");
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let StartExecResults::Attached { mut output, .. } =
+        docker.start_exec(&exec.id, None).await.expect("start exec")
+    {
+        while let Some(chunk) = output.next().await {
+            match chunk.expect("exec output") {
+                LogOutput::StdOut { message } => {
+                    stdout.push_str(&String::from_utf8_lossy(&message))
+                }
+                LogOutput::StdErr { message } => {
+                    stderr.push_str(&String::from_utf8_lossy(&message))
+                }
+                _ => {}
+            }
+        }
+    }
+    let code = docker
+        .inspect_exec(&exec.id)
+        .await
+        .expect("inspect exec")
+        .exit_code
+        .unwrap_or(-1);
+    Output {
+        code,
+        stdout,
+        stderr,
+    }
+}
+
+/// Fail the test, naming the setup step, when it did not succeed.
+fn expect_step(step: &str, output: &Output) {
+    assert_eq!(
+        output.code, 0,
+        "lab setup step `{step}` failed with exit code {}\nstdout: {}\nstderr: {}",
+        output.code, output.stdout, output.stderr
+    );
+}
+
 struct Lab {
     docker: Docker,
     container: ContainerAsync<GenericImage>,
+    /// Per node, the peers it routes, as the agent keeps it between ticks.
+    routed: Mutex<HashMap<u8, HashSet<Uuid>>>,
 }
 
 impl Lab {
@@ -119,72 +179,101 @@ impl Lab {
             eprintln!("skipping overlay kernel test: Docker is unreachable: {error}");
             return None;
         }
-        let container = GenericImage::new("alpine", "3.22")
+        // The lab installs iproute2 offline. A container on its own network
+        // may have no working DNS (nested Docker gives it none), so a helper
+        // on the host's network, which reaches the registry like the daemon
+        // does, fetches the packages and they are copied across. The lab
+        // itself never needs the network.
+        let helper = GenericImage::new("alpine", LAB_IMAGE_TAG)
+            .with_cmd(["sleep", "300"])
+            .with_network("host")
+            .with_test_labels()
+            .start()
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "lab setup: Docker is reachable but the package helper did not start: {error}"
+                )
+            });
+        let fetched = exec(
+            &docker,
+            helper.id(),
+            &[
+                "sh",
+                "-c",
+                "apk update -q && mkdir -p /lab-packages \
+                 && apk fetch -q -R -o /lab-packages iproute2",
+            ],
+        )
+        .await;
+        expect_step("fetch iproute2 packages on the host network", &fetched);
+        let packages = docker
+            .download_from_container(
+                helper.id(),
+                Some(
+                    bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
+                        .path("/lab-packages")
+                        .build(),
+                ),
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| panic!("lab setup: copying the packages out: {error}"));
+        drop(helper);
+
+        let container = GenericImage::new("alpine", LAB_IMAGE_TAG)
             .with_cmd(["sleep", "900"])
             .with_privileged(true)
             .with_test_labels()
             .start()
             .await
             .unwrap_or_else(|error| {
-                panic!(
-                    "Docker is reachable but the privileged lab container did not start: {error}"
-                )
+                panic!("lab setup: Docker is reachable but the privileged lab container did not start: {error}")
             });
-        let lab = Self { docker, container };
-        lab.ok(
-            "apk add --no-cache iproute2 >/dev/null && ip netns add probe && ip netns del probe \
-             && ip link add ul0 type bridge && ip link set ul0 up",
-        )
-        .await;
+        docker
+            .upload_to_container(
+                container.id(),
+                Some(
+                    bollard::query_parameters::UploadToContainerOptionsBuilder::new()
+                        .path("/")
+                        .build(),
+                ),
+                bollard::body_stream(futures::stream::iter(packages)),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("lab setup: copying the packages in: {error}"));
+        let lab = Self {
+            docker,
+            container,
+            routed: Mutex::new(HashMap::new()),
+        };
+        expect_step(
+            "install iproute2 offline",
+            &lab.sh("apk add -q --no-network /lab-packages/*.apk").await,
+        );
+        let probe = lab.sh("ip netns add probe && ip netns del probe").await;
+        if probe.code != 0 {
+            eprintln!(
+                "skipping overlay kernel test: this kernel or runtime cannot create a network \
+                 namespace even in a privileged container (exit {}): {}",
+                probe.code,
+                probe.stderr.trim()
+            );
+            return None;
+        }
+        expect_step(
+            "create the underlay bridge",
+            &lab.sh("ip link add ul0 type bridge && ip link set ul0 up")
+                .await,
+        );
         Some(lab)
     }
 
     async fn run(&self, argv: Vec<String>) -> Output {
-        let exec = self
-            .docker
-            .create_exec(
-                self.container.id(),
-                bollard::models::ExecConfig {
-                    cmd: Some(argv),
-                    attach_stdout: Some(true),
-                    attach_stderr: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("create exec");
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let StartExecResults::Attached { mut output, .. } = self
-            .docker
-            .start_exec(&exec.id, None)
-            .await
-            .expect("start exec")
-        {
-            while let Some(chunk) = output.next().await {
-                match chunk.expect("exec output") {
-                    LogOutput::StdOut { message } => {
-                        stdout.push_str(&String::from_utf8_lossy(&message))
-                    }
-                    LogOutput::StdErr { message } => {
-                        stderr.push_str(&String::from_utf8_lossy(&message))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let code = self
-            .docker
-            .inspect_exec(&exec.id)
-            .await
-            .expect("inspect exec")
-            .exit_code
-            .unwrap_or(-1);
-        Output {
-            code,
-            stdout,
-            stderr,
-        }
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        exec(&self.docker, self.container.id(), &argv).await
     }
 
     async fn sh(&self, script: &str) -> Output {
@@ -303,9 +392,85 @@ impl Lab {
         }
     }
 
+    fn routed_of(&self, node: Node) -> HashSet<Uuid> {
+        self.routed
+            .lock()
+            .unwrap()
+            .get(&node.index)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn set_routed(&self, node: Node, routed: HashSet<Uuid>) {
+        self.routed.lock().unwrap().insert(node.index, routed);
+    }
+
+    async fn arp_table(&self, node: Node) -> String {
+        self.ok(&format!("ip netns exec {} cat /proc/net/arp", node.ns()))
+            .await
+    }
+
+    /// Upgrade every node in `nodes`, then let each settle: what restarting
+    /// them one after another and their next reconcile tick do.
+    async fn apply_unicast_layout_everywhere(&self, nodes: &[Node]) {
+        for node in nodes {
+            self.upgrade(*node, nodes).await;
+        }
+        for node in nodes {
+            self.settle(*node, nodes).await;
+        }
+    }
+
+    /// What the agent's reconcile tick does on `node` with an unchanged peer
+    /// list: resolve the gateways of peers not seen routed yet (the agent
+    /// sends each a datagram; a ping does the same here), then move every
+    /// peer seen routed to its gateway.
+    async fn settle(&self, node: Node, nodes: &[Node]) {
+        let peers = peers_of(node, nodes);
+        let before = self.routed_of(node);
+        let table = self.arp_table(node).await;
+        for gateway in gateways_to_resolve(&table, DEVICES.bridge, &peers, &before) {
+            let _ = self
+                .sh(&format!(
+                    "ip netns exec {} ping -q -c 1 -W 1 {gateway}",
+                    node.ns()
+                ))
+                .await;
+        }
+        let table = self.arp_table(node).await;
+        let after = observe_routed(&table, DEVICES.bridge, &peers, &before);
+        let plan = reconcile(
+            DEVICES,
+            Some(node.gateway()),
+            (&peers, &before),
+            (&peers, &after),
+        );
+        self.apply(node, &plan).await;
+        self.set_routed(node, after);
+    }
+
+    /// Whether the VXLAN port floods unknown unicast: its `flood` flag, not
+    /// `mcast_flood` or `bcast_flood`, which are printed beside it.
+    async fn flooding(&self, node: Node) -> bool {
+        let shown = self
+            .ok(&format!("bridge -n {} -d link show dev vx0", node.ns()))
+            .await;
+        let fields: Vec<&str> = shown.split_whitespace().collect();
+        let flag = fields
+            .windows(2)
+            .find(|pair| pair[0] == "flood")
+            .map(|pair| pair[1]);
+        match flag {
+            Some("on") => true,
+            Some("off") => false,
+            other => panic!("no flood flag on vx0 of {} ({other:?}): {shown}", node.ns()),
+        }
+    }
+
     /// What the agent's bootstrap does on `node`: the bridge MAC (announced
-    /// through `arp_notify`), then the per-peer plan.
-    async fn apply_unicast_layout(&self, node: Node, nodes: &[Node]) {
+    /// through `arp_notify`), then every peer in the layout this node's ARP
+    /// table shows for it.
+    async fn upgrade(&self, node: Node, nodes: &[Node]) {
         let current = self
             .ok(&format!(
                 "ip netns exec {} cat /sys/class/net/br0/address",
@@ -321,8 +486,12 @@ impl Lab {
             .await;
             self.apply(node, &[command]).await;
         }
-        let plan = bootstrap(DEVICES, Some(node.gateway()), &peers_of(node, nodes));
+        let peers = peers_of(node, nodes);
+        let table = self.arp_table(node).await;
+        let routed = observe_routed(&table, DEVICES.bridge, &peers, &self.routed_of(node));
+        let plan = bootstrap(DEVICES, Some(node.gateway()), &peers, &routed);
         self.apply(node, &plan).await;
+        self.set_routed(node, routed);
     }
 
     async fn vxlan_rx_bytes(&self, node: Node) -> u64 {
@@ -439,8 +608,19 @@ async fn a_frame_for_a_remote_workload_reaches_only_the_node_hosting_it() {
     // A neighbour entry refreshed less than a second ago ignores an
     // unsolicited update (the kernel's `locktime`).
     tokio::time::sleep(Duration::from_millis(1200)).await;
+    lab.apply_unicast_layout_everywhere(&nodes).await;
     for node in nodes {
-        lab.apply_unicast_layout(node, &nodes).await;
+        assert_eq!(
+            lab.routed_of(node).len(),
+            2,
+            "every upgraded peer is seen routed from {}",
+            node.ns()
+        );
+        assert!(
+            !lab.flooding(node).await,
+            "no unknown-unicast flooding on {}",
+            node.ns()
+        );
     }
     let mut announced = false;
     for _ in 0..20 {
@@ -563,9 +743,7 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
     assert_eq!(attached, "02:00:00:00:00:01", "the defect, reproduced");
     assert_ne!(attached, unset);
 
-    for node in nodes {
-        lab.apply_unicast_layout(node, &nodes).await;
-    }
+    lab.apply_unicast_layout_everywhere(&nodes).await;
     let fixed = bridge_mac(n1.cidr()).to_string();
     assert_eq!(lab.bridge_address(n1).await, fixed);
     let (attached, detached) = lab.attach_and_detach_low_port(n1).await;
@@ -578,8 +756,14 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
 
     // Idempotent: a second bootstrap changes nothing.
     let fdb = lab.fdb(n1).await;
-    lab.apply_unicast_layout(n1, &nodes).await;
+    let routes = lab.routes(n1).await;
+    lab.upgrade(n1, &nodes).await;
     assert_eq!(lab.fdb(n1).await, fdb);
+    assert_eq!(
+        lab.routes(n1).await,
+        routes,
+        "the peers stay routed across a restart"
+    );
     assert_eq!(
         lab.bridge_address(n1).await,
         fixed,
@@ -593,11 +777,12 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
     let healthy_fdb = lab.fdb(n1).await;
     let healthy_routes = lab.routes(n1).await;
     let attempted = peers_of(n1, &[n1, n3]);
+    let routed = lab.routed_of(n1);
     let removal = reconcile(
         DEVICES,
         Some(n1.gateway()),
-        &peers_of(n1, &nodes),
-        &attempted,
+        (&peers_of(n1, &nodes), &routed),
+        (&attempted, &routed),
     );
     lab.apply(n1, &removal[..2]).await;
     assert!(
@@ -608,7 +793,13 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
     seen.extend(attempted);
     lab.apply(
         n1,
-        &repair(DEVICES, Some(n1.gateway()), &seen, &peers_of(n1, &nodes)),
+        &repair(
+            DEVICES,
+            Some(n1.gateway()),
+            &seen,
+            &peers_of(n1, &nodes),
+            &routed,
+        ),
     )
     .await;
     assert_eq!(
@@ -626,13 +817,15 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
     let moved = Node::new(2, 22);
     lab.move_underlay(n2, moved).await;
     let after = [n1, moved, n3];
-    lab.apply_unicast_layout(moved, &after).await;
+    lab.upgrade(moved, &after).await;
+    lab.settle(moved, &after).await;
     for node in [n1, n3] {
+        let routed = lab.routed_of(node);
         let plan = reconcile(
             DEVICES,
             Some(node.gateway()),
-            &peers_of(node, &nodes),
-            &peers_of(node, &after),
+            (&peers_of(node, &nodes), &routed),
+            (&peers_of(node, &after), &routed),
         );
         lab.apply(node, &plan).await;
     }
@@ -653,11 +846,12 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
 
     // n2 leaves the cluster.
     let remaining = [n1, n3];
+    let routed = lab.routed_of(n1);
     let plan = reconcile(
         DEVICES,
         Some(n1.gateway()),
-        &peers_of(n1, &after),
-        &peers_of(n1, &remaining),
+        (&peers_of(n1, &after), &routed),
+        (&peers_of(n1, &remaining), &routed),
     );
     lab.apply(n1, &plan).await;
     // Applying a removal twice finds everything already gone and succeeds.
@@ -684,4 +878,86 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
         lab.ping("w1", n3.workload_ip(10)).await,
         "the remaining peer is reachable"
     );
+}
+
+#[tokio::test]
+async fn a_cluster_mid_upgrade_stays_reachable_both_ways_and_routes_upgraded_pairs() {
+    let Some(lab) = Lab::start().await else {
+        return;
+    };
+    let (n1, n2, n3) = (Node::new(1, 11), Node::new(2, 12), Node::new(3, 13));
+    let nodes = [n1, n2, n3];
+    for node in nodes {
+        lab.add_node(node).await;
+    }
+    lab.add_workload(n1, "w1", n1.workload_ip(10)).await;
+    lab.add_workload(n2, "w2", n2.workload_ip(10)).await;
+    lab.add_workload(n3, "w3", n3.workload_ip(10)).await;
+
+    // n1 still runs the earlier version; n2 and n3 have been upgraded.
+    lab.apply_flooding_layout(n1, &nodes).await;
+    lab.upgrade(n2, &nodes).await;
+    lab.upgrade(n3, &nodes).await;
+    lab.settle(n2, &nodes).await;
+    lab.settle(n3, &nodes).await;
+
+    let routes = lab.routes(n2).await;
+    assert!(
+        routes.contains(&format!("{} via {} dev br0", n3.cidr(), n3.gateway())),
+        "the upgraded peer is routed through its gateway:\n{routes}"
+    );
+    assert!(
+        routes.contains(&format!("{} dev br0", n1.cidr()))
+            && !routes.contains(&format!("{} via", n1.cidr())),
+        "the earlier node keeps the route it expects:\n{routes}"
+    );
+    assert!(
+        lab.flooding(n2).await,
+        "unknown unicast still floods while a peer is on the earlier layout"
+    );
+
+    let workloads = [("w1", n1), ("w2", n2), ("w3", n3)];
+    for (from, _) in workloads {
+        for (to_name, to) in workloads {
+            if from != to_name {
+                assert!(
+                    lab.ping(from, to.workload_ip(10)).await,
+                    "{from} reaches {to_name} mid-upgrade"
+                );
+            }
+        }
+    }
+    let (answered, received) = lab.burst("w2", n3.workload_ip(10), &[n1]).await;
+    assert!(answered);
+    assert!(
+        received[0] < BROADCAST_ONLY,
+        "traffic between upgraded nodes is not copied to the earlier one ({} bytes)",
+        received[0]
+    );
+
+    // n1 upgrades; its new bridge MAC is announced and the others route it.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    lab.upgrade(n1, &nodes).await;
+    for node in nodes {
+        lab.settle(node, &nodes).await;
+    }
+    for node in nodes {
+        assert_eq!(
+            lab.routed_of(node).len(),
+            2,
+            "{} routes both peers once all are upgraded",
+            node.ns()
+        );
+        assert!(!lab.flooding(node).await, "{} stops flooding", node.ns());
+    }
+    for (from, _) in workloads {
+        for (to_name, to) in workloads {
+            if from != to_name {
+                assert!(
+                    lab.ping(from, to.workload_ip(10)).await,
+                    "{from} reaches {to_name} after the upgrade"
+                );
+            }
+        }
+    }
 }
