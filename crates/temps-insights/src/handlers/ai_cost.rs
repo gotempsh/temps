@@ -12,7 +12,9 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use temps_authz::{project_permission_guard, project_scope_guard, RequireAuth};
+use temps_authz::{
+    deny_deployment_token, project_permission_guard, project_scope_guard, RequireAuth,
+};
 use temps_core::problemdetails::Problem;
 use utoipa::OpenApi;
 
@@ -52,7 +54,7 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         (status = 200, description = "AI cost per customer and per plan", body = AiCostByCustomerResponse),
         (status = 400, description = "Invalid window"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -64,6 +66,9 @@ pub async fn list_ai_cost_by_customer(
     Query(query): Query<AiCostQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     project_scope_guard!(auth, project_id);
+    // Named customers with their plan and recurring revenue are a person's
+    // data, which a machine token never reads.
+    deny_deployment_token!(auth);
     project_permission_guard!(
         auth,
         AnalyticsRead,
@@ -110,6 +115,21 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["title"], "Cross-Project Access Denied");
+    }
+
+    #[tokio::test]
+    async fn a_deployment_token_cannot_read_customers_ai_cost() {
+        let (status, body) = send(
+            state(empty_db()),
+            "GET",
+            "/projects/1/insights/ai-cost/customers",
+            Some(deployment_token(1)),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_ne!(body["title"], "Cross-Project Access Denied");
     }
 
     #[tokio::test]
