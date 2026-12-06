@@ -447,6 +447,25 @@ async fn deleting_a_person_clears_every_table_that_records_them() {
         )
         .await;
     }
+    // The provider's current state: the person's subscription and customer,
+    // and the stranger's.
+    for (subscription, customer) in [("sub_1", "cus_1"), ("sub_2", "cus_2")] {
+        exec(
+            &db,
+            "INSERT INTO revenue_subscriptions_state (project_id, integration_id, provider, provider_subscription_id, \
+                                                      customer_ref, status, mrr_minor, currency) \
+             VALUES ($1, $2, 'stripe', $3, $4, 'active', 2500, 'eur')",
+            vec![p.into(), integration.into(), subscription.into(), customer.into()],
+        )
+        .await;
+        exec(
+            &db,
+            "INSERT INTO revenue_customers_state (project_id, integration_id, provider, provider_customer_ref) \
+             VALUES ($1, $2, 'stripe', $3)",
+            vec![p.into(), integration.into(), customer.into()],
+        )
+        .await;
+    }
     // AI usage tagged with each user.
     for tags in [vec!["user:u-1", "env:prod"], vec!["user:u-2"]] {
         exec(
@@ -616,6 +635,36 @@ async fn deleting_a_person_clears_every_table_that_records_them() {
         )
         .await,
         "cus_2"
+    );
+    // Subscription and customer state: the amounts stay, nothing left names
+    // the person's customer or subscription, the stranger's are untouched.
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(coalesce(customer_ref, '-') || '/' || provider_subscription_id || '/' || mrr_minor::text, \
+                               ',' ORDER BY id) AS t \
+             FROM revenue_subscriptions_state WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        text(
+            &db,
+            "SELECT '-/erased:' || min(id)::text || '/2500,cus_2/sub_2/2500' AS t \
+             FROM revenue_subscriptions_state WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(CASE WHEN provider_customer_ref = 'erased:' || id::text THEN 'erased' \
+                                    ELSE provider_customer_ref END, ',' ORDER BY id) AS t \
+             FROM revenue_customers_state WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        "erased,cus_2"
     );
     // AI usage: the person's tag is gone, the cost and other tags stay.
     assert_eq!(

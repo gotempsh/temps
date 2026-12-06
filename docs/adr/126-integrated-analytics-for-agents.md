@@ -135,8 +135,13 @@ features reuse the exact matching the Conversions card uses.
     and event type, because accounting rules may require keeping a record of
     a payment; the customer and subscription references, the trace id and
     the provider's raw payload are removed, so nothing left identifies the
-    person. AI usage rows keep tokens and cost and lose the `user:<user id>`
-    tag.
+    person. The provider's current-state rows go the same way: their
+    `revenue_subscriptions_state` rows keep status and recurring amount, so
+    revenue totals hold, with no customer reference and an
+    `erased:<row id>` placeholder for the subscription id, and their
+    `revenue_customers_state` row keeps its dates under the same
+    placeholder. AI usage rows keep tokens and cost and lose the
+    `user:<user id>` tag.
   - **ClickHouse:** the person's `events` and `proxy_logs` rows are deleted
     there too, request logs by visitor and by the person's request sessions
     (a log can carry only the session), whose ids are kept on the job

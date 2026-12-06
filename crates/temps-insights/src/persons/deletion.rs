@@ -514,6 +514,32 @@ async fn delete_person_rows<C: ConnectionTrait>(
         // type. Gone: the customer and subscription references, the trace
         // id that links a request, and the provider's raw payload (names,
         // addresses, cards).
+        //
+        // The provider's current-state rows go the same way, first, while
+        // the events still name the person's subscriptions: each keeps its
+        // status and recurring amount (so revenue totals hold) under a
+        // placeholder key in place of the provider's customer or
+        // subscription id.
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let refs = b.push(traits.customer_refs.clone());
+        let sql = format!(
+            "UPDATE revenue_subscriptions_state \
+             SET customer_ref = NULL, provider_subscription_id = 'erased:' || id::text \
+             WHERE project_id = {p} AND (customer_ref = ANY({refs}::text[]) \
+               OR provider_subscription_id IN (SELECT subscription_ref FROM revenue_events \
+                                               WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
+                                                 AND subscription_ref IS NOT NULL))"
+        );
+        run(txn, "anonymise the person's subscriptions", sql, b).await?;
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE revenue_customers_state SET provider_customer_ref = 'erased:' || id::text \
+             WHERE project_id = {} AND provider_customer_ref = ANY({}::text[])",
+            b.push(project_id),
+            b.push(traits.customer_refs.clone())
+        );
+        run(txn, "anonymise the person's customer record", sql, b).await?;
         let mut b = Binds::default();
         let p = b.push(project_id);
         let refs = b.push(traits.customer_refs.clone());
