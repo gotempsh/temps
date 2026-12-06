@@ -68,14 +68,41 @@ pub fn endpoint_host(endpoint: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Records in `marker` the network namespace whose routes were just
-/// confirmed, replacing whatever an earlier namespace left there.
-fn routed_marker_command(marker: &str) -> Vec<String> {
+/// The line that names the namespace a route table was read in.
+const NETNS_LINE: &str = "temps-netns ";
+
+/// Reads, in one exec, the container's network namespace and the route
+/// table of that same namespace.
+fn namespace_and_routes_command() -> Vec<String> {
     vec![
         "sh".to_string(),
         "-c".to_string(),
         format!(
-            "n=$({}) && [ -n \"$n\" ] && printf '%s\\n' \"$n\" > {marker}",
+            "printf '{NETNS_LINE}%s\\n' \"$({})\" && cat /proc/net/route",
+            crate::externalsvc::RESTORE_NETNS_IDENTITY
+        ),
+    ]
+}
+
+/// The namespace and route table [`namespace_and_routes_command`] printed.
+/// `None` unless the namespace is a well-formed `net:[<inode>]`.
+fn namespace_and_routes(output: &str) -> Option<(&str, &str)> {
+    let (first, table) = output.split_once('\n')?;
+    let namespace = first.strip_prefix(NETNS_LINE)?.trim();
+    let inode = namespace.strip_prefix("net:[")?.strip_suffix(']')?;
+    (!inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit())).then_some((namespace, table))
+}
+
+/// Records `checked`, the namespace whose route table was just read and
+/// found to reach the store, in `marker`, only if the container still runs
+/// in it: a restart in between leaves a namespace nobody checked, and
+/// writes nothing.
+fn routed_marker_command(marker: &str, checked: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "n=$({}) && [ \"$n\" = '{checked}' ] && printf '%s\\n' \"$n\" > {marker}",
             crate::externalsvc::RESTORE_NETNS_IDENTITY
         ),
     ]
@@ -174,6 +201,8 @@ impl ExternalServiceManager {
         };
         let deadline = tokio::time::Instant::now() + ROUTE_WAIT;
         let mut store_address = store_host.parse::<Ipv4Addr>().ok();
+        let marker = crate::externalsvc::RESTORE_STORE_ROUTED_MARKER;
+        let mut marker_error = None;
         loop {
             if store_address.is_none() {
                 match exec(vec![
@@ -190,33 +219,39 @@ impl ExternalServiceManager {
                 }
             }
             if let Some(address) = store_address {
-                match exec(vec!["cat".to_string(), "/proc/net/route".to_string()]).await {
-                    Ok(result) if routes_to(&result.output, gateway, address) => {
-                        debug!(
-                            container,
-                            store_host,
-                            store_address = %address,
-                            gateway = %gateway,
-                            "The restore's container routes to the store over the overlay"
-                        );
-                        // Releases a recovery already waiting on it.
-                        let marker = crate::externalsvc::RESTORE_STORE_ROUTED_MARKER;
-                        return exec(routed_marker_command(marker))
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| RestoreNetworkError::RoutedMarkerUnwritten {
-                                container: container.to_string(),
-                                marker,
-                                source: Box::new(error),
-                            });
-                    }
-                    Ok(_) => {}
+                match exec(namespace_and_routes_command()).await {
+                    Ok(result) => match namespace_and_routes(&result.output) {
+                        Some((namespace, table)) if routes_to(table, gateway, address) => {
+                            debug!(
+                                container,
+                                store_host,
+                                store_address = %address,
+                                gateway = %gateway,
+                                namespace,
+                                "The restore's container routes to the store over the overlay"
+                            );
+                            // Releases a recovery already waiting on it.
+                            match exec(routed_marker_command(marker, namespace)).await {
+                                Ok(_) => return Ok(()),
+                                // Restarted since the read: check again.
+                                Err(error) => marker_error = Some(error),
+                            }
+                        }
+                        _ => {}
+                    },
                     Err(error) => {
                         debug!(container, %error, "Could not read the container's routes yet")
                     }
                 }
             }
             if tokio::time::Instant::now() >= deadline {
+                if let Some(error) = marker_error {
+                    return Err(RestoreNetworkError::RoutedMarkerUnwritten {
+                        container: container.to_string(),
+                        marker,
+                        source: Box::new(error),
+                    });
+                }
                 let container = container.to_string();
                 let store_host = store_host.to_string();
                 let waited_secs = ROUTE_WAIT.as_secs();
@@ -330,18 +365,71 @@ eth1\t0000D20A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
         }
     }
 
-    /// The marker names the namespace whose routes were confirmed, so the
-    /// recovery gate can tell it from one a restart left behind.
+    /// CodeRabbit on #2305: the routes and the namespace are read in one
+    /// exec, and the marker is written only for that namespace, so it can
+    /// never name one whose routes nobody checked.
     #[test]
-    fn the_routed_marker_records_the_confirmed_namespace() {
-        let command = routed_marker_command("/tmp/routed");
-        assert_eq!(&command[..2], &["sh".to_string(), "-c".to_string()]);
+    fn the_marker_names_only_the_namespace_whose_routes_were_read() {
+        let read = namespace_and_routes_command();
+        assert_eq!(&read[..2], &["sh".to_string(), "-c".to_string()]);
         assert!(
-            command[2].starts_with("n=$(readlink /proc/self/ns/net) && [ -n \"$n\" ]"),
+            read[2].starts_with("printf 'temps-netns %s\\n' \"$(readlink /proc/self/ns/net)\""),
             "{}",
-            command[2]
+            read[2]
         );
-        assert!(command[2].ends_with("> /tmp/routed"), "{}", command[2]);
+        assert!(read[2].ends_with("&& cat /proc/net/route"), "{}", read[2]);
+
+        let output = format!("temps-netns net:[4026532002]\n{}", with_peer());
+        let (namespace, table) = namespace_and_routes(&output).expect("namespace and routes");
+        assert_eq!(namespace, "net:[4026532002]");
+        assert!(routes_to(table, GATEWAY, STORE_ON_PEER));
+        for garbled in [
+            with_peer(),
+            format!("temps-netns \n{}", with_peer()),
+            format!("temps-netns net:[1'; rm -rf /tmp; ']\n{}", with_peer()),
+        ] {
+            assert!(namespace_and_routes(&garbled).is_none(), "{garbled}");
+        }
+
+        let write = routed_marker_command("/tmp/routed", namespace);
+        assert!(
+            write[2]
+                .starts_with("n=$(readlink /proc/self/ns/net) && [ \"$n\" = 'net:[4026532002]' ]"),
+            "{}",
+            write[2]
+        );
+        assert!(write[2].ends_with("> /tmp/routed"), "{}", write[2]);
+    }
+
+    /// The written marker matches only the namespace it was read in, run
+    /// under `sh` as the container runs it.
+    #[test]
+    fn the_marker_is_not_written_for_a_namespace_that_changed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("routed");
+        let marker = marker.to_str().expect("utf-8 path");
+        let run = |checked: &str| {
+            let script = routed_marker_command(marker, checked)[2].replace(
+                crate::externalsvc::RESTORE_NETNS_IDENTITY,
+                "echo 'net:[4026532002]'",
+            );
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .status()
+                .expect("sh runs")
+        };
+
+        assert!(
+            !run("net:[4026532001]").success(),
+            "restarted since the read"
+        );
+        assert!(std::fs::metadata(marker).is_err(), "nothing written");
+        assert!(run("net:[4026532002]").success());
+        assert_eq!(
+            std::fs::read_to_string(marker).expect("marker"),
+            "net:[4026532002]\n"
+        );
     }
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);
