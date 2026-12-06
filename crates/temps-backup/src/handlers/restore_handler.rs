@@ -1550,7 +1550,10 @@ mod tests {
         let problem: Problem = RestoreError::NewServiceHelpersNotStopped {
             restore_run_id: 3,
             service_name: "orders-copy".into(),
-            reason: "docker unreachable".into(),
+            source: temps_providers::externalsvc::restore_helper::RestoreFenceError::List {
+                target_container: "postgres-orders-copy".into(),
+                reason: "docker unreachable".into(),
+            },
             failure: Box::new(RestoreError::Internal {
                 reason: "exec failed".into(),
             }),

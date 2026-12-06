@@ -163,14 +163,15 @@ pub enum RestoreError {
     /// is kept and the run stays active, holding the name, until it is.
     #[error(
         "Restore run {restore_run_id} failed ({failure}), and a restore helper writing into the \
-         new service '{service_name}' could not be confirmed stopped ({reason}). Its container \
+         new service '{service_name}' could not be confirmed stopped ({source}). Its container \
          and volume were kept and the run stays active so no other restore reuses the name; the \
          next server start retries stopping the helper."
     )]
     NewServiceHelpersNotStopped {
         restore_run_id: i32,
         service_name: String,
-        reason: String,
+        #[source]
+        source: temps_providers::externalsvc::restore_helper::RestoreFenceError,
         failure: Box<RestoreError>,
     },
 
@@ -3765,6 +3766,13 @@ async fn run_restore_inner(
                     .map_err(|e| engine_error(run_id, e, "in-place restore failed"))
             };
             if let Err(e) = result {
+                if failed_in_place_recreated_local_container(&target_service, gate.writes_started())
+                {
+                    // The rollback recreated the original container: it
+                    // rejoins the overlay under its recorded name now, not
+                    // at the next repair pass.
+                    resync_restored_service_address(&mgr, run_id, target_service.id).await;
+                }
                 return Err(settle_destructive_failure(&db, run_id, &gate, e).await);
             }
             None
@@ -3849,6 +3857,15 @@ async fn run_restore_inner(
                     .await
                     .map_err(|e| engine_error(run_id, e, "PITR failed"))
                 {
+                    if failed_in_place_recreated_local_container(
+                        &target_service,
+                        gate.writes_started(),
+                    ) {
+                        // The rollback recreated the original container: it
+                        // rejoins the overlay under its recorded name now, not
+                        // at the next repair pass.
+                        resync_restored_service_address(&mgr, run_id, target_service.id).await;
+                    }
                     return Err(settle_destructive_failure(&db, run_id, &gate, e).await);
                 }
                 None
@@ -4093,13 +4110,13 @@ async fn teardown_new_service(
 }
 
 /// Stop any restore helper still writing into the half-created new service
-/// before it is removed. `Err` carries why one could not be confirmed stopped.
+/// before it is removed. `Err` says why one could not be confirmed stopped.
 async fn fence_new_service_helpers(
     mgr: &Arc<ExternalServiceManager>,
     run_id: i32,
     new_name: &str,
     service_type: ServiceType,
-) -> Result<(), String> {
+) -> Result<(), temps_providers::externalsvc::restore_helper::RestoreFenceError> {
     use super::restore_reconcile::RestoreHelperFence;
 
     let fence = super::restore_reconcile::ManagerRestoreFence::new(mgr.clone());
@@ -4113,7 +4130,7 @@ async fn fence_new_service_helpers(
             "Restore run {} stopping: could not stop restore helpers for '{}': {}",
             run_id, new_name, e
         );
-        e.to_string()
+        e
     })
 }
 
@@ -4144,6 +4161,16 @@ async fn cancel_new_service(
 /// agent, which reports its address; a cluster keeps its members).
 fn in_place_recreates_local_container(target: &temps_entities::external_services::Model) -> bool {
     target.node_id.is_none() && target.topology != "cluster"
+}
+
+/// Whether an in-place restore of `target` that failed may have recreated
+/// its container here: only once it began writing to the target (the data
+/// swap, whose rollback recreates the original container).
+fn failed_in_place_recreated_local_container(
+    target: &temps_entities::external_services::Model,
+    writes_started: bool,
+) -> bool {
+    writes_started && in_place_recreates_local_container(target)
 }
 
 /// Point `service_id`'s internal DNS record at the address its container
@@ -4246,14 +4273,14 @@ async fn settle_failed_new_service<C: sea_orm::ConnectionTrait>(
     run_id: i32,
     new_name: &str,
     service_type: ServiceType,
-    fenced: Result<(), String>,
+    fenced: Result<(), temps_providers::externalsvc::restore_helper::RestoreFenceError>,
     error: RestoreError,
 ) -> RestoreError {
-    if let Err(reason) = fenced {
+    if let Err(source) = fenced {
         return RestoreError::NewServiceHelpersNotStopped {
             restore_run_id: run_id,
             service_name: new_name.to_string(),
-            reason,
+            source,
             failure: Box::new(error),
         };
     }
@@ -9690,7 +9717,7 @@ mod tests {
             11,
             "orders-copy",
             ServiceType::Postgres,
-            Err("docker unreachable".to_string()),
+            Err(fence_failure("docker unreachable")),
             RestoreError::Internal {
                 reason: "backup-fetch exited with status 1".to_string(),
             },
@@ -9699,6 +9726,11 @@ mod tests {
 
         assert!(teardown.removed().is_empty(), "nothing is removed");
         assert!(keeps_new_service(&error), "{error:?}");
+        let source = std::error::Error::source(&error).map(ToString::to_string);
+        assert!(
+            source.is_some_and(|source| source.contains("docker unreachable")),
+            "the fence failure is kept as the source: {error:?}"
+        );
         let message = error.to_string();
         assert!(message.contains("backup-fetch exited"), "{message}");
         assert!(message.contains("docker unreachable"), "{message}");
@@ -9823,6 +9855,19 @@ mod tests {
         assert!(!in_place_recreates_local_container(&service));
     }
 
+    /// Greptile on #2305: a failed in-place restore whose rollback
+    /// recreated the original container left it off the overlay until the
+    /// next repair pass. Once the restore wrote to the target, a failure
+    /// re-attaches it too; before that, nothing was recreated.
+    #[test]
+    fn a_failed_in_place_restore_resyncs_only_once_it_touched_the_target() {
+        let mut service = crashed_run_service();
+        assert!(failed_in_place_recreated_local_container(&service, true));
+        assert!(!failed_in_place_recreated_local_container(&service, false));
+        service.node_id = Some(4);
+        assert!(!failed_in_place_recreated_local_container(&service, true));
+    }
+
     /// Only a staged download that may still be writing keeps the service.
     #[test]
     fn only_a_helper_not_confirmed_stopped_keeps_the_new_service() {
@@ -9830,7 +9875,7 @@ mod tests {
             &RestoreError::NewServiceHelpersNotStopped {
                 restore_run_id: 11,
                 service_name: "orders-copy".to_string(),
-                reason: "docker unreachable".to_string(),
+                source: fence_failure("docker unreachable"),
                 failure: Box::new(RestoreError::Internal {
                     reason: "exec failed".to_string(),
                 }),
@@ -9849,6 +9894,15 @@ mod tests {
         assert!(!keeps_new_service(&RestoreError::Internal {
             reason: "exec failed".to_string(),
         }));
+    }
+
+    fn fence_failure(
+        reason: &str,
+    ) -> temps_providers::externalsvc::restore_helper::RestoreFenceError {
+        temps_providers::externalsvc::restore_helper::RestoreFenceError::List {
+            target_container: "postgres-orders-copy".to_string(),
+            reason: reason.to_string(),
+        }
     }
 
     fn crashed_run_row() -> temps_entities::restore_runs::Model {
