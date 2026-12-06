@@ -14345,7 +14345,8 @@ export type DrainNodeResponse = {
  */
 export type DrainStatusResponse = {
     /**
-     * Can the node be safely removed?
+     * Can the node be safely removed? Never while it hosts sandboxes or
+     * managed services (`hosted_services`).
      */
     can_remove: boolean;
     /**
@@ -14353,6 +14354,12 @@ export type DrainStatusResponse = {
      * deployments may still be converging asynchronously on other nodes.
      */
     drain_complete: boolean;
+    /**
+     * Managed services and cluster members still on the node. Draining does
+     * not move them; each has to be moved or deleted before the node can be
+     * removed.
+     */
+    hosted_services?: Array<HostedServiceResponse>;
     message: string;
     node_id: number;
     node_name: string;
@@ -20276,6 +20283,33 @@ export type HostImagePreparation = {
 };
 
 /**
+ * A managed service on a node, or a member of one, that draining does not
+ * move: the node cannot be removed while any remain (F-node-2).
+ */
+export type HostedServiceResponse = {
+    /**
+     * One line naming it, e.g. `postgres 'orders' (id 4) member
+     * 'orders-node-2' (replica)`.
+     */
+    description: string;
+    /**
+     * The cluster member's container on the node; absent for a service that
+     * runs on the node as a whole.
+     */
+    member?: string | null;
+    /**
+     * The member's role in its cluster (`primary`, `replica`, `monitor`).
+     */
+    member_role?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres`, `redis`, ...
+     */
+    service_type: string;
+};
+
+/**
  * Whether Temps runs a project's app.
  *
  * `External` projects run elsewhere (Vercel, Netlify, a VPS) and only send
@@ -25613,6 +25647,12 @@ export type NodeInfoResponse = {
      */
     compute_cidr?: string | null;
     created_at: string;
+    /**
+     * Managed services and cluster members on this node (F-node-2).
+     * Draining does not move them: a node with any cannot be removed. `None`
+     * for the control plane, or when they could not be read.
+     */
+    hosted_services?: Array<HostedServiceResponse> | null;
     id: number;
     labels: unknown;
     last_heartbeat?: string | null;
@@ -32711,6 +32751,13 @@ export type RemoveNodeResponse = {
      * nodes they still target.
      */
     placements_updated?: Array<NodePlacementReference>;
+    /**
+     * Cluster members of managed services that ran on the node, retired with
+     * it when it was removed as gone (`force=true` on an unreachable node,
+     * F-node-8): dropped from their cluster's monitor and deleted. Add a
+     * member on another node to restore each cluster's redundancy.
+     */
+    retired_members?: Array<string>;
 };
 
 export type RenameApplicationRequest = {

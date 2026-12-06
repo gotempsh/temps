@@ -395,6 +395,82 @@ describe('nodeRemoval', () => {
     }
   })
 
+  describe('managed services draining does not move (F-node-2)', () => {
+    const replica = {
+      service_id: 4,
+      member: 'orders-node-2',
+      member_role: 'replica',
+      description: "postgres 'orders' (id 4) member 'orders-node-2' (replica)",
+    }
+    const monitor = {
+      service_id: 4,
+      member: 'orders-monitor',
+      member_role: 'monitor',
+      description: "postgres 'orders' (id 4) member 'orders-monitor' (monitor)",
+    }
+    const standalone = {
+      service_id: 9,
+      member: null,
+      member_role: null,
+      description: "redis 'cache' (id 9)",
+    }
+
+    test('a drained node hosting a cluster member is not removable, and names it', () => {
+      const removal = nodeRemoval(
+        worker({ status: 'drained', hosted_services: [replica] }),
+        now
+      )
+      expect(removal).toEqual({ kind: 'services', services: [replica] })
+      expect(nodeRemovalBlocker(removal)).toBe(
+        "Hosts postgres 'orders' (id 4) member 'orders-node-2' (replica) — move or delete it first (draining does not move managed services)"
+      )
+    })
+
+    test('the blocker counts the rest', () => {
+      expect(
+        nodeRemovalBlocker({
+          kind: 'services',
+          services: [replica, standalone],
+        })
+      ).toBe(
+        "Hosts postgres 'orders' (id 4) member 'orders-node-2' (replica) and 1 more — move or delete them first (draining does not move managed services)"
+      )
+    })
+
+    test('containers still to drain come first', () => {
+      expect(
+        nodeRemoval(
+          worker({ serving_containers: 2, hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ kind: 'drain-first', containers: 2, draining: false })
+    })
+
+    test('a gone host retires its data members, but not its monitor or standalone services', () => {
+      expect(
+        nodeRemoval(
+          worker({ last_heartbeat: stale, hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ kind: 'remove' })
+      expect(
+        nodeRemoval(
+          worker({
+            status: 'offline',
+            hosted_services: [replica, monitor, standalone],
+          }),
+          now
+        )
+      ).toEqual({ kind: 'services', services: [monitor, standalone] })
+    })
+
+    test('a server that does not report them changes nothing', () => {
+      expect(
+        nodeRemoval(worker({ status: 'drained', hosted_services: null }), now)
+      ).toEqual({ kind: 'remove' })
+    })
+  })
+
   test('only blocked removals have a blocker line', () => {
     expect(nodeRemovalBlocker({ kind: 'remove' })).toBeNull()
     expect(nodeRemovalBlocker({ kind: 'none' })).toBeNull()
@@ -422,10 +498,12 @@ describe('macWorkerHost', () => {
     expect(
       macWorkerHost({ host: { os: 'macos', docker_app: 'colima' }, cpu: 3 })
     ).toEqual({ dockerApp: 'colima' })
-    expect(macWorkerHost({ host: { os: 'macos', docker_app: 'orb_stack' } })).toEqual(
-      { dockerApp: 'OrbStack' }
-    )
-    expect(macWorkerHost({ host: { os: 'macos' } })).toEqual({ dockerApp: null })
+    expect(
+      macWorkerHost({ host: { os: 'macos', docker_app: 'orb_stack' } })
+    ).toEqual({ dockerApp: 'OrbStack' })
+    expect(macWorkerHost({ host: { os: 'macos' } })).toEqual({
+      dockerApp: null,
+    })
   })
 
   test('is null for Linux workers and malformed capacity', () => {

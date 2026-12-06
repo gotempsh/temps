@@ -312,10 +312,34 @@ fn warn_about_host(config: &Path) {
 fn uninstall() -> anyhow::Result<()> {
     require_root()?;
     require_systemd()?;
-    let unit = Path::new(UNIT_PATH);
-    if !unit.exists() {
+    if !uninstall_units()? {
         println!("{SERVICE_NAME} is not installed.");
         return Ok(());
+    }
+    println!("Removed {SERVICE_NAME}.");
+    // F-node-7: the units are only part of what joining set up.
+    println!(
+        "The mesh interface, overlay bridge, nftables tables, Docker network and keys that \
+         joining set up are still here; run `sudo temps agent leave` to remove them too."
+    );
+    Ok(())
+}
+
+/// Remove the agent's systemd units, for `temps agent leave`: `Ok(false)`
+/// when there is none to remove (not installed, or no systemd).
+pub(super) fn uninstall_quietly() -> anyhow::Result<bool> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return Ok(false);
+    }
+    uninstall_units()
+}
+
+/// Stop and remove the agent's units. `Ok(false)` when the agent unit is not
+/// installed.
+fn uninstall_units() -> anyhow::Result<bool> {
+    let unit = Path::new(UNIT_PATH);
+    if !unit.exists() {
+        return Ok(false);
     }
     refuse_foreign_unit(unit)?;
     // Stopping a unit that is not running is not an error worth failing on.
@@ -352,8 +376,7 @@ fn uninstall() -> anyhow::Result<()> {
         std::fs::remove_file(guard)?;
     }
     systemctl(&["daemon-reload"])?;
-    println!("Removed {SERVICE_NAME}.");
-    Ok(())
+    Ok(true)
 }
 
 /// What removing the internal proxy's redirect did.
@@ -842,7 +865,7 @@ fn refuse_foreign_unit(unit: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn require_root() -> anyhow::Result<()> {
+pub(super) fn require_root() -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
         anyhow::bail!("this needs root; rerun with sudo");

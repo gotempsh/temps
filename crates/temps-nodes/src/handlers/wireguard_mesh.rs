@@ -640,7 +640,40 @@ pub mod admin_test_support {
                 dns_config_service,
                 dns_encryption_service,
             )),
+            lost_node_members: Arc::new(RecordingLostNodeMembers::default()),
         })
+    }
+
+    /// [`crate::services::hosted_services::LostNodeMembers`] that records the
+    /// nodes it was asked about and answers with `retired`, or fails.
+    #[derive(Default)]
+    pub struct RecordingLostNodeMembers {
+        pub asked: std::sync::Mutex<Vec<i32>>,
+        pub retired: Vec<crate::services::hosted_services::RetiredMember>,
+        pub fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::hosted_services::LostNodeMembers for RecordingLostNodeMembers {
+        async fn retire_members_on_lost_node(
+            &self,
+            node_id: i32,
+        ) -> Result<
+            Vec<crate::services::hosted_services::RetiredMember>,
+            crate::services::hosted_services::MemberRetirementError,
+        > {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(node_id);
+            if self.fail {
+                return Err(crate::services::hosted_services::MemberRetirementError {
+                    node_id,
+                    reason: "monitor lookup failed".to_string(),
+                });
+            }
+            Ok(self.retired.clone())
+        }
     }
 
     /// A worker node whose agent authenticates with `token`.

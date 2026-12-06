@@ -139,6 +139,10 @@ pub struct NodeRemovalAudit {
     /// Whether the removal was allowed to let go of serving containers:
     /// `force` on a node with no heartbeat for 90 seconds.
     pub node_unreachable: bool,
+    /// Cluster members retired with the node (F-node-8), each with whether
+    /// its cluster's monitor dropped it.
+    #[serde(default)]
+    pub retired_members: Vec<String>,
 }
 
 /// An operator drained a node: redeploys were queued elsewhere and the
@@ -436,6 +440,11 @@ mod node_audit_tests {
             ],
             lost_environments: vec!["environment 'prod' of project 'api'".to_string()],
             node_unreachable: true,
+            retired_members: vec![
+                "member 'orders-node-2' of service 'orders' (id 4), dropped from its cluster's \
+                 monitor"
+                    .to_string(),
+            ],
         };
         assert_eq!(audit.operation_type(), "NODE_REMOVAL");
         assert_eq!(AuditOperation::user_id(&audit), Some(3));
@@ -444,6 +453,9 @@ mod node_audit_tests {
         assert_eq!(json["node_id"], 7);
         assert_eq!(json["force"], true);
         assert_eq!(json["outcome"], "removed");
+        assert!(json["retired_members"][0]
+            .as_str()
+            .is_some_and(|line| line.contains("orders-node-2")));
         assert_eq!(json["containers_confirmed_gone"], 4);
         assert_eq!(json["containers_unconfirmed"], 2);
         assert_eq!(

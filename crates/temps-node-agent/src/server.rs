@@ -666,7 +666,10 @@ fn spawn_heartbeat_loop(
     let HeartbeatWakers {
         mesh_listener,
         node_runtime,
+        node_removed,
     } = wakers;
+    // Where the agent records that its node was removed (F-node-7).
+    let marker_dir = labels_settings.data_dir.clone();
     let control_plane_url = config.control_plane_url.clone();
     let heartbeat_client = crate::control_plane_client_builder(config);
     let node_id = config.node_id;
@@ -716,6 +719,7 @@ fn spawn_heartbeat_loop(
 
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         let mut consecutive_failures: u32 = 0;
+        let mut removal_watch = crate::node_removed::RemovalWatch::default();
         let mut inventory_sent = false;
         let mut beats_since_platform_check: u32 = 0;
         // Occupied ranges the control plane acknowledged last (ADR 056):
@@ -1062,6 +1066,7 @@ fn spawn_heartbeat_loop(
                     .await
                 {
                     Ok(response) if response.status().is_success() => {
+                        removal_watch.observe(response.status().as_u16(), b"");
                         if consecutive_failures > 0 {
                             tracing::info!(
                                 node_id = node_id,
@@ -1143,11 +1148,22 @@ fn spawn_heartbeat_loop(
                     }
                     Ok(response) => {
                         // Client error (4xx) or exhausted retries — don't retry
+                        let status = response.status();
+                        let answer = response.bytes().await.unwrap_or_default();
+                        if removal_watch.observe(status.as_u16(), &answer) {
+                            stop_for_removed_node(
+                                node_id,
+                                &control_plane_url,
+                                marker_dir.as_deref(),
+                                node_removed.as_ref(),
+                            );
+                            return;
+                        }
                         tracing::warn!(
                             node_id = node_id,
-                            status = %response.status(),
+                            status = %status,
                             "Heartbeat failed with status {}",
-                            response.status()
+                            status
                         );
                         break;
                     }
@@ -1193,6 +1209,63 @@ fn spawn_heartbeat_loop(
             }
         }
     });
+}
+
+/// Stop the agent: its node was removed from the control plane (F-node-7).
+/// Records it in the data directory, so a restarted agent stops at once, says
+/// so once at error level, and tells the server to stop.
+fn stop_for_removed_node(
+    node_id: i32,
+    control_plane_url: &str,
+    marker_dir: Option<&std::path::Path>,
+    node_removed: Option<&tokio::sync::watch::Sender<bool>>,
+) {
+    if let Some(dir) = marker_dir {
+        if let Err(error) = crate::node_removed::record(dir, node_id, control_plane_url) {
+            tracing::warn!(
+                node_id,
+                dir = %dir.display(),
+                %error,
+                "Could not record that this node was removed; a restarted agent will find out \
+                 again from its heartbeats"
+            );
+        }
+    }
+    tracing::error!(
+        node_id,
+        "{}",
+        crate::node_removed::removal_explanation(node_id, control_plane_url)
+    );
+    if let Some(node_removed) = node_removed {
+        // No receiver means the server already stopped.
+        let _ = node_removed.send(true);
+    }
+}
+
+/// Run `serve` until it ends, or until `node_removed` says the control plane
+/// removed node `node_id` (F-node-7). A sender that went away without saying
+/// so stops nothing.
+async fn serve_until_node_removed(
+    serve: impl std::future::Future<Output = Result<(), crate::AgentError>>,
+    mut node_removed: tokio::sync::watch::Receiver<bool>,
+    node_id: i32,
+    control_plane_url: &str,
+) -> Result<(), crate::AgentError> {
+    let removed = async {
+        // The guard `wait_for` returns is dropped before any other await,
+        // so this future stays `Send`.
+        let said_removed = node_removed.wait_for(|removed| *removed).await.is_ok();
+        if !said_removed {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = serve => result,
+        () = removed => Err(crate::AgentError::NodeRemoved {
+            node_id,
+            control_plane_url: control_plane_url.to_string(),
+        }),
+    }
 }
 
 /// Resolve the container platform this agent can actually run images for.
@@ -1250,6 +1323,9 @@ struct HeartbeatWakers {
     /// The node runtime (ADR-055 §7), when the state stream is enabled; a
     /// changed instance report is sent early.
     node_runtime: Option<Arc<temps_workload_node::NodeRuntime>>,
+    /// Set once the control plane says this node was removed (F-node-7):
+    /// the agent server stops.
+    node_removed: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Resolves when the node runtime has a changed instance report to send;
@@ -1541,6 +1617,10 @@ pub async fn start_agent_server_with(
         ),
     }
 
+    // Set by the heartbeat loop once the control plane says this node was
+    // removed (F-node-7); the server below then stops.
+    let (node_removed_tx, node_removed_rx) = tokio::sync::watch::channel(false);
+
     // Start heartbeat background loop (with deployer for container inventory on first beat)
     spawn_heartbeat_loop(
         &config,
@@ -1552,6 +1632,7 @@ pub async fn start_agent_server_with(
         HeartbeatWakers {
             mesh_listener: mesh_listener.clone(),
             node_runtime,
+            node_removed: Some(node_removed_tx),
         },
         network.overlay_bridge_address.clone(),
         options.labels.clone(),
@@ -1620,15 +1701,30 @@ pub async fn start_agent_server_with(
                 mesh_address_rx,
                 mesh_listener,
             );
-            serve_mtls(listener, router, server_config).await?;
+            serve_until_node_removed(
+                serve_mtls(listener, router, server_config),
+                node_removed_rx,
+                config.node_id,
+                &config.control_plane_url,
+            )
+            .await?;
         }
         (None, None, None) if !config.require_mtls => {
             tracing::warn!(
                 "Agent serving legacy plaintext HTTP; re-enroll this node to enable mTLS"
             );
-            axum::serve(listener, router).await.map_err(|e| {
-                crate::AgentError::ServerError(format!("Agent server error: {}", e))
-            })?;
+            let serve = async {
+                axum::serve(listener, router).await.map_err(|e| {
+                    crate::AgentError::ServerError(format!("Agent server error: {}", e))
+                })
+            };
+            serve_until_node_removed(
+                serve,
+                node_removed_rx,
+                config.node_id,
+                &config.control_plane_url,
+            )
+            .await?;
         }
         _ => {
             return Err(crate::AgentError::TlsConfig {
@@ -1764,6 +1860,58 @@ pub(crate) async fn serve_mtls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// F-node-7: once the heartbeat loop says the node was removed, the
+    /// server stops with an error that explains it, and the marker is
+    /// written so a restarted agent stops too.
+    #[tokio::test]
+    async fn the_server_stops_once_its_node_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let url = "https://cp.example.test";
+        let serving = tokio::spawn(async move {
+            serve_until_node_removed(
+                std::future::pending::<Result<(), crate::AgentError>>(),
+                rx,
+                4,
+                url,
+            )
+            .await
+        });
+
+        stop_for_removed_node(4, url, Some(dir.path()), Some(&tx));
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("the server stops")
+            .expect("joined");
+        let error = result.expect_err("stopped for the removed node");
+        assert!(
+            matches!(&error, crate::AgentError::NodeRemoved { node_id: 4, .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("temps agent leave"), "{error}");
+        assert!(crate::node_removed::recorded(dir.path(), 4, url).is_some());
+    }
+
+    /// A heartbeat loop that ends without saying the node was removed (its
+    /// sender dropped) does not stop the server.
+    #[tokio::test]
+    async fn a_dropped_sender_does_not_stop_the_server() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let result = serve_until_node_removed(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            },
+            rx,
+            4,
+            "https://cp.example.test",
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
 
     /// What a TLS accept fails with when the peer sends `bytes` and closes.
     async fn accept_error_after(bytes: &[u8]) -> std::io::Error {
@@ -1927,6 +2075,7 @@ pub(crate) mod tests {
             HeartbeatWakers {
                 mesh_listener: Default::default(),
                 node_runtime: None,
+                node_removed: None,
             },
             Default::default(),
             crate::labels::LabelsSettings {

@@ -190,6 +190,58 @@ struct RegisterResponse {
     ca_cert_pem: Option<String>,
 }
 
+/// The control plane refused a registration because another node holds the
+/// name and this machine did not prove it is that node (F-node-9).
+#[derive(Debug)]
+struct NameHeldByAnotherNode {
+    /// The control plane's explanation.
+    detail: String,
+    /// A name no node holds yet, when the control plane offered one.
+    suggested_name: Option<String>,
+}
+
+impl NameHeldByAnotherNode {
+    /// The refusal in a registration answer of `status` with `body`, if it is
+    /// one: a 409 problem titled "Node Identity Conflict".
+    fn from_response(status: reqwest::StatusCode, body: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Problem {
+            title: Option<String>,
+            detail: Option<String>,
+            suggested_name: Option<String>,
+        }
+        if status != reqwest::StatusCode::CONFLICT {
+            return None;
+        }
+        let problem: Problem = serde_json::from_str(body).ok()?;
+        (problem.title.as_deref() == Some("Node Identity Conflict")).then(|| Self {
+            detail: problem.detail.unwrap_or_else(|| body.to_string()),
+            suggested_name: problem
+                .suggested_name
+                .filter(|name| temps_deployments::services::node_service::is_valid_node_name(name)),
+        })
+    }
+}
+
+impl std::fmt::Display for NameHeldByAnotherNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Failed to register with control plane (409): {}",
+            self.detail
+        )?;
+        if let Some(name) = &self.suggested_name {
+            write!(
+                f,
+                " Run `temps join` again with `--name {name}` to join as a new node."
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NameHeldByAnotherNode {}
+
 /// Generated mTLS material to send + save during join (ADR-020 WS-2.1).
 struct NodeTlsMaterial {
     key_pem: String,
@@ -1014,6 +1066,9 @@ impl JoinCommand {
             &crate::commands::agent::agent_data_dir().join("agent.json"),
         )?;
 
+        // F-node-9: a name the operator chose is kept as given; a hostname we
+        // picked may be replaced by a free one when a dead node holds it.
+        let name_was_given = self.name.is_some();
         let node_name = self
             .name
             .take()
@@ -1046,15 +1101,43 @@ impl JoinCommand {
                 // A public control-plane URL: public roots only, now and for
                 // the agent afterwards.
                 let control_plane = direct_control_plane_client(self.target())?;
-                self.join_direct(
-                    &node_name,
-                    &private_addr,
-                    &labels,
-                    platform.as_deref(),
-                    control_plane,
-                    None,
-                )
-                .await?;
+                let joined = self
+                    .join_direct(
+                        &node_name,
+                        &private_addr,
+                        &labels,
+                        platform.as_deref(),
+                        control_plane,
+                        None,
+                    )
+                    .await;
+                match joined {
+                    Err(error) => {
+                        let Some(new_name) = (!name_was_given)
+                            .then(|| error.downcast_ref::<NameHeldByAnotherNode>())
+                            .flatten()
+                            .and_then(|taken| taken.suggested_name.clone())
+                        else {
+                            return Err(error);
+                        };
+                        println!(
+                            "A node named '{node_name}' already exists and this machine is not \
+                             it, so it joins as a new node, '{new_name}'. The old node stays as \
+                             it is until you remove it."
+                        );
+                        let control_plane = direct_control_plane_client(self.target())?;
+                        self.join_direct(
+                            &new_name,
+                            &private_addr,
+                            &labels,
+                            platform.as_deref(),
+                            control_plane,
+                            None,
+                        )
+                        .await?;
+                    }
+                    Ok(()) => {}
+                }
             }
             JoinMode::Relay(relay_url) => {
                 self.join_via_relay(&relay_url, &node_name, &labels, platform.as_deref())
@@ -1231,6 +1314,17 @@ impl JoinCommand {
         // labels` and `temps agent ingress` take, so an edit overlapping
         // this join cannot write the old enrollment back over the new one.
         super::agent_labels::replace_agent_config(&config_path, &json)?;
+        // F-node-7: a node removed earlier no longer stops the agent; this
+        // join enrolled it again.
+        if let Err(error) = temps_node_agent::node_removed::clear(&temps_dir) {
+            eprintln!(
+                "Warning: could not remove {}: {error}. Remove it by hand, or the agent will \
+                 not start.",
+                temps_dir
+                    .join(temps_node_agent::node_removed::MARKER_FILE)
+                    .display()
+            );
+        }
 
         println!("Agent config saved to {}", config_path.display());
         Ok(())
@@ -1439,6 +1533,9 @@ impl JoinCommand {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
+            if let Some(taken) = NameHeldByAnotherNode::from_response(status, &body) {
+                return Err(taken.into());
+            }
             anyhow::bail!(
                 "Failed to register with control plane ({}): {}",
                 status,
@@ -2399,7 +2496,37 @@ mod tests {
     use super::write_private_key;
     use super::{
         direct_control_plane_client, outbound_enroll_client, problem_detail, JoinCommand, JoinMode,
+        NameHeldByAnotherNode,
     };
+
+    /// F-node-9: a refusal naming another node's hold on the name is told
+    /// apart from any other registration failure, with the free name offered.
+    #[test]
+    fn a_name_held_by_another_node_is_recognised_with_its_suggested_name() {
+        let body = r#"{"type":"about:blank","title":"Node Identity Conflict","status":409,
+            "detail":"Node 'web-1' (id 4, offline) already exists","suggested_name":"web-1-2"}"#;
+        let taken = NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, body)
+            .expect("an identity conflict");
+        assert_eq!(taken.suggested_name.as_deref(), Some("web-1-2"));
+        let message = taken.to_string();
+        assert!(message.contains("(id 4, offline)"), "{message}");
+        assert!(message.contains("--name web-1-2"), "{message}");
+
+        // Another conflict, another status, or an invalid name is not taken
+        // for one.
+        let other = body.replace("Node Identity Conflict", "Node Identity Already Claimed");
+        assert!(
+            NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, &other).is_none()
+        );
+        assert!(
+            NameHeldByAnotherNode::from_response(reqwest::StatusCode::BAD_REQUEST, body).is_none()
+        );
+        let invalid = body.replace("web-1-2", "web 1/2");
+        let taken = NameHeldByAnotherNode::from_response(reqwest::StatusCode::CONFLICT, &invalid)
+            .expect("still a conflict");
+        assert_eq!(taken.suggested_name, None);
+        assert!(!taken.to_string().contains("--name"));
+    }
 
     /// A direct join sends the token to the typed URL and leaves an agent
     /// that requires an HTTPS control plane, so plain HTTP is refused before

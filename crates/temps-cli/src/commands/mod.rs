@@ -7,6 +7,7 @@ pub mod agent_edge;
 pub mod agent_ingress;
 pub mod agent_labels;
 pub mod agent_launchd;
+pub mod agent_leave;
 pub mod agent_service;
 mod agent_service_binary;
 mod agent_service_start;

@@ -186,6 +186,10 @@ pub enum AgentSubcommand {
     /// `temps.sh/role=dedicated` (ADR-091)
     #[command(subcommand)]
     Labels(super::agent_labels::AgentLabelsCommand),
+    /// Remove everything joining set up on this machine: the agent service,
+    /// mesh interface, overlay bridge and VXLAN device, nftables tables,
+    /// overlay Docker network and the agent's keys and config
+    Leave(super::agent_leave::LeaveArgs),
     /// Run only the edge (routes, Shield, tunnels), from `agent.json` in
     /// `TEMPS_DATA_DIR`: what a Mac worker's edge container runs (ADR-123)
     #[command(hide = true)]
@@ -202,6 +206,7 @@ impl AgentCommand {
             Some(AgentSubcommand::Service(command)) => return command.execute(),
             Some(AgentSubcommand::Ingress(command)) => return command.execute(),
             Some(AgentSubcommand::Labels(command)) => return command.execute(),
+            Some(AgentSubcommand::Leave(command)) => return command.execute(),
             Some(AgentSubcommand::Edge(command)) => return command.execute(),
             Some(AgentSubcommand::DnsStandby(command)) => return command.execute(),
             None => {}
@@ -233,6 +238,16 @@ impl AgentCommand {
         rt.block_on(async move {
             let disable_state_stream = self.disable_state_stream;
             let config = self.resolve_config()?;
+            // F-node-7: the control plane removed this node; stop at once
+            // with the same explanation, instead of retrying against it.
+            if let Some(removed) = temps_node_agent::node_removed::recorded(
+                &agent_data_dir(),
+                config.node_id,
+                &config.control_plane_url,
+            ) {
+                eprintln!("{}", removed.explanation());
+                return Ok(());
+            }
             let labels = self.labels_settings();
 
             #[cfg(target_os = "macos")]
@@ -540,7 +555,7 @@ impl AgentCommand {
                 });
             }
 
-            temps_node_agent::server::start_agent_server_with(
+            let served = temps_node_agent::server::start_agent_server_with(
                 deployer,
                 builder,
                 Some(docker),
@@ -564,12 +579,19 @@ impl AgentCommand {
                     },
                 },
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("Agent server error: {}", e))?;
-
+            .await;
             // Best-effort shutdown of the sync client on agent exit.
             route_sync_shutdown.notify_waiters();
-            Ok(())
+            match served {
+                Ok(()) => Ok(()),
+                // F-node-7: a clean stop, so a service manager that restarts
+                // the agent only on failure leaves it stopped.
+                Err(removed @ temps_node_agent::AgentError::NodeRemoved { .. }) => {
+                    eprintln!("{removed}");
+                    Ok(())
+                }
+                Err(e) => Err(anyhow::anyhow!("Agent server error: {}", e)),
+            }
         })
     }
 

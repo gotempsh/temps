@@ -375,6 +375,32 @@ Without `--binary`, a `temps` outside the system bin directories (such as `~/.te
 
 The agent sends a **heartbeat** to the control plane every 30 seconds. If heartbeats stop (e.g., the agent is stopped or the machine goes down), the control plane marks the node as **offline** after 90 seconds and excludes it from scheduling.
 
+`temps upgrade` replaces the binary on disk, but the running agent keeps the old version until it restarts. After the upgrade, `temps upgrade` finds the active `temps-agent.service` and `temps.service` units that run that binary. At a terminal it offers to restart them; `--restart` restarts them without asking, and `--no-restart` (or a run without a terminal) only prints the `sudo systemctl restart ...` command.
+
+### Removing a worker for good {{ anchor: true, id: 'leaving' }}
+
+Once a node is removed from the control plane (**Settings > Worker Nodes**, or `DELETE /internal/nodes/{id}`), its agent's heartbeats are answered with `404 Node Not Found`. After three in a row the agent records it in `node-removed.json` in its data directory, logs why, and exits cleanly, so `temps-agent.service` stays stopped. It is not restarted on failure, and after a reboot it stops again at once with the same message.
+
+To clean up the machine itself, run:
+
+```bash
+sudo temps agent leave --dry-run   # lists what it would remove
+sudo temps agent leave
+```
+
+`leave` stops and removes the agent's systemd units, then removes, in order:
+
+- the overlay Docker network, only if Temps labelled it as its own;
+- the overlay's VXLAN device and Linux bridge;
+- the `temps-wg0` mesh interface;
+- every `temps_*` nftables table;
+- the `temps-mesh` firewalld zone;
+- the agent's config, keys and caches in its data directory (`agent.json`, the node TLS key and certificate, the cluster CA, `wireguard/`, `dns/`, and the network policy and Shield files).
+
+It prints one line for each item: removed, not present, or not removed and why. Containers still running on the machine are left alone. A Docker network with containers attached cannot be removed; stop them and run `leave` again. `temps agent service uninstall` removes only the units and reminds you to run `leave`. To use the machine again, run `temps join`; it joins as a new node.
+
+A new machine that reuses a removed or dead node's hostname never takes over that node. Only a machine that sends the node's current agent token (`temps join` sends it when re-enrolling from the same `agent.json`) is treated as that node. Any other machine with that name is refused with `409 Node Identity Conflict`, and the response suggests a free name. `temps join` without `--name` joins under that name as a new node; the old node stays as it is until you remove it.
+
 The agent exposes these endpoints (all authenticated with the bearer token):
 
 | Endpoint | Method | Description |
@@ -892,6 +918,7 @@ Multi-node is functional but still evolving. Known limitations:
 - **Drain rebuilds what it moves** — a deployment whose only replicas are on the draining node is rebuilt elsewhere from its source: the Git ref it was built from, the same image for image deployments, or the retained ZIP for uploaded-source deployments. If any such deployment has nothing to rebuild from (for example its uploaded archive is gone), the drain is refused with a `409` that names it (the first 50 individually, the rest counted), and the node is left unchanged; redeploy or delete that workload first.
 - **Drain keeps the replica count** — a replica on the draining node is redeployed to another eligible node even when its deployment has replicas elsewhere. Anti-affinity is a preference here, as it is when placing a deployment: if its configured replicas cannot all run on separate eligible nodes, the replacement shares a node with another replica, and the drain response (and the console's toast, and `temps nodes drain`) carries a warning naming the deployment. Undrain the node or add one, then redeploy, to spread them again. A replica is only retired, leaving its deployment short until the node is undrained, when no other node can run it at all (or the scheduler refuses the spread because nodes are excluded for a lasting reason, such as their architecture) and another replica is confirmed running.
 - **A retired replica gets a grace period for its requests** — a replica the drain retires is first taken out of routing; Temps waits up to 10 seconds for the proxy to confirm it reloaded its routes, then stops the container with the environment's stop timeout (10 seconds by default) before removing it, so requests already in flight have that long to complete. A request still running when the stop timeout ends is cut off.
+- **Managed services and their cluster members don't move on drain**: a drain moves deployment containers, not a managed service on the node or a member of an HA cluster (a PostgreSQL standby or its monitor). A node with any of them is never reported removable (`can_remove` stays `false`). The node list, the drain status and the drain itself name each one, for example `postgres 'orders' (id 4) member 'orders-node-2' (replica)`. Add a member on another node and remove this one from the service's **Members** tab, or delete the service, then remove the node. If the host is gone for good, a forced removal (`?force=true` on a node with no heartbeat for 90 seconds) retires its HA data members itself: each is dropped from its cluster's pg_auto_failover monitor and deleted. The response lists them in `retired_members`. A monitor that does not confirm the drop is listed with the `pg_autoctl drop node --force` command to finish it. A cluster's monitor and standalone services on the node still block the removal; delete those services first.
 - **Removing a node cleans up what Temps left on it** — before a drained node is removed, Temps removes the containers it placed there that no deployment needs but that may still exist, such as a failed deployment's container, or one a drain's redeploy replaced while the node was unreachable. With the agent running, Temps asks the node about each of those containers individually: one that is still there is removed after its labels confirm the owning project, and only Docker reporting it not found counts as already gone, so nothing it placed there is forgotten. Containers that earlier releases recorded as removed on a worker without confirming it are checked the same way after upgrading. Containers of a current or still-running deployment block removal until the drain has moved them, and so do those of the deployment a rollout in progress would fall back to if its new deployment fails its checks; retry once the rollout finishes. If the node's agent cannot confirm that a container is gone, removal is refused with a `409` listing each container (the first 50 are described individually and the rest are counted). Start `temps agent` on the node, or remove them on that host with `docker rm -f`, then retry. If the host is gone for good, remove it with `?force=true` (**Remove Anyway** in the console's remove dialog, or `temps node remove <id> --yes --force`): the containers are recorded as orphaned on that node, listed in the response, and later project deletion skips them instead of failing. Because removal deletes containers on the host, it asks an administrator with MFA enrolled to verify again in the console, as draining does; API keys and CLI tokens are not prompted.
 - **Sandboxes need a `full`-profile control plane** — a control plane started with `--profile control-plane` serves no sandbox API, so it cannot place sandboxes on workers either.
 

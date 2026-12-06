@@ -1971,7 +1971,7 @@ impl ExternalServiceManager {
     /// is expected to log loudly and proceed with row + container cleanup
     /// regardless. The monitor row is the source of truth for
     /// pg_auto_failover; leaving an orphan there blocks FSM transitions.
-    async fn drop_node_from_monitor(
+    pub(super) async fn drop_node_from_monitor(
         &self,
         service_id: i32,
         node_name: &str,

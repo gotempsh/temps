@@ -28,7 +28,7 @@ pub(super) struct ClusterClaim {
 
 impl ClusterClaim {
     /// The token this claim wrote.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "docker-tests"))]
     pub(super) fn token(&self) -> uuid::Uuid {
         self.token
     }

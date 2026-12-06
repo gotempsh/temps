@@ -24,6 +24,7 @@ pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
 mod lifecycle;
 pub mod link_env_aliases;
+mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
 mod member_watch;
@@ -46,6 +47,7 @@ pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub use lost_node_members::RetiredClusterMember;
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
