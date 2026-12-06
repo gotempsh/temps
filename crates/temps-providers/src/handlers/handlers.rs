@@ -1859,6 +1859,18 @@ async fn delete_service(
     .await
 }
 
+/// The answer to a deletion refused because the service's open down alarms
+/// could not record it first: nothing was deleted, and a retry may succeed.
+fn deletion_not_prepared(service_id: i32) -> Problem {
+    ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+        .title("Service Deletion Not Prepared")
+        .detail(format!(
+            "Could not record service {service_id} in its open down alarms before deleting it, \
+             so they could not be closed once it is gone. Nothing was deleted; retry the deletion."
+        ))
+        .build()
+}
+
 /// Delete the service (and its links, if `unlink`), audit it and take it off
 /// the networks of the projects it was linked to.
 async fn delete_and_reconcile(
@@ -1871,9 +1883,13 @@ async fn delete_and_reconcile(
 ) -> Result<StatusCode, Problem> {
     let id = service.id;
     // So its down alarms can be matched to it after the deletion clears
-    // their `service_id` (see `resolve_deleted_service_alarms`).
+    // their `service_id` (see `resolve_deleted_service_alarms`). Refused,
+    // with nothing deleted, when that fails: an alarm left without it would
+    // stay open with no service to close it.
     if let Some(monitor) = app_state.health_monitor.as_ref() {
-        monitor.prepare_service_deletion(id).await;
+        if !monitor.prepare_service_deletion(id).await {
+            return Err(deletion_not_prepared(id));
+        }
     }
     let deleted = if unlink {
         app_state
@@ -6463,5 +6479,21 @@ mod tests {
                 "{handler_name} must verify the caller can access service {{id}}"
             );
         }
+    }
+
+    /// CodeRabbit on #2287: a deletion whose alarms could not record the
+    /// service answers 503, says nothing was deleted and names the service.
+    #[test]
+    fn an_unprepared_deletion_answers_503() {
+        let problem = super::deletion_not_prepared(42);
+        assert_eq!(
+            problem.status_code,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("service 42") && detail.contains("Nothing was deleted"),
+            "{detail}"
+        );
     }
 }

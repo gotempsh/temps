@@ -995,31 +995,83 @@ async fn the_sweep_closes_the_down_alarms_of_deleted_services() {
 #[tokio::test]
 async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
     use sea_orm::{DatabaseBackend, MockDatabase};
+    let now = chrono::Utc::now();
+    let alarm = temps_entities::alarms::Model {
+        id: 31,
+        project_id: None,
+        environment_id: None,
+        deployment_id: None,
+        container_id: None,
+        service_id: Some(7),
+        alarm_type: "external_service_down".to_string(),
+        severity: "critical".to_string(),
+        status: "firing".to_string(),
+        title: "Service down".to_string(),
+        message: None,
+        metadata: None,
+        fired_at: now,
+        acknowledged_at: None,
+        acknowledged_by: None,
+        resolved_at: None,
+        silenced_until: None,
+        created_at: now,
+        updated_at: now,
+    };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([vec![alarm]])
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "id",
+                sea_orm::Value::Int(Some(31)),
+            )])]])
             .into_connection(),
     );
     let monitor = monitor_over(db.clone());
-    monitor.resolve_alarms_of_recovered_services().await;
+
+    // CodeRabbit on #2287: a check of the service in progress holds its
+    // lock, so the close waits for it and cannot act on a stale reading.
+    {
+        let lock = monitor.check_locks.for_service(7).await;
+        let check = lock.lock().await;
+        let sweep = monitor.resolve_alarms_of_recovered_services();
+        tokio::pin!(sweep);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut sweep)
+                .await
+                .is_err(),
+            "the close waits for the service's check"
+        );
+        drop(check);
+        sweep.await;
+    }
     drop(monitor);
+
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
         .into_transaction_log();
-    let sql = format!("{log:?}");
+    let statements: Vec<String> = log
+        .iter()
+        .flat_map(|transaction| transaction.statements().iter().map(|s| s.sql.clone()))
+        .collect();
+    assert_eq!(statements.len(), 2, "{statements:#?}");
     for part in [
+        "external_services.status = 'running'",
         "external_services.consecutive_health_failures = 0",
         "external_services.last_health_check_at > alarms.fired_at",
-        "operational",
-        "degraded",
-        "external_service_down",
+        "'operational', 'degraded'",
     ] {
-        assert!(sql.contains(part), "{part}: {sql}");
+        assert!(
+            statements[0].contains(part),
+            "read {part}: {}",
+            statements[0]
+        );
+        assert!(
+            statements[1].starts_with("UPDATE alarms") && statements[1].contains(part),
+            "the close checks again: {part}: {}",
+            statements[1]
+        );
     }
-    assert!(
-        !sql.contains("Some(\"down\")"),
-        "a down probe never closes: {sql}"
-    );
+    assert!(statements[1].contains("id IN (31)"), "{}", statements[1]);
 }
 
 /// CodeRabbit on #2287: before a service is deleted, its open down alarms
@@ -1037,7 +1089,7 @@ async fn deleting_a_service_records_it_in_its_down_alarms_first() {
             .into_connection(),
     );
     let monitor = monitor_over(db.clone());
-    monitor.prepare_service_deletion(42).await;
+    assert!(monitor.prepare_service_deletion(42).await);
     drop(monitor);
     let log = Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
@@ -1047,4 +1099,19 @@ async fn deleting_a_service_records_it_in_its_down_alarms_first() {
         sql.contains("jsonb_set") && sql.contains("{service_id}") && sql.contains("42"),
         "{sql}"
     );
+}
+
+/// CodeRabbit on #2287: when the alarms cannot record the service, the
+/// preparation reports it, so the deletion is refused instead of leaving an
+/// alarm no sweep can match to the deleted service.
+#[tokio::test]
+async fn a_failed_preparation_refuses_the_deletion() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db);
+    assert!(!monitor.prepare_service_deletion(42).await);
 }

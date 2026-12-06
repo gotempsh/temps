@@ -183,7 +183,10 @@ pub(super) fn start_node_control(
                 }
 
                 // Restore the replicas a failover took out of routing on nodes
-                // that are sending heartbeats again.
+                // that are sending heartbeats again. A node whose lost managed
+                // services or members are not restored yet (the restore above
+                // failed, or the node came back just after it read) waits for
+                // a later tick.
                 if let Some(ref deployment_service) = deployment_service_for_failover {
                     let restored =
                         restore_recovered_replicas(&health_node_service, deployment_service).await;
@@ -209,6 +212,25 @@ pub(super) fn start_node_control(
                         }
                         None => true,
                     };
+                }
+
+                // Mark the managed services of drained nodes that stopped
+                // sending heartbeats: they are never failed over, so the
+                // failover pass above never reaches them.
+                if let Some(ref external_services) = health_external_services {
+                    let incomplete = mark_services_on_silent_drained_nodes(
+                        health_db.as_ref(),
+                        external_services,
+                        health_alarm_service.as_ref(),
+                    )
+                    .await;
+                    if incomplete > 0 {
+                        tracing::warn!(
+                            "Node health check: {} silent drained node(s) not fully marked; \
+                             retrying next tick",
+                            incomplete
+                        );
+                    }
                 }
 
                 // Alert on node resource pressure (CPU/mem/disk) against the

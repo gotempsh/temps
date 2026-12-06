@@ -1538,44 +1538,83 @@ impl ExternalServiceHealthMonitor {
     /// it open. A failure is logged and retried next cycle. One indexed
     /// query per cycle.
     async fn resolve_alarms_of_recovered_services(&self) {
-        match self
+        let healthy = [
+            HealthProbeStatus::Operational.as_str(),
+            HealthProbeStatus::Degraded.as_str(),
+        ];
+        let open = match self
             .alarm_service
-            .resolve_alarms_of_recovered_services(
-                AlarmType::ExternalServiceDown,
-                &[
-                    HealthProbeStatus::Operational.as_str(),
-                    HealthProbeStatus::Degraded.as_str(),
-                ],
-            )
+            .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
             .await
         {
-            Ok(closed) if !closed.is_empty() => info!(
-                alarms = closed.len(),
-                "Resolved the down alarms of services probed healthy since"
-            ),
-            Ok(_) => {}
-            Err(e) => warn!(
-                "Failed to resolve the down alarms of recovered services; retrying next \
-                 cycle: {}",
-                e
-            ),
+            Ok(open) => open,
+            Err(e) => {
+                warn!(
+                    "Failed to read the down alarms of recovered services; retrying next cycle: {}",
+                    e
+                );
+                return;
+            }
+        };
+        let mut by_service: HashMap<i32, Vec<temps_entities::alarms::Model>> = HashMap::new();
+        for alarm in open {
+            if let Some(service_id) = alarm.service_id {
+                by_service.entry(service_id).or_default().push(alarm);
+            }
+        }
+        for (service_id, alarms) in by_service {
+            // Under the service's check lock, so no check stores a result
+            // between the condition being checked and the alarm closing;
+            // the close checks the condition again.
+            let lock = self.check_locks.for_service(service_id).await;
+            let _held = lock.lock().await;
+            match self
+                .alarm_service
+                .resolve_alarms_if_service_recovered(
+                    alarms,
+                    AlarmType::ExternalServiceDown,
+                    &healthy,
+                )
+                .await
+            {
+                Ok(closed) if !closed.is_empty() => info!(
+                    service_id,
+                    alarms = closed.len(),
+                    "Resolved the down alarms of a service probed healthy since"
+                ),
+                Ok(_) => {}
+                Err(e) => warn!(
+                    service_id,
+                    "Failed to resolve the down alarms of a recovered service; retrying next \
+                     cycle: {}",
+                    e
+                ),
+            }
         }
     }
 
     /// Record the service in its open down alarms before it is deleted, so
     /// they can still be matched to it once the foreign key clears their
     /// `service_id` (alarms raised before they carried it in their
-    /// metadata). A failure is logged; the deletion goes ahead.
-    pub async fn prepare_service_deletion(&self, service_id: i32) {
-        if let Err(e) = self
+    /// metadata). `false` when that failed: the caller must not delete the
+    /// service then, or such an alarm could never be told apart from one
+    /// about a live service, and would stay open.
+    pub async fn prepare_service_deletion(&self, service_id: i32) -> bool {
+        match self
             .alarm_service
             .record_service_in_alarms(service_id, AlarmType::ExternalServiceDown)
             .await
         {
-            warn!(
-                service_id,
-                "Failed to record the service in its down alarms before deleting it: {}", e
-            );
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    "Failed to record the service in its down alarms before deleting it; the \
+                     deletion is refused: {}",
+                    e
+                );
+                false
+            }
         }
     }
 

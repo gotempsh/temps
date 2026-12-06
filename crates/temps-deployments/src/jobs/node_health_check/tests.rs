@@ -1113,7 +1113,7 @@ async fn raise_with_cooldown_count(in_cooldown: i64) -> (bool, Vec<String>) {
         project_id: Some(3),
     }];
     let recorded =
-        lost_node_services::raise_lost_service_alarms(4, "worker-4", &lost, &alarms).await;
+        lost_node_services::raise_lost_service_alarms(4, "worker-4", None, &lost, &alarms).await;
     drop(alarms);
     let statements = std::sync::Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
@@ -1242,6 +1242,89 @@ async fn nodes_failed_over_before_startup_have_their_services_marked() {
     );
     assert!(
         !lost_node_services::reconcile_failed_over_node_services(&failing, &unused, None).await,
+        "a failed read is retried next tick"
+    );
+}
+
+/// CodeRabbit on #2287: a drained node that stops sending heartbeats is
+/// never failed over, so each tick marks its managed services lost itself,
+/// without moving any workload; a failed read is reported for a retry.
+#[tokio::test]
+async fn silent_drained_nodes_have_their_services_marked() {
+    let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
+        println!("Docker client configuration unavailable, skipping");
+        return;
+    };
+    let silent = make_node(6, "worker-6", "drained", 600);
+    let services_db = std::sync::Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![silent.clone()]])
+            .append_exec_results([
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+            ])
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .append_query_results([Vec::<temps_entities::service_members::Model>::new()])
+            .into_connection(),
+    );
+    let manager = temps_providers::ExternalServiceManager::new(
+        services_db.clone(),
+        std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+            "silent-drained-test",
+        )),
+        std::sync::Arc::new(docker),
+        std::sync::Arc::new(temps_providers::DnsRegistry::new(services_db.clone())),
+    );
+    let nodes_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![silent]])
+        .into_connection();
+    assert_eq!(
+        lost_node_services::mark_services_on_silent_drained_nodes(&nodes_db, &manager, None).await,
+        0
+    );
+    let listed = format!("{:?}", nodes_db.into_transaction_log());
+    for part in [
+        "drained",
+        "\\\"failover_at\\\" IS NULL",
+        "\\\"last_heartbeat\\\" IS NULL",
+        "\\\"last_heartbeat\\\" <",
+    ] {
+        assert!(listed.contains(part), "{part}: {listed}");
+    }
+    drop(manager);
+    let marked = format!(
+        "{:?}",
+        std::sync::Arc::try_unwrap(services_db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log()
+    );
+    assert!(
+        marked.contains("UPDATE \\\"external_services\\\""),
+        "the node's services were marked: {marked}"
+    );
+
+    let failing = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+        .into_connection();
+    let unused = temps_providers::ExternalServiceManager::new(
+        std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+            "silent-drained-test",
+        )),
+        std::sync::Arc::new(bollard::Docker::connect_with_local_defaults().expect("checked above")),
+        std::sync::Arc::new(temps_providers::DnsRegistry::new(std::sync::Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        ))),
+    );
+    assert_eq!(
+        lost_node_services::mark_services_on_silent_drained_nodes(&failing, &unused, None).await,
+        1,
         "a failed read is retried next tick"
     );
 }

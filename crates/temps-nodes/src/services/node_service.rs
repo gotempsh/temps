@@ -4021,7 +4021,12 @@ impl NodeService {
     /// restored, and those whose restoring redeploy was queued before
     /// `retry_queued_before` without replacing their deployment yet. At most
     /// `limit` rows, least recently handled first, so a pass is bounded
-    /// however many accumulated.
+    /// however many accumulated. A node that still has a managed service
+    /// marked `unavailable` or a cluster member marked `unreachable` (by the
+    /// lost-node handling, whose restore has not run or failed) waits: a
+    /// redeploy reads the running cluster members, so queued now it would
+    /// leave the returning member out of its connection settings. Its
+    /// replicas stay pending and are selected once the restore commits.
     pub async fn failed_over_replicas_on_recovered_nodes(
         &self,
         limit: u64,
@@ -4055,6 +4060,14 @@ impl NodeService {
                     ),
             )
             .filter(nodes::Column::Status.eq("active"))
+            .filter(Expr::cust(
+                "NOT EXISTS (SELECT 1 FROM external_services \
+                 WHERE external_services.node_id = nodes.id \
+                 AND external_services.status = 'unavailable') \
+                 AND NOT EXISTS (SELECT 1 FROM service_members \
+                 WHERE service_members.node_id = nodes.id \
+                 AND service_members.status = 'unreachable')",
+            ))
             .order_by_asc(deployment_containers::Column::DeletedAt)
             .order_by_asc(deployment_containers::Column::Id)
             .limit(limit)
@@ -9202,6 +9215,19 @@ mod tests {
         let select_values = format!("{:?}", select.values);
         assert!(select_values.contains("failed_over"), "{select_values}");
         assert!(select_values.contains("active"), "{select_values}");
+        // CodeRabbit on #2287: a node whose lost managed services or cluster
+        // members are not restored yet waits, so the redeploy sees them.
+        assert!(
+            select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM external_services WHERE external_services.node_id = \
+                 nodes.id AND external_services.status = 'unavailable')"
+            ) && select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM service_members WHERE service_members.node_id = \
+                 nodes.id AND service_members.status = 'unreachable')"
+            ),
+            "{}",
+            select.sql
+        );
         let update = &log[1].statements()[0];
         let update_values = format!("{:?}", update.values);
         // Only rows still `failed_over` become `retired`.

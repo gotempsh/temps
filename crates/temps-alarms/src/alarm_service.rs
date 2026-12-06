@@ -1091,48 +1091,58 @@ impl AlarmService {
         self.resolve_firing_alarms(open, alarm_type).await
     }
 
-    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
-    /// about a running service that has been probed healthy since the alarm
-    /// fired and counts no failures: the alarm outlived its condition. The
-    /// usual recovery closes an alarm when a healthy probe follows the
-    /// failures that raised it; this catches one raised after its service's
-    /// failure count was reset under it (a lost node coming back while the
-    /// check that counted the third failure was still raising it), which no
-    /// later probe would see as a recovery. `healthy_statuses` are the
-    /// `health_status` values that mean the service answers. Returns the IDs
-    /// this call closed.
-    pub async fn resolve_alarms_of_recovered_services(
+    /// The open (firing or acknowledged) alarms of `alarm_type` about a
+    /// running service that has been probed healthy since the alarm fired and
+    /// counts no failures: the alarm outlived its condition. The usual
+    /// recovery closes an alarm when a healthy probe follows the failures
+    /// that raised it; this finds one raised after its service's failure
+    /// count was reset under it (a lost node coming back while the check
+    /// that counted the third failure was still raising it), which no later
+    /// probe would see as a recovery. `healthy_statuses` are the
+    /// `health_status` values that mean the service answers. Close them with
+    /// [`Self::resolve_alarms_if_service_recovered`], which checks again.
+    pub async fn open_alarms_of_recovered_services(
         &self,
         alarm_type: AlarmType,
         healthy_statuses: &[&str],
-    ) -> Result<Vec<i32>, AlarmError> {
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
         if healthy_statuses.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = (1..=healthy_statuses.len())
-            .map(|index| format!("${index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let open = alarms::Entity::find()
-            .filter(sea_orm::sea_query::Expr::cust_with_values(
-                format!(
-                    "EXISTS (SELECT 1 FROM external_services \
-                     WHERE external_services.id = alarms.service_id \
-                     AND external_services.status = 'running' \
-                     AND external_services.consecutive_health_failures = 0 \
-                     AND external_services.health_status IN ({placeholders}) \
-                     AND external_services.last_health_check_at > alarms.fired_at)"
-                ),
-                healthy_statuses.iter().map(|status| status.to_string()),
-            ))
+        Ok(alarms::Entity::find()
+            .filter(sea_orm::sea_query::Expr::cust(recovered_service_condition(
+                healthy_statuses,
+            )))
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
                 AlarmStatus::Acknowledged.as_str(),
             ]))
             .all(self.db.as_ref())
-            .await?;
-        self.resolve_firing_alarms(open, alarm_type).await
+            .await?)
+    }
+
+    /// Resolve those of `open` (from
+    /// [`Self::open_alarms_of_recovered_services`]) whose service is still
+    /// recovered when they are closed: the condition is checked again in the
+    /// update itself, so a failure stored since they were read (an on-demand
+    /// check) or the service's node lost again keeps the alarm open. Returns
+    /// the IDs this call closed.
+    pub async fn resolve_alarms_if_service_recovered(
+        &self,
+        open: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        healthy_statuses: &[&str],
+    ) -> Result<Vec<i32>, AlarmError> {
+        if healthy_statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.resolve_firing_alarms_where(
+            open,
+            alarm_type,
+            Some(recovered_service_condition(healthy_statuses)),
+        )
+        .await
     }
 
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
@@ -1273,6 +1283,18 @@ impl AlarmService {
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
+        self.resolve_firing_alarms_where(firing_alarms, alarm_type, None)
+            .await
+    }
+
+    /// [`Self::resolve_firing_alarms`], closing only the alarms that also
+    /// match `condition` (SQL over the `alarms` row) when they are updated.
+    async fn resolve_firing_alarms_where(
+        &self,
+        firing_alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        condition: Option<String>,
+    ) -> Result<Vec<i32>, AlarmError> {
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
         }
@@ -1286,10 +1308,13 @@ impl AlarmService {
 
         let update_sql = format!(
             "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
-             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged') \
+             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged'){condition} \
              RETURNING id",
             now = now.to_rfc3339(),
             id_list = id_list,
+            condition = condition
+                .map(|condition| format!(" AND {condition}"))
+                .unwrap_or_default(),
         );
 
         let database_error = |e: sea_orm::DbErr| AlarmError::Database {
@@ -2042,6 +2067,25 @@ pub struct AlarmFilters {
     pub fired_after: Option<chrono::DateTime<Utc>>,
     /// Only alarms that fired strictly before this instant (`--older-than 7d`).
     pub fired_before: Option<chrono::DateTime<Utc>>,
+}
+
+/// SQL over an `alarms` row: its service is running, counts no failures and
+/// has stored a probe in `healthy_statuses` since the alarm fired. The
+/// statuses are fixed probe outcomes; quotes are escaped all the same.
+fn recovered_service_condition(healthy_statuses: &[&str]) -> String {
+    let statuses = healthy_statuses
+        .iter()
+        .map(|status| format!("'{}'", status.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "EXISTS (SELECT 1 FROM external_services \
+         WHERE external_services.id = alarms.service_id \
+         AND external_services.status = 'running' \
+         AND external_services.consecutive_health_failures = 0 \
+         AND external_services.health_status IN ({statuses}) \
+         AND external_services.last_health_check_at > alarms.fired_at)"
+    )
 }
 
 #[cfg(test)]
@@ -3492,17 +3536,101 @@ mod tests {
             alarm_ids.push(alarm.id);
         }
 
+        let healthy = ["operational", "degraded"];
+        let open = fixture
+            .service
+            .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
+            .await
+            .expect("read");
+        assert_eq!(
+            open.iter().map(|alarm| alarm.id).collect::<Vec<_>>(),
+            vec![alarm_ids[0]]
+        );
         let closed = fixture
             .service
-            .resolve_alarms_of_recovered_services(
-                AlarmType::ExternalServiceDown,
-                &["operational", "degraded"],
-            )
+            .resolve_alarms_if_service_recovered(open, AlarmType::ExternalServiceDown, &healthy)
             .await
-            .expect("sweep");
+            .expect("close");
         assert_eq!(closed, vec![alarm_ids[0]]);
+        assert_eq!(fixture.reload(alarm_ids[0]).await.status, "resolved");
         assert_eq!(fixture.reload(alarm_ids[1]).await.status, "firing");
         assert_eq!(fixture.reload(alarm_ids[2]).await.status, "firing");
+    }
+
+    /// CodeRabbit on #2287, against a real database: an alarm read as
+    /// outlived is not closed if its service failed again before the close
+    /// (an on-demand check stored a failure in between), nor if its node
+    /// was lost again (the service is `unavailable`).
+    #[tokio::test]
+    async fn a_down_alarm_is_not_closed_once_its_service_fails_again() {
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        let Some(fixture) =
+            test_support::alarm_db("a_down_alarm_is_not_closed_once_its_service_fails_again").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let fired = Utc::now() - chrono::Duration::minutes(5);
+        let healthy = ["operational", "degraded"];
+        for (name, relapse) in [("failing-again-db", "failed"), ("lost-again-db", "lost")] {
+            let service = external_services::ActiveModel {
+                name: Set(name.to_string()),
+                service_type: Set("postgres".to_string()),
+                status: Set("running".to_string()),
+                topology: Set("standalone".to_string()),
+                health_status: Set(Some("operational".to_string())),
+                last_health_check_at: Set(Some(Utc::now())),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("service");
+            let alarm = alarms::ActiveModel {
+                service_id: Set(Some(service.id)),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                fired_at: Set(fired),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("alarm");
+            let open = fixture
+                .service
+                .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
+                .await
+                .expect("read");
+            assert!(open.iter().any(|open| open.id == alarm.id), "{relapse}");
+
+            let mut changed: external_services::ActiveModel =
+                external_services::Entity::find_by_id(service.id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("load")
+                    .expect("service")
+                    .into();
+            if relapse == "failed" {
+                changed.consecutive_health_failures = Set(1);
+                changed.health_status = Set(Some("down".to_string()));
+            } else {
+                changed.status = Set("unavailable".to_string());
+            }
+            changed.update(db.as_ref()).await.expect("relapse");
+
+            let closed = fixture
+                .service
+                .resolve_alarms_if_service_recovered(open, AlarmType::ExternalServiceDown, &healthy)
+                .await
+                .expect("close");
+            assert!(!closed.contains(&alarm.id), "{relapse}: {closed:?}");
+            assert_eq!(fixture.reload(alarm.id).await.status, "firing", "{relapse}");
+        }
     }
 
     // ── Bulk acknowledge/resolve against a real database ──────────────

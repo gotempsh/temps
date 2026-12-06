@@ -186,17 +186,22 @@ fn members_alarm(
 
 /// Whether `open` (open alarms that name a node) already holds `request`,
 /// a lost-node alarm for `node_id`, so a retried failover pass raises each
-/// one once.
+/// one once. Only an alarm raised during this outage counts: one fired
+/// before `outage_since` (the node's last heartbeat) belongs to an earlier
+/// outage, which a recovery sweep may close at any moment, so this outage
+/// raises its own.
 pub(super) fn lost_service_alarm_is_open(
     open: &[alarms::Model],
     node_id: i32,
+    outage_since: Option<chrono::DateTime<chrono::Utc>>,
     request: &FireAlarmRequest,
 ) -> bool {
     open.iter().any(|alarm| {
         let Some(metadata) = alarm.metadata.as_ref() else {
             return false;
         };
-        alarm.alarm_type == request.alarm_type.as_str()
+        outage_since.is_none_or(|since| alarm.fired_at > since)
+            && alarm.alarm_type == request.alarm_type.as_str()
             && alarm.service_id == request.service_id
             && metadata.get("reason").and_then(|r| r.as_str()) == Some(LOST_NODE_ALARM_REASON)
             && metadata.get("node_id").and_then(|n| n.as_i64()) == Some(i64::from(node_id))
@@ -233,18 +238,21 @@ pub(super) async fn mark_lost_node_services(
     };
     match alarm_service {
         Some(alarm_service) => {
-            raise_lost_service_alarms(node_id, node_name, &lost, alarm_service).await
+            raise_lost_service_alarms(node_id, node_name, observed_heartbeat, &lost, alarm_service)
+                .await
         }
         None => true,
     }
 }
 
-/// Raise each alarm for the services in `lost` (on the lost node `node_id`)
-/// that is not open yet. `false` when one was not recorded, failed or
-/// suppressed, so the pass is retried.
+/// Raise each alarm for the services in `lost` (on the lost node `node_id`,
+/// silent since `outage_since`) that is not open yet for this outage.
+/// `false` when one was not recorded, failed or suppressed, so the pass is
+/// retried.
 pub(super) async fn raise_lost_service_alarms(
     node_id: i32,
     node_name: &str,
+    outage_since: Option<chrono::DateTime<chrono::Utc>>,
     lost: &[ServiceOnLostNode],
     alarm_service: &Arc<AlarmService>,
 ) -> bool {
@@ -271,7 +279,7 @@ pub(super) async fn raise_lost_service_alarms(
     let mut complete = true;
     for request in lost_service_alarms(node_id, node_name, lost)
         .into_iter()
-        .filter(|request| !lost_service_alarm_is_open(&open, node_id, request))
+        .filter(|request| !lost_service_alarm_is_open(&open, node_id, outage_since, request))
     {
         let service_id = request.service_id;
         tracing::warn!(
@@ -353,6 +361,61 @@ pub async fn reconcile_failed_over_node_services(
         .await;
     }
     complete
+}
+
+/// Mark the managed services on `drained` nodes that have stopped sending
+/// heartbeats, each health tick. Such a node is never failed over (a drained
+/// node is not moved to `offline`), so the failover pass never marks its
+/// services, yet it is lost all the same ([`ExternalServiceManager`]'s lost-
+/// node rule). Moves no workload. Marking returns the rows already lost
+/// too, and only missing alarms are raised, so repeating it each tick is
+/// harmless; it reads the silent drained nodes once per tick. Returns how
+/// many nodes it could not mark or alarm on, retried next tick.
+pub async fn mark_services_on_silent_drained_nodes(
+    db: &sea_orm::DatabaseConnection,
+    services: &ExternalServiceManager,
+    alarm_service: Option<&Arc<AlarmService>>,
+) -> usize {
+    use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+    use temps_entities::nodes;
+    let silent_since = chrono::Utc::now()
+        - chrono::Duration::seconds(temps_providers::LOST_NODE_RECOVERY_HEARTBEAT_SECS);
+    let silent = match nodes::Entity::find()
+        .filter(nodes::Column::Status.eq("drained"))
+        .filter(nodes::Column::FailoverAt.is_null())
+        .filter(
+            Condition::any()
+                .add(nodes::Column::LastHeartbeat.is_null())
+                .add(nodes::Column::LastHeartbeat.lt(silent_since)),
+        )
+        .all(db)
+        .await
+    {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            tracing::error!(
+                "Failed to list the silent drained nodes to mark their managed services; \
+                 retrying next health check: {}",
+                e
+            );
+            return 1;
+        }
+    };
+    let mut incomplete = 0;
+    for node in &silent {
+        if !mark_lost_node_services(
+            node.id,
+            &node.name,
+            node.last_heartbeat,
+            services,
+            alarm_service,
+        )
+        .await
+        {
+            incomplete += 1;
+        }
+    }
+    incomplete
 }
 
 /// Put the services and members a failover marked lost back to `running`
@@ -570,15 +633,46 @@ mod tests {
         let open: Vec<alarms::Model> = raised.iter().map(open_alarm).collect();
 
         for request in &raised {
-            assert!(lost_service_alarm_is_open(&open, 4, request), "{request:?}");
+            assert!(
+                lost_service_alarm_is_open(&open, 4, None, request),
+                "{request:?}"
+            );
         }
         assert!(
-            !lost_service_alarm_is_open(&open, 4, &missed[0]),
+            !lost_service_alarm_is_open(&open, 4, None, &missed[0]),
             "another cluster still needs its alarm"
         );
         assert!(
-            !lost_service_alarm_is_open(&open, 5, &raised[0]),
+            !lost_service_alarm_is_open(&open, 5, None, &raised[0]),
             "an alarm for another node's outage does not count"
+        );
+    }
+
+    /// CodeRabbit on #2287: an alarm left open from an earlier outage of the
+    /// node (fired before its last heartbeat) does not cover this one, so a
+    /// recovery sweep closing it cannot leave this outage without an alarm.
+    #[test]
+    fn an_alarm_of_an_earlier_outage_does_not_cover_this_one() {
+        let raised = lost_service_alarms(4, "worker-4", &[standalone()]);
+        let open: Vec<alarms::Model> = raised.iter().map(open_alarm).collect();
+        let fired = open[0].fired_at;
+        assert!(
+            !lost_service_alarm_is_open(
+                &open,
+                4,
+                Some(fired + chrono::Duration::minutes(5)),
+                &raised[0]
+            ),
+            "raised before the node's last heartbeat: an earlier outage"
+        );
+        assert!(
+            lost_service_alarm_is_open(
+                &open,
+                4,
+                Some(fired - chrono::Duration::minutes(5)),
+                &raised[0]
+            ),
+            "raised after the node went silent: this outage"
         );
     }
 }
