@@ -84,6 +84,41 @@ impl ExternalServiceManager {
         Ok(Some(node.data_address().to_string()))
     }
 
+    /// `(container_name, internal_port, host_port)` of a service on a
+    /// worker, from its decrypted `parameters`.
+    ///
+    /// A worker's container is out of this process's reach, and a server
+    /// started with `--profile control-plane` has no Docker handle to build
+    /// an engine with. The address needs only names and ports: the container
+    /// name the agent reported at create time (or the engine's own), and the
+    /// host port it bound, both persisted in the parameters.
+    pub(super) fn worker_service_address(
+        service: &external_services::Model,
+        service_type: ServiceType,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<(String, String, String), ExternalServiceError> {
+        let selection = EngineSelection::for_parameter_map(
+            service.id,
+            &service.name,
+            service_type,
+            parameters,
+        )?;
+        let stored = |key: &str| {
+            parameters
+                .get(key)
+                .and_then(|value| match value {
+                    serde_json::Value::String(text) => Some(text.trim().to_string()),
+                    serde_json::Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+        };
+        let internal_port = selection.internal_port();
+        let container_name = stored("container_name").unwrap_or_else(|| selection.container_name());
+        let host_port = stored("port").unwrap_or_else(|| internal_port.clone());
+        Ok((container_name, internal_port, host_port))
+    }
+
     /// Get the effective address components for a service.
     ///
     /// Returns `(container_name, internal_port, host_port)` where:
@@ -109,33 +144,8 @@ impl ExternalServiceManager {
 
         let parameters = self.get_service_parameters(service_id).await?;
 
-        // A worker's container is out of this process's reach, and a server
-        // started with `--profile control-plane` has no Docker handle to
-        // build an engine with. The address needs only names and ports: the
-        // container name the agent reported at create time (or the engine's
-        // own), and the host port it bound, both persisted in the parameters.
         if service.node_id.is_some() {
-            let selection = EngineSelection::for_parameter_map(
-                service_id,
-                &service.name,
-                service_type,
-                &parameters,
-            )?;
-            let stored = |key: &str| {
-                parameters
-                    .get(key)
-                    .and_then(|value| match value {
-                        serde_json::Value::String(text) => Some(text.trim().to_string()),
-                        serde_json::Value::Number(number) => Some(number.to_string()),
-                        _ => None,
-                    })
-                    .filter(|text| !text.is_empty())
-            };
-            let internal_port = selection.internal_port();
-            let container_name =
-                stored("container_name").unwrap_or_else(|| selection.container_name());
-            let host_port = stored("port").unwrap_or_else(|| internal_port.clone());
-            return Ok((container_name, internal_port, host_port));
+            return Self::worker_service_address(&service, service_type, &parameters);
         }
 
         let service_instance = self.create_service_instance_for_parameters(
@@ -285,6 +295,18 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<Option<String>, ExternalServiceError> {
+        Ok(self
+            .publish_standalone_service_record(service_id)
+            .await?
+            .map(|(fqdn, _)| fqdn))
+    }
+
+    /// [`Self::register_standalone_service_dns`], returning the record's
+    /// name and the address it was published on.
+    pub(super) async fn publish_standalone_service_record(
+        &self,
+        service_id: i32,
+    ) -> Result<Option<(String, String)>, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         if service.topology == "cluster" {
             debug!(
@@ -381,7 +403,7 @@ impl ExternalServiceManager {
             port = ?target_port,
             "Published internal DNS A record for standalone managed service"
         );
-        Ok(Some(fqdn))
+        Ok(Some((fqdn, ip)))
     }
 
     /// How a container running on a **different node** should address this

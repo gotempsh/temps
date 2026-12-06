@@ -25,9 +25,10 @@
 //!   ([`ExternalServiceManager::follow_standalone_service_addresses`]), and
 //!   [`StandaloneAddressFollower`] logs and alarms each move.
 
+use crate::externalsvc::ServiceType;
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -64,6 +65,22 @@ pub(super) fn drifted_address(
     (stored_moved || record_moved).then_some(actual)
 }
 
+/// The address the service was recorded on before it moved to `actual`:
+/// the stored one when that differs, otherwise a published record still
+/// naming another (the stored address was moved earlier but the record
+/// was not republished).
+fn recorded_before(stored: Option<&str>, published: &[String], actual: IpAddr) -> Option<String> {
+    let names_actual = |ip: &str| ip.trim().parse::<IpAddr>().ok() == Some(actual);
+    match stored {
+        Some(stored) if !names_actual(stored) => Some(stored.to_string()),
+        _ => published
+            .iter()
+            .find(|ip| !names_actual(ip))
+            .cloned()
+            .or_else(|| stored.map(str::to_string)),
+    }
+}
+
 fn stored_compute_ip(parameters: &HashMap<String, serde_json::Value>) -> Option<String> {
     parameters
         .get(COMPUTE_IP)
@@ -77,14 +94,16 @@ impl ExternalServiceManager {
     /// How the agent should pick the overlay address of service
     /// `service_id`'s new container on `node_id`: keep the address stored
     /// for it, and never take one another record on that node names.
-    /// `None` when the registry cannot be read: the agent then picks the
-    /// highest free address, as an older control plane would have it.
+    ///
+    /// An error when the registry cannot be read: without the reserved
+    /// addresses the container could be given one a record still names and
+    /// receive that record's traffic, so the create does not go ahead.
     pub(super) async fn overlay_hint_for(
         &self,
         service_id: i32,
         node_id: i32,
         parameters: &HashMap<String, serde_json::Value>,
-    ) -> Option<OverlayAddressHint> {
+    ) -> Result<OverlayAddressHint, ExternalServiceError> {
         let preferred = stored_compute_ip(parameters).and_then(|ip| ip.parse::<Ipv4Addr>().ok());
         match self
             .dns_registry
@@ -106,18 +125,16 @@ impl ExternalServiceManager {
                     reserved = hint.reserved.len(),
                     "overlay address hint for the service's container"
                 );
-                Some(hint)
+                Ok(hint)
             }
-            Err(error) => {
-                warn!(
-                    service_id,
-                    node_id,
-                    %error,
-                    "could not read which overlay addresses records on the node name; the \
-                     agent picks the container's address without them"
-                );
-                preferred.map(|preferred| OverlayAddressHint::new(Some(preferred), []))
-            }
+            Err(error) => Err(ExternalServiceError::InitializationFailed {
+                id: service_id,
+                reason: format!(
+                    "could not read which overlay addresses DNS records on node {node_id} still \
+                     name, so the container was not created: it could be given one of them \
+                     and receive that record's traffic ({error})"
+                ),
+            }),
         }
     }
 
@@ -169,22 +186,51 @@ impl ExternalServiceManager {
     }
 
     /// Store `ip` as the overlay address of service `service_id`.
+    ///
+    /// The configuration is read, changed and written under the row lock
+    /// every configuration writer takes, so a settings save that lands
+    /// meanwhile is kept rather than overwritten with the copy read before.
     async fn store_compute_ip(
         &self,
         service_id: i32,
         ip: &str,
     ) -> Result<(), ExternalServiceError> {
-        let mut parameters = self.get_service_parameters(service_id).await?;
+        const OPERATION: &str = "storing the overlay address of";
+        let txn = begin_bounded_transaction(&self.db, service_id, OPERATION, SERVICE_LOCK_TIMEOUT)
+            .await?;
+        if let Err(error) = self
+            .store_compute_ip_in_transaction(service_id, ip, &txn)
+            .await
+        {
+            let error =
+                lock_timeout_or_database_error(service_id, OPERATION, SERVICE_LOCK_TIMEOUT, error);
+            return Err(rollback_before_error(txn, error).await);
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    async fn store_compute_ip_in_transaction(
+        &self,
+        service_id: i32,
+        ip: &str,
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> Result<(), ExternalServiceError> {
+        let current = external_services::Entity::find_by_id(service_id)
+            .lock_exclusive()
+            .one(txn)
+            .await?
+            .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+        let mut parameters = self.parameters_of(&current)?;
         parameters.insert(
             COMPUTE_IP.to_string(),
             serde_json::Value::String(ip.to_string()),
         );
         let encrypted = self.encrypt_parameters(&parameters)?;
-        let service = self.get_service(service_id).await?;
-        let mut update: external_services::ActiveModel = service.into();
+        let mut update: external_services::ActiveModel = current.into();
         update.config = Set(Some(encrypted));
         update.updated_at = Set(Utc::now());
-        self.persist_service_config(service_id, update).await?;
+        update.update(txn).await?;
         Ok(())
     }
 
@@ -194,6 +240,10 @@ impl ExternalServiceManager {
     /// address of every running managed container on the node). Returns
     /// the services moved. A service that cannot be read or republished is
     /// logged and the others still go ahead.
+    ///
+    /// Two queries when nothing moved, whatever the number of services:
+    /// the node's services (their parameters are decrypted from the rows
+    /// read) and the records of those whose container is on the report.
     pub async fn follow_standalone_service_addresses(
         &self,
         node_id: i32,
@@ -211,10 +261,64 @@ impl ExternalServiceManager {
             .iter()
             .map(|(name, ip)| (name.as_str(), *ip))
             .collect();
-        let mut moved = Vec::new();
+
+        let mut reported = Vec::new();
         for service in services {
+            match self.container_and_stored_address(&service) {
+                Ok((container_name, stored)) => {
+                    if observed.contains_key(container_name.as_str()) {
+                        reported.push((service, container_name, stored));
+                    }
+                }
+                Err(error) => warn!(
+                    service_id = service.id,
+                    service_name = %service.name,
+                    node_id,
+                    %error,
+                    "could not read a managed service's container to follow its overlay address"
+                ),
+            }
+        }
+        if reported.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let owner_ids: Vec<i64> = reported
+            .iter()
+            .map(|(service, _, _)| i64::from(service.id))
+            .collect();
+        let mut published: HashMap<i64, Vec<String>> = HashMap::new();
+        for record in self
+            .dns_registry
+            .list_by_owners(temps_dns::InternalOwnerKind::ServiceRole, &owner_ids)
+            .await
+            .map_err(|e| ExternalServiceError::InternalError {
+                reason: format!(
+                    "could not read the DNS records of the {} service(s) on node {node_id}: {e}",
+                    owner_ids.len()
+                ),
+            })?
+        {
+            if record.record_type != "A" && record.record_type != "AAAA" {
+                continue;
+            }
+            if let Some(ip) = record.target_ip {
+                published.entry(record.owner_id).or_default().push(ip);
+            }
+        }
+
+        let mut moved = Vec::new();
+        for (service, container_name, stored) in reported {
+            let published = published.remove(&i64::from(service.id)).unwrap_or_default();
             match self
-                .follow_one_standalone_address(&service, node_id, &observed)
+                .follow_one_standalone_address(
+                    &service,
+                    node_id,
+                    container_name,
+                    stored,
+                    &published,
+                    &observed,
+                )
                 .await
             {
                 Ok(Some(drift)) => moved.push(drift),
@@ -231,37 +335,34 @@ impl ExternalServiceManager {
         Ok(moved)
     }
 
+    /// The container name and stored overlay address of worker service
+    /// `service`, from the row already read.
+    fn container_and_stored_address(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<(String, Option<String>), ExternalServiceError> {
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        let parameters = self.parameters_of(service)?;
+        let (container_name, _, _) =
+            Self::worker_service_address(service, service_type, &parameters)?;
+        Ok((container_name, stored_compute_ip(&parameters)))
+    }
+
     async fn follow_one_standalone_address(
         &self,
         service: &external_services::Model,
         node_id: i32,
+        container_name: String,
+        stored: Option<String>,
+        published: &[String],
         observed: &HashMap<&str, IpAddr>,
     ) -> Result<Option<ServiceAddressDrift>, ExternalServiceError> {
-        let (container_name, _, _) = self.get_service_effective_address(service.id).await?;
-        if !observed.contains_key(container_name.as_str()) {
-            return Ok(None);
-        }
-        let parameters = self.get_service_parameters(service.id).await?;
-        let stored = stored_compute_ip(&parameters);
-        let published: Vec<String> = self
-            .dns_registry
-            .list_by_owner(
-                temps_dns::InternalOwnerKind::ServiceRole,
-                i64::from(service.id),
-            )
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "could not read the DNS records of service {} ('{}'): {e}",
-                    service.id, service.name
-                ),
-            })?
-            .into_iter()
-            .filter(|record| record.record_type == "A" || record.record_type == "AAAA")
-            .filter_map(|record| record.target_ip)
-            .collect();
-        let Some(actual) =
-            drifted_address(&container_name, stored.as_deref(), &published, observed)
+        let Some(actual) = drifted_address(&container_name, stored.as_deref(), published, observed)
         else {
             return Ok(None);
         };
@@ -269,13 +370,19 @@ impl ExternalServiceManager {
             self.store_compute_ip(service.id, &actual.to_string())
                 .await?;
         }
-        self.register_standalone_service_dns(service.id).await?;
+        // The publish asks the agent again, so the container may have moved
+        // once more since the heartbeat: report the address it published.
+        let actual = self
+            .publish_standalone_service_record(service.id)
+            .await?
+            .and_then(|(_, ip)| ip.parse::<IpAddr>().ok())
+            .unwrap_or(actual);
         let drift = ServiceAddressDrift {
             service_id: service.id,
             service_name: service.name.clone(),
             node_id,
             container_name,
-            recorded: stored.or_else(|| published.first().cloned()),
+            recorded: recorded_before(stored.as_deref(), published, actual),
             actual,
         };
         warn!(
@@ -394,6 +501,192 @@ mod tests {
             .iter()
             .map(|(name, ip)| (*name, ip.parse().unwrap()))
             .collect()
+    }
+
+    /// A record left on .7 after the stored address already moved to .9:
+    /// the alarm names .7, not .9 twice.
+    #[test]
+    fn the_address_moved_from_is_the_stale_one() {
+        let actual: IpAddr = "10.0.4.9".parse().unwrap();
+        assert_eq!(
+            recorded_before(Some("10.0.4.7"), &["10.0.4.7".to_string()], actual).as_deref(),
+            Some("10.0.4.7")
+        );
+        assert_eq!(
+            recorded_before(Some("10.0.4.9"), &["10.0.4.7".to_string()], actual).as_deref(),
+            Some("10.0.4.7")
+        );
+        assert_eq!(
+            recorded_before(None, &["10.0.4.7".to_string()], actual).as_deref(),
+            Some("10.0.4.7")
+        );
+        assert_eq!(
+            recorded_before(None, &[], actual),
+            None,
+            "nothing was recorded before"
+        );
+    }
+
+    /// Without the addresses other records name, a create could hand one
+    /// of them to the new container: it is refused instead.
+    #[tokio::test]
+    async fn a_create_is_refused_when_the_reserved_addresses_cannot_be_read() {
+        use crate::services::test_support::*;
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        );
+        let Some(manager) = mock_manager(db) else {
+            eprintln!("Skipping: no Docker client configuration to build the manager with");
+            return;
+        };
+        let parameters = HashMap::from([(COMPUTE_IP.to_string(), "10.0.4.254".into())]);
+        let error = manager
+            .overlay_hint_for(21, 4, &parameters)
+            .await
+            .expect_err("the create does not go ahead");
+        let message = error.to_string();
+        assert!(
+            matches!(
+                error,
+                ExternalServiceError::InitializationFailed { id: 21, .. }
+            ) && message.contains("node 4"),
+            "{message}"
+        );
+    }
+
+    /// A heartbeat that moves nothing costs two queries however many
+    /// services the node runs: its services, whose parameters come from the
+    /// rows read, and the records of those on the report, in one batch.
+    #[tokio::test]
+    async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
+        use crate::services::test_support::*;
+        let service = |id: i32, container: &str, ip: &str| {
+            let mut model = encrypted_service_model(
+                id,
+                serde_json::json!({
+                    "container_name": container,
+                    "port": "5432",
+                    "compute_ip": ip,
+                }),
+            );
+            model.node_id = Some(4);
+            model
+        };
+        let record = |id: i64, owner_id: i64, ip: &str| temps_entities::service_endpoints::Model {
+            id,
+            fqdn: format!("svc-{owner_id}.temps.local"),
+            record_type: "A".to_string(),
+            target_ip: Some(ip.to_string()),
+            target_port: Some(5432),
+            ttl: 30,
+            owner_kind: "service_role".to_string(),
+            owner_id,
+            node_id: Some(4),
+            generation: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    service(11, "postgres-a", "10.0.4.254"),
+                    service(12, "postgres-b", "10.0.4.253"),
+                    service(13, "postgres-gone", "10.0.4.252"),
+                ]])
+                .append_query_results([vec![
+                    record(1, 11, "10.0.4.254"),
+                    record(2, 12, "10.0.4.253"),
+                ]])
+                .into_connection(),
+        );
+        let Some(manager) = mock_manager(db.clone()) else {
+            eprintln!("Skipping: no Docker client configuration to build the manager with");
+            return;
+        };
+        let observed = [
+            ("postgres-a".to_string(), "10.0.4.254".parse().unwrap()),
+            ("postgres-b".to_string(), "10.0.4.253".parse().unwrap()),
+        ];
+
+        let moved = manager
+            .follow_standalone_service_addresses(4, &observed)
+            .await
+            .unwrap();
+
+        assert!(moved.is_empty(), "{moved:?}");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "{log:#?}");
+        let records = format!("{:?}", log[1]);
+        assert!(
+            records.contains("service_endpoints") && records.contains("IN"),
+            "{records}"
+        );
+    }
+
+    /// A settings save that lands while a moved address is being stored is
+    /// kept: the address is merged into the configuration under the row
+    /// lock, not into a copy read before the save.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn storing_an_address_keeps_a_setting_saved_meanwhile() {
+        use crate::services::test_support::*;
+        use sea_orm::TransactionTrait;
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let parameters = |max_connections: &str| -> HashMap<String, serde_json::Value> {
+            HashMap::from([
+                ("container_name".to_string(), "postgres-limitsdb".into()),
+                ("max_connections".to_string(), max_connections.into()),
+                (COMPUTE_IP.to_string(), "10.0.4.254".into()),
+            ])
+        };
+        let service = external_services::ActiveModel {
+            name: Set("limitsdb".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            config: Set(Some(
+                manager.encrypt_parameters(&parameters("100")).unwrap(),
+            )),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        // A settings save holds the row lock while the address is stored.
+        let save = db.begin().await.unwrap();
+        let locked = external_services::Entity::find_by_id(service.id)
+            .lock_exclusive()
+            .one(&save)
+            .await
+            .unwrap()
+            .unwrap();
+        let store = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.store_compute_ip(service.id, "10.0.4.252").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut update: external_services::ActiveModel = locked.into();
+        update.config = Set(Some(
+            manager.encrypt_parameters(&parameters("200")).unwrap(),
+        ));
+        update.update(&save).await.unwrap();
+        save.commit().await.unwrap();
+        store.await.unwrap().unwrap();
+
+        let stored = manager.get_service_parameters(service.id).await.unwrap();
+        assert_eq!(
+            stored.get("max_connections"),
+            Some(&serde_json::Value::from("200")),
+            "the setting saved meanwhile is kept: {stored:?}"
+        );
+        assert_eq!(stored_compute_ip(&stored).as_deref(), Some("10.0.4.252"));
     }
 
     /// The reported failure: the recreated container holds .9 while the
@@ -581,7 +874,7 @@ mod tests {
         let hint = manager
             .overlay_hint_for(other.id, node_id, &parameters)
             .await
-            .unwrap();
+            .expect("the reserved addresses are read");
         assert_eq!(hint.preferred, Some("10.0.4.253".parse().unwrap()));
         assert!(
             hint.reserved.contains(&"10.0.4.252".parse().unwrap()),

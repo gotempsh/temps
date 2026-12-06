@@ -194,6 +194,62 @@ async fn replace_endpoints_for_owner_handles_ip_churn() {
     assert!(none.is_empty());
 }
 
+/// `list_by_owners` reads the records of many owners of one kind in one
+/// query, as a heartbeat does for every service on a node: each owner's
+/// records, nothing of another kind, nothing for an empty list.
+#[tokio::test]
+async fn list_by_owners_reads_the_records_of_every_owner_given() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let role = |fqdn: &str, ip: &str, owner_id: i64| EndpointDraft {
+        owner_kind: OwnerKind::ServiceRole,
+        ..draft(fqdn, ip, owner_id)
+    };
+    for (owner_id, fqdn, ip) in [
+        (610, "pg-a.temps.local", "10.0.4.254"),
+        (611, "pg-b.temps.local", "10.0.4.253"),
+        (612, "pg-c.temps.local", "10.0.4.252"),
+    ] {
+        registry
+            .replace_endpoints_for_owner(
+                OwnerKind::ServiceRole,
+                owner_id,
+                &[role(fqdn, ip, owner_id)],
+            )
+            .await
+            .expect("publish a service record");
+    }
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceMember,
+            610,
+            &[draft("pg-a-0.pg-a.temps.local", "10.0.4.9", 610)],
+        )
+        .await
+        .expect("publish a member record");
+
+    let mut owned: Vec<(i64, String)> = registry
+        .list_by_owners(OwnerKind::ServiceRole, &[610, 611, 699])
+        .await
+        .expect("list_by_owners")
+        .into_iter()
+        .map(|record| (record.owner_id, record.target_ip.unwrap_or_default()))
+        .collect();
+    owned.sort();
+    assert_eq!(
+        owned,
+        vec![
+            (610, "10.0.4.254".to_string()),
+            (611, "10.0.4.253".to_string())
+        ]
+    );
+    assert!(registry
+        .list_by_owners(OwnerKind::ServiceRole, &[])
+        .await
+        .expect("list_by_owners with no owners")
+        .is_empty());
+}
+
 /// Publishers re-run on every route reload and periodic reconcile with the
 /// same records. Only a publish that changes something may move the
 /// generation: each bump makes every node's resolver fetch a full snapshot.

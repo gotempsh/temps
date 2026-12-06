@@ -565,7 +565,12 @@ async fn run_service_create(
             }
 
             // Start the container
-            if let Err(e) = start_with_overlay_repin(docker, &container_name).await {
+            let reserved: std::collections::HashSet<std::net::Ipv4Addr> = request
+                .overlay
+                .as_ref()
+                .map(|hint| hint.reserved.iter().copied().collect())
+                .unwrap_or_default();
+            if let Err(e) = start_with_overlay_repin(docker, &container_name, &reserved).await {
                 tracing::error!(
                     container = %container_name,
                     "Failed to start service container: {}",
@@ -1261,7 +1266,9 @@ pub async fn start_service(
         }
     };
 
-    match start_with_overlay_repin(docker, &name).await {
+    // A plain start carries no hint: nothing beyond the running and
+    // pinned addresses is known to avoid.
+    match start_with_overlay_repin(docker, &name, &std::collections::HashSet::new()).await {
         Ok(()) => {
             tracing::info!(service = %name, "Service container started");
             ok_response("started".to_string()).into_response()
@@ -2997,10 +3004,12 @@ fn overlay_constraints(
 /// Start a service container. Docker does not reserve a stopped
 /// container's fixed overlay address, so another container may have been
 /// given it meanwhile and the start fails; the container then gets a free
-/// address and is started once more.
+/// address, never one of `reserved` (addresses a DNS record still names,
+/// from the create's hint), and is started once more.
 pub(crate) async fn start_with_overlay_repin(
     docker: &bollard::Docker,
     name: &str,
+    reserved: &std::collections::HashSet<std::net::Ipv4Addr>,
 ) -> std::result::Result<(), bollard::errors::Error> {
     let Err(error) = docker
         .start_container(name, None::<StartContainerOptions>)
@@ -3009,7 +3018,14 @@ pub(crate) async fn start_with_overlay_repin(
         return Ok(());
     };
     let overlay_name = temps_network::overlay_name::current().docker_network;
-    match temps_network::static_address::repin_if_taken(docker, &overlay_name, name).await {
+    match temps_network::static_address::repin_if_taken_avoiding(
+        docker,
+        &overlay_name,
+        name,
+        reserved,
+    )
+    .await
+    {
         Ok(Some(moved)) => {
             tracing::warn!(
                 service = %name,

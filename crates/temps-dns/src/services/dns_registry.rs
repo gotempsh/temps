@@ -750,6 +750,27 @@ impl DnsRegistry {
             .map_err(DnsRegistryError::Database)
     }
 
+    /// Every record currently published for the owners `owner_ids` of one
+    /// kind, in a single query: the batch form of [`Self::list_by_owner`]
+    /// for a caller that checks many owners at once (a heartbeat's
+    /// services). Empty without a query when `owner_ids` is.
+    pub async fn list_by_owners(
+        &self,
+        owner_kind: OwnerKind,
+        owner_ids: &[i64],
+    ) -> Result<Vec<service_endpoints::Model>, DnsRegistryError> {
+        if owner_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        service_endpoints::Entity::find()
+            .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
+            .filter(service_endpoints::Column::OwnerId.is_in(owner_ids.iter().copied()))
+            .order_by_desc(service_endpoints::Column::Generation)
+            .all(self.db.as_ref())
+            .await
+            .map_err(DnsRegistryError::Database)
+    }
+
     /// Most addresses [`Self::addresses_named_on_host`] returns.
     pub const MAX_NAMED_ADDRESSES: u64 = 4096;
 

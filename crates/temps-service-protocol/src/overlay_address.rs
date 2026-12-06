@@ -65,13 +65,12 @@ pub struct OverlayAddressHint {
 }
 
 impl OverlayAddressHint {
-    /// A hint from what the control plane read, bounded and without the
-    /// preferred address among the reserved ones.
+    /// A hint from what the control plane read, bounded. A preferred
+    /// address another record also names stays reserved: the agent then
+    /// picks another free one rather than take that record's traffic. (The
+    /// service's own records are never among the reserved.)
     pub fn new(preferred: Option<Ipv4Addr>, reserved: impl IntoIterator<Item = Ipv4Addr>) -> Self {
-        let mut reserved: Vec<Ipv4Addr> = reserved
-            .into_iter()
-            .filter(|address| Some(*address) != preferred)
-            .collect();
+        let mut reserved: Vec<Ipv4Addr> = reserved.into_iter().collect();
         reserved.sort_unstable();
         reserved.dedup();
         reserved.truncate(MAX_RESERVED_OVERLAY_ADDRESSES);
@@ -113,12 +112,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_never_reserves_its_preferred_address_and_is_bounded() {
+    fn a_preferred_address_another_record_names_stays_reserved_and_is_bounded() {
         let own = Ipv4Addr::new(10, 0, 0, 250);
         let other = Ipv4Addr::new(10, 0, 0, 249);
         let hint = OverlayAddressHint::new(Some(own), [own, other, other]);
         assert_eq!(hint.preferred, Some(own));
-        assert_eq!(hint.reserved, vec![other]);
+        assert_eq!(hint.reserved, vec![other, own]);
 
         let many = (0..=u16::MAX).map(|i| Ipv4Addr::from(0x0a00_0000 | u32::from(i)));
         let hint = OverlayAddressHint::new(None, many);

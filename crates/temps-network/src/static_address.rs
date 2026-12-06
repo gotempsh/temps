@@ -171,8 +171,10 @@ impl NetworkOccupancy {
 
     /// The addresses an attach of `container` must not pick, and the one it
     /// tries first: the inherited address when there is one, otherwise the
-    /// preferred one. Reserved addresses count as taken, except an inherited
-    /// address, which is this container's own.
+    /// preferred one. Reserved addresses count as taken, always: an
+    /// inherited address another record names is not taken over (the
+    /// container gets another free address), since that record's traffic
+    /// would reach it.
     pub fn attach_plan(
         &self,
         container: &str,
@@ -181,6 +183,7 @@ impl NetworkOccupancy {
     ) -> (HashSet<Ipv4Addr>, Option<Ipv4Addr>) {
         let mut taken = self.taken_by_others(container);
         taken.extend(constraints.reserved.iter().copied());
+        let inherited = inherited.filter(|address| !constraints.reserved.contains(address));
         if let Some(inherited) = inherited {
             taken.remove(&inherited);
         }
@@ -501,8 +504,20 @@ pub async fn repin_if_taken(
     network: &str,
     container: &str,
 ) -> Result<Option<Repinned>, NetworkError> {
+    repin_if_taken_avoiding(docker, network, container, &HashSet::new()).await
+}
+
+/// [`repin_if_taken`] that never moves the container onto one of
+/// `reserved`: addresses no container holds but a DNS record still names,
+/// as a create's hint carries them.
+pub async fn repin_if_taken_avoiding(
+    docker: &Docker,
+    network: &str,
+    container: &str,
+    reserved: &HashSet<Ipv4Addr>,
+) -> Result<Option<Repinned>, NetworkError> {
     let occupancy = inspect_occupancy(docker, network).await?;
-    repin_in(docker, &occupancy, container).await
+    repin_in(docker, &occupancy, container, reserved).await
 }
 
 /// [`repin_if_taken`] for every stopped container on `network` whose name
@@ -524,7 +539,7 @@ pub async fn repin_taken(
     for container in candidates {
         // Each re-pin changes what is free, so read the network again.
         let occupancy = inspect_occupancy(docker, network).await?;
-        if let Some(moved) = repin_in(docker, &occupancy, &container).await? {
+        if let Some(moved) = repin_in(docker, &occupancy, &container, &HashSet::new()).await? {
             repinned.push(moved);
         }
     }
@@ -535,6 +550,7 @@ async fn repin_in(
     docker: &Docker,
     occupancy: &NetworkOccupancy,
     container: &str,
+    reserved: &HashSet<Ipv4Addr>,
 ) -> Result<Option<Repinned>, NetworkError> {
     let Some((previous, holder)) = occupancy.pinned_address_taken(container) else {
         return Ok(None);
@@ -547,7 +563,8 @@ async fn repin_in(
     // Make sure there is somewhere to move it before touching the
     // attachment: with no free address the container keeps its endpoint and
     // its pin, so a later pass (or a freed address) can still repair it.
-    let taken = occupancy.taken_by_others(container);
+    let mut taken = occupancy.taken_by_others(container);
+    taken.extend(reserved.iter().copied());
     if choose_stable_address(
         occupancy.subnet,
         occupancy.gateway,
@@ -736,6 +753,26 @@ mod tests {
         assert_eq!(
             network.planned_address("postgres-other", &none, &set_aside("postgres-other")),
             Some(ip("10.20.30.252"))
+        );
+    }
+
+    /// An inherited address another service's record still names is not
+    /// taken over: that record's traffic would reach the replacement.
+    #[test]
+    fn an_inherited_address_another_record_names_is_not_taken_over() {
+        let network = occupancy(vec![hex_attachment(
+            "postgres-appdb-pre-recreate-20261206101010000000000",
+            false,
+            None,
+            Some("10.20.30.254"),
+        )]);
+        let reserved = AddressConstraints {
+            preferred: None,
+            reserved: HashSet::from([ip("10.20.30.254")]),
+        };
+        assert_eq!(
+            network.planned_address("postgres-appdb", &reserved, &set_aside("postgres-appdb")),
+            Some(ip("10.20.30.253"))
         );
     }
 
@@ -1278,16 +1315,19 @@ mod tests {
                 format!("member restored on its previous pin: {restored:?}"),
             )?;
 
-            // Re-pinning moves the stopped member to a free address, and it
-            // starts.
-            let moved = repin_if_taken(docker, &network, &member)
+            // Re-pinning moves the stopped member to a free address that no
+            // record still names (the highest free one is reserved here),
+            // and it starts.
+            let reserved = HashSet::from([self.addr(4)]);
+            let moved = repin_if_taken_avoiding(docker, &network, &member, &reserved)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("the member should have been re-pinned")?;
             ensure(
                 moved.previous == self.addr(6)
                     && moved.holder == squatter
-                    && moved.address == self.addr(4),
+                    && moved.address != self.addr(4)
+                    && moved.address != self.addr(6),
                 format!("moved {moved:?}"),
             )?;
             start(member.clone()).await.map_err(|e| e.to_string())?;
@@ -1296,7 +1336,7 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             let attached = occupancy.attachment(&member).ok_or("member attached")?;
             ensure(
-                attached.address == Some(self.addr(4)) && attached.pinned == Some(self.addr(4)),
+                attached.address == Some(moved.address) && attached.pinned == Some(moved.address),
                 format!("member after start {attached:?}"),
             )?;
             let running = repin_if_taken(docker, &network, &member)

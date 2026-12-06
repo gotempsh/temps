@@ -228,7 +228,12 @@ impl ExternalServiceManager {
         )?;
         // Keep the address the service's records name, and never take one
         // another record on the node still names.
-        create_params.overlay = self.overlay_hint_for(service_id, node_id, parameters).await;
+        // Read before anything is stopped or created: a create refused here
+        // leaves the current container as it is.
+        create_params.overlay = Some(
+            self.overlay_hint_for(service_id, node_id, parameters)
+                .await?,
+        );
 
         // Try to stop existing container first (ignore errors — may not exist)
         let container_name = create_params.name.clone();
