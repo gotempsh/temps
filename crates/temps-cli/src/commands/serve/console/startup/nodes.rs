@@ -89,12 +89,17 @@ pub(super) fn start_node_control(
             service_context.get_service::<temps_deployments::DeploymentService>();
         let health_alarm_service = service_context.get_service::<AlarmService>();
         let health_config_service = service_context.get_service::<temps_config::ConfigService>();
+        let health_external_services =
+            service_context.get_service::<temps_providers::ExternalServiceManager>();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             // Node silence only counts from when this process started watching
             // heartbeats: while it was down it recorded none.
             let mut heartbeat_watch = HeartbeatWatch::start(chrono::Utc::now());
             let mut resource_watch = NodeResourceWatch::default();
+            // Nodes failed over before this process started are reconciled
+            // once (see `reconcile_failed_over_node_services`).
+            let mut failed_over_services_reconciled = false;
             loop {
                 interval.tick().await;
                 let watching_since = heartbeat_watch.tick(chrono::Utc::now());
@@ -150,6 +155,7 @@ pub(super) fn start_node_control(
                         watching_since,
                         &health_node_service,
                         deployment_service,
+                        health_external_services.as_deref(),
                         health_alarm_service.as_ref(),
                     )
                     .await;
@@ -159,6 +165,19 @@ pub(super) fn start_node_control(
                             failed_over.len()
                         );
                     }
+                }
+
+                // Keep the managed services of lost and returning nodes in
+                // step with their nodes (see `track_lost_node_services`).
+                if let Some(ref external_services) = health_external_services {
+                    track_lost_node_services(
+                        health_db.as_ref(),
+                        external_services,
+                        health_alarm_service.as_ref(),
+                        watching_since,
+                        &mut failed_over_services_reconciled,
+                    )
+                    .await;
                 }
 
                 // Alert on node resource pressure (CPU/mem/disk) against the
@@ -272,4 +291,45 @@ pub(super) fn start_node_control(
     }
 
     node_routes
+}
+
+/// One health tick's lost-node work on managed services:
+///
+/// - put the services and cluster members a failover marked lost back to
+///   running once their node sends heartbeats again. The replica return task
+///   waits for this on each node (see `failed_over_replicas_on_recovered_nodes`):
+///   its recovery redeploys read the running cluster members;
+/// - mark the managed services of nodes failed over before this process
+///   started, until that succeeds once (`reconciled`);
+/// - mark the managed services of drained nodes that stopped sending
+///   heartbeats: they are never failed over, so the failover pass never
+///   reaches them. Silence counts from `watching_since` at the earliest.
+async fn track_lost_node_services(
+    db: &sea_orm::DatabaseConnection,
+    external_services: &temps_providers::ExternalServiceManager,
+    alarm_service: Option<&Arc<AlarmService>>,
+    watching_since: chrono::DateTime<chrono::Utc>,
+    reconciled: &mut bool,
+) {
+    let restored = restore_services_on_recovered_nodes(external_services).await;
+    if restored > 0 {
+        tracing::info!(
+            "Node health check: restored {} managed service(s) or cluster member(s) of recovered \
+             node(s)",
+            restored
+        );
+    }
+    if !*reconciled {
+        *reconciled =
+            reconcile_failed_over_node_services(db, external_services, alarm_service).await;
+    }
+    let incomplete =
+        mark_services_on_silent_drained_nodes(db, external_services, alarm_service, watching_since)
+            .await;
+    if incomplete > 0 {
+        tracing::warn!(
+            "Node health check: {} silent drained node(s) not fully marked; retrying next tick",
+            incomplete
+        );
+    }
 }

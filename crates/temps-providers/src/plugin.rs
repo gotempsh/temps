@@ -389,6 +389,7 @@ impl TempsPlugin for ProvidersPlugin {
                             temps_core::NETWORK_NAME.clone(),
                             slot.as_ref().clone(),
                             table.control_plane(),
+                            temps_network::resolver_access::ResolverAccessOwner::ControlPlaneEndpoints,
                         );
                     }
                     None => {

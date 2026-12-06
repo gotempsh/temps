@@ -191,6 +191,8 @@ export function databaseState(status: string): TreeState | undefined {
     case 'error':
     case 'failed':
       return state('bad', 'Failed')
+    case 'unavailable':
+      return state('bad', 'Node lost')
     case 'pending':
     case 'initializing':
     case 'creating':

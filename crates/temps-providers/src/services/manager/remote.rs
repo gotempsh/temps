@@ -37,6 +37,32 @@ fn select_remote_container_name(
     }
 }
 
+/// The container a standalone service on a worker runs as, without asking
+/// the worker: the name persisted at creation; else the canonical one, with
+/// the legacy name it may run as instead when the two differ. For naming
+/// what is left on a node that cannot be asked, where
+/// [`ExternalServiceManager::resolve_remote_container_name`] would need its
+/// agent to tell them apart.
+pub(super) fn expected_remote_container_name(
+    service_id: i32,
+    service_name: &str,
+    service_type: ServiceType,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> Result<(String, Option<String>), ExternalServiceError> {
+    if let Some(name) = parameters
+        .get("container_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        return Ok((name.to_string(), None));
+    }
+    let selection =
+        EngineSelection::for_parameter_map(service_id, service_name, service_type, parameters)?;
+    let canonical = selection.container_name();
+    let legacy = (selection.instance_name != canonical).then_some(selection.instance_name);
+    Ok((canonical, legacy))
+}
+
 impl ExternalServiceManager {
     /// Look up a node by ID and return a `RemoteServiceClient` ready to call
     /// the agent's service endpoints.
