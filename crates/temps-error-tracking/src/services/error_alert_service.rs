@@ -536,7 +536,11 @@ impl ErrorAlertService {
     }
 
     /// Evaluate rules after an event is added to an existing group.
-    /// Checks: regression, frequency, new_user, user_count rules.
+    /// Checks: regression, frequency, new_user, user_count rules, and
+    /// new_issue rules with a minimum event count, which cannot fire when
+    /// the group is created (it has one event then): they fire once per
+    /// group, at the first event that finds the group at or past the count
+    /// (and passing the rule's other filters).
     /// Uses pre_ingestion_status for regression detection (the status before the new event was added).
     pub async fn evaluate_event_added_with_status(
         &self,
@@ -569,6 +573,10 @@ impl ErrorAlertService {
             };
 
             let should_fire = match &trigger_type {
+                // `matches_filters` already checked the count.
+                AlertTriggerType::NewIssue if rule.min_event_count.is_some() => {
+                    !self.has_fired_for_group(rule.id, group.id).await
+                }
                 AlertTriggerType::Regression => {
                     // Use the pre-ingestion status to detect regression correctly
                     pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored"
@@ -1196,6 +1204,26 @@ impl ErrorAlertService {
         true
     }
 
+    /// Whether the rule ever fired for the group. A failed read counts as
+    /// fired, so a database error never repeats an alert.
+    async fn has_fired_for_group(&self, rule_id: i32, group_id: i32) -> bool {
+        match error_alert_fires::Entity::find()
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .filter(error_alert_fires::Column::ErrorGroupId.eq(group_id))
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                error!(
+                    "Failed to read alert fires of rule {} for error group {}: {}",
+                    rule_id, group_id, e
+                );
+                true
+            }
+        }
+    }
+
     async fn check_cooldown(&self, rule: &error_alert_rules::Model, group_id: i32) -> bool {
         let cooldown_threshold = Utc::now() - Duration::minutes(rule.cooldown_minutes as i64);
 
@@ -1636,7 +1664,7 @@ mod tests {
     /// its level, and says whether it opens an issue.
     #[tokio::test]
     async fn a_rule_filters_on_event_count_and_level_and_carries_open_issue() {
-        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use crate::services::group_workflow::tests::create_project;
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
         use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
         let test_db = match TestDatabase::with_migrations().await {
@@ -1670,42 +1698,77 @@ mod tests {
             .await
             .expect("create rule");
         assert_eq!(rule.min_level.as_deref(), Some("error"));
-        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
-        let load = || async {
-            error_groups::Entity::find_by_id(group_id)
-                .one(db.as_ref())
-                .await
-                .expect("load group")
-                .expect("group")
+        // The count is reached through real events, as in production: the
+        // group is created by the first one, with a count of 1.
+        let tracking =
+            crate::services::error_tracking_service::ErrorTrackingService::new(db.clone());
+        let ingest = |level: &'static str| {
+            let tracking = &tracking;
+            async move {
+                tracking
+                    .process_error_event_with_receipt(
+                        crate::services::types::CreateErrorEventData {
+                            source: Some("sentry".into()),
+                            exception_type: Some("TypeError".into()),
+                            exception_value: Some("cart total is undefined".into()),
+                            raw_sentry_event: Some(serde_json::json!({ "level": level })),
+                            project_id: project,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("ingest")
+                    .group_id
+            }
         };
-
-        // 3 events: below the rule's count.
-        let group = load().await;
-        assert!(service
-            .evaluate_new_group(&group, false, Some("fatal"))
-            .await
-            .is_empty());
-
-        db.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE error_groups SET total_count = 10 WHERE id = $1",
-            [group_id.into()],
-        ))
-        .await
-        .expect("count events");
-        let group = load().await;
-        assert!(
-            service
-                .evaluate_new_group(&group, false, Some("warning"))
+        let fires = |group_id: i32| {
+            let db = db.clone();
+            let rule_id = rule.id;
+            async move {
+                db.query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM error_alert_fires \
+                     WHERE rule_id = $1 AND error_group_id = $2",
+                    [rule_id.into(), group_id.into()],
+                ))
                 .await
-                .is_empty(),
+                .expect("count fires")
+                .expect("row")
+                .try_get::<i64>("", "n")
+                .expect("n")
+            }
+        };
+        let group_id = ingest("fatal").await;
+        for _ in 0..3 {
+            ingest("fatal").await;
+        }
+        assert_eq!(fires(group_id).await, 0, "4 events: below the rule's count");
+        // The 5th event reaches the count, but it is a warning, below the
+        // rule's level: not yet.
+        ingest("warning").await;
+        assert_eq!(
+            fires(group_id).await,
+            0,
             "a warning is below the rule's level"
         );
-        let fired = service
-            .evaluate_new_group(&group, false, Some("fatal"))
-            .await;
-        assert_eq!(fired.len(), 1);
-        assert!(fired[0].open_issue);
+        // The next event at the rule's level fires it, once.
+        ingest("fatal").await;
+        assert_eq!(fires(group_id).await, 1);
+        for _ in 0..3 {
+            ingest("fatal").await;
+        }
+        assert_eq!(
+            fires(group_id).await,
+            1,
+            "a new-issue rule fires once per group"
+        );
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load group")
+            .expect("group");
+        assert_eq!(group.total_count, 9);
+        assert!(rule.open_issue);
 
         // Clearing the filters on update; omitted fields are kept.
         let updated = service
