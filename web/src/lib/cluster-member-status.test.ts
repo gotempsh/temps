@@ -10,6 +10,7 @@ import type {
 
 import {
   clusterDownMembers,
+  canOfferPromote,
   clusterHasNoWritablePrimary,
   describeClusterMember,
 } from './cluster-member-status'
@@ -386,4 +387,46 @@ test('a member whose keeper went silent is not shown as primary, yet stays prote
     // acts on it.
     expect(view.confirmedNotPrimary).toBe(false)
   }
+})
+
+test('a stale writable report is not a writer, and is never offered Promote', () => {
+  const stale = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        health: 1,
+        seconds_since_report: 45,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+    ]),
+  }
+  // Its keeper has been silent past the bound: the header says so too.
+  expect(clusterHasNoWritablePrimary(stale)).toBe(true)
+  // Fresh, the same row is the writer.
+  expect(
+    clusterHasNoWritablePrimary({
+      report: report([
+        nodeHealth('postgres-orders-1', {
+          reported_state: 'primary',
+          seconds_since_report: 2,
+        }),
+      ]),
+    })
+  ).toBe(false)
+
+  const running = { ...dataNode(1), status: 'running' }
+  // It may still be the writer: no Promote, which the server refuses.
+  expect(
+    canOfferPromote(running, describeClusterMember(running, stale), 'running')
+  ).toBe(false)
+  // A confirmed standby is offered it.
+  const standby = { ...dataNode(2), status: 'running' }
+  expect(
+    canOfferPromote(standby, describeClusterMember(standby, stale), 'running')
+  ).toBe(true)
+  // A lost member never is.
+  const lost = { ...dataNode(2), status: 'running', live_state: 'lost' }
+  expect(
+    canOfferPromote(lost, describeClusterMember(lost, stale), 'running')
+  ).toBe(false)
 })

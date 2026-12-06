@@ -8,6 +8,7 @@ import {
 import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
   clusterDownMembers,
+  canOfferPromote,
   clusterHasNoWritablePrimary,
   describeClusterMember,
 } from '@/lib/cluster-member-status'
@@ -1303,7 +1304,6 @@ export function ServiceDetail() {
                           member,
                           clusterHealth
                         )
-                        const isLivePrimary = presentation.isPrimary
                         // A lost member provides none of the quorum, and
                         // removing it is what unblocks the others.
                         const wouldBreakQuorum =
@@ -1316,14 +1316,13 @@ export function ServiceDetail() {
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
                         // Promote: a running data member the monitor
-                        // confirms is registered, and not already the
-                        // primary. Backend re-validates.
-                        const promotable =
-                          member.role !== 'monitor' &&
-                          !isLivePrimary &&
-                          presentation.registered === true &&
-                          member.status === 'running' &&
-                          service.service.status === 'running'
+                        // confirms is registered and not the primary.
+                        // Backend re-validates.
+                        const promotable = canOfferPromote(
+                          member,
+                          presentation,
+                          service.service.status
+                        )
                         return (
                           <div
                             key={member.id}

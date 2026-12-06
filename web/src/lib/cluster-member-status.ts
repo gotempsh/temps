@@ -347,7 +347,29 @@ export function clusterHasNoWritablePrimary(
   }
   return !report.members.some(
     (member) =>
-      member.health !== 0 && WRITABLE_STATES.includes(member.reported_state)
+      member.health !== 0 &&
+      (member.seconds_since_report ?? 0) < KEEPER_SILENT_AFTER_SECONDS &&
+      WRITABLE_STATES.includes(member.reported_state)
+  )
+}
+
+/**
+ * Whether to offer Promote for a data member: running, registered with the
+ * monitor, confirmed not the primary (one that may still be the writer is
+ * refused by the server, which still protects it), and not lost.
+ */
+export function canOfferPromote(
+  member: Pick<ServiceMemberInfo, 'role' | 'status'>,
+  presentation: MemberPresentation,
+  serviceStatus: string
+): boolean {
+  return (
+    member.role !== 'monitor' &&
+    member.status === 'running' &&
+    serviceStatus === 'running' &&
+    presentation.registered === true &&
+    presentation.confirmedNotPrimary &&
+    !presentation.lost
   )
 }
 
