@@ -231,4 +231,66 @@ mod tests {
         let invalid = lookup(project_id, "not-an-id").await.expect_err("invalid");
         assert_eq!(invalid.status_code, StatusCode::BAD_REQUEST);
     }
+
+    /// The lookup reads only the window the identity index covers: an event
+    /// of last week is found, one older than the window is not, and the
+    /// answer says how far back it searched.
+    #[tokio::test]
+    async fn the_lookup_searches_the_indexed_window_and_says_so() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping event lookup window test: {error}");
+                return;
+            }
+            Err(error) => panic!("event lookup window test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+        let state = app_state(&db, Arc::new(RecordingAuditLogger::default()));
+        let received = |id: &str, days_ago: i64| CreateErrorEventData {
+            received_at: Some(chrono::Utc::now() - chrono::Duration::days(days_ago)),
+            ..event(project_id, id)
+        };
+        const RECENT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+        const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2";
+        state
+            .error_tracking_service
+            .process_error_event(received(RECENT, 6))
+            .await
+            .expect("ingest an event of six days ago");
+        // Stored at the edge of the window, which has passed by the lookup.
+        state
+            .error_tracking_service
+            .process_error_event(received(OLD, 30))
+            .await
+            .expect("ingest an event at the oldest receive time");
+        let lookup = |id: &str| {
+            get_error_event_by_sdk_id(
+                State(state.clone()),
+                RequireAuth(test_user(9, Role::Reader)),
+                Path((project_id, id.to_string())),
+            )
+        };
+
+        lookup(RECENT)
+            .await
+            .expect("an event of last week is found");
+        let old = lookup(OLD)
+            .await
+            .expect_err("an event older than the window is not read");
+        assert_eq!(old.status_code, StatusCode::NOT_FOUND);
+        assert_eq!(
+            old.body.get("searched_days").and_then(|v| v.as_i64()),
+            Some(i64::from(
+                crate::services::error_crud_service::SDK_EVENT_LOOKUP_DAYS
+            ))
+        );
+        let detail = old
+            .body
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("in the last 7 days"), "{detail}");
+    }
 }

@@ -420,12 +420,14 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
             ErrorTrackingError::SdkEventNotFound {
                 project_id,
                 ref event_id,
+                searched_days,
             } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
                 .type_("https://temps.sh/probs/error-event-not-found")
                 .title("Error Event Not Found")
                 .detail(err.to_string())
                 .value("project_id", project_id)
                 .value("event_id", event_id.clone())
+                .value("searched_days", searched_days)
                 .build(),
             ErrorTrackingError::GroupNotInProject {
                 project_id,

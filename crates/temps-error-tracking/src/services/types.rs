@@ -160,13 +160,18 @@ pub enum ErrorTrackingError {
     #[error("Error event not found")]
     EventNotFound,
 
-    /// No stored event of the project carries the event ID an SDK returned.
-    /// Maps to HTTP 404 Not Found.
+    /// No event of the project stored in the last `searched_days` days
+    /// carries the event ID an SDK returned. Maps to HTTP 404 Not Found.
     #[error(
-        "No error event with SDK event ID {event_id} in project {project_id}; \
-         an event is findable once it has been processed, usually within seconds"
+        "No error event with SDK event ID {event_id} in project {project_id} \
+         in the last {searched_days} days; an event is findable once it has \
+         been processed, usually within seconds"
     )]
-    SdkEventNotFound { project_id: i32, event_id: String },
+    SdkEventNotFound {
+        project_id: i32,
+        event_id: String,
+        searched_days: i32,
+    },
 
     /// An attachment id that is not one of the project's, or whose stored
     /// object is gone (ADR 111, D4). Maps to HTTP 404 Not Found.

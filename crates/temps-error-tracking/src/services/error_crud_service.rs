@@ -897,9 +897,15 @@ impl ErrorCRUDService {
         Ok(Self::to_domain(event))
     }
 
-    /// The newest stored event of `project_id` an SDK reported with
+    /// The newest event of `project_id` stored in the last
+    /// [`SDK_EVENT_LOOKUP_DAYS`] days that an SDK reported with
     /// `sdk_event_id` (32 hex digits, with or without dashes, any case),
     /// through the `error_events_sdk_identity` index.
+    ///
+    /// The window is what keeps the lookup an index read: the index exists
+    /// only on chunks not yet compressed, and the compression policy leaves
+    /// the last seven days uncompressed. Without it, an ID that matches
+    /// nothing decompresses every compressed chunk of the project.
     pub async fn find_event_by_sdk_id(
         &self,
         project_id: i32,
@@ -930,19 +936,28 @@ impl ErrorCRUDService {
             .db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT id FROM error_events \
+                "SELECT id, timestamp FROM error_events \
                  WHERE project_id = $1 AND (data #>> '{sentry,event_id}') = ANY($2) \
+                   AND timestamp >= NOW() - make_interval(days => $3) \
                  ORDER BY timestamp DESC LIMIT 1",
-                [project_id.into(), forms.into()],
+                [
+                    project_id.into(),
+                    forms.into(),
+                    SDK_EVENT_LOOKUP_DAYS.into(),
+                ],
             ))
             .await?
             .ok_or(ErrorTrackingError::SdkEventNotFound {
                 project_id,
                 event_id: normalized,
+                searched_days: SDK_EVENT_LOOKUP_DAYS,
             })?;
         let id: i64 = row.try_get("", "id")?;
+        let timestamp: chrono::DateTime<chrono::Utc> = row.try_get("", "timestamp")?;
+        // The timestamp confines the row read to the chunk the index found.
         let event = error_events::Entity::find_by_id(id)
             .filter(error_events::Column::ProjectId.eq(project_id))
+            .filter(error_events::Column::Timestamp.eq(timestamp))
             .one(self.db.as_ref())
             .await?
             .ok_or(ErrorTrackingError::EventNotFound)?;
@@ -959,6 +974,11 @@ impl ErrorCRUDService {
         Ok(count > 0)
     }
 }
+
+/// How far back an SDK event ID is looked up: the events the compression
+/// policy leaves uncompressed, which the `error_events_sdk_identity` index
+/// covers.
+pub const SDK_EVENT_LOOKUP_DAYS: i32 = 7;
 
 /// `sdk_event_id` as 32 lowercase hex digits, or `None` when it is not an
 /// event ID (dashes are allowed, as in a UUID).
