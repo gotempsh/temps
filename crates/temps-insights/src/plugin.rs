@@ -38,6 +38,7 @@ use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
 use crate::incidents::IncidentImpactService;
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
+use crate::what_changed::WhatChangedService;
 
 pub struct InsightsPlugin;
 
@@ -100,11 +101,17 @@ impl TempsPlugin for InsightsPlugin {
                 db.clone(),
                 goals.clone(),
                 events.clone(),
-                traffic,
+                traffic.clone(),
             ));
             context.register_service(Arc::new(IncidentImpactService::new(
                 db.clone(),
                 impact.clone(),
+            )));
+            context.register_service(Arc::new(WhatChangedService::new(
+                db.clone(),
+                impact.clone(),
+                events.clone(),
+                traffic,
             )));
             context.register_service(impact);
             // Visitors and conversions per window for metric alert rules
@@ -176,6 +183,7 @@ impl TempsPlugin for InsightsPlugin {
             experiments: context.require_service::<ExperimentService>(),
             ai_cost: context.require_service::<AiCostService>(),
             incidents: context.require_service::<IncidentImpactService>(),
+            what_changed: context.require_service::<WhatChangedService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

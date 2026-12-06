@@ -97,6 +97,28 @@ pub trait RequestTraffic: Send + Sync {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<RequestWindow, String>;
+
+    /// The busiest routes in a window (at most 100), by request count.
+    /// Implementations without per-route data report none.
+    async fn top_routes(
+        &self,
+        _project_id: i32,
+        _start: DateTime<Utc>,
+        _end: DateTime<Utc>,
+    ) -> Result<Vec<RouteTraffic>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// One route's traffic in a window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteTraffic {
+    pub method: String,
+    /// The raw request path; paths with ids are separate routes.
+    pub path: String,
+    pub requests: i64,
+    pub avg_latency_ms: Option<f64>,
+    pub error_rate: f64,
 }
 
 #[async_trait]
@@ -121,6 +143,29 @@ impl RequestTraffic for ApiTrafficService {
                     .filter_map(|p| p.p95_latency_ms.map(|v| (v, p.request_count))),
             ),
         })
+    }
+
+    async fn top_routes(
+        &self,
+        project_id: i32,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<RouteTraffic>, String> {
+        let response = self
+            .get_top_routes(project_id, None, start, end, 100, 0)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(response
+            .routes
+            .into_iter()
+            .map(|r| RouteTraffic {
+                method: r.method,
+                path: r.path,
+                requests: r.request_count,
+                avg_latency_ms: r.avg_latency_ms,
+                error_rate: r.error_rate,
+            })
+            .collect())
     }
 }
 

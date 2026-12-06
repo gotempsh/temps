@@ -5304,6 +5304,40 @@ export type Candidate = {
 };
 
 /**
+ * One candidate cause, with the evidence behind its score.
+ */
+export type CandidateCause = {
+    after?: number | null;
+    api_path?: string | null;
+    /**
+     * When it happened, for a change or an incident.
+     */
+    at?: string | null;
+    /**
+     * The candidate's own measure in the previous window and this one:
+     * error events, mean latency in ms, or visitors.
+     */
+    before?: number | null;
+    /**
+     * The evidence, in one sentence.
+     */
+    evidence: string;
+    /**
+     * Deployment, audit log, experiment, incident or error group id; the
+     * route (`GET /path`) or channel name.
+     */
+    id: string;
+    impact?: ImpactComparison | null;
+    kind: CauseKind;
+    /**
+     * 0 to 1, higher first: relevance of the kind to the metric times the
+     * strength of the evidence times whether it moved the same way.
+     */
+    score: number;
+    title: string;
+};
+
+/**
  * What the catalog knows about a saved service's destination: how to show it
  * and where its credential is created, so a key can be rotated from the edit page.
  */
@@ -5317,6 +5351,11 @@ export type CatalogReference = {
     logo: string;
     name: string;
 };
+
+/**
+ * What kind of candidate cause.
+ */
+export type CauseKind = 'deployment' | 'flag_change' | 'experiment' | 'uptime_incident' | 'error_group' | 'route_shift' | 'channel_shift';
 
 /**
  * Why the last certificate attempt for a domain failed.
@@ -22471,7 +22510,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed';
 
 export type InsightsResponse = {
     count: number;
@@ -24768,6 +24807,11 @@ export type MetricDataPoint = {
      */
     value?: number | null;
 };
+
+/**
+ * Which way the metric moved against the previous window.
+ */
+export type MetricDirection = 'worse' | 'better' | 'unchanged' | 'unknown';
 
 export type MetricResult = {
     /**
@@ -41766,6 +41810,11 @@ export type TimeBucketStatsResponse = {
     stats: Array<TimeBucketStats>;
 };
 
+export type TimeSpan = {
+    end: string;
+    start: string;
+};
+
 /**
  * What a timeline entry is about. One variant per kind.
  */
@@ -46176,6 +46225,39 @@ export type WebhookTriggerRequest = unknown;
 export type WebhookTriggerResponse = {
     run_id: number;
     status: string;
+};
+
+export type WhatChangedResponse = {
+    /**
+     * Candidates that were looked at, before the limit.
+     */
+    candidates_considered: number;
+    /**
+     * Highest score first.
+     */
+    causes: Array<CandidateCause>;
+    direction: MetricDirection;
+    goal_id?: number | null;
+    headline?: ImpactComparison | null;
+    /**
+     * Why there is no headline, when there is none.
+     */
+    headline_unavailable?: string | null;
+    metric: ImpactMetric;
+    /**
+     * The window of the same length just before.
+     */
+    previous_window: TimeSpan;
+    project_id: number;
+    /**
+     * How `score` is computed.
+     */
+    scoring: string;
+    /**
+     * Sources that could not be read, and why.
+     */
+    unavailable: Array<UnavailableSection>;
+    window: TimeSpan;
 };
 
 export type WireguardHandshakeReport = {
@@ -100210,6 +100292,72 @@ export type ComparePageSpeedConversionResponses = {
 };
 
 export type ComparePageSpeedConversionResponse = ComparePageSpeedConversionResponses[keyof ComparePageSpeedConversionResponses];
+
+export type ExplainWhatChangedData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * The metric that moved: `visitors`, `conversion`, `bounce_rate`,
+         * `error_rate`, `p95_latency` or `revenue`.
+         */
+        metric: ImpactMetric;
+        /**
+         * Window start (ISO 8601). Default: 24 hours before `end`.
+         */
+        start?: string;
+        /**
+         * Window end (ISO 8601). Default and at most: now.
+         */
+        end?: string;
+        /**
+         * Goal for `conversion`. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * Causes returned, 1 to 50. Default 10.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/insights/what-changed';
+};
+
+export type ExplainWhatChangedErrors = {
+    /**
+     * Unknown metric, a window under 1 hour or over 7 days, or a limit outside 1 to 50
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExplainWhatChangedResponses = {
+    /**
+     * The metric's move and its candidate causes, highest score first
+     */
+    200: WhatChangedResponse;
+};
+
+export type ExplainWhatChangedResponse = ExplainWhatChangedResponses[keyof ExplainWhatChangedResponses];
 
 export type ListInternalAccessGrantsData = {
     body?: never;

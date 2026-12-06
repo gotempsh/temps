@@ -11256,6 +11256,78 @@
         ],
         "type": "object"
       },
+      "CandidateCause": {
+        "description": "One candidate cause, with the evidence behind its score.",
+        "properties": {
+          "after": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "api_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "description": "When it happened, for a change or an incident.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "The candidate's own measure in the previous window and this one:\nerror events, mean latency in ms, or visitors.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "evidence": {
+            "description": "The evidence, in one sentence.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Deployment, audit log, experiment, incident or error group id; the\nroute (`GET /path`) or channel name.",
+            "type": "string"
+          },
+          "impact": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactComparison",
+                "description": "For a deployment, flag change or experiment: its own impact on the\nmetric, before and after it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CauseKind"
+          },
+          "score": {
+            "description": "0 to 1, higher first: relevance of the kind to the metric times the\nstrength of the evidence times whether it moved the same way.",
+            "format": "double",
+            "type": "number"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "title",
+          "score",
+          "evidence"
+        ],
+        "type": "object"
+      },
       "CatalogReference": {
         "description": "What the catalog knows about a saved service's destination: how to show it\nand where its credential is created, so a key can be rotated from the edit page.",
         "properties": {
@@ -11287,6 +11359,19 @@
           "credential_help"
         ],
         "type": "object"
+      },
+      "CauseKind": {
+        "description": "What kind of candidate cause.",
+        "enum": [
+          "deployment",
+          "flag_change",
+          "experiment",
+          "uptime_incident",
+          "error_group",
+          "route_shift",
+          "channel_shift"
+        ],
+        "type": "string"
       },
       "CertFailureCause": {
         "description": "Why the last certificate attempt for a domain failed.",
@@ -47539,7 +47624,8 @@
           "experiments",
           "experiment_latency_safety",
           "ai_cost_per_customer",
-          "incident_impact"
+          "incident_impact",
+          "what_changed"
         ],
         "type": "string"
       },
@@ -52966,6 +53052,16 @@
           "time"
         ],
         "type": "object"
+      },
+      "MetricDirection": {
+        "description": "Which way the metric moved against the previous window.",
+        "enum": [
+          "worse",
+          "better",
+          "unchanged",
+          "unknown"
+        ],
+        "type": "string"
       },
       "MetricResult": {
         "properties": {
@@ -88905,6 +89001,23 @@
         ],
         "type": "object"
       },
+      "TimeSpan": {
+        "properties": {
+          "end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
       "TimelineDetail": {
         "description": "What a timeline entry is about. One variant per kind.",
         "oneOf": [
@@ -99124,6 +99237,88 @@
         "required": [
           "run_id",
           "status"
+        ],
+        "type": "object"
+      },
+      "WhatChangedResponse": {
+        "properties": {
+          "candidates_considered": {
+            "description": "Candidates that were looked at, before the limit.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "causes": {
+            "description": "Highest score first.",
+            "items": {
+              "$ref": "#/components/schemas/CandidateCause"
+            },
+            "type": "array"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/MetricDirection"
+          },
+          "goal_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "headline": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactComparison",
+                "description": "The metric in the previous window against this one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headline_unavailable": {
+            "description": "Why there is no headline, when there is none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metric": {
+            "$ref": "#/components/schemas/ImpactMetric"
+          },
+          "previous_window": {
+            "$ref": "#/components/schemas/TimeSpan",
+            "description": "The window of the same length just before."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "scoring": {
+            "description": "How `score` is computed.",
+            "type": "string"
+          },
+          "unavailable": {
+            "description": "Sources that could not be read, and why.",
+            "items": {
+              "$ref": "#/components/schemas/UnavailableSection"
+            },
+            "type": "array"
+          },
+          "window": {
+            "$ref": "#/components/schemas/TimeSpan"
+          }
+        },
+        "required": [
+          "project_id",
+          "metric",
+          "window",
+          "previous_window",
+          "direction",
+          "causes",
+          "candidates_considered",
+          "unavailable",
+          "scoring"
         ],
         "type": "object"
       },
@@ -188057,6 +188252,110 @@
           }
         ],
         "summary": "Do slow pages convert less?",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/insights/what-changed": {
+      "get": {
+        "description": "Compares the metric in a window (default the last 24 hours, 1 hour to 7\ndays) with the window of the same length before it, then lists candidate\ncauses ranked by a deterministic score (no model call; `scoring` says\nhow): deployments, flag changes and experiments in or just before the\nwindow, each with its own before/after impact on the metric; uptime\nincidents overlapping it; error groups that are new or fire more; routes\nwhose mean latency or error rate shifted; and channels whose visitors\nshifted. Each cause carries its evidence and the API path to read more.\nRequest paths are written by whoever sends a request, so an assistant\ngets a route as its method and a stable hash, with the routes listing a\nperson can read.\nSources that could not be read are listed under `unavailable`. Example:\n`GET /projects/12/insights/what-changed?metric=conversion&start=2026-12-05T00:00:00Z&end=2026-12-06T00:00:00Z`.",
+        "operationId": "explain_what_changed",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The metric that moved: `visitors`, `conversion`, `bounce_rate`,\n`error_rate`, `p95_latency` or `revenue`.",
+            "in": "query",
+            "name": "metric",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ImpactMetric"
+            }
+          },
+          {
+            "description": "Window start (ISO 8601). Default: 24 hours before `end`.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Window end (ISO 8601). Default and at most: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Goal for `conversion`. Default: the project's first goal.",
+            "in": "query",
+            "name": "goal_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Causes returned, 1 to 50. Default 10.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhatChangedResponse"
+                }
+              }
+            },
+            "description": "The metric's move and its candidate causes, highest score first"
+          },
+          "400": {
+            "description": "Unknown metric, a window under 1 hour or over 7 days, or a limit outside 1 to 50"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Why did a metric move? Call this first for \"why did signups drop\nyesterday?\".",
         "tags": [
           "Insights"
         ]

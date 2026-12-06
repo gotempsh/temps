@@ -64,6 +64,9 @@ pub enum InsightsFeature {
     /// Visitors, conversions and revenue during an alarm, an uptime
     /// incident or a window, against the same hours of earlier weeks.
     IncidentImpact,
+    /// Why a metric moved: the window against the one before, with candidate
+    /// causes ranked by a deterministic score.
+    WhatChanged,
 }
 
 /// Whether one feature works for this project now.
@@ -264,6 +267,7 @@ impl CapabilityService {
             ready(InsightsFeature::ExperimentLatencySafety)
         });
         features.push(ready(InsightsFeature::IncidentImpact));
+        features.push(ready(InsightsFeature::WhatChanged));
         features.push(if facts.has_ai_usage {
             ready(InsightsFeature::AiCostPerCustomer)
         } else {

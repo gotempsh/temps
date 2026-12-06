@@ -29,6 +29,7 @@ import { registerAnalyticsDropOffCommands } from './drop-off.js'
 import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
 import { registerAnalyticsAiCostCommands } from './ai-cost.js'
 import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
+import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
 import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
@@ -53,6 +54,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsExperimentsCommands(analytics)
   registerAnalyticsAiCostCommands(analytics)
   registerAnalyticsIncidentImpactCommands(analytics)
+  registerAnalyticsWhatChangedCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -509,6 +511,9 @@ Examples:
   $ temps analytics persons show -p my-site --user-id user_123
   $ temps analytics persons timeline -p my-site --user-id user_123 --limit 50
   $ temps analytics capabilities -p my-site
+
+  Why a metric moved (start here):
+  $ temps analytics what-changed -p my-site --metric conversion
 
   Impact of a change (before and after, with a verdict):
   $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency

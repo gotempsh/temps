@@ -17,5 +17,5 @@ pub mod types;
 mod db_tests;
 
 pub use series::AnalyticsSeriesProvider;
-pub use service::{ImpactService, RequestTraffic};
+pub use service::{ImpactService, RequestTraffic, RouteTraffic};
 pub use types::*;

@@ -16,6 +16,7 @@ pub mod funnels;
 pub mod impact;
 pub mod incidents;
 pub mod persons;
+pub mod what_changed;
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
 use crate::incidents::IncidentImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
+use crate::what_changed::WhatChangedService;
 
 pub struct InsightsAppState {
     pub persons: Arc<PersonService>,
@@ -45,6 +47,7 @@ pub struct InsightsAppState {
     pub experiments: Arc<ExperimentService>,
     pub ai_cost: Arc<AiCostService>,
     pub incidents: Arc<IncidentImpactService>,
+    pub what_changed: Arc<WhatChangedService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -72,6 +75,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(experiments::ExperimentsApiDoc::openapi());
     doc.merge(ai_cost::AiCostApiDoc::openapi());
     doc.merge(incidents::IncidentsApiDoc::openapi());
+    doc.merge(what_changed::WhatChangedApiDoc::openapi());
     doc
 }
 
@@ -85,6 +89,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(experiments::routes())
         .merge(ai_cost::routes())
         .merge(incidents::routes())
+        .merge(what_changed::routes())
 }
 
 pub(crate) fn audit_context(
@@ -237,10 +242,16 @@ pub(crate) mod test_support {
         let impact = Arc::new(ImpactService::new(
             db.clone(),
             goals.clone(),
-            events,
+            events.clone(),
             Arc::new(StubTraffic),
         ));
         Arc::new(InsightsAppState {
+            what_changed: Arc::new(WhatChangedService::new(
+                db.clone(),
+                impact.clone(),
+                events,
+                Arc::new(StubTraffic),
+            )),
             incidents: Arc::new(IncidentImpactService::new(db.clone(), impact.clone())),
             impact,
             drop_off: Arc::new(DropOffService::new(

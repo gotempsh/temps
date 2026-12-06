@@ -23,6 +23,7 @@ pub mod impact;
 pub mod incidents;
 pub mod persons;
 pub mod plugin;
+pub mod what_changed;
 
 pub use error::InsightsError;
 pub use plugin::InsightsPlugin;

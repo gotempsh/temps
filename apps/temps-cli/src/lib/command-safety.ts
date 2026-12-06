@@ -86,6 +86,7 @@ const OUTSIDER_TEXT = new Set([
   'analytics persons search',
   'analytics persons show',
   'analytics persons timeline',
+  'analytics what-changed',
   'data rows',
   'deployments container-logs',
   'deployments get-container-log-content',

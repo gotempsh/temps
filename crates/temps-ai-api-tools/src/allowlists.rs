@@ -422,6 +422,14 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // the window and the same hours of earlier weeks. No visitor, person or
     // customer identifier.
     "get_incident_impact",
+    // What changed (ADR-126 D9): the metric's comparison, then candidate
+    // causes with ids, scores and counts. Titles are a deployment's first
+    // commit line, a flag key, an experiment name, an incident title or an
+    // error group title, as get_project_deployments, get_flag, the
+    // experiment reads, get_incident and list_error_groups return them.
+    // Request paths are attacker-written, so on an assistant call
+    // (AiToolCall) a route is named by method and hash, never its path.
+    "explain_what_changed",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs

@@ -300,6 +300,35 @@ metric), flag changes, new and regressed error groups, latency shifts per
 route, traffic shifts per channel, and uptime incidents. No model call. This
 is the first endpoint an agent calls for "why did signups drop yesterday?".
 
+*Implemented:* `explain_what_changed`, `analytics:read`. The window is 1
+hour to 7 days (default the last 24 hours) and the previous window has the
+same length. The headline is an impact comparison of the two windows, and
+its verdict gives the metric's direction. Candidates:
+- deployments, flag changes and experiment starts and stops in the window,
+  or up to a quarter of it (at most 6 hours) before it. The eight most
+  recent get their own before/after impact on the metric, over windows of
+  the window's length capped at 24 hours;
+- uptime incidents overlapping the window;
+- error groups that are new or fire more than in the previous window;
+- routes whose mean latency moved by 20% or error rate by 2 points, with
+  100 requests on both sides (from the API traffic top routes, so either
+  storage backend);
+- channels whose visitors moved by 20%, with 30 visitors on one side
+  (through `AnalyticsEvents`).
+
+Each source reads at most 10 rows. `score = relevance x strength x
+alignment`, all three in [0, 1]:
+- relevance is a fixed table of kind against metric;
+- strength is the change's own verdict, the share of the shift, or the
+  incident's severity and overlap;
+- alignment is 1 when the cause moved the metric's way, 0.2 when it moved
+  against it, and 0.5 when the direction is unknown.
+
+Ties are broken by kind and id. A source that fails to load is listed as
+unavailable; it does not fail the call. Request paths are written by
+whoever sends the request, so for an assistant call a route is named by
+its method and a stable hash, never by its path.
+
 ### D10. Retention, saved insights, CSV export
 
 - **Retention** (ADR-110 D4 item 1): of the visitors whose first X fell in a
