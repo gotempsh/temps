@@ -10,6 +10,8 @@ pub mod audit;
 pub mod group_workflow_handler;
 pub mod handler;
 pub mod inbound_filter_handler;
+/// State of the durable error ingest spool.
+pub mod ingest_status_handler;
 pub mod performance_handler;
 pub mod sentry_compat_handlers;
 pub mod source_control_handler;

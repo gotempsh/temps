@@ -160,7 +160,6 @@
       "functions_over_300_lines": 1
     },
     "temps-error-tracking": {
-      "handler_db_access": 4,
       "lazy_error_variants": 19,
       "ignore_with_reason": 6,
       "functions_over_300_lines": 2

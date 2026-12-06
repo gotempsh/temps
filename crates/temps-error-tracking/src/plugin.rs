@@ -21,6 +21,13 @@ use crate::services::{ErrorAlertService, ErrorTrackingService, SourceMapService}
 /// Error Tracking Plugin for capturing and managing application errors
 pub struct ErrorTrackingPlugin;
 
+/// Holds the spool digester between service registration, where the spool
+/// opens, and initialisation, where every service its writer needs exists.
+struct SpoolDigesterSlot {
+    digester: std::sync::Mutex<Option<crate::services::ingest_spool::SpoolDigester>>,
+    settings: temps_config::ErrorIngestSettings,
+}
+
 impl ErrorTrackingPlugin {
     pub fn new() -> Self {
         Self
@@ -97,6 +104,36 @@ impl ErrorTrackingPlugin {
     }
 }
 
+impl ErrorTrackingPlugin {
+    /// Open the error spool under the data directory with the caps of the
+    /// `error_ingest` settings, and register it and its digester.
+    async fn open_error_spool(context: &ServiceRegistrationContext) -> Result<(), PluginError> {
+        let config_service = context.require_service::<temps_config::ConfigService>();
+        let ingest_settings = match config_service.get_settings().await {
+            Ok(settings) => settings.error_ingest,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the error_ingest settings; the error spool uses its default caps");
+                temps_config::ErrorIngestSettings::default()
+            }
+        };
+        let spool_dir = config_service.data_dir().join("error-spool");
+        let (error_spool, spool_digester) = crate::services::ingest_spool::ErrorSpool::open(
+            &spool_dir,
+            crate::services::ingest_spool::SpoolLimits::from(&ingest_settings),
+        )
+        .map_err(|error| PluginError::PluginRegistrationFailed {
+            plugin_name: "error-tracking".to_string(),
+            error: error.to_string(),
+        })?;
+        context.register_service(Arc::new(error_spool));
+        context.register_service(Arc::new(SpoolDigesterSlot {
+            digester: std::sync::Mutex::new(Some(spool_digester)),
+            settings: ingest_settings.clamped(),
+        }));
+        Ok(())
+    }
+}
+
 impl Default for ErrorTrackingPlugin {
     fn default() -> Self {
         Self::new()
@@ -113,6 +150,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
             RequiredService::of::<temps_otel::OtelService>(),
             RequiredService::of::<temps_analytics_session_replay::services::SessionReplayService>(),
             RequiredService::of::<temps_monitoring::cron_monitors::CronMonitorService>(),
+            RequiredService::of::<temps_config::ConfigService>(),
         ]
     }
 
@@ -300,6 +338,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
             context.register_service(error_tracking_service.clone());
 
+            // Durable error ingest: the spool opens (and finds what a
+            // previous run left to replay) before any route can append to
+            // it; its digester starts once every service is registered.
+            Self::open_error_spool(context).await?;
+
             // Register Sentry-specific services
             let dsn_service = Arc::new(DSNService::new(db.clone()));
             context.register_service(dsn_service.clone());
@@ -403,6 +446,29 @@ impl TempsPlugin for ErrorTrackingPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            // The digester writes spooled error events through Postgres,
+            // enriching them with geolocation when the geo plugin is present.
+            let tracking = context.require_service::<ErrorTrackingService>();
+            let slot = context.require_service::<SpoolDigesterSlot>();
+            let digester = slot.digester.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(digester) = digester {
+                let settings = &slot.settings;
+                let writer = Arc::new(
+                    crate::services::ingest_spool::PostgresErrorEventWriter::new(
+                        tracking.clone(),
+                        context.require_service::<sea_orm::DatabaseConnection>(),
+                        context.get_service::<temps_geo::IpAddressService>(),
+                        context
+                            .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
+                            .unwrap_or_else(|| {
+                                Arc::new(temps_core::telemetry::NoopTelemetryReporter)
+                            }),
+                        settings.concurrency as usize,
+                    ),
+                );
+                tokio::spawn(digester.with_writer(writer).run());
+                tracing::debug!("Error event spool digester started");
+            }
             if let Some(alarm_service) = context.get_service::<AlarmService>() {
                 let alarm_service_slot = context.require_service::<OnceLock<Arc<AlarmService>>>();
                 let _ = alarm_service_slot.set(alarm_service);
@@ -532,7 +598,17 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let source_map_routes = crate::handlers::source_map_handlers::configure_source_map_routes()
             .with_state(source_map_state);
 
+        let ingest_status_routes = crate::handlers::ingest_status_handler::routes().with_state(
+            Arc::new(crate::handlers::ingest_status_handler::IngestStatusState {
+                error_spool: context
+                    .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                    .as_ref()
+                    .clone(),
+            }),
+        );
+
         let routes = error_tracking_routes
+            .merge(ingest_status_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
             .merge(source_map_routes);
@@ -547,8 +623,6 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let source_map_service = context.require_service::<SourceMapService>();
 
         // Public: Sentry/OTLP ingestion (called by apps with DSN tokens)
-        let ip_address_service = context.get_service::<temps_geo::IpAddressService>();
-        let sentry_db = context.get_service::<sea_orm::DatabaseConnection>();
         let telemetry = context
             .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
             .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
@@ -567,8 +641,10 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 .require_service::<temps_monitoring::cron_monitors::CronMonitorService>(),
             error_tracking_service: error_tracking_service.clone(),
             audit_service: audit_service.clone(),
-            ip_address_service,
-            db: sentry_db,
+            error_spool: context
+                .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                .as_ref()
+                .clone(),
             telemetry,
             route_table,
             dsn_service: tunnel_dsn_service,
@@ -632,6 +708,9 @@ impl TempsPlugin for ErrorTrackingPlugin {
         schema.merge(
             <crate::handlers::client_outcome_handler::ClientOutcomeApiDoc as OpenApiTrait>::openapi(
             ),
+        );
+        schema.merge(
+            <crate::handlers::ingest_status_handler::IngestStatusApiDoc as OpenApiTrait>::openapi(),
         );
 
         // Merge alert rules routes schema
@@ -765,6 +844,41 @@ mod tests {
         Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection())
     }
 
+    /// A configuration whose data directory (where the error spool opens)
+    /// is a fresh temporary directory, never the operator's.
+    fn config_service(data_dir: &std::path::Path) -> Arc<temps_config::ConfigService> {
+        let server = temps_config::ServerConfig {
+            address: "127.0.0.1:3000".to_string(),
+            database_url: "postgres://localhost/test".to_string(),
+            tls_address: None,
+            console_address: "127.0.0.1:3001".to_string(),
+            console_admin_address: None,
+            console_ingress_address: None,
+            admin_allowed_ips: Vec::new(),
+            admin_allowed_hosts: Vec::new(),
+            admin_trust_forwarded_for: false,
+            data_dir: data_dir.to_path_buf(),
+            auth_secret: "test-auth-secret".to_string(),
+            encryption_key: "test-encryption-key".to_string(),
+            api_base_url: "/api".to_string(),
+            postgres_max_connections: Some(1),
+            postgres_min_connections: Some(0),
+            postgres_connect_timeout_secs: Some(1),
+            postgres_acquire_timeout_secs: Some(1),
+            postgres_idle_timeout_secs: Some(1),
+            postgres_max_lifetime_secs: Some(1),
+            clickhouse_url: None,
+            clickhouse_database: None,
+            clickhouse_user: None,
+            clickhouse_password: None,
+            docker_extra_networks: Vec::new(),
+        };
+        Arc::new(temps_config::ConfigService::new(
+            Arc::new(server),
+            mock_db(),
+        ))
+    }
+
     /// Pins the positive half of the invariant this plugin now depends on:
     /// when `QueuePlugin` has already registered a `JobQueue` (as it always
     /// does before `ErrorTrackingPlugin` in
@@ -775,6 +889,8 @@ mod tests {
     async fn test_register_services_succeeds_with_job_queue_present() {
         let context = ServiceRegistrationContext::new();
         context.register_service(mock_db());
+        let data_dir = tempfile::tempdir().unwrap();
+        context.register_service(config_service(data_dir.path()));
         let queue: Arc<dyn JobQueue> = Arc::new(BroadcastMockQueue::new());
         context.register_service(queue);
 
@@ -786,6 +902,8 @@ mod tests {
             "registration must succeed when JobQueue is present: {:?}",
             result.err()
         );
+        // The error spool opened under the data directory.
+        assert!(data_dir.path().join("error-spool").is_dir());
     }
 
     /// Pins the other half: if the plugin registration order invariant
@@ -801,6 +919,8 @@ mod tests {
     async fn test_register_services_panics_without_job_queue() {
         let context = ServiceRegistrationContext::new();
         context.register_service(mock_db());
+        let data_dir = tempfile::tempdir().unwrap();
+        context.register_service(config_service(data_dir.path()));
         // Deliberately no JobQueue registered.
 
         let plugin = ErrorTrackingPlugin::new();

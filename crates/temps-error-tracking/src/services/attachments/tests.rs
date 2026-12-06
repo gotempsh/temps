@@ -717,6 +717,44 @@ mod storage {
         assert_eq!(&second[..], b"xyz");
     }
 
+    /// Ingest acknowledges an event before the spool digester writes it, so
+    /// the uploader can see the attachments first. Deferred, they are handed
+    /// back uncounted, and stored once the event exists.
+    #[tokio::test]
+    async fn attachments_wait_for_an_event_still_in_the_spool() {
+        let Some(f) = fixture("attachment owner wait test").await else {
+            return;
+        };
+        let pending = batch(&f, SDK_EVENT, vec![file("a.txt", b"abc")]);
+        let attempt = f
+            .service
+            .try_store_batch(f.store.as_ref(), &pending, true)
+            .await
+            .expect("store");
+        assert_eq!(
+            attempt,
+            crate::services::attachments::StoreAttempt::OwnerPending
+        );
+        assert_eq!(
+            f.service.counts().without_owner,
+            0,
+            "a deferred batch is not counted"
+        );
+
+        event(&f, SDK_EVENT, chrono::Duration::minutes(1)).await;
+        let attempt = f
+            .service
+            .try_store_batch(f.store.as_ref(), &pending, true)
+            .await
+            .expect("store");
+        match attempt {
+            crate::services::attachments::StoreAttempt::Done(outcome) => {
+                assert_eq!(outcome.stored, 1, "{outcome:?}")
+            }
+            other => panic!("expected the batch to be stored, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_file_sent_under_another_scope_than_its_event_is_dropped() {
         let Some(f) = fixture("attachment scope test").await else {

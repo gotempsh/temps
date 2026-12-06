@@ -11,6 +11,7 @@ use temps_core::{
 use utoipa::ToSchema;
 
 mod env_migration;
+mod error_ingest;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use env_migration::{
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
     ENV_MIGRATION_LEDGER_KEY,
 };
+pub use error_ingest::ErrorIngestSettings;
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
@@ -306,6 +308,11 @@ pub struct AppSettings {
     /// `TEMPS_OTEL_*` environment variables; applied at the next restart.
     #[serde(default)]
     pub otel_ingest: OtelIngestSettings,
+
+    /// Caps of the durable error-event spool: disk, in-flight memory and the
+    /// digester's batching. Applied at the next restart.
+    #[serde(default)]
+    pub error_ingest: ErrorIngestSettings,
 
     /// Backup executor concurrency. Replaces
     /// `TEMPS_BACKUP_EXECUTOR_MAX_CONCURRENT`; applied at the next restart.
@@ -2601,6 +2608,7 @@ impl Default for AppSettings {
             clickhouse: ClickHouseSettings::default(),
             geo: GeoSettings::default(),
             otel_ingest: OtelIngestSettings::default(),
+            error_ingest: ErrorIngestSettings::default(),
             backup_executor: BackupExecutorSettings::default(),
             mcp_server: McpServerSettings::default(),
             shield: ShieldSettings::default(),

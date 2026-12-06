@@ -25,7 +25,7 @@ pub use app_settings::{
     ClusterDnsSettings, ConnectionLimitSettings, ContainerLogSettings,
     ControlPlaneResourceSettings, DiskSpaceAlertSettings, DnsProviderSettings,
     DockerRegistrySettings, EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit,
-    EnvSettingMigration, GeoLicenseKeyIntent, GeoSettings, GeoSettingsError,
+    EnvSettingMigration, ErrorIngestSettings, GeoLicenseKeyIntent, GeoSettings, GeoSettingsError,
     ImageRetentionSettings, KvSettings, LetsEncryptSettings, LoopbackJa4HeaderError,
     ManagedServiceHealthcheckSettings, McpServerSettings, MetricsStoreKind, MonitoringSettings,
     MultiNodeSettings, ObservabilityCompressionSettings, OnDemandTlsSettings, OtelIngestSettings,

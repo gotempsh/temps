@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+
+/// A writer that records what it stored and fails on command.
+#[derive(Default)]
+struct RecordingWriter {
+    stored: Mutex<Vec<String>>,
+    down: AtomicBool,
+    /// Messages refused every time (poison).
+    poison: Mutex<Vec<String>>,
+    calls: AtomicUsize,
+    /// Go down once this many events are stored.
+    down_after: Mutex<Option<usize>>,
+}
+
+impl RecordingWriter {
+    fn stored(&self) -> Vec<String> {
+        self.stored.lock().unwrap().clone()
+    }
+}
+
+fn message_of(event: &SpooledEvent) -> String {
+    event.event.exception_value.clone().unwrap_or_default()
+}
+
+#[async_trait::async_trait]
+impl ErrorEventWriter for RecordingWriter {
+    async fn write_batch(
+        &self,
+        events: &[SpooledEvent],
+    ) -> Vec<Result<WriteOutcome, EventWriteError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        events
+            .iter()
+            .map(|event| {
+                let project_id = event.event.project_id;
+                if self.down.load(Ordering::SeqCst) {
+                    return Err(EventWriteError::Unavailable {
+                        project_id,
+                        reason: "connection refused".into(),
+                    });
+                }
+                if let Some(limit) = *self.down_after.lock().unwrap() {
+                    if self.stored.lock().unwrap().len() >= limit {
+                        self.down.store(true, Ordering::SeqCst);
+                        return Err(EventWriteError::Unavailable {
+                            project_id,
+                            reason: "connection refused".into(),
+                        });
+                    }
+                }
+                let message = message_of(event);
+                if self.poison.lock().unwrap().contains(&message) {
+                    return Err(EventWriteError::Rejected {
+                        project_id,
+                        reason: "value too long".into(),
+                    });
+                }
+                let mut stored = self.stored.lock().unwrap();
+                if stored.contains(&message) {
+                    return Ok(WriteOutcome::Duplicate);
+                }
+                stored.push(message);
+                Ok(WriteOutcome::Stored)
+            })
+            .collect()
+    }
+
+    async fn is_available(&self) -> bool {
+        !self.down.load(Ordering::SeqCst)
+    }
+}
+
+fn event(project_id: i32, message: &str) -> CreateErrorEventData {
+    CreateErrorEventData {
+        project_id,
+        source: Some("sentry".into()),
+        exception_type: Some("Error".into()),
+        exception_value: Some(message.into()),
+        ..Default::default()
+    }
+}
+
+fn record(messages: &[&str]) -> SpoolRecord {
+    SpoolRecord::new(
+        1,
+        Some("192.0.2.10".into()),
+        messages.iter().map(|m| event(1, m)).collect(),
+    )
+}
+
+fn fast() -> DigesterOptions {
+    DigesterOptions {
+        initial_backoff: Duration::from_millis(1),
+        max_backoff: Duration::from_millis(5),
+        idle_poll: Duration::from_millis(5),
+        disk_check_interval: Duration::from_secs(3600),
+    }
+}
+
+fn limits() -> SpoolLimits {
+    SpoolLimits {
+        min_free_disk_bytes: 0,
+        ..SpoolLimits::default()
+    }
+}
+
+#[tokio::test]
+async fn appended_events_are_digested_in_order_and_the_segment_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+
+    spool.append(&record(&["a", "b"])).await.unwrap();
+    spool.append(&record(&["c"])).await.unwrap();
+    // Nothing is written before the segment is sealed: the handler did no
+    // database write.
+    assert!(writer.stored().is_empty());
+    spool.seal().await;
+
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 3);
+    assert_eq!(report.segments, 1);
+    assert_eq!(writer.stored(), vec!["a", "b", "c"]);
+    let status = spool.status();
+    assert_eq!(status.accepted_events, 3);
+    assert_eq!(status.written_events, 3);
+    assert_eq!(status.spool_bytes, 0);
+    assert!(segment::list_segments(dir.path()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_full_spool_refuses_the_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = SpoolLimits {
+        max_spool_bytes: 2000,
+        ..limits()
+    };
+    let (spool, _digester) = ErrorSpool::open(dir.path(), small).unwrap();
+    spool.append(&record(&["first"])).await.unwrap();
+    let rejection = spool
+        .append(&record(&["second", "third"]))
+        .await
+        .unwrap_err();
+    match &rejection {
+        SpoolRejection::SpoolFull {
+            project_id,
+            limit_bytes,
+            ..
+        } => {
+            assert_eq!(*project_id, 1);
+            assert_eq!(*limit_bytes, 2000);
+        }
+        other => panic!("expected SpoolFull, got {other:?}"),
+    }
+    assert!(rejection.retry_after_secs() > 0);
+    assert_eq!(spool.status().rejected_spool_full, 1);
+}
+
+#[tokio::test]
+async fn an_exhausted_inflight_budget_refuses_the_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let tiny = SpoolLimits {
+        max_inflight_bytes: 16,
+        ..limits()
+    };
+    let (spool, _digester) = ErrorSpool::open(dir.path(), tiny).unwrap();
+    let rejection = spool.append(&record(&["too big"])).await.unwrap_err();
+    assert!(matches!(
+        rejection,
+        SpoolRejection::Saturated {
+            limit_bytes: 16,
+            ..
+        }
+    ));
+    assert_eq!(spool.status().rejected_saturated, 1);
+}
+
+#[tokio::test]
+async fn an_unreachable_database_refuses_appends_until_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    writer.down.store(true, Ordering::SeqCst);
+
+    spool.append(&record(&["during outage"])).await.unwrap();
+    spool.seal().await;
+    let report = digester.drain_once().await;
+    assert!(report.stalled);
+    assert_eq!(report.dead_lettered, 0, "an outage never dead-letters");
+
+    let rejection = spool.append(&record(&["refused"])).await.unwrap_err();
+    assert!(matches!(
+        rejection,
+        SpoolRejection::DatabaseUnavailable { project_id: 1 }
+    ));
+    assert_eq!(rejection.retry_after_secs(), 30);
+    assert!(!spool.status().database_available);
+
+    // The acknowledged event is still on disk and lands once the store is back.
+    writer.down.store(false, Ordering::SeqCst);
+    let report = digester.drain_once().await;
+    assert!(!report.stalled);
+    assert_eq!(writer.stored(), vec!["during outage"]);
+    assert!(spool.status().database_available);
+    spool.append(&record(&["accepted again"])).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_probe_reopens_ingest_when_nothing_is_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    writer.down.store(true, Ordering::SeqCst);
+    spool.append(&record(&["x"])).await.unwrap();
+    spool.seal().await;
+    assert!(digester.drain_once().await.stalled);
+    writer.down.store(false, Ordering::SeqCst);
+    assert!(digester.probe().await);
+    assert!(spool.status().database_available);
+}
+
+#[tokio::test]
+async fn acknowledged_events_are_replayed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (spool, _digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+        spool.append(&record(&["before crash 1"])).await.unwrap();
+        spool.append(&record(&["before crash 2"])).await.unwrap();
+        // The process dies here: the segment is still open, never sealed,
+        // never digested.
+    }
+    // Give the old writer thread time to notice its handle is gone.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    assert!(spool.status().replayed_segments >= 1);
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 2);
+    assert_eq!(writer.stored(), vec!["before crash 1", "before crash 2"]);
+}
+
+#[tokio::test]
+async fn an_open_segment_left_by_a_crash_is_sealed_and_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a crash mid-write: an open segment with one whole record and
+    // a torn second one.
+    let payload = serde_json::to_vec(&record(&["survivor"])).unwrap();
+    let mut file = segment::open_for_append(dir.path(), 3).unwrap();
+    segment::write_frame(&mut file, &payload).unwrap();
+    use std::io::Write;
+    file.write_all(&[9, 0, 0, 0, 1, 2]).unwrap();
+    drop(file);
+
+    let (_spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 1);
+    assert_eq!(writer.stored(), vec!["survivor"]);
+    assert_eq!(digester.status().torn_bytes, 6);
+}
+
+#[tokio::test]
+async fn a_poison_event_moves_to_the_dead_letter_area() {
+    let dir = tempfile::tempdir().unwrap();
+    let poison_limits = SpoolLimits {
+        max_attempts: 3,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(dir.path(), poison_limits).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    writer.poison.lock().unwrap().push("poison".into());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+
+    spool
+        .append(&record(&["good", "poison", "also good"]))
+        .await
+        .unwrap();
+    spool.seal().await;
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 2);
+    assert_eq!(report.dead_lettered, 1);
+    assert_eq!(writer.stored(), vec!["good", "also good"]);
+    // Three attempts, then dead letter: the healthy events are not held back.
+    assert_eq!(writer.calls.load(Ordering::SeqCst), 3);
+    let letters: Vec<_> = std::fs::read_dir(dir.path().join(segment::DEAD_LETTER_DIR))
+        .unwrap()
+        .collect();
+    assert_eq!(letters.len(), 1);
+    let letter = std::fs::read_to_string(letters[0].as_ref().unwrap().path()).unwrap();
+    assert!(letter.contains("value too long"));
+    assert!(letter.contains("poison"));
+    assert_eq!(spool.status().dead_lettered, 1);
+    // The segment is done: it does not come back on the next pass.
+    assert_eq!(digester.drain_once().await, DrainReport::default());
+}
+
+#[tokio::test]
+async fn an_undecodable_record_is_dead_lettered_and_the_rest_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = segment::open_for_append(dir.path(), 1).unwrap();
+    segment::write_frame(&mut file, b"{not json").unwrap();
+    segment::write_frame(&mut file, &serde_json::to_vec(&record(&["fine"])).unwrap()).unwrap();
+    drop(file);
+    segment::seal(dir.path(), 1).unwrap();
+    let (_spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let report = digester.drain_once().await;
+    assert_eq!(report.dead_lettered, 1);
+    assert_eq!(writer.stored(), vec!["fine"]);
+}
+
+#[tokio::test]
+async fn a_resumed_segment_skips_records_already_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let small_batches = SpoolLimits {
+        batch_events: 1,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(dir.path(), small_batches).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["one"])).await.unwrap();
+    spool.append(&record(&["two"])).await.unwrap();
+    spool.seal().await;
+    // The first record is written, then the store goes away.
+    *writer.down_after.lock().unwrap() = Some(1);
+    let first = digester.drain_once().await;
+    assert!(first.stalled);
+    assert_eq!(writer.stored(), vec!["one"]);
+    *writer.down_after.lock().unwrap() = None;
+    writer.down.store(false, Ordering::SeqCst);
+    let second = digester.drain_once().await;
+    assert_eq!(second.written, 1);
+    assert_eq!(
+        second.duplicates, 0,
+        "the cursor skipped the written record"
+    );
+    assert_eq!(writer.stored(), vec!["one", "two"]);
+}
+
+#[tokio::test]
+async fn low_disk_refuses_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, _digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    spool.shared.disk_low.store(true, Ordering::SeqCst);
+    let rejection = spool.append(&record(&["x"])).await.unwrap_err();
+    assert!(matches!(rejection, SpoolRejection::DiskLow { .. }));
+    assert_eq!(rejection.retry_after_secs(), 60);
+    assert!(digester::disk_is_low(10, 11));
+    assert!(!digester::disk_is_low(11, 11));
+}
+
+#[tokio::test]
+async fn concurrent_appends_share_fsyncs_and_all_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let mut tasks = Vec::new();
+    for index in 0..200 {
+        let spool = spool.clone();
+        tasks.push(tokio::spawn(async move {
+            spool.append(&record(&[&format!("event {index}")])).await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    spool.seal().await;
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 200);
+    assert_eq!(spool.status().inflight_bytes, 0);
+}

@@ -10,6 +10,8 @@ pub mod error_ingestion_service;
 pub mod error_tracking_service;
 pub mod group_workflow;
 pub mod inbound_filters;
+/// Durable two-phase ingest of error events: spool, acknowledge, digest.
+pub mod ingest_spool;
 pub mod performance;
 pub mod source_control;
 pub mod source_map_service;

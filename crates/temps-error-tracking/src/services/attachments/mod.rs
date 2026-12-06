@@ -67,6 +67,15 @@ pub const MAX_SWEEP_BATCHES: usize = 20;
 pub const STALE_RESERVATION: Duration = Duration::from_secs(3600);
 /// Deadline for one blob storage call.
 const STORE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the uploader keeps an envelope's attachments while their event
+/// is still in the error spool. Ingest acknowledges an event before the
+/// digester writes it, so the owner usually appears within a second.
+pub const OWNER_WAIT: Duration = Duration::from_secs(60);
+/// How often attachments waiting for their owner look for it again.
+pub const OWNER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Envelopes whose attachments may wait for their owner at once. Their
+/// bytes stay counted against the queue's byte budget while they wait.
+pub const OWNER_WAIT_BATCHES: usize = 128;
 /// Deadline for the availability probe of the usage endpoint.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -151,6 +160,14 @@ pub struct AttachmentUsage {
 }
 
 /// What one uploader pass over a batch did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreAttempt {
+    Done(StoreOutcome),
+    /// The event or feedback the batch belongs to is not stored yet.
+    OwnerPending,
+}
+
+/// What one batch's store did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreOutcome {
     pub stored: u64,
@@ -302,21 +319,54 @@ impl AttachmentService {
         let service = Arc::downgrade(self);
         let uploader_store = store.clone();
         let uploader_task = tokio::spawn(async move {
-            while let Some(queued) = receiver.next().await {
+            // Attachments whose event the spool digester has not written yet.
+            let mut waiting: std::collections::VecDeque<(std::time::Instant, queue::QueuedBatch)> =
+                std::collections::VecDeque::new();
+            let mut last_retry = std::time::Instant::now();
+            loop {
+                let arrived = if waiting.is_empty() {
+                    match receiver.next().await {
+                        Some(queued) => Some(queued),
+                        None => break,
+                    }
+                } else {
+                    tokio::select! {
+                        queued = receiver.next() => match queued {
+                            Some(queued) => Some(queued),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep(OWNER_RETRY_INTERVAL) => None,
+                    }
+                };
                 let Some(uploader) = service.upgrade() else {
                     break;
                 };
-                let project_id = queued.batch.project_id;
-                if let Err(error) = uploader
-                    .store_batch(uploader_store.as_ref(), &queued.batch)
-                    .await
-                {
-                    // `store_batch` already counted the files it could not handle.
-                    tracing::warn!(
-                        project_id,
-                        "could not store the attachments of event {} in project {project_id}: {error}",
-                        queued.batch.sdk_event_id
-                    );
+                let mut work = Vec::new();
+                if !waiting.is_empty() && last_retry.elapsed() >= OWNER_RETRY_INTERVAL {
+                    work.extend(waiting.drain(..));
+                    last_retry = std::time::Instant::now();
+                }
+                if let Some(queued) = arrived {
+                    work.push((std::time::Instant::now(), queued));
+                }
+                for (since, queued) in work {
+                    let project_id = queued.batch.project_id;
+                    let defer = since.elapsed() < OWNER_WAIT && waiting.len() < OWNER_WAIT_BATCHES;
+                    match uploader
+                        .try_store_batch(uploader_store.as_ref(), &queued.batch, defer)
+                        .await
+                    {
+                        Ok(StoreAttempt::OwnerPending) => waiting.push_back((since, queued)),
+                        Ok(StoreAttempt::Done(_)) => {}
+                        Err(error) => {
+                            // `try_store_batch` already counted the files it could not handle.
+                            tracing::warn!(
+                                project_id,
+                                "could not store the attachments of event {} in project {project_id}: {error}",
+                                queued.batch.sdk_event_id
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -475,6 +525,23 @@ impl AttachmentService {
         store: &dyn PayloadBlobStore,
         batch: &AttachmentBatch,
     ) -> Result<StoreOutcome, ErrorTrackingError> {
+        match self.try_store_batch(store, batch, false).await? {
+            StoreAttempt::Done(outcome) => Ok(outcome),
+            // Unreachable with `defer_missing_owner = false`; nothing stored.
+            StoreAttempt::OwnerPending => Ok(StoreOutcome::default()),
+        }
+    }
+
+    /// [`Self::store_batch`], except that with `defer_missing_owner` a batch
+    /// whose event or feedback is not stored yet is handed back untouched
+    /// and uncounted, for the uploader to try again: the error spool writes
+    /// an event after ingest has acknowledged it.
+    pub async fn try_store_batch(
+        &self,
+        store: &dyn PayloadBlobStore,
+        batch: &AttachmentBatch,
+        defer_missing_owner: bool,
+    ) -> Result<StoreAttempt, ErrorTrackingError> {
         let mut outcome = StoreOutcome::default();
         let project_id = batch.project_id;
         let owner = match self.resolve_owner(batch).await {
@@ -485,6 +552,9 @@ impl AttachmentService {
                 return Err(error);
             }
         };
+        if owner.is_none() && defer_missing_owner {
+            return Ok(StoreAttempt::OwnerPending);
+        }
         let Some((owner, group_id, event_time)) = owner else {
             outcome.without_owner = batch.attachments.len() as u64;
             self.record(outcome);
@@ -493,7 +563,7 @@ impl AttachmentService {
                 "no event or feedback {} stored in project {project_id} under this DSN's scope; its attachments are dropped",
                 batch.sdk_event_id
             );
-            return Ok(outcome);
+            return Ok(StoreAttempt::Done(outcome));
         };
         let mut handled = 0usize;
         let result = async {
@@ -517,7 +587,7 @@ impl AttachmentService {
             outcome.failed += (batch.attachments.len() - handled) as u64;
         }
         self.record(outcome);
-        result.map(|()| outcome)
+        result.map(|()| StoreAttempt::Done(outcome))
     }
 
     /// Reserve, write and mark one file, adding what happened to `outcome`.
