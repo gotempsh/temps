@@ -1518,6 +1518,50 @@ async fn on_demand_tls_answers_after_the_challenge_and_before_the_https_redirect
         .assert_answered("acme_challenge", "200");
 }
 
+/// The uptime probe asks whether the app answers. A certificate that is
+/// still being issued (or failed) is the visitor's answer, not the app's: a
+/// signed probe goes past it, a visitor and a forged probe do not.
+#[tokio::test]
+async fn a_signed_probe_reaches_the_app_while_its_certificate_is_being_issued() {
+    let f = fixture();
+    f.route_host(|_, env| env.force_https = Some(true));
+    let manager = OnDemandCertManager::new(
+        OnDemandCertConfig {
+            zone: "example.test".to_string(),
+            email: "ops@example.test".to_string(),
+            max_concurrent: 1,
+            hourly_cap: 1,
+            console_host: None,
+        },
+        f.routes.clone(),
+        Arc::new(NeverIssues),
+    );
+    manager.seed_state(vec![(HOST.to_string(), OnDemandCertState::Pending)]);
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let lb = f.lb.with_on_demand_cert_manager(manager, f.routes.clone());
+    let signed = |host: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {HOST}\r\n{}: {}\r\n\r\n",
+            temps_core::probe_auth::HEADER,
+            temps_core::probe_auth::sign(&key, host, temps_core::probe_auth::now()),
+        )
+    };
+
+    send(&lb, &get("/health"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
+    send(&lb, &signed(HOST), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    send(&lb, &signed("other.example.test"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
+}
+
 #[tokio::test]
 async fn the_https_redirect_answers_before_the_domain_redirect() {
     let f = fixture();
