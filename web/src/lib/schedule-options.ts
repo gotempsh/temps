@@ -14,6 +14,13 @@ export interface ScheduleOption {
   customizable?: boolean
 }
 
+/**
+ * The custom expression's format. Backup schedules take a seconds-first cron
+ * expression; a standard five-field one (`0 2 * * *`) is rejected.
+ */
+export const CRON_FORMAT_HINT =
+  'Six fields, seconds first: second minute hour day month weekday, e.g. 0 0 2 * * * for 02:00 UTC daily. Use names such as SUN for weekdays.'
+
 export const scheduleOptions: ScheduleOption[] = [
   {
     label: 'Every 12 hours',

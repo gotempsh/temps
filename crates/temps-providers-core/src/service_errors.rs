@@ -195,6 +195,16 @@ pub enum ExternalServiceError {
     #[error("Parameter validation failed for service {service_id}: {reason}")]
     ParameterValidationFailed { service_id: i32, reason: String },
 
+    /// Continuous archiving (the standing WAL or binlog stream point-in-time
+    /// recovery replays) cannot be set up for this service: `reason` says
+    /// why and what the operator can do instead.
+    #[error("Continuous archiving is not available for service {service_id} ('{name}'): {reason}")]
+    ContinuousArchiveUnsupported {
+        service_id: i32,
+        name: String,
+        reason: String,
+    },
+
     /// A change was refused because carrying it out would leave the service
     /// running without the data it has: its container would be replaced by
     /// one on other storage, or a rename would start it on a new, empty
@@ -681,6 +691,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }

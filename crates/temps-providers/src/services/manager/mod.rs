@@ -34,6 +34,7 @@ mod persistence;
 mod project_links;
 mod readiness;
 mod remote;
+mod restore_network;
 mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
@@ -63,6 +64,7 @@ pub use node_loss::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use restore_network::{routes_to, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
