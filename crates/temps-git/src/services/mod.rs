@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod archive_download;
 pub mod bitbucket_provider;
 pub mod cache;
 mod clone_redirect;
