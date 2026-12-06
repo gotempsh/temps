@@ -12161,3 +12161,88 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
     assert_eq!(kept.try_get::<i32>("", "count")?, 1);
     Ok(())
 }
+
+/// The stopped-sandbox retention's clock starts when the migration runs, so
+/// sandboxes existing at the upgrade get a full period from it; `down`
+/// removes the table, and up again starts the clock afresh.
+#[tokio::test]
+async fn test_sandbox_retention_clock_starts_at_the_upgrade_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261206_000001_create_sandbox_retention_clock";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox retention clock migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!table_exists(&db, "sandbox_retention_clock").await?);
+
+    let before = database_clock(&db).await?;
+    Migrator::up(&db, None).await?;
+    let after = database_clock(&db).await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS rows, \
+             bool_and(started_at BETWEEN $1::timestamptz AND $2::timestamptz) AS during_up \
+             FROM sandbox_retention_clock",
+            [before.clone().into(), after.clone().into()],
+        ))
+        .await?
+        .expect("the clock");
+    assert_eq!(row.try_get::<i64>("", "rows")?, 1, "one row");
+    assert!(
+        row.try_get::<bool>("", "during_up")?,
+        "the clock starts while the migration runs, between {before} and {after}"
+    );
+    assert!(
+        db.execute_unprepared("INSERT INTO sandbox_retention_clock (id) VALUES (2)")
+            .await
+            .is_err(),
+        "a second row is refused"
+    );
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!table_exists(&db, "sandbox_retention_clock").await?);
+    Ok(())
+}
+
+/// The database's wall clock, as text Postgres reads back exactly.
+async fn database_clock(db: &DatabaseConnection) -> anyhow::Result<String> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT clock_timestamp()::text AS at",
+        ))
+        .await?
+        .expect("clock_timestamp returns one row");
+    Ok(row.try_get::<String>("", "at")?)
+}

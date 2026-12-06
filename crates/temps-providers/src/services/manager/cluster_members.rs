@@ -1307,6 +1307,8 @@ impl ExternalServiceManager {
             ordinal,
             "Cluster member added; reconciler will refresh role records on next tick"
         );
+        self.warn_linked_apps_holding_member_addresses(service_id, "member added")
+            .await;
     }
 
     /// Record `step` on the member row. `Ok(false)` when the row no longer
@@ -1905,6 +1907,8 @@ impl ExternalServiceManager {
             ordinal = member.ordinal,
             "Cluster member removed; reconciler will refresh role records on next tick"
         );
+        self.warn_linked_apps_holding_member_addresses(service_id, "member removed")
+            .await;
 
         Ok(removal)
     }

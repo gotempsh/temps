@@ -717,6 +717,19 @@ impl SandboxProvider for DriverSandboxProvider {
         Ok(())
     }
 
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        for backend in self.scan_order() {
+            self.drivers[backend.0]
+                .release_orphaned_keeping_data(container_name)
+                .await
+                .map_err(agent_error)?;
+        }
+        Ok(())
+    }
+
     fn supports_backend(&self, backend: SandboxBackend) -> bool {
         let name = backend.to_string();
         self.drivers.iter().any(|d| d.capabilities().name == name)

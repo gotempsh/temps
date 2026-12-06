@@ -178,7 +178,7 @@ impl ExternalServiceManager {
     /// and the workers can reach the members the control plane runs. A database error
     /// answers `false`, so apps get the members' addresses, which work
     /// everywhere.
-    async fn primary_endpoint_served_everywhere(
+    pub(super) async fn primary_endpoint_served_everywhere(
         &self,
         members: &[ServiceMemberInfo],
         port: u16,
@@ -1323,8 +1323,9 @@ enum ClusterEnvPurpose {
 ///
 /// - `PGCONNECT_TIMEOUT`: the per-host connect bound, a variable because in
 ///   the URL it breaks asyncpg.
-/// - `POSTGRES_HOST` / `POSTGRES_PORT`: the member hosts and the first
-///   member's port, as before.
+/// - `POSTGRES_HOST` / `POSTGRES_PORT`: the same hosts, always paired (see
+///   [`host_and_port`]): the endpoint alone when there is one, otherwise the
+///   members with one port per host.
 fn cluster_app_env_vars(
     username: &str,
     password: &str,
@@ -1343,7 +1344,7 @@ fn cluster_app_env_vars(
                 n.hostname
                     .clone()
                     .unwrap_or_else(|| n.container_name.clone()),
-                n.port.unwrap_or(5432),
+                n.port.unwrap_or(DEFAULT_POSTGRES_PORT),
             )
         })
         .collect();
@@ -1379,18 +1380,9 @@ fn cluster_app_env_vars(
         conn::CONNECT_TIMEOUT_ENV.to_string(),
         conn::CONNECT_TIMEOUT_SECS.to_string(),
     );
-    env_vars.insert(
-        "POSTGRES_HOST".to_string(),
-        host_refs
-            .iter()
-            .map(|(h, _)| *h)
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    env_vars.insert(
-        "POSTGRES_PORT".to_string(),
-        host_refs.first().map_or(5432, |(_, p)| *p).to_string(),
-    );
+    let (host, port) = host_and_port(endpoint, &host_refs);
+    env_vars.insert("POSTGRES_HOST".to_string(), host);
+    env_vars.insert("POSTGRES_PORT".to_string(), port);
     env_vars
 }
 
@@ -1434,6 +1426,41 @@ fn all_data_members_lost<'a>(
         })
         .find_map(|member| member.node_id.and_then(|node_id| lost.get(&node_id)))
 }
+
+/// `POSTGRES_HOST` and `POSTGRES_PORT` for a cluster, always describing the
+/// same hosts (F-ha-10).
+///
+/// With the stable primary endpoint they name it alone, like
+/// `POSTGRES_PRIMARY_URL`: one host and one port any driver accepts, and a
+/// switchover needs no redeploy. Without it they list the members in libpq's
+/// `PGHOST`/`PGPORT` form: one port per host, collapsed to one value when
+/// every member listens on the same port. A single port beside several hosts
+/// would send every host but the first to the wrong port.
+fn host_and_port(endpoint: Option<(&str, i32)>, members: &[(&str, i32)]) -> (String, String) {
+    if let Some((host, port)) = endpoint {
+        return (host.to_string(), port.to_string());
+    }
+    let Some((_, first_port)) = members.first() else {
+        return (String::new(), DEFAULT_POSTGRES_PORT.to_string());
+    };
+    let hosts = members
+        .iter()
+        .map(|(host, _)| *host)
+        .collect::<Vec<_>>()
+        .join(",");
+    let port = if members.iter().all(|(_, port)| port == first_port) {
+        first_port.to_string()
+    } else {
+        members
+            .iter()
+            .map(|(_, port)| port.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (hosts, port)
+}
+
+const DEFAULT_POSTGRES_PORT: i32 = 5432;
 
 #[cfg(test)]
 mod tests {
@@ -1586,7 +1613,10 @@ mod tests {
             env["POSTGRES_HOST"],
             "orders-1.orders.temps.local,orders-2.orders.temps.local"
         );
-        assert_eq!(env["POSTGRES_PORT"], "6041");
+        assert_eq!(
+            env["POSTGRES_PORT"], "6041,6042",
+            "one port per host: the second member does not listen on 6041 (F-ha-10)"
+        );
         assert_eq!(env["POSTGRES_USER"], "app");
         assert_eq!(env["POSTGRES_PASSWORD"], "secret");
         assert_eq!(env["POSTGRES_DB"], "orders_prod");
@@ -1655,11 +1685,46 @@ mod tests {
             );
             assert_eq!(env["PGCONNECT_TIMEOUT"], "3");
             assert_eq!(
-                env["POSTGRES_HOST"],
-                "orders-1.orders.temps.local,orders-2.orders.temps.local"
+                (env["POSTGRES_HOST"].as_str(), env["POSTGRES_PORT"].as_str()),
+                ("temps-node.internal", "6040"),
+                "the endpoint alone, like POSTGRES_PRIMARY_URL (F-ha-10)"
             );
-            assert_eq!(env["POSTGRES_PORT"], "6041");
         }
+    }
+
+    /// F-ha-10: `POSTGRES_HOST` and `POSTGRES_PORT` read together as libpq
+    /// reads `PGHOST`/`PGPORT` reach every member on its own port; members on
+    /// one port keep a single value, which drivers that want a number accept.
+    #[test]
+    fn host_and_port_describe_the_same_members() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+        let hosts: Vec<&str> = env["POSTGRES_HOST"].split(',').collect();
+        let ports: Vec<&str> = env["POSTGRES_PORT"].split(',').collect();
+        assert_eq!(hosts.len(), ports.len());
+        assert_eq!(
+            hosts.into_iter().zip(ports).collect::<Vec<_>>(),
+            vec![
+                ("orders-1.orders.temps.local", "6041"),
+                ("orders-2.orders.temps.local", "6042"),
+            ]
+        );
+
+        let same_port = [
+            data_member(1, Some("orders-1.orders.temps.local"), Some(5432)),
+            data_member(2, Some("orders-2.orders.temps.local"), Some(5432)),
+        ];
+        let refs: Vec<&ServiceMemberInfo> = same_port.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+        assert_eq!(env["POSTGRES_PORT"], "5432");
+
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &[], None, None);
+        assert_eq!(
+            (env["POSTGRES_HOST"].as_str(), env["POSTGRES_PORT"].as_str()),
+            ("", "5432"),
+            "no member: no host, the default port"
+        );
     }
 
     /// Both URLs still parse as libpq-family drivers read them

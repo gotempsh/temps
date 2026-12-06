@@ -1115,6 +1115,14 @@ async fn a_dead_vm_is_a_409_naming_the_backend_and_the_row_is_marked_stopped() {
     assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
     assert!(sql.contains("UPDATE"), "the row must be reconciled: {sql}");
     assert!(sql.contains("vm_lost"), "the event must be recorded: {sql}");
+    // The stop time is recorded: retention counts from it, and the VM may
+    // have sat untouched for long before it was found down.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let set_clause = &update[..update.find("WHERE").expect("a conditional UPDATE")];
+    assert!(
+        set_clause.contains("last_activity_at"),
+        "marking a VM lost must set when it stopped: {set_clause}"
+    );
 }
 
 /// A liveness check that errors proves nothing about the VM, so the row
@@ -1462,8 +1470,15 @@ async fn a_stale_verdict_is_pinned_to_the_activity_timestamp_it_was_read_at() {
     .await;
 
     // The statement log is the Debug form of the transaction, so the
-    // quotes around identifiers are escaped.
-    assert!(sql.contains(r#"last_activity_at\" = $4"#), "{sql}");
+    // quotes around identifiers are escaped. The update also sets
+    // `last_activity_at` (the stop time), so the pin is looked for in the
+    // condition, not by parameter position.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let condition = &update[update.find("WHERE").expect("a conditional UPDATE")..];
+    assert!(
+        condition.contains(r#"last_activity_at\" = $"#),
+        "the update must be pinned to the activity timestamp it read: {condition}"
+    );
     assert!(sql.contains("ChronoDateTimeUtc"), "{sql}");
     assert!(sql.contains(r#"String(Some("running"))"#), "{sql}");
 }
@@ -3025,6 +3040,40 @@ async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
         other => panic!("expected NodeUnreachable, got {other:?}"),
     }
     assert!(error.to_string().contains("sandbox nodes evict"), "{error}");
+    assert!(dir.exists(), "a kept sandbox keeps its files");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// The stopped-sandbox retention destroys sandboxes nobody asked to
+/// destroy, so unlike a user's destroy it never marks a row destroyed
+/// while its container may still be running: a failed removal keeps the
+/// row and its files for a later pass.
+#[tokio::test]
+async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
+    let data_root = unique_data_root("retention-destroy-fails");
+    let dir = seed_work_dir(&data_root, PUBLIC_ID);
+    // No query result is queued: marking the row destroyed would fail the
+    // test with a database error instead of the provider's.
+    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    let mut provider = FakeProvider::new();
+    provider.fail_destroy = true;
+    let (service, _) = build_service(db, provider, data_root.clone());
+
+    let error = service
+        .destroy_row(
+            row(PUBLIC_ID, None),
+            false,
+            DestroyMode::Retention {
+                worker_deadline: std::time::Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect_err("a removal that failed must not look like a destroy");
+
+    assert!(
+        matches!(error, SandboxError::Unavailable { .. }),
+        "expected the provider's error, got {error:?}"
+    );
     assert!(dir.exists(), "a kept sandbox keeps its files");
     let _ = std::fs::remove_dir_all(&data_root);
 }
