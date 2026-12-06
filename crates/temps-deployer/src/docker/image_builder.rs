@@ -129,32 +129,6 @@ pub(super) fn docker_build_args(
     args
 }
 
-/// Name this node's PostgreSQL HA primary endpoint by its address in the
-/// build's arguments. A build gets no `/etc/hosts` entry for
-/// [`NODE_ENDPOINT_HOST`] (the build API takes one extra host here, and it
-/// is `host.docker.internal`), but the address the entry would map it to is
-/// the node's own gateway, which a host-network BuildKit build and a legacy
-/// build on the app network both reach. `host_entries` is the node's, as a
-/// new app container gets them; without the endpoint the arguments are
-/// left as they are.
-pub(super) fn point_build_args_at_node_endpoint(
-    args: &mut HashMap<String, String>,
-    host_entries: &[String],
-) {
-    let prefix = format!("{NODE_ENDPOINT_HOST}:");
-    let Some(address) = host_entries
-        .iter()
-        .find_map(|entry| entry.strip_prefix(prefix.as_str()))
-    else {
-        return;
-    };
-    for value in args.values_mut() {
-        if value.contains(NODE_ENDPOINT_HOST) {
-            *value = value.replace(NODE_ENDPOINT_HOST, address);
-        }
-    }
-}
-
 /// Label every image Temps builds carries, whoever asked for the build.
 pub const BUILT_BY_LABEL: (&str, &str) = ("built-by", "temps");
 
@@ -616,8 +590,7 @@ impl ImageBuilder for DockerRuntime {
             .await?;
 
         // Prepare build options using Bollard
-        let mut build_args = docker_build_args(&request, self.use_buildkit);
-        point_build_args_at_node_endpoint(&mut build_args, &self.node_host_entries().await);
+        let build_args = docker_build_args(&request, self.use_buildkit);
 
         // Resolve effective build caps from settings (or fall back to the
         // legacy 50%-of-host heuristic when no override is set). The memory
@@ -638,6 +611,13 @@ impl ImageBuilder for DockerRuntime {
 
         let labels = image_labels(&request);
         let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(
+            &docker,
+            &request.image_name,
+            &build_args,
+            &self.node_host_entries().await,
+        )
+        .await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -649,7 +629,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -862,8 +842,7 @@ impl ImageBuilder for DockerRuntime {
             .await?;
 
         // Prepare build options using Bollard
-        let mut build_args = docker_build_args(&request, self.use_buildkit);
-        point_build_args_at_node_endpoint(&mut build_args, &self.node_host_entries().await);
+        let build_args = docker_build_args(&request, self.use_buildkit);
 
         let configured_caps = self.build_limits.resource_caps();
         let (memory_bytes, cpu_quota_us, cpu_period_us) =
@@ -881,6 +860,13 @@ impl ImageBuilder for DockerRuntime {
         let labels = image_labels(&request);
 
         let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(
+            &docker,
+            &request.image_name,
+            &build_args,
+            &self.node_host_entries().await,
+        )
+        .await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -892,7 +878,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -1483,9 +1469,54 @@ mod tests;
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
 
-/// The build's extra hosts, or none on a daemon that cannot resolve the host
-/// gateway: BuildKit fails the whole build there.
-async fn build_extra_hosts(docker: &Docker, image_name: &str) -> Option<String> {
+/// The name [`BUILD_EXTRA_HOSTS`] maps.
+const BUILD_CONTAINER_HOST: &str = "host.docker.internal";
+
+/// The hosts entry a build gets for this node's PostgreSQL HA primary
+/// endpoint: the node's own entry (`node_entries`, as its app containers get
+/// it) when the build's arguments name [`NODE_ENDPOINT_HOST`] and none names
+/// `host.docker.internal`.
+///
+/// The build API takes one extra host, so a build gets either this entry or
+/// [`BUILD_EXTRA_HOSTS`]. The arguments keep the name, never the node's
+/// address: an image that bakes a value in at build time stays valid on
+/// every node, each of which maps the name to its own gateway.
+pub(super) fn endpoint_build_host(
+    build_args: &HashMap<String, String>,
+    node_entries: &[String],
+) -> Option<String> {
+    let prefix = format!("{NODE_ENDPOINT_HOST}:");
+    let entry = node_entries
+        .iter()
+        .find(|entry| entry.starts_with(prefix.as_str()))?;
+    let names = |host: &str| build_args.values().any(|value| value.contains(host));
+    (names(NODE_ENDPOINT_HOST) && !names(BUILD_CONTAINER_HOST)).then(|| entry.clone())
+}
+
+/// The build's extra host: this node's primary endpoint where the build
+/// needs it (see [`endpoint_build_host`]), otherwise `host.docker.internal`,
+/// or none on a daemon that cannot resolve the host gateway: BuildKit fails
+/// the whole build there.
+async fn build_extra_hosts(
+    docker: &Docker,
+    image_name: &str,
+    build_args: &HashMap<String, String>,
+    node_entries: &[String],
+) -> Option<String> {
+    if let Some(entry) = endpoint_build_host(build_args, node_entries) {
+        return Some(entry);
+    }
+    if build_args
+        .values()
+        .any(|value| value.contains(NODE_ENDPOINT_HOST))
+    {
+        warn!(
+            image = %image_name,
+            "This build's arguments name both {NODE_ENDPOINT_HOST} and {BUILD_CONTAINER_HOST}, \
+             or this node does not serve the PostgreSQL HA primary endpoint: a build step that \
+             connects to the endpoint will not resolve it (POSTGRES_URL still lists the members)"
+        );
+    }
     if temps_workload_docker::host_gateway_resolves(docker).await {
         return Some(BUILD_EXTRA_HOSTS.to_string());
     }

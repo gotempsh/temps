@@ -239,40 +239,47 @@ fn buildkit_arguments_extend_user_arguments() {
     assert_eq!(docker_build_args(&request, false), request.build_args);
 }
 
-/// A build has no hosts entry for the primary endpoint, so its arguments
-/// name the node's address instead, as the entry would map it.
+/// A build whose arguments name the primary endpoint gets the node's hosts
+/// entry for it, and the arguments keep the name, so an image that bakes a
+/// value in works on every node. The one extra host a build can get stays
+/// `host.docker.internal` when an argument needs that.
 #[test]
-fn build_args_name_the_node_endpoint_by_its_address() {
-    let urls = |host: &str| {
-        HashMap::from([
-            (
-                "POSTGRES_PRIMARY_URL".to_string(),
-                format!("postgresql://app:pw@{host}:6040/app"),
-            ),
-            (
-                "POSTGRES_URL".to_string(),
-                format!("postgresql://app:pw@{host}:6040,member-1:5432/app"),
-            ),
-            (
-                "NEXT_PUBLIC_URL".to_string(),
-                "https://example.test".to_string(),
-            ),
-        ])
+fn a_build_that_names_the_endpoint_gets_its_hosts_entry() {
+    let entry = "temps-node.internal:172.18.0.1".to_string();
+    let args = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<HashMap<String, String>>()
     };
-    let mut args = urls("temps-node.internal");
-    point_build_args_at_node_endpoint(&mut args, &["temps-node.internal:172.18.0.1".to_string()]);
-    assert_eq!(args, urls("172.18.0.1"));
-
-    let mut args = urls("temps-node.internal");
-    point_build_args_at_node_endpoint(&mut args, &["temps-node.internal:[fd00::1]".to_string()]);
-    assert_eq!(args, urls("[fd00::1]"));
-
-    let mut args = urls("temps-node.internal");
-    point_build_args_at_node_endpoint(&mut args, &[]);
+    let endpoint = args(&[(
+        "POSTGRES_PRIMARY_URL",
+        "postgresql://app:pw@temps-node.internal:6040/app",
+    )]);
     assert_eq!(
-        args,
-        urls("temps-node.internal"),
-        "no endpoint on this node"
+        endpoint_build_host(&endpoint, std::slice::from_ref(&entry)),
+        Some(entry.clone())
+    );
+    assert_eq!(
+        endpoint_build_host(&endpoint, &[]),
+        None,
+        "this node does not serve the endpoint"
+    );
+    let both = args(&[
+        (
+            "POSTGRES_PRIMARY_URL",
+            "postgresql://app:pw@temps-node.internal:6040/app",
+        ),
+        ("SENTRY_DSN", "http://key@host.docker.internal:8081/1"),
+    ]);
+    assert_eq!(
+        endpoint_build_host(&both, std::slice::from_ref(&entry)),
+        None
+    );
+    let neither = args(&[("NEXT_PUBLIC_URL", "https://example.test")]);
+    assert_eq!(
+        endpoint_build_host(&neither, std::slice::from_ref(&entry)),
+        None
     );
 }
 
@@ -1179,7 +1186,7 @@ fn every_build_maps_the_container_host_name_to_the_host_gateway() {
     assert!(builds > 0, "the builder constructs build options");
     assert_eq!(
         source
-            .matches("extrahosts: build_extra_hosts(&docker, &request.image_name).await,")
+            .matches("let extrahosts = build_extra_hosts(")
             .count(),
         builds,
         "each build sets the extra host"
