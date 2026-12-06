@@ -14,7 +14,9 @@
 //! [`OverlayRestoreNetwork`] is what the restore hands the engine
 //! ([`crate::externalsvc::RestoreContainerNetwork`]): it attaches the
 //! container with a fixed overlay address, as a managed container is, and
-//! waits until the route reconciler gave it its peer routes.
+//! waits until the route reconciler gave it the route to the store's own
+//! address (routes are installed one peer at a time, so a route to another
+//! peer says nothing about the store's).
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -31,21 +33,46 @@ const ROUTE_WAIT: Duration = Duration::from_secs(20);
 const ROUTE_POLL: Duration = Duration::from_millis(250);
 
 /// Whether `/proc/net/route` (`proc_net_route`, as the kernel prints it)
-/// has a route other than the default one through `gateway`: the overlay
-/// peer routes are `<peer subnet> via <overlay gateway>`. The file prints
-/// addresses as little-endian hexadecimal.
-pub fn routes_via(proc_net_route: &str, gateway: Ipv4Addr) -> bool {
+/// routes `target` through `gateway` by a route other than the default one:
+/// the overlay peer routes are `<peer subnet> via <overlay gateway>`. The
+/// file prints addresses and masks as little-endian hexadecimal, the same
+/// byte order for all three, so masking compares them directly.
+pub fn routes_to(proc_net_route: &str, gateway: Ipv4Addr, target: Ipv4Addr) -> bool {
     let wanted = u32::from_le_bytes(gateway.octets());
+    let target = u32::from_le_bytes(target.octets());
     proc_net_route.lines().skip(1).any(|line| {
-        let mut fields = line.split_whitespace();
-        let (Some(_iface), Some(destination), Some(via)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let hex = |index: usize| {
+            fields
+                .get(index)
+                .and_then(|field| u32::from_str_radix(field, 16).ok())
+        };
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        let (Some(destination), Some(via), Some(mask)) = (hex(1), hex(2), hex(7)) else {
             return false;
         };
-        let hex = |field: &str| u32::from_str_radix(field, 16).ok();
-        hex(destination).is_some_and(|destination| destination != 0) && hex(via) == Some(wanted)
+        mask != 0 && via == wanted && target & mask == destination
     })
+}
+
+/// The host of an endpoint URL (`http://store.example:9000/bucket` gives
+/// `store.example`).
+pub fn endpoint_host(endpoint: &str) -> Option<&str> {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let host = authority.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// The first IPv4 address in `getent ahostsv4` output.
+fn first_ipv4(getent: &str) -> Option<Ipv4Addr> {
+    getent
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find_map(|address| address.parse().ok())
 }
 
 impl ExternalServiceManager {
@@ -82,8 +109,14 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Wait until the running `container` routes to the overlay's peers.
-    pub async fn await_restore_container_routes(&self, container: &str) -> Result<(), String> {
+    /// Wait until the running `container` routes to `store_host` (the
+    /// store's overlay name, or its address) over the overlay. The name is
+    /// resolved inside the container, by the resolver the restore uses.
+    pub async fn await_restore_container_routes(
+        &self,
+        container: &str,
+        store_host: &str,
+    ) -> Result<(), String> {
         let overlay = temps_network::overlay_name::current().docker_network;
         let docker = self
             .docker
@@ -94,32 +127,62 @@ impl ExternalServiceManager {
             .map_err(|error| format!("could not read the overlay network '{overlay}': {error}"))?
             .gateway
             .ok_or_else(|| format!("the overlay network '{overlay}' has no gateway"))?;
-        let deadline = tokio::time::Instant::now() + ROUTE_WAIT;
-        loop {
-            let table = crate::externalsvc::exec_util::run_exec(
+        let exec = |command: Vec<String>| {
+            crate::externalsvc::exec_util::run_exec(
                 docker,
                 container,
-                vec!["cat".to_string(), "/proc/net/route".to_string()],
+                command,
                 None,
                 Duration::from_secs(10),
             )
-            .await
-            .map(|result| result.output);
-            match table {
-                Ok(table) if routes_via(&table, gateway) => {
-                    debug!(container, gateway = %gateway, "The restore's container routes over the overlay");
-                    return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + ROUTE_WAIT;
+        let mut store_address = store_host.parse::<Ipv4Addr>().ok();
+        loop {
+            if store_address.is_none() {
+                match exec(vec![
+                    "getent".to_string(),
+                    "ahostsv4".to_string(),
+                    store_host.to_string(),
+                ])
+                .await
+                {
+                    Ok(result) => store_address = first_ipv4(&result.output),
+                    Err(error) => {
+                        debug!(container, store_host, %error, "Could not resolve the store yet")
+                    }
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    debug!(container, %error, "Could not read the container's routes yet")
+            }
+            if let Some(address) = store_address {
+                match exec(vec!["cat".to_string(), "/proc/net/route".to_string()]).await {
+                    Ok(result) if routes_to(&result.output, gateway, address) => {
+                        debug!(
+                            container,
+                            store_host,
+                            store_address = %address,
+                            gateway = %gateway,
+                            "The restore's container routes to the store over the overlay"
+                        );
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        debug!(container, %error, "Could not read the container's routes yet")
+                    }
                 }
             }
             if tokio::time::Instant::now() >= deadline {
+                let what = match store_address {
+                    Some(address) => format!(
+                        "it got no route to the store '{store_host}' ({address}) through the \
+                         overlay gateway {gateway}"
+                    ),
+                    None => format!("it could not resolve the store '{store_host}'"),
+                };
                 return Err(format!(
-                    "it got no route through the overlay gateway {gateway} within {}s; the \
-                     control plane's overlay route reconciler gives every container on '{overlay}' \
-                     its peer routes, so check that the control plane's overlay is up \
+                    "{what} within {}s; the control plane's overlay route reconciler gives \
+                     every container on '{overlay}' a route to each peer, so check that the \
+                     control plane's overlay is up and reaches the store's node \
                      (`temps network status`)",
                     ROUTE_WAIT.as_secs()
                 ));
@@ -132,11 +195,19 @@ impl ExternalServiceManager {
 /// [`crate::externalsvc::RestoreContainerNetwork`] through the manager.
 pub struct OverlayRestoreNetwork {
     manager: Arc<ExternalServiceManager>,
+    /// The store's host in its overlay endpoint.
+    store_host: String,
 }
 
 impl OverlayRestoreNetwork {
-    pub fn new(manager: Arc<ExternalServiceManager>) -> Self {
-        Self { manager }
+    /// For a store reached at its overlay `store_endpoint`; `None` when the
+    /// endpoint names no host.
+    pub fn new(manager: Arc<ExternalServiceManager>, store_endpoint: &str) -> Option<Self> {
+        let store_host = endpoint_host(store_endpoint)?.to_string();
+        Some(Self {
+            manager,
+            store_host,
+        })
     }
 }
 
@@ -149,7 +220,9 @@ impl crate::externalsvc::RestoreContainerNetwork for OverlayRestoreNetwork {
     }
 
     async fn await_routes(&self, container: &str) -> Result<(), String> {
-        self.manager.await_restore_container_routes(container).await
+        self.manager
+            .await_restore_container_routes(container, &self.store_host)
+            .await
     }
 }
 
@@ -158,41 +231,76 @@ mod tests {
     use super::*;
 
     /// `/proc/net/route` of a container on the app network and the overlay
-    /// (`10.210.0.0/24`, gateway `10.210.0.1`), before and after its peer
-    /// route to `10.211.0.0/24` was installed.
+    /// (`10.210.0.0/24`, gateway `10.210.0.1`), before any peer route.
     const WITHOUT_PEERS: &str =
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
 eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
 eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
 eth1\t0000D20A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
 
+    /// With the route to one peer, `10.211.0.0/24`, installed.
     fn with_peer() -> String {
         format!("{WITHOUT_PEERS}eth1\t0000D30A\t0100D20A\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
     }
 
     const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 210, 0, 1);
+    const STORE_ON_PEER: Ipv4Addr = Ipv4Addr::new(10, 211, 0, 7);
+    const STORE_ON_OTHER_PEER: Ipv4Addr = Ipv4Addr::new(10, 212, 0, 7);
 
     #[test]
-    fn a_peer_route_through_the_overlay_gateway_counts() {
-        assert!(routes_via(&with_peer(), GATEWAY));
+    fn the_route_to_the_stores_peer_counts() {
+        assert!(routes_to(&with_peer(), GATEWAY, STORE_ON_PEER));
+    }
+
+    /// Greptile on #2305: routes are installed one peer at a time, so a
+    /// route to another peer does not mean the store is reachable.
+    #[test]
+    fn a_route_to_another_peer_does_not_count() {
+        assert!(!routes_to(&with_peer(), GATEWAY, STORE_ON_OTHER_PEER));
     }
 
     /// Only the overlay's own subnet and the app network's routes: no peer
     /// is reachable yet.
     #[test]
-    fn a_container_without_peer_routes_does_not_route_over_the_overlay() {
-        assert!(!routes_via(WITHOUT_PEERS, GATEWAY));
+    fn a_container_without_peer_routes_does_not_reach_the_store() {
+        assert!(!routes_to(WITHOUT_PEERS, GATEWAY, STORE_ON_PEER));
     }
 
-    /// The default route through another gateway, or a malformed line,
-    /// never counts.
+    /// The default route, a route through another gateway, or a malformed
+    /// line, never counts.
     #[test]
-    fn the_default_route_and_garbage_do_not_count() {
-        let default_via_overlay = "Iface\tDestination\tGateway\n\
-eth1\t00000000\t0100D20A\t0003\n\
-eth1\tnot-hex\t0100D20A\n\
+    fn the_default_route_other_gateways_and_garbage_do_not_count() {
+        let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+eth1\t00000000\t0100D20A\t0003\t0\t0\t0\t00000000\n\
+eth0\t0000D30A\t010012AC\t0003\t0\t0\t0\t00FFFFFF\n\
+eth1\tnot-hex\t0100D20A\t0003\t0\t0\t0\t00FFFFFF\n\
 eth1\n";
-        assert!(!routes_via(default_via_overlay, GATEWAY));
-        assert!(!routes_via("", GATEWAY));
+        assert!(!routes_to(table, GATEWAY, STORE_ON_PEER));
+        assert!(!routes_to("", GATEWAY, STORE_ON_PEER));
+    }
+
+    #[test]
+    fn the_store_host_is_read_from_its_endpoint() {
+        assert_eq!(
+            endpoint_host("http://store.overlay.internal:9000"),
+            Some("store.overlay.internal")
+        );
+        assert_eq!(
+            endpoint_host("https://user:secret@10.211.0.7:9000/bucket?x=1"),
+            Some("10.211.0.7")
+        );
+        assert_eq!(
+            endpoint_host("store.overlay.internal"),
+            Some("store.overlay.internal")
+        );
+        assert_eq!(endpoint_host("http://"), None);
+    }
+
+    #[test]
+    fn the_first_ipv4_address_is_taken_from_getent() {
+        let getent = "10.211.0.7      STREAM store.overlay.internal\n\
+10.211.0.7      DGRAM\n";
+        assert_eq!(first_ipv4(getent), Some(STORE_ON_PEER));
+        assert_eq!(first_ipv4(""), None);
     }
 }

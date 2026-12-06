@@ -4109,11 +4109,14 @@ fn restore_container_network(
     reach: &temps_providers::services::ContainerS3Endpoint,
     mgr: &Arc<ExternalServiceManager>,
 ) -> Option<Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>> {
-    reach.is_overlay().then(|| {
-        Arc::new(temps_providers::services::OverlayRestoreNetwork::new(
-            mgr.clone(),
-        )) as Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>
-    })
+    let temps_providers::services::ContainerS3Endpoint::Overlay { endpoint } = reach else {
+        return None;
+    };
+    let network = temps_providers::services::OverlayRestoreNetwork::new(mgr.clone(), endpoint)?;
+    Some(Arc::new(network)
+        as Arc<
+            dyn temps_providers::externalsvc::RestoreContainerNetwork,
+        >)
 }
 
 /// A new-service restore failed after it started provisioning: remove
