@@ -13,36 +13,47 @@
 //! Temps does not redeploy those apps on its own: a redeploy restarts the
 //! user's workload, which is theirs to schedule. After every member change
 //! [`ExternalServiceManager::warn_linked_apps_holding_member_addresses`]
-//! names them in a warning instead, with what to do.
+//! names them instead, with what to do. A deployment does not record the
+//! variables it was given, so which kind an app holds is not known: while
+//! the endpoint is not served everywhere every linked app holds member
+//! addresses (a warning); while it is, only apps deployed before it was
+//! (an info line, naming every linked project).
+
+/// The linked projects of a cluster after a member change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkedAfterMemberChange {
+    /// Whether apps deployed now are given the stable primary endpoint.
+    pub endpoint_served: bool,
+    /// The slugs of the linked projects, sorted.
+    pub projects: Vec<String>,
+}
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait};
 use temps_entities::{project_services, projects};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::services::{ExternalServiceError, ExternalServiceManager};
 
 impl ExternalServiceManager {
-    /// The slugs of the projects linked to cluster `service_id` that were
-    /// given its members' addresses rather than its stable primary endpoint,
-    /// because the endpoint is not served on every node that runs apps now.
-    /// Empty when it is.
-    pub(super) async fn linked_apps_holding_member_addresses(
+    /// The projects linked to cluster `service_id`, and whether apps
+    /// deployed now are given its stable primary endpoint (served on every
+    /// node that runs apps) rather than its members' addresses.
+    pub(super) async fn linked_apps_after_member_change(
         &self,
         service_id: i32,
-    ) -> Result<Vec<String>, ExternalServiceError> {
+    ) -> Result<LinkedAfterMemberChange, ExternalServiceError> {
         let members = self.get_service_members(service_id).await?;
         let cluster_port = crate::externalsvc::postgres_role_reconciler::primary_endpoint_port(
             members.iter().map(|m| (m.role.as_str(), m.port)),
         );
-        if let Some(port) = cluster_port {
-            if self
-                .primary_endpoint_served_everywhere(&members, port)
-                .await
-            {
-                return Ok(Vec::new());
+        let endpoint_served = match cluster_port {
+            Some(port) => {
+                self.primary_endpoint_served_everywhere(&members, port)
+                    .await
             }
-        }
-        let slugs = projects::Entity::find()
+            None => false,
+        };
+        let projects = projects::Entity::find()
             .select_only()
             .column(projects::Column::Slug)
             .join(
@@ -56,31 +67,48 @@ impl ExternalServiceManager {
             .into_tuple::<String>()
             .all(self.db.as_ref())
             .await?;
-        Ok(slugs)
+        Ok(LinkedAfterMemberChange {
+            endpoint_served,
+            projects,
+        })
     }
 
     /// After a member of cluster `service_id` was added or removed (`change`),
-    /// warn which linked projects keep the old member list until redeployed.
-    /// Best effort: a failure to tell is logged, never returned.
+    /// say which linked projects may keep the old member list until
+    /// redeployed. Best effort: a failure to tell is logged, never returned.
     pub(super) async fn warn_linked_apps_holding_member_addresses(
         &self,
         service_id: i32,
         change: &'static str,
     ) {
-        match self.linked_apps_holding_member_addresses(service_id).await {
-            Ok(projects) if projects.is_empty() => debug!(
+        match self.linked_apps_after_member_change(service_id).await {
+            Ok(linked) if linked.projects.is_empty() => debug!(
                 service_id,
-                change,
-                "No linked app holds this cluster's member addresses after the member change"
+                change, "No project is linked to this cluster after the member change"
             ),
-            Ok(projects) => warn!(
+            Ok(LinkedAfterMemberChange {
+                endpoint_served: false,
+                projects,
+            }) => warn!(
                 service_id,
                 change,
                 projects = ?projects,
                 "These linked projects were given the cluster members' addresses, not its \
-                 stable primary endpoint, and keep the old member list until they are \
-                 redeployed: after a switchover they may find no writable member in it. \
-                 Redeploy them now, or serve the endpoint on every node that runs apps"
+                 stable primary endpoint, which is not served on every node that runs apps, \
+                 and keep the old member list until they are redeployed: after a switchover \
+                 they may find no writable member in it. Redeploy them now, or serve the \
+                 endpoint on every node that runs apps"
+            ),
+            Ok(LinkedAfterMemberChange {
+                endpoint_served: true,
+                projects,
+            }) => info!(
+                service_id,
+                change,
+                projects = ?projects,
+                "Linked projects deployed since the cluster's stable primary endpoint is \
+                 served on every node follow the member change; any of these deployed \
+                 before then keep the old member list until they are redeployed"
             ),
             Err(error) => warn!(
                 service_id,
@@ -100,6 +128,7 @@ mod tests {
 
     use sea_orm::{DatabaseBackend, MockDatabase, Value};
 
+    use super::LinkedAfterMemberChange;
     use crate::services::test_support::*;
 
     fn members_with_monitor_port() -> Vec<temps_entities::service_members::Model> {
@@ -129,7 +158,7 @@ mod tests {
     }
 
     /// A worker that does not serve the endpoint means the linked apps were
-    /// given member addresses: they are named, in one query.
+    /// given member addresses: they are named, in one query, as holding them.
     #[tokio::test]
     async fn apps_on_member_addresses_are_named_after_a_member_change() {
         let db = Arc::new(
@@ -145,11 +174,14 @@ mod tests {
         };
         manager.primary_endpoints.worker_serves(3, [6040]);
 
-        let projects = manager
-            .linked_apps_holding_member_addresses(7)
-            .await
-            .unwrap();
-        assert_eq!(projects, vec!["billing", "shop"]);
+        let linked = manager.linked_apps_after_member_change(7).await.unwrap();
+        assert_eq!(
+            linked,
+            LinkedAfterMemberChange {
+                endpoint_served: false,
+                projects: vec!["billing".to_string(), "shop".to_string()],
+            }
+        );
 
         drop(manager);
         let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
@@ -164,14 +196,16 @@ mod tests {
         );
     }
 
-    /// With the endpoint served everywhere the apps follow member changes on
-    /// their own: nobody is named and the links are not even read.
+    /// With the endpoint served everywhere, apps deployed since follow the
+    /// change; a deployment does not record what it was given, so the linked
+    /// projects are still named, for those deployed before.
     #[tokio::test]
-    async fn apps_on_the_endpoint_are_not_named() {
+    async fn with_the_endpoint_served_the_linked_projects_are_still_named() {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![members_with_monitor_port()])
                 .append_query_results(vec![worker_rows(&[3])])
+                .append_query_results(vec![slug_rows(&["shop"])])
                 .into_connection(),
         );
         let Some(manager) = mock_manager(db.clone()) else {
@@ -180,15 +214,14 @@ mod tests {
         };
         manager.primary_endpoints.worker_serves(3, [6040]);
 
-        let projects = manager
-            .linked_apps_holding_member_addresses(7)
-            .await
-            .unwrap();
-        assert!(projects.is_empty());
-
-        drop(manager);
-        let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
-        assert_eq!(db.into_transaction_log().len(), 2);
+        let linked = manager.linked_apps_after_member_change(7).await.unwrap();
+        assert_eq!(
+            linked,
+            LinkedAfterMemberChange {
+                endpoint_served: true,
+                projects: vec!["shop".to_string()],
+            }
+        );
     }
 
     /// A database error while loading the members is returned to the caller,
@@ -205,7 +238,7 @@ mod tests {
             return;
         };
         let error = manager
-            .linked_apps_holding_member_addresses(7)
+            .linked_apps_after_member_change(7)
             .await
             .expect_err("the members could not be loaded");
         assert!(error.to_string().contains("connection reset"), "{error}");

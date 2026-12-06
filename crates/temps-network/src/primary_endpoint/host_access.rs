@@ -37,6 +37,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use ipnet::Ipv4Net;
 use tracing::{debug, info, warn};
 
@@ -58,6 +59,10 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long one probe connection may take. Above the clients' own
 /// `PGCONNECT_TIMEOUT` would be pointless: they gave up by then.
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Probe connections open at once: one pass then takes at most
+/// `ceil(ports / PROBE_CONCURRENCY) * PROBE_CONNECT_TIMEOUT`.
+const PROBE_CONCURRENCY: usize = 8;
 
 /// The app network as the host firewall sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,31 +148,53 @@ async fn probe(docker: &bollard::Docker, network: &str, gateway: Ipv4Addr, ports
     else {
         return Probe::NoContainer;
     };
-    let mut unreachable = BTreeSet::new();
-    for port in ports {
-        let target = SocketAddr::new(gateway.into(), *port);
-        match crate::resolver_access::tcp_connect_in_process_netns(
+    let connect = |port: u16| {
+        crate::resolver_access::tcp_connect_in_process_netns(
             pid,
-            target,
+            SocketAddr::new(gateway.into(), port),
             PROBE_CONNECT_TIMEOUT,
         )
-        .await
-        {
+    };
+    match probe_ports(ports, connect).await {
+        Ok(unreachable) => Probe::Ran {
+            container,
+            unreachable,
+        },
+        Err(error) => Probe::NotRun {
+            reason: format!("from container {container}: {error}"),
+        },
+    }
+}
+
+/// Try `connect` on each of `ports`, [`PROBE_CONCURRENCY`] at a time, so a
+/// firewall dropping many ports does not hold the firewall upkeep for
+/// [`PROBE_CONNECT_TIMEOUT`] per port. The ports whose connection did not
+/// open, or the namespace error that means nothing was learnt.
+async fn probe_ports<F, Fut>(ports: &[u16], connect: F) -> Result<BTreeSet<u16>, NetnsConnectError>
+where
+    F: Fn(u16) -> Fut,
+    Fut: std::future::Future<Output = Result<(), NetnsConnectError>>,
+{
+    let outcomes: Vec<(u16, Result<(), NetnsConnectError>)> =
+        futures::stream::iter(ports.iter().copied())
+            .map(|port| {
+                let attempt = connect(port);
+                async move { (port, attempt.await) }
+            })
+            .buffer_unordered(PROBE_CONCURRENCY)
+            .collect()
+            .await;
+    let mut unreachable = BTreeSet::new();
+    for (port, outcome) in outcomes {
+        match outcome {
             Ok(()) => {}
             Err(NetnsConnectError::Connect { .. }) => {
-                unreachable.insert(*port);
+                unreachable.insert(port);
             }
-            Err(error @ NetnsConnectError::Namespace(_)) => {
-                return Probe::NotRun {
-                    reason: format!("from container {container}: {error}"),
-                }
-            }
+            Err(error @ NetnsConnectError::Namespace(_)) => return Err(error),
         }
     }
-    Probe::Ran {
-        container,
-        unreachable,
-    }
+    Ok(unreachable)
 }
 
 /// What the passes remember, to log each condition once and to know when
@@ -442,6 +469,58 @@ mod tests {
         let fresh = served_slot(&[6030]);
         ReachState::default().apply_probe(&fresh, &[6030], Probe::NoContainer, "", now);
         assert_eq!(fresh.listening_ports(), vec![6030]);
+    }
+
+    fn refused(port: u16) -> NetnsConnectError {
+        NetnsConnectError::Connect {
+            target: SocketAddr::new(Ipv4Addr::new(172, 20, 5, 1).into(), port),
+            source: std::io::Error::from(std::io::ErrorKind::TimedOut),
+        }
+    }
+
+    /// Ports are probed concurrently, so many dropped ports cost about one
+    /// timeout per PROBE_CONCURRENCY ports, not one per port, and each
+    /// dropped port is reported.
+    #[tokio::test]
+    async fn dropped_ports_are_probed_concurrently() {
+        let ports: Vec<u16> = (6010..6026).collect();
+        let started = Instant::now();
+        let unreachable = probe_ports(&ports, |port| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if port % 2 == 0 {
+                Err(refused(port))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .expect("the namespace was entered");
+        assert_eq!(
+            unreachable,
+            ports.iter().copied().filter(|port| port % 2 == 0).collect()
+        );
+        // 16 ports, 8 at a time: two rounds of 300 ms, not sixteen.
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A namespace that cannot be entered says nothing about the ports.
+    #[tokio::test]
+    async fn a_namespace_error_means_nothing_was_learnt() {
+        let outcome = probe_ports(&[6010, 6020], |port| async move {
+            if port == 6020 {
+                Err(NetnsConnectError::Namespace(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )))
+            } else {
+                Err(refused(port))
+            }
+        })
+        .await;
+        assert!(matches!(outcome, Err(NetnsConnectError::Namespace(_))));
     }
 
     #[test]
