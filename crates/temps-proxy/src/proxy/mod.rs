@@ -98,6 +98,35 @@ fn connect_retry_allowed(tries: usize, address_already_failed: bool) -> bool {
     tries == 0 || (tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed)
 }
 
+/// Records that `address` stopped answering on an established connection,
+/// and says whether to retry on another replica: once per request, and only
+/// while it has not already failed on this address (the request then has no
+/// other replica left to go to).
+fn dead_peer_retries(failed: &mut Vec<String>, tries: usize, address: String) -> bool {
+    let address_already_failed = failed.contains(&address);
+    failed.push(address);
+    tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed
+}
+
+/// TCP keep-alive on connections to replicas, so one whose host died
+/// without a reset fails within seconds instead of when the node is marked
+/// offline: probes start after 5 s idle, every 2 s, and the connection is
+/// closed after 3 unanswered. On Linux, data a dead host never acknowledges
+/// fails the connection after 5 s (`TCP_USER_TIMEOUT`): a request written on
+/// a pooled connection to it errors out instead of hanging. A live host
+/// acknowledges both in milliseconds however slow its application is, so
+/// neither cuts a slow response or a long-lived stream. One small probe per
+/// idle pooled connection every few seconds; nothing per request.
+fn upstream_tcp_keepalive() -> pingora_core::protocols::l4::ext::TcpKeepalive {
+    pingora_core::protocols::l4::ext::TcpKeepalive {
+        idle: std::time::Duration::from_secs(5),
+        interval: std::time::Duration::from_secs(2),
+        count: 3,
+        #[cfg(target_os = "linux")]
+        user_timeout: std::time::Duration::from_secs(5),
+    }
+}
+
 /// Records that `address` refused a connection, and says whether to try again.
 fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: String) -> bool {
     let address_already_failed = failed.contains(&address);
@@ -4718,6 +4747,13 @@ impl ProxyHttp for LoadBalancer {
         // Close idle pooled connections after the same window to avoid stale
         // keep-alive reuse.
         peer.options.idle_timeout = io_timeout;
+        // A replica's node that dies sends no reset: without this a pooled
+        // connection to it, and a request written on one, waits until the
+        // node is marked offline. Keep-alive and the user timeout find the
+        // dead host within seconds; `error_while_proxy` then takes the
+        // replica out of rotation and retries an idempotent request on
+        // another one.
+        peer.options.tcp_keepalive = Some(upstream_tcp_keepalive());
 
         // Populate context with upstream information
         let addr = peer.address();
@@ -4732,6 +4768,47 @@ impl ProxyHttp for LoadBalancer {
         }
 
         Ok(peer)
+    }
+
+    /// Pingora's default retry policy, except that an error showing the
+    /// replica's host is gone (a pooled connection reused after its node
+    /// died, see [`upstream_tcp_keepalive`]) takes the replica out of
+    /// rotation and, for an idempotent request whose body can be replayed,
+    /// retries once on another replica.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut PingoraSession,
+        e: Box<Error>,
+        ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let dead_peer =
+            outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
+        let mut e = e.more_context(format!("Peer: {}", peer));
+        let replayable = session.req_header().method.is_idempotent()
+            && !session.as_ref().retry_buffer_truncated();
+        if !replayable {
+            e.set_retry(false);
+        } else if dead_peer {
+            ctx.replica_in_flight.take();
+            let retry = dead_peer_retries(
+                &mut ctx.failed_upstreams,
+                ctx.upstream_connect_tries,
+                peer.address().to_string(),
+            );
+            if retry {
+                ctx.upstream_connect_tries += 1;
+                debug!(
+                    "Upstream host stopped answering (try {}), retrying on another replica: {:?}",
+                    ctx.upstream_connect_tries, e
+                );
+            }
+            e.set_retry(retry);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        e
     }
 
     fn fail_to_connect(

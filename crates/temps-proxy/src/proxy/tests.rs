@@ -3671,11 +3671,42 @@ mod client_fingerprint_tests {
 #[cfg(test)]
 mod upstream_retry_tests {
     use super::{
-        connect_failure_retries, connect_retry_allowed, enable_http1_pipelining,
-        MAX_UPSTREAM_CONNECT_RETRIES,
+        connect_failure_retries, connect_retry_allowed, dead_peer_retries, enable_http1_pipelining,
+        upstream_tcp_keepalive, MAX_UPSTREAM_CONNECT_RETRIES,
     };
     use pingora_proxy::Session;
     use tokio::io::AsyncWriteExt;
+
+    /// The reported failure: a request on a pooled connection to a replica
+    /// whose node had died failed instead of going to another replica. It
+    /// is retried on another one, never twice on the same address, and the
+    /// failed address is remembered so selection avoids it.
+    #[test]
+    fn a_dead_replica_on_a_pooled_connection_is_retried_elsewhere_once() {
+        let mut failed = Vec::new();
+        assert!(dead_peer_retries(&mut failed, 0, "10.0.0.1:80".into()));
+        assert_eq!(failed, vec!["10.0.0.1:80".to_string()]);
+        assert!(!dead_peer_retries(&mut failed, 1, "10.0.0.1:80".into()));
+        assert!(!dead_peer_retries(
+            &mut Vec::new(),
+            MAX_UPSTREAM_CONNECT_RETRIES,
+            "10.0.0.2:80".into()
+        ));
+    }
+
+    /// A dead host is noticed in seconds, not when its node is marked
+    /// offline 90 s later.
+    #[test]
+    fn upstream_keepalive_finds_a_dead_host_within_seconds() {
+        let keepalive = upstream_tcp_keepalive();
+        let idle_failure = keepalive.idle + keepalive.interval * keepalive.count as u32;
+        assert!(
+            idle_failure <= std::time::Duration::from_secs(15),
+            "{idle_failure:?}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(keepalive.user_timeout <= std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn the_first_retry_always_runs_for_a_stale_pooled_connection() {

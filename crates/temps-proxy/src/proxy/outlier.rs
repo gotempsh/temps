@@ -10,17 +10,66 @@
 //! replica's atomics and allocate nothing unless a replica is ejected.
 
 use pingora::{Error, ErrorType};
-use temps_routes::replica_policy::{ConnectFailureOutcome, InFlightGuard};
+use temps_routes::replica_policy::{ConnectFailureKind, ConnectFailureOutcome, InFlightGuard};
 use tracing::warn;
 
-/// A new connection to the replica could not be made at all. TLS and
-/// socket-setup errors are left out: they say nothing about whether the
-/// replica is up.
-fn is_replica_down(error: &Error) -> bool {
-    matches!(
-        error.etype(),
-        ErrorType::ConnectRefused | ErrorType::ConnectTimedout | ErrorType::ConnectNoRoute
-    )
+/// What a failed connect says about the replica. TLS and socket-setup
+/// errors are left out: they say nothing about whether the replica is up.
+fn connect_failure_kind(error: &Error) -> Option<ConnectFailureKind> {
+    match error.etype() {
+        ErrorType::ConnectRefused => Some(ConnectFailureKind::Refused),
+        ErrorType::ConnectTimedout | ErrorType::ConnectNoRoute => {
+            Some(ConnectFailureKind::Unreachable)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an error on an established connection means the replica's host
+/// stopped answering: the kernel gave up on unacknowledged data or on
+/// keep-alive probes (`ETIMEDOUT`, see `upstream_tcp_keepalive`), or the
+/// host or its network became unreachable. A slow application is not one:
+/// the proxy's own read timeout is `ReadTimedout`, and a closed or reset
+/// connection is a live host answering.
+fn is_dead_peer(error: &Error) -> bool {
+    if !matches!(error.etype(), ErrorType::ReadError | ErrorType::WriteError) {
+        return false;
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = error
+        .cause
+        .as_deref()
+        .map(|c| c as &(dyn std::error::Error + 'static));
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+            );
+        }
+        cause = current.source();
+    }
+    false
+}
+
+fn record(
+    replica: &InFlightGuard,
+    peer_address: &impl std::fmt::Display,
+    error: &Error,
+    kind: ConnectFailureKind,
+) -> ConnectFailureOutcome {
+    let outcome = replica.state().record_connect_failure(kind);
+    if let ConnectFailureOutcome::Ejected(backoff) = outcome {
+        warn!(
+            upstream = %peer_address,
+            ejected_for_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+            error = ?error.etype(),
+            kind = ?kind,
+            "Replica taken out of rotation after failed connects; it gets one request again when the ejection runs out"
+        );
+    }
+    outcome
 }
 
 /// Called from `fail_to_connect` with the replica the request was given.
@@ -30,19 +79,29 @@ pub(super) fn record_connect_failure(
     error: &Error,
 ) -> Option<ConnectFailureOutcome> {
     let replica = replica?;
-    if !is_replica_down(error) {
+    let kind = connect_failure_kind(error)?;
+    Some(record(replica, peer_address, error, kind))
+}
+
+/// Called from `error_while_proxy`: a connection that was made (often a
+/// pooled one, reused after its replica's node died) failed in a way only a
+/// dead host produces. Counted like an unreachable connect, so the replica
+/// leaves rotation instead of every request reusing a connection to it.
+pub(super) fn record_dead_peer(
+    replica: Option<&InFlightGuard>,
+    peer_address: &impl std::fmt::Display,
+    error: &Error,
+) -> Option<ConnectFailureOutcome> {
+    let replica = replica?;
+    if !is_dead_peer(error) {
         return None;
     }
-    let outcome = replica.state().record_connect_failure();
-    if let ConnectFailureOutcome::Ejected(backoff) = outcome {
-        warn!(
-            upstream = %peer_address,
-            ejected_for_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
-            error = ?error.etype(),
-            "Replica taken out of rotation after failed connects; it gets one request again when the ejection runs out"
-        );
-    }
-    Some(outcome)
+    Some(record(
+        replica,
+        peer_address,
+        error,
+        ConnectFailureKind::Unreachable,
+    ))
 }
 
 /// Called from `connected_to_upstream`. A reused pooled connection proves
@@ -76,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_and_unroutable_replicas_count_but_tls_errors_do_not() {
+    fn tls_errors_do_not_count() {
         let state = Arc::new(ReplicaState::default());
         let guard = InFlightGuard::acquire(state.clone());
         for _ in 0..OUTLIER_CONSECUTIVE_CONNECT_FAILURES * 2 {
@@ -90,18 +149,79 @@ mod tests {
             );
         }
         assert!(!state.out_of_rotation());
-        record_connect_failure(
-            Some(&guard),
-            &"10.0.0.2:3000",
-            &Error::new(ErrorType::ConnectTimedout),
-        );
-        record_connect_failure(
-            Some(&guard),
-            &"10.0.0.2:3000",
-            &Error::new(ErrorType::ConnectNoRoute),
-        );
+    }
+
+    /// A node that died answers nothing: one timed-out or unroutable connect
+    /// takes its replica out of rotation, where a refused one takes three.
+    #[test]
+    fn one_timed_out_or_unroutable_connect_ejects() {
+        for etype in [ErrorType::ConnectTimedout, ErrorType::ConnectNoRoute] {
+            let state = Arc::new(ReplicaState::default());
+            let guard = InFlightGuard::acquire(state.clone());
+            let outcome =
+                record_connect_failure(Some(&guard), &"10.0.0.2:3000", &Error::new(etype.clone()));
+            assert!(
+                matches!(outcome, Some(ConnectFailureOutcome::Ejected(_))),
+                "{etype:?}"
+            );
+            assert!(state.out_of_rotation(), "{etype:?}");
+        }
+        let state = Arc::new(ReplicaState::default());
+        let guard = InFlightGuard::acquire(state.clone());
         record_connect_failure(Some(&guard), &"10.0.0.2:3000", &refused());
+        assert!(!state.out_of_rotation(), "one refusal is not enough");
+    }
+
+    fn io_error(etype: ErrorType, kind: std::io::ErrorKind) -> Box<Error> {
+        Error::because(etype, "upstream", std::io::Error::from(kind))
+    }
+
+    /// A pooled connection reused after its replica's node died: the kernel
+    /// gives up on the unacknowledged request (`TCP_USER_TIMEOUT`) and the
+    /// replica leaves rotation. A slow application, a closed connection and
+    /// the proxy's own read timeout do not count.
+    #[test]
+    fn only_a_dead_host_on_an_established_connection_ejects() {
+        let state = Arc::new(ReplicaState::default());
+        let guard = InFlightGuard::acquire(state.clone());
+        for error in [
+            Error::new(ErrorType::ReadTimedout),
+            Error::new(ErrorType::ConnectionClosed),
+            io_error(ErrorType::ReadError, std::io::ErrorKind::ConnectionReset),
+            io_error(ErrorType::WriteError, std::io::ErrorKind::BrokenPipe),
+            io_error(ErrorType::H1Error, std::io::ErrorKind::TimedOut),
+        ] {
+            assert_eq!(
+                record_dead_peer(Some(&guard), &"10.0.0.2:3000", &error),
+                None,
+                "{error}"
+            );
+        }
+        assert!(!state.out_of_rotation());
+        let outcome = record_dead_peer(
+            Some(&guard),
+            &"10.0.0.2:3000",
+            &io_error(ErrorType::ReadError, std::io::ErrorKind::TimedOut),
+        );
+        assert!(matches!(outcome, Some(ConnectFailureOutcome::Ejected(_))));
         assert!(state.out_of_rotation());
+
+        let state = Arc::new(ReplicaState::default());
+        let guard = InFlightGuard::acquire(state.clone());
+        record_dead_peer(
+            Some(&guard),
+            &"10.0.0.2:3000",
+            &io_error(ErrorType::WriteError, std::io::ErrorKind::HostUnreachable),
+        );
+        assert!(state.out_of_rotation());
+        assert_eq!(
+            record_dead_peer(
+                None,
+                &"10.0.0.2:3000",
+                &io_error(ErrorType::ReadError, std::io::ErrorKind::TimedOut)
+            ),
+            None
+        );
     }
 
     #[test]
