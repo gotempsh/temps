@@ -158,6 +158,22 @@ pub enum RestoreError {
         reason: String,
     },
 
+    /// A new-service restore failed, and a helper that may still write into
+    /// the service it created could not be confirmed stopped. What it created
+    /// is kept and the run stays active, holding the name, until it is.
+    #[error(
+        "Restore run {restore_run_id} failed ({failure}), and a restore helper writing into the \
+         new service '{service_name}' could not be confirmed stopped ({reason}). Its container \
+         and volume were kept and the run stays active so no other restore reuses the name; the \
+         next server start retries stopping the helper."
+    )]
+    NewServiceHelpersNotStopped {
+        restore_run_id: i32,
+        service_name: String,
+        reason: String,
+        failure: Box<RestoreError>,
+    },
+
     #[error("Restore run {restore_run_id} cannot be cancelled in phase '{phase}': {reason}")]
     RestoreNotCancellable {
         restore_run_id: i32,
@@ -3049,6 +3065,17 @@ async fn run_restore_worker(
                 }
             }
         }
+        // A failed new-service restore whose helper could not be stopped:
+        // the run keeps holding the service until the next start fences it.
+        Ok(Err(kept @ RestoreError::NewServiceHelpersNotStopped { .. })) => {
+            error!("{}", kept);
+            telemetry.report(restore_outcome_event(
+                mode_label,
+                started.elapsed(),
+                Err(kept.to_string()),
+            ));
+            return Err(kept);
+        }
         Ok(result) => result,
         Err(join_error) => {
             match settle_crashed_run(&db, run_id, &fence, join_error.to_string()).await {
@@ -4051,7 +4078,9 @@ async fn teardown_new_service(
     new_name: &str,
     service_type: ServiceType,
 ) -> super::restore_cancel::CancelCleanup {
-    fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
+    // A failure is logged by the fence; the cancellation reports what the
+    // teardown then finds.
+    let _fenced = fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
     let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
     super::restore_cancel::teardown_cancelled_new_service(
         db,
@@ -4064,13 +4093,13 @@ async fn teardown_new_service(
 }
 
 /// Stop any restore helper still writing into the half-created new service
-/// before it is removed.
+/// before it is removed. `Err` carries why one could not be confirmed stopped.
 async fn fence_new_service_helpers(
     mgr: &Arc<ExternalServiceManager>,
     run_id: i32,
     new_name: &str,
     service_type: ServiceType,
-) {
+) -> Result<(), String> {
     use super::restore_reconcile::RestoreHelperFence;
 
     let fence = super::restore_reconcile::ManagerRestoreFence::new(mgr.clone());
@@ -4079,12 +4108,13 @@ async fn fence_new_service_helpers(
         service_type: service_type.to_string(),
         imported_container: None,
     };
-    if let Err(e) = fence.fence(&fence_target).await {
+    fence.fence(&fence_target).await.map(|_| ()).map_err(|e| {
         warn!(
             "Restore run {} stopping: could not stop restore helpers for '{}': {}",
             run_id, new_name, e
         );
-    }
+        e.to_string()
+    })
 }
 
 /// Stop a cancelled new-service restore: fence any helper still writing into
@@ -4175,25 +4205,59 @@ async fn fail_new_service(
     if keeps_new_service(&error) {
         return error;
     }
-    fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
+    let fenced = fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
     let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
-    remove_failed_new_service(
+    settle_failed_new_service(
         db,
         &manager,
         &manager,
         run_id,
         new_name,
         service_type,
+        fenced,
         error,
     )
     .await
 }
 
-/// Whether a failed new-service restore must keep what it created: a staged
-/// download that could not be confirmed stopped may still write into the
-/// service, and the run keeps holding it until it is.
+/// Whether a failed new-service restore must keep what it created: a helper
+/// that could not be confirmed stopped may still write into the service, and
+/// the run keeps holding it until it is.
 fn keeps_new_service(error: &RestoreError) -> bool {
-    matches!(error, RestoreError::StagedRestoreStillRunning { .. })
+    matches!(
+        error,
+        RestoreError::StagedRestoreStillRunning { .. }
+            | RestoreError::NewServiceHelpersNotStopped { .. }
+    )
+}
+
+/// What a failed new-service restore does once it tried to stop its helpers
+/// (`fenced`): removes what it created when they are stopped, and otherwise
+/// keeps it, the run staying active, since a surviving helper could still
+/// write into it or race another restore reusing the name.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the removal's collaborators are injected so tests can fake them"
+)]
+async fn settle_failed_new_service<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    teardown: &dyn super::restore_cancel::UnpersistedServiceTeardown,
+    probe: &dyn super::restore_cancel::NewServiceResourceProbe,
+    run_id: i32,
+    new_name: &str,
+    service_type: ServiceType,
+    fenced: Result<(), String>,
+    error: RestoreError,
+) -> RestoreError {
+    if let Err(reason) = fenced {
+        return RestoreError::NewServiceHelpersNotStopped {
+            restore_run_id: run_id,
+            service_name: new_name.to_string(),
+            reason,
+            failure: Box::new(error),
+        };
+    }
+    remove_failed_new_service(conn, teardown, probe, run_id, new_name, service_type, error).await
 }
 
 /// The removal half of [`fail_new_service`], once its helpers are fenced:
@@ -9612,6 +9676,60 @@ mod tests {
         );
     }
 
+    /// A helper that could not be stopped may still write into the new
+    /// service: nothing is removed, and the failure keeps the run active,
+    /// saying both what failed and why the service was kept.
+    #[tokio::test]
+    async fn a_failed_new_service_restore_whose_helper_survives_keeps_the_service() {
+        let teardown = FakeNewServiceTeardown::new(Ok(()), Vec::new());
+
+        let error = settle_failed_new_service(
+            &no_registered_service(),
+            &teardown,
+            &teardown,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            Err("docker unreachable".to_string()),
+            RestoreError::Internal {
+                reason: "backup-fetch exited with status 1".to_string(),
+            },
+        )
+        .await;
+
+        assert!(teardown.removed().is_empty(), "nothing is removed");
+        assert!(keeps_new_service(&error), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("backup-fetch exited"), "{message}");
+        assert!(message.contains("docker unreachable"), "{message}");
+        assert!(message.contains("'orders-copy'"), "{message}");
+        assert!(message.contains("the run stays active"), "{message}");
+    }
+
+    /// Helpers stopped: the failure removes what it created, as before.
+    #[tokio::test]
+    async fn a_failed_new_service_restore_with_its_helpers_stopped_removes_the_service() {
+        let db = no_registered_service();
+        let teardown = FakeNewServiceTeardown::new(Ok(()), Vec::new());
+
+        let error = settle_failed_new_service(
+            &db,
+            &teardown,
+            &teardown,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            Ok(()),
+            RestoreError::Internal {
+                reason: "backup-fetch exited with status 1".to_string(),
+            },
+        )
+        .await;
+
+        assert_eq!(teardown.removed(), vec!["orders-copy".to_string()]);
+        assert!(!keeps_new_service(&error), "{error:?}");
+    }
+
     /// A removal Docker refuses, or one that leaves something behind, is
     /// reported with what to remove by hand, never as a clean failure.
     #[tokio::test]
@@ -9707,7 +9825,17 @@ mod tests {
 
     /// Only a staged download that may still be writing keeps the service.
     #[test]
-    fn only_a_staged_restore_still_running_keeps_the_new_service() {
+    fn only_a_helper_not_confirmed_stopped_keeps_the_new_service() {
+        assert!(keeps_new_service(
+            &RestoreError::NewServiceHelpersNotStopped {
+                restore_run_id: 11,
+                service_name: "orders-copy".to_string(),
+                reason: "docker unreachable".to_string(),
+                failure: Box::new(RestoreError::Internal {
+                    reason: "exec failed".to_string(),
+                }),
+            }
+        ));
         assert!(keeps_new_service(
             &RestoreError::StagedRestoreStillRunning {
                 restore_run_id: 11,

@@ -2009,6 +2009,46 @@ async fn a_restore_network_is_joined_only_during_its_restore() {
     );
 }
 
+/// Reported in review: a rollback after a failed restore recreated the
+/// original container through the same path, so a network that failed the
+/// restore kept the original stopped too. The rollback joins nothing, and
+/// the restore's network is back once it ends.
+#[tokio::test]
+async fn a_rollback_does_not_join_the_restores_network() {
+    let service = unreachable_docker_service("restore-network-rollback");
+    let network = Arc::new(RecordingRestoreNetwork::default());
+
+    service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            async {
+                service
+                    .without_restore_network(service.join_restore_network("postgres-original"))
+                    .await
+                    .expect("nothing to join during a rollback");
+                service
+                    .join_restore_network("postgres-restored")
+                    .await
+                    .expect("the restore's network is back");
+            },
+        )
+        .await;
+
+    let containers: Vec<_> = network
+        .steps()
+        .await
+        .into_iter()
+        .map(|(_, container, _)| container)
+        .collect();
+    assert_eq!(
+        containers,
+        vec![
+            "postgres-restored".to_string(),
+            "postgres-restored".to_string()
+        ]
+    );
+}
+
 /// A container that cannot join fails the restore with the container and
 /// the reason, and the network is still forgotten afterwards.
 #[tokio::test]

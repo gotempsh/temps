@@ -146,6 +146,11 @@ impl From<RestoreError> for Problem {
             RestoreError::StagedRestoreStillRunning { restore_run_id, .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Restore download still active")
                 .with_detail(format!("The staged download for restore run {restore_run_id} could not be confirmed stopped.")),
+            RestoreError::NewServiceHelpersNotStopped { restore_run_id, ref service_name, .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Restore helper still active")
+                .with_detail(format!(
+                    "Restore run {restore_run_id} failed and a helper writing into the new service '{service_name}' could not be confirmed stopped; the service is kept until it is."
+                )),
             RestoreError::Encryption { .. } => restore_internal_problem("Could not read or protect restore settings", &error),
             RestoreError::ExternalService { .. } => restore_internal_problem("Database service restore failed", &error),
             RestoreError::Internal { .. } => restore_internal_problem("Restore worker state is inconsistent", &error),
@@ -1538,6 +1543,23 @@ mod tests {
         }
         .into();
         assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_kept_new_service_is_a_conflict_naming_the_run_and_service() {
+        let problem: Problem = RestoreError::NewServiceHelpersNotStopped {
+            restore_run_id: 3,
+            service_name: "orders-copy".into(),
+            reason: "docker unreachable".into(),
+            failure: Box::new(RestoreError::Internal {
+                reason: "exec failed".into(),
+            }),
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Restore run 3"), "{detail}");
+        assert!(detail.contains("'orders-copy'"), "{detail}");
     }
 
     #[test]

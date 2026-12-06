@@ -1064,6 +1064,8 @@ pub struct RestoreContext<'a> {
 /// starting it, including one rebuilt after the data swap (it starts straight
 /// into recovery, which fetches WAL from the store), then
 /// [`Self::await_routes`] once it runs, before anything in it reads the store.
+/// Routes can only be confirmed once the container runs, so recovery is
+/// held at [`RESTORE_STORE_ROUTED_MARKER`] until they are.
 #[async_trait]
 pub trait RestoreContainerNetwork: Send + Sync {
     /// Attach `container`, created or running. A container already attached
@@ -1071,9 +1073,18 @@ pub trait RestoreContainerNetwork: Send + Sync {
     async fn attach(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
 
     /// Return once the running `container` routes to the backup's store
-    /// over the network.
+    /// over the network, having written [`RESTORE_STORE_ROUTED_MARKER`] in
+    /// it.
     async fn await_routes(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
 }
+
+/// Written in a restore's container by
+/// [`RestoreContainerNetwork::await_routes`] once it routes to the backup's
+/// store. A server that starts straight into recovery runs its
+/// `restore_command` before the routes can be confirmed; that command waits
+/// for this file, so a store not yet reachable is never read as the end of
+/// the WAL archive. Under `/tmp`, so a recreated container starts without it.
+pub const RESTORE_STORE_ROUTED_MARKER: &str = "/tmp/temps-restore-store-routed";
 
 /// The failure of a source behind a [`RestoreNetworkError`].
 pub type RestoreNetworkSource = Box<dyn std::error::Error + Send + Sync>;
@@ -1137,6 +1148,16 @@ pub enum RestoreNetworkError {
         gateway: std::net::Ipv4Addr,
         network: String,
         waited_secs: u64,
+    },
+    #[error(
+        "Container '{container}' routes to the backup's store, but recording that in it \
+         ({marker}) failed, so its recovery would not fetch WAL: {source}"
+    )]
+    RoutedMarkerUnwritten {
+        container: String,
+        marker: &'static str,
+        #[source]
+        source: RestoreNetworkSource,
     },
 }
 

@@ -99,6 +99,21 @@ impl PostgresService {
         outcome
     }
 
+    /// Run `work` (a rollback putting the original data back) with the
+    /// restore's network set aside: what it recreates reads nothing from the
+    /// backup's store and must start as it did before the restore.
+    pub(crate) async fn without_restore_network<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let network = self.restore_network.write().await.take();
+        let outcome = work.await;
+        if network.is_some() {
+            *self.restore_network.write().await = network;
+        }
+        outcome
+    }
+
     /// Attach `container` to the restore's network before it starts
     /// ([`crate::externalsvc::RestoreContainerNetwork::attach`]). Nothing to
     /// do outside a restore that needs one.

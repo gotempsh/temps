@@ -175,7 +175,16 @@ impl ExternalServiceManager {
                             gateway = %gateway,
                             "The restore's container routes to the store over the overlay"
                         );
-                        return Ok(());
+                        // Releases a recovery already waiting on it.
+                        let marker = crate::externalsvc::RESTORE_STORE_ROUTED_MARKER;
+                        return exec(vec!["touch".to_string(), marker.to_string()])
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| RestoreNetworkError::RoutedMarkerUnwritten {
+                                container: container.to_string(),
+                                marker,
+                                source: Box::new(error),
+                            });
                     }
                     Ok(_) => {}
                     Err(error) => {
