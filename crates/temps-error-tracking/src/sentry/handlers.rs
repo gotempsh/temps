@@ -2431,9 +2431,11 @@ mod tests {
 
         // The report commits at ingest; the error is only spooled, so a
         // failing error store no longer fails the envelope. The digester
-        // keeps the event until the store is back, then ingest reopens.
+        // keeps the event until the store is back, then ingest reopens. The
+        // store fails as a server refusing connections does (57P03); a lost
+        // race (40001) is retried instead and never stalls ingest.
         let mixed = format!("{{\"event_id\":\"4234567890abcdef1234567890abcdef\"}}\n{report}{{\"type\":\"event\"}}\n{{\"message\":\"Synthetic partial outcome\",\"platform\":\"javascript\",\"level\":\"error\"}}\n");
-        ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_error_after_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic error abort' USING ERRCODE='40001'; END $$; CREATE TRIGGER synthetic_error_after_outcome BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_error_after_outcome()").await.unwrap();
+        ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_error_after_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic error abort' USING ERRCODE='57P03'; END $$; CREATE TRIGGER synthetic_error_after_outcome BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_error_after_outcome()").await.unwrap();
         let accepted = server.post(&url).text(mixed.clone()).await;
         accepted.assert_status_ok();
         assert_eq!(
