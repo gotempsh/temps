@@ -50,6 +50,8 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
+pub mod host_access;
+
 /// The host name apps use for their node's primary endpoints. The node's
 /// container runtime maps it to the node's app-network gateway in every app
 /// container's `/etc/hosts`. `.internal` is reserved for private use, so it
@@ -354,6 +356,12 @@ pub struct NodeEndpointSlot {
     /// process holds, or that the node was not told about yet, is not
     /// among them, so apps must not be given its endpoint.
     listening: Arc<Mutex<BTreeSet<u16>>>,
+    /// Ports the forwarder listens on that a container on the app network
+    /// could not connect to (a host firewall drops them; see
+    /// [`host_access`]). They are not reported as served, so apps are given
+    /// the members' addresses instead of waiting out a connect timeout on
+    /// every new connection.
+    unreachable: Arc<Mutex<BTreeSet<u16>>>,
     /// Whether this node enforces network policy now. A connection the
     /// forwarder opens from the host would not be checked against the app's
     /// policy, so while this holds the forwarder serves nothing, whatever
@@ -370,6 +378,7 @@ impl Default for NodeEndpointSlot {
         Self {
             state: watch::Sender::new(EndpointState::Pending),
             listening: Arc::new(Mutex::new(BTreeSet::new())),
+            unreachable: Arc::new(Mutex::new(BTreeSet::new())),
             policy_enforced: watch::Sender::new(false),
             policy_applied: watch::Sender::new(false),
         }
@@ -431,8 +440,19 @@ impl NodeEndpointSlot {
         .is_ok()
     }
 
-    /// The ports this node's forwarder listens on now.
+    /// The ports this node serves its endpoints on now: those the forwarder
+    /// listens on, less any containers were found unable to reach.
     pub fn listening_ports(&self) -> Vec<u16> {
+        let unreachable = self.unreachable_ports();
+        self.bound_ports()
+            .into_iter()
+            .filter(|port| !unreachable.contains(port))
+            .collect()
+    }
+
+    /// Every port the forwarder listens on, reachable or not: what the host
+    /// firewall must let containers through to.
+    pub fn bound_ports(&self) -> Vec<u16> {
         self.listening
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -443,12 +463,23 @@ impl NodeEndpointSlot {
 
     /// Whether this node serves the endpoint on `port` now.
     pub fn listens_on(&self, port: u16) -> bool {
-        self.current().is_some()
-            && self
-                .listening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&port)
+        self.current().is_some() && self.listening_ports().contains(&port)
+    }
+
+    /// Record the ports containers could not reach on the last probe.
+    pub fn set_unreachable(&self, ports: impl IntoIterator<Item = u16>) {
+        *self
+            .unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ports.into_iter().collect();
+    }
+
+    /// The ports containers could not reach on the last probe.
+    pub fn unreachable_ports(&self) -> BTreeSet<u16> {
+        self.unreachable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn set_listening(&self, ports: impl IntoIterator<Item = u16>) {
@@ -511,6 +542,17 @@ pub enum PrimaryEndpointError {
          (Docker runs in a VM or on another host), so containers cannot reach a listener here"
     )]
     GatewayNotLocal { network: String, gateway: IpAddr },
+
+    #[error("Docker network '{network}' uses the '{driver}' driver, not a bridge the host firewall can name")]
+    NotABridge { network: String, driver: String },
+
+    #[error(
+        "Docker network '{network}' names no bridge interface (no id and no bridge name option)"
+    )]
+    NoBridgeInterface { network: String },
+
+    #[error("Docker network '{network}' cannot be described for the host firewall: {reason}")]
+    InvalidBridge { network: String, reason: String },
 }
 
 /// Whether the forwarder can listen on `gateway`, the app network's
@@ -573,11 +615,17 @@ pub async fn app_network_gateway(
 /// the gateway of Docker network `network` (retrying until Docker answers),
 /// listen there, publish the address in `slot` for the container runtime,
 /// and serve `endpoints`.
+///
+/// Beside it, [`host_access::keep_reachable`] keeps the host firewall open
+/// from the app network to every port it listens on, under
+/// `firewall_owner` (an endpoints owner), and checks from inside a
+/// container that they are reachable.
 pub fn spawn_node_endpoints(
     docker: Arc<bollard::Docker>,
     network: String,
     slot: NodeEndpointSlot,
     endpoints: watch::Receiver<Vec<PrimaryEndpoint>>,
+    firewall_owner: crate::resolver_access::ResolverAccessOwner,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut delay = Duration::from_secs(1);
@@ -622,6 +670,13 @@ pub fn spawn_node_endpoints(
         );
         slot.publish(EndpointState::Served(listen));
         let _clear = ClearSlotOnDrop(slot.clone());
+        let access = tokio::spawn(host_access::keep_reachable(
+            docker.clone(),
+            network.clone(),
+            firewall_owner,
+            slot.clone(),
+        ));
+        let _access = AbortOnDrop(access);
         manage(listen, endpoints, ForwarderSettings::default(), Some(slot)).await;
     })
 }
