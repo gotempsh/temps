@@ -1,0 +1,272 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# ADR-126: Analytics that join Temps' own signals, as an API agents can use
+
+**Status:** Proposed — 2026-12-06
+**Date:** 2026-12-06
+
+**Amends:** [ADR-109](./109-web-analytics-gaps-against-plausible.md) D5 (the person view and deletion) and D8 (traffic alerts)
+**Amends:** [ADR-110](./110-product-analytics-gaps-against-posthog.md) D2 (experiments gain safety checks and an automatic stop)
+
+Related: ADR-012 (ClickHouse analytics backend), ADR-087 (autofix incidents,
+numbered 054 before the renumbering), ADR-108 (log alerts, whose series
+source this reuses), ADR-111 (error tracking).
+
+## Context
+
+ADR-109 and ADR-110 measure Temps against standalone analytics products and
+list what is missing. That framing undersells the one thing a standalone tool
+cannot do. Temps runs the deploys, the backend, error tracking, traces,
+revenue, feature flags, session replay, email and the AI gateway of the same
+app, and most of the joins are already in the data:
+
+- analytics `events` carry `deployment_id`;
+- `error_events`, `session_replay_sessions` and `proxy_logs` carry the
+  analytics `visitor_id`;
+- `proxy_logs`, `error_events` and `revenue_events` share a `trace_id`
+  (`m20260502_000001_add_observe_correlation`);
+- `flag_exposure` events record which variant a visitor saw (ADR-110 D3);
+- visitors carry the app's own `user_id` and traits (ADR-109 D4).
+
+The questions people actually ask ("did yesterday's deploy hurt signups?",
+"which error costs us paying customers?", "why did conversions drop?") are
+joins across those signals. Today each lives on its own screen and nothing
+answers the question directly.
+
+The audience is as much an AI agent as a person. An agent cannot click
+through five screens; it needs one endpoint per question, with a typed
+answer, a stable operation id, a description that says what it answers, and
+a statement of what is missing when the answer is incomplete.
+
+## Decision
+
+### D1. One crate, API only, read through the existing services
+
+The features live in a new crate, `temps-insights` (observability layer). It
+depends on the analytics, funnels, flags, revenue and alarm crates and reads
+error tracking only through its entities. Nothing depends on it except the
+binary, so it can join everything without creating a cycle.
+
+No console UI in this round. Every endpoint is built for an agent first:
+
+- an explicit `operation_id`, a summary, and a description that says what
+  the endpoint answers, its main parameters and an example;
+- typed DTOs only, every list paginated (default 20, max 100), dates ISO 8601
+  with `Z`, every time window bounded;
+- read endpoints on the assistant's read allowlist once their response is
+  checked for secrets; writes on the write (propose, then confirm) list;
+- a capability endpoint, `GET /projects/{project_id}/insights/capabilities`,
+  that says per feature whether it can answer (`configured`, `reason`,
+  `setup_path`) and which answers this installation's storage cannot give.
+
+### D2. Where each query runs
+
+ADR-012 keeps PostgreSQL as the system of record: every event is written
+there, ClickHouse is a derived replica for reads. These features follow its
+routing table strictly:
+
+| Query | Runs on | Why |
+|---|---|---|
+| Aggregates over `events` only (visitors per bucket, bounce, retention, device shares, channel shifts) | the `AnalyticsEvents` trait: Timescale and ClickHouse implementations, with a parity test | The same answer on either backend |
+| Joins of events with operational rows (visitors, persons, errors, replays, revenue, flags, emails, AI usage, deployments, alarms) | PostgreSQL | ADR-012: "counts joined to OLTP entities → PG"; every event is there |
+| Request volume, error rate, p95 latency per window | `ApiTrafficService` | Already storage-neutral over the selected request-log backend |
+| Request latency **per visitor** (funnel drop-off, experiment safety checks) | `proxy_logs` on PostgreSQL | When request logs are stored in ClickHouse the section answers `not_supported_on_backend` instead of an empty number, and the capability endpoint lists it |
+
+Conversion goals keep ADR-109 D2's rule: matched at read time over
+PostgreSQL `events`. The goal condition builder becomes public so these
+features reuse the exact matching the Conversions card uses.
+
+### D3. A person, resolved at query time (amends ADR-109 D5)
+
+- **A person is a `user_id` within a project.** Every visitor row that
+  carries it belongs to the person; nothing is merged or rewritten. A visitor
+  without a `user_id` is its own person, addressed by visitor id.
+- **Undo.** `POST /projects/{project_id}/analytics/persons/unlink` clears the
+  `user_id` of one visitor (audited as `ANALYTICS_PERSON_UNLINKED`), so a
+  wrong `identify` is undone by detaching that visitor. The next server
+  identify can set it again.
+- **Search.** By `user_id` (exact or prefix), and by a fixed set of indexed
+  traits: `email` (case-insensitive), `name`, `plan` and `customer_ref`.
+  `idx_visitor_project_email` is built `CONCURRENTLY` after boot with the
+  other deferred indexes. The set stays small and fixed: an arbitrary trait
+  would need an arbitrary index.
+- **Timeline.** One time-ordered, cursor-paginated list of what happened to
+  the person: session starts and page views (each labelled with the device,
+  browser and visitor they came from), custom events, conversions (the goals
+  each event matched), error events, replay references, email sends and
+  opens, survey responses, revenue events and flag evaluations. Each source
+  is read with `LIMIT page_size + 1` past the cursor and the sources are
+  merged in memory, so a page costs at most eleven bounded queries whatever
+  the person's history. The window is at most 366 days. A first-touch
+  summary (the first visitor's `first_*` attribution, the first conversion,
+  and the time between them) heads the response.
+- **Cross-signal links.** Errors, replays and survey answers join by
+  `visitor_id`. Emails join by the person's `email` trait against the
+  recipients. Revenue joins by the `customer_ref` trait against
+  `revenue_events.customer_ref`: the trace id would also link them, but only
+  while request logs are in PostgreSQL, and one rule for every installation
+  is easier to explain than two. The capability endpoint says how to set the
+  trait.
+- **Deletion.** `POST /projects/{project_id}/analytics/persons/deletions`
+  queues a job that deletes every visitor of the person, their events (in
+  PostgreSQL and, when enabled, ClickHouse) and their replays; error events
+  and request logs keep their rows with the visitor link cleared by the
+  existing `ON DELETE SET NULL`. It needs its own permission,
+  `analytics_persons:delete` (admins), is audited, and through the assistant
+  always needs the owner's confirmation of the card
+  (`HUMAN_CONSENT_OPERATIONS`). The job row keeps a SHA-256 of the user id,
+  never the id itself, and a status, counts and the last error. A worker
+  leases one job at a time, deletes in committed batches, and resumes after
+  a restart.
+
+### D4. One impact service
+
+`ImpactService::compare(project, change, metric, window)` answers "did this
+change move this metric?" for any pair:
+
+- **Change events:** a deployment (its `ready_at`, or `created_at`), a flag
+  change (from the audit log), an alarm or incident window.
+- **Metrics:** visitors, conversion on a goal, bounce rate, request error
+  rate, p95 latency, revenue.
+- **Windows:** the same length before and after the change (default 24 h,
+  at most 7 days), the after window cut at now.
+- **Answer:** baseline, after value, absolute and relative change, a 95%
+  interval on the difference where one exists (normal approximation for
+  proportions, Poisson for counts), and a verdict: `not_enough_data`,
+  `no_significant_change`, `improved` or `regressed`, read in the metric's
+  own direction (fewer errors is an improvement).
+- **Minimum data:** at least 30 visitors (or requests) in each window and
+  one hour of after window. Below that the verdict is `not_enough_data` and
+  says what is missing.
+- p95 latency has no interval: the request-log service returns per-bucket
+  percentiles, and the window value is their request-weighted mean. The
+  response says it is an approximation.
+
+Built on it: deploy impact per deployment and a paginated list of recent
+deployments with their impact.
+
+### D5. Analytics series in metric alerts (amends ADR-109 D8)
+
+A metric alert rule gains a third source, `analytics`, next to `metric` and
+`logs` (ADR-108), with `analytics_series` = `visitors` or `conversions` and,
+for conversions, `analytics_goal_id`. The evaluator reaches the series
+through a `temps_core::analytics_series::AnalyticsSeriesSource` trait that
+`temps-insights` registers, as the log aggregator does for logs. Static
+thresholds and the anomaly detector both work: the anomaly baseline is the
+same series over its lookback, bucketed by the rule window. Firing goes
+through `AlarmService`, so the existing notification routes deliver it. One
+bounded query per rule per tick, never on ingest.
+
+### D6. Funnel drop-off, errors by impact, incident impact
+
+- **Drop-off.** For a funnel step, the sessions that reached it are split
+  into those that reached the next step and those that did not, over a
+  bounded period (at most 90 days) and a sample of at most 2,000 sessions
+  per side. The two groups are compared on the top error groups they hit,
+  the latency of their requests, the share on each browser and device, and
+  the replay sessions available (ids only).
+- **Errors by impact.** Per error group: affected visitors, identified
+  persons, paying customers (an active subscription under their
+  `customer_ref`), and revenue at risk (their monthly recurring revenue plus
+  the goal revenue they produced in the window). Ranked by paying customers,
+  then persons, then visitors. Plus, per page, LCP against conversion rate.
+- **Incident impact.** For an alarm, an uptime incident or an explicit
+  window: visitors, conversions and revenue during the window against the
+  same weekday and hour of the previous four weeks.
+
+### D7. Experiments with safety checks (amends ADR-110 D2)
+
+- **Shape.** An experiment links one flag with at least two variants, a
+  control variant, a primary metric (a conversion goal or a funnel), up to
+  five secondary goals, and a start and end. States: `draft`, `running`,
+  `stopped`, `completed`.
+- **Exposure.** Starting an experiment raises its flag's
+  `exposure_sample_rate` to the experiment's rate (the previous rate is kept
+  and restored when it stops); every other flag keeps its own setting. On
+  ingest, a `flag_exposure` event for a flag in a running experiment is
+  offered to a bounded channel (`try_send`, 10,000 entries); a full channel
+  drops the exposure and counts it. A background writer inserts first
+  exposures per visitor (`ON CONFLICT DO NOTHING`), so a visitor is assigned
+  to the variant they saw first. The running-experiment lookup is an
+  in-memory `ArcSwap` map refreshed on every experiment write, so a
+  non-experiment event pays one hash lookup.
+- **Results.** Per variant: exposed visitors, converters, conversion rate
+  with a 95% Wilson interval, and the probability that each variant is best
+  under a Beta(1, 1) prior with a beta-binomial posterior (one method,
+  computed by deterministic numerical integration, no sampling). "Enough
+  data" means at least 100 exposed visitors and 10 conversions per variant.
+- **Safety checks.** Per variant: error rate (exposed visitors with an error
+  event after exposure, over exposed visitors), p95 latency of their requests
+  (`not_supported_on_backend` with ClickHouse request logs) and AI gateway
+  cost per exposed person. A breach is a treatment variant worse than control
+  by more than the project's threshold, with enough data on both sides.
+- **Automatic stop.** Per project, `experiment_safety_settings` holds whether
+  to stop automatically and the thresholds. A checker runs every five
+  minutes over running experiments. On a breach with automatic stop on, it
+  makes the flag serve the control variant in every environment (rules
+  replaced by none and the environment value set to the control's value,
+  through `FlagService`, with the replaced rules kept on the experiment so
+  they can be restored), marks the experiment `stopped` with the reason,
+  writes an audit entry and sends a notification through the configured
+  channels. With automatic stop off it only notifies.
+
+### D8. Cost per customer
+
+AI gateway cost is attributed to a person when the app tags the call
+`user:<user_id>` (`x-tags` header). The report gives cost per person, per
+paying person, and per value of a plan trait (default `plan`), plus the cost
+it could not attribute. Compute and resource cost is not included: Temps
+records container metrics, not per-workload cost, and the response says so.
+
+### D9. "What changed"
+
+`GET /projects/{project_id}/insights/what-changed?metric=…&start=…&end=…`
+compares the window with the window before it and returns candidate causes,
+ranked by a deterministic score, each with evidence and the API path of the
+resource: deployments in or just before the window (with their impact on the
+metric), flag changes, new and regressed error groups, latency shifts per
+route, traffic shifts per channel, and uptime incidents. No model call. This
+is the first endpoint an agent calls for "why did signups drop yesterday?".
+
+### D10. Retention, saved insights, CSV export
+
+- **Retention** (ADR-110 D4 item 1): of the visitors whose first X fell in a
+  week, the share that did Y in each following week, at most 12 cohorts and
+  12 periods. It can split each cohort by an operational signal: hit an error
+  in the first session, or saw a given flag variant. It is a method on the
+  `AnalyticsEvents` trait with both implementations. A cookieless project
+  gets `retention_unavailable_cookieless`, since a visitor there lasts a day.
+- **Saved insights:** a name and a typed query definition (retention,
+  impact, what-changed, funnel drop-off, breakdown), per project, API only.
+- **CSV export:** breakdowns, event lists and funnels, streamed in pages of
+  5,000 rows, bounded by a period of at most 366 days and at most 1,000,000
+  rows, with the permission of the view it exports.
+
+### D11. What stays out
+
+The SQL editor or any raw SQL endpoint over events, shared or public
+dashboards, autocapture and heatmaps, replay network capture, mobile and
+server SDKs, Search Console and analytics imports, and every console UI.
+
+## Footprint
+
+Every endpoint is bounded by window (at most 366 days, most at 90 or less),
+by sample (at most 2,000 sessions per side for drop-off, 50,000 visitors in
+a retention split), and by page. Cross-signal joins are single statements,
+not per-row lookups. The only work on the ingest path is one map lookup per
+`flag_exposure` event and a `try_send`; drops are counted. The background
+loops (deletion worker, safety checker, exposure writer) each hold at most
+one database connection at a time.
+
+## Consequences
+
+- An agent can answer "what happened and why" with a handful of typed calls.
+- A second place now reads analytics events directly from PostgreSQL. That
+  is ADR-012's own routing for joins, and the capability endpoint is where an
+  operator sees which answers their storage choice limits.
+- Experiments write to flags on their own when automatic stop is on. That is
+  a production change without a human, so it is off by default, audited, and
+  notified, and the replaced rules are kept.
