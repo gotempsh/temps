@@ -696,6 +696,207 @@ async fn the_replica_purge_covers_request_logs_linked_only_through_a_session() {
     );
 }
 
+/// What [`LeaseProbe`] does during the replica purge.
+enum Probe {
+    /// On the first visitor purge, expire the lease and resume the job the
+    /// way another worker's claim does.
+    TakeOver,
+    /// Leave two seconds on the lease during the session purge, then record
+    /// how much the lease has left when the visitor purge starts.
+    MeasureRenewal,
+}
+
+/// A replica that interferes with the job's lease from inside a purge, as a
+/// slow ClickHouse call racing another worker would.
+struct LeaseProbe {
+    db: Arc<DatabaseConnection>,
+    deletion_id: Mutex<Option<i32>>,
+    probe: Probe,
+    taken_over: AtomicUsize,
+    lease_left_secs: Mutex<Option<f64>>,
+    purged: Mutex<Vec<i32>>,
+}
+
+impl LeaseProbe {
+    fn new(db: Arc<DatabaseConnection>, probe: Probe) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            deletion_id: Mutex::new(None),
+            probe,
+            taken_over: AtomicUsize::new(0),
+            lease_left_secs: Mutex::new(None),
+            purged: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn deletion_id(&self) -> i32 {
+        self.deletion_id.lock().unwrap().expect("deletion id set")
+    }
+}
+
+#[async_trait]
+impl ReplicaPurge for LeaseProbe {
+    async fn purge_visitors(
+        &self,
+        _project_id: i32,
+        visitor_ids: &[i32],
+    ) -> Result<(), InsightsError> {
+        let id = self.deletion_id();
+        match self.probe {
+            Probe::TakeOver => {
+                if self.taken_over.fetch_add(1, Ordering::SeqCst) == 0 {
+                    exec(
+                        &self.db,
+                        "UPDATE analytics_person_deletions \
+                         SET attempts = attempts + 1, lease_until = now() + interval '600 seconds' \
+                         WHERE id = $1 AND status = 'running'",
+                        vec![id.into()],
+                    )
+                    .await;
+                }
+            }
+            Probe::MeasureRenewal => {
+                let left = self
+                    .db
+                    .query_one(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT extract(epoch FROM lease_until - now())::float8 AS s \
+                         FROM analytics_person_deletions WHERE id = $1",
+                        [id.into()],
+                    ))
+                    .await
+                    .expect("lease")
+                    .expect("row")
+                    .try_get::<f64>("", "s")
+                    .expect("s");
+                *self.lease_left_secs.lock().unwrap() = Some(left);
+            }
+        }
+        self.purged.lock().unwrap().extend_from_slice(visitor_ids);
+        Ok(())
+    }
+
+    async fn purge_sessions(
+        &self,
+        _project_id: i32,
+        _session_ids: &[i32],
+    ) -> Result<(), InsightsError> {
+        if matches!(self.probe, Probe::MeasureRenewal) {
+            exec(
+                &self.db,
+                "UPDATE analytics_person_deletions SET lease_until = now() + interval '2 seconds' \
+                 WHERE id = $1",
+                vec![self.deletion_id().into()],
+            )
+            .await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_worker_whose_job_was_resumed_elsewhere_records_nothing() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project_id, env) = create_project(&db, "deletion-lease-lost").await;
+    let laptop = create_visitor(&db, project_id, env, "laptop", Some("u-1"), None, 3).await;
+    create_event(
+        &db,
+        project_id,
+        env,
+        laptop,
+        "page_view",
+        None,
+        "/",
+        "Firefox",
+        2,
+    )
+    .await;
+    let probe = LeaseProbe::new(db.clone(), Probe::TakeOver);
+    let deletions = PersonDeletionService::with_replica(
+        db.clone(),
+        Some(probe.clone() as Arc<dyn ReplicaPurge>),
+    );
+    let queued = deletions
+        .request(project_id, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    *probe.deletion_id.lock().unwrap() = Some(queued.id);
+
+    // The purge outlives the lease and a second worker resumes the job: the
+    // first must neither clear the owed purge nor write the job's status.
+    let first = deletions.run_pass().await.expect("pass").expect("claimed");
+    assert!(!first.completed);
+    let resumed = deletions.get(project_id, queued.id).await.expect("status");
+    assert_eq!(resumed.status, PersonDeletionStatus::Running, "{resumed:?}");
+    assert_eq!(resumed.attempts, 2, "the second worker's claim stands");
+    assert_eq!(resumed.completed_at, None);
+    assert_eq!(resumed.last_error, None);
+    assert_eq!(
+        resumed.replica_visitors_pending, 1,
+        "the purge stays owed to the worker that holds the job"
+    );
+
+    // The worker holding the job finishes it once its own lease runs out.
+    exec(
+        &db,
+        "UPDATE analytics_person_deletions SET lease_until = now() - interval '1 second' WHERE id = $1",
+        vec![queued.id.into()],
+    )
+    .await;
+    let second = deletions.run_pass().await.expect("pass").expect("claimed");
+    assert!(second.completed);
+    let done = deletions.get(project_id, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(done.replica_visitors_pending, 0);
+    assert_eq!(done.visitors_deleted, 1);
+}
+
+#[tokio::test]
+async fn the_lease_is_renewed_before_each_replica_purge() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-lease-renewal").await;
+    let laptop = create_visitor(&db, p, env, "laptop", Some("u-1"), None, 3).await;
+    let group = scalar(
+        &db,
+        "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, ignore_user_count, \
+                                   ignore_forever, resolved_in_next_release, issue_type, project_id, created_at, updated_at) \
+         VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+         RETURNING id::bigint AS n",
+        vec![p.into()],
+    )
+    .await as i32;
+    seed_linked_rows(&db, p, laptop, "renew", group).await;
+    let probe = LeaseProbe::new(db.clone(), Probe::MeasureRenewal);
+    let deletions = PersonDeletionService::with_replica(
+        db.clone(),
+        Some(probe.clone() as Arc<dyn ReplicaPurge>),
+    );
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    *probe.deletion_id.lock().unwrap() = Some(queued.id);
+
+    let pass = deletions.run_pass().await.expect("pass").expect("claimed");
+    assert!(pass.completed);
+    let left = probe
+        .lease_left_secs
+        .lock()
+        .unwrap()
+        .expect("visitor purge ran");
+    assert!(
+        left > 500.0,
+        "the lease must be renewed before the visitor purge, but only {left}s were left"
+    );
+    assert_eq!(*probe.purged.lock().unwrap(), vec![laptop]);
+}
+
 #[test]
 fn the_session_log_purge_binds_one_project_and_every_session() {
     assert_eq!(

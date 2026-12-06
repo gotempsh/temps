@@ -810,7 +810,8 @@ impl PersonDeletionService {
             Ok(()) => format!(
                 "UPDATE analytics_person_deletions SET status = 'completed', lease_until = NULL, \
                      retry_after = NULL, last_error = NULL, completed_at = now(), updated_at = now() \
-                 WHERE id = {id}"
+                 WHERE id = {id} AND {}",
+                held_by(&mut b, &job)
             ),
             Err(e) => {
                 let status = if job.attempts >= MAX_ATTEMPTS {
@@ -822,20 +823,40 @@ impl PersonDeletionService {
                 format!(
                     "UPDATE analytics_person_deletions SET status = {}, lease_until = NULL, \
                          retry_after = now() + make_interval(secs => {}), \
-                         last_error = {}, updated_at = now() WHERE id = {id}",
+                         last_error = {}, updated_at = now() WHERE id = {id} AND {}",
                     b.push(status),
                     b.push(backoff_secs(job.attempts) as f64),
-                    b.push(message)
+                    b.push(message),
+                    held_by(&mut b, &job)
                 )
             }
         };
-        self.db
+        let recorded = self
+            .db
             .execute(statement(sql, b))
             .await
             .map_err(InsightsError::db(
                 job.project_id,
                 format!("record the outcome of person deletion {}", job.id),
-            ))?;
+            ))?
+            .rows_affected()
+            > 0;
+        if !recorded {
+            // Another worker resumed the job after this one's lease ran out;
+            // its status is that worker's to write.
+            warn!(
+                project_id = job.project_id,
+                deletion_id = job.id,
+                claim = job.attempts,
+                "Person deletion lease lost; this worker's outcome was not recorded"
+            );
+            return Ok(Some(PassReport {
+                deletion_id: job.id,
+                completed: false,
+                batch_halvings: stats.batch_halvings,
+                limit_lifts: stats.limit_lifts,
+            }));
+        }
         match &outcome {
             Ok(()) => info!(
                 project_id = job.project_id,
@@ -1040,7 +1061,7 @@ impl PersonDeletionService {
                  replica_sessions_pending = \
                      ARRAY(SELECT DISTINCT v FROM unnest(replica_sessions_pending || {}::int4[]) AS v), \
                  lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
-             WHERE id = {}",
+             WHERE id = {} AND {}",
             b.push(progress.visitors),
             b.push(progress.events),
             b.push(progress.replays),
@@ -1054,11 +1075,19 @@ impl PersonDeletionService {
             b.push(progress.ai_usage_untagged),
             b.push(owed),
             b.push(owed_sessions),
-            b.push(job.id)
+            b.push(job.id),
+            held_by(&mut b, job)
         );
-        txn.execute(statement(sql, b))
+        let recorded = txn
+            .execute(statement(sql, b))
             .await
-            .map_err(InsightsError::db(project_id, op("record progress")))?;
+            .map_err(InsightsError::db(project_id, op("record progress")))?
+            .rows_affected();
+        if recorded == 0 {
+            // Dropping the transaction rolls the batch back: the worker that
+            // now holds the job deletes these visitors itself.
+            return Err(lease_lost(job));
+        }
         txn.commit()
             .await
             .map_err(InsightsError::db(project_id, op("commit the deletion")))?;
@@ -1095,12 +1124,14 @@ impl PersonDeletionService {
                 "UPDATE analytics_person_deletions \
                  SET replica_sessions_pending = \
                          ARRAY(SELECT v FROM unnest(replica_sessions_pending) AS v WHERE v <> ALL({}::int4[])), \
-                     updated_at = now() \
-                 WHERE id = {}",
+                     lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
+                 WHERE id = {} AND {}",
                 b.push(chunk.to_vec()),
-                b.push(job.id)
+                b.push(job.id),
+                held_by(&mut b, job)
             );
-            self.db
+            let recorded = self
+                .db
                 .execute(statement(sql, b))
                 .await
                 .map_err(InsightsError::db(
@@ -1109,7 +1140,11 @@ impl PersonDeletionService {
                         "record the replica session purge of person deletion {}",
                         job.id
                     ),
-                ))?;
+                ))?
+                .rows_affected();
+            if recorded == 0 {
+                return Err(lease_lost(job));
+            }
         }
         for chunk in pending.replica_pending.chunks(PURGE_VISITORS) {
             replica.purge_visitors(job.project_id, chunk).await?;
@@ -1117,20 +1152,50 @@ impl PersonDeletionService {
             let sql = format!(
                 "UPDATE analytics_person_deletions \
                  SET replica_pending = ARRAY(SELECT v FROM unnest(replica_pending) AS v WHERE v <> ALL({}::int4[])), \
-                     updated_at = now() \
-                 WHERE id = {}",
+                     lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
+                 WHERE id = {} AND {}",
                 b.push(chunk.to_vec()),
-                b.push(job.id)
+                b.push(job.id),
+                held_by(&mut b, job)
             );
-            self.db
+            let recorded = self
+                .db
                 .execute(statement(sql, b))
                 .await
                 .map_err(InsightsError::db(
                     job.project_id,
                     format!("record the replica purge of person deletion {}", job.id),
-                ))?;
+                ))?
+                .rows_affected();
+            if recorded == 0 {
+                return Err(lease_lost(job));
+            }
         }
         Ok(())
+    }
+}
+
+/// The condition that this worker's claim still holds the job. Every claim
+/// increments `attempts`, so the value a claim returned identifies it: once
+/// another worker resumes the job after the lease ran out, writes fenced
+/// on the old value match nothing.
+///
+/// Every fenced write also renews the lease, and one precedes each
+/// ClickHouse call (the batch's progress, or the previous chunk's record),
+/// so a purge of many chunks keeps the job for as long as each call stays
+/// under [`CLICKHOUSE_TIMEOUT`], well inside [`LEASE_SECS`].
+fn held_by(b: &mut Binds, job: &JobRow) -> String {
+    format!("status = 'running' AND attempts = {}", b.push(job.attempts))
+}
+
+fn lease_lost(job: &JobRow) -> InsightsError {
+    InsightsError::Conflict {
+        project_id: job.project_id,
+        message: format!(
+            "person deletion {} was resumed by another worker after claim {} lost its lease; \
+             this worker stopped without recording its outcome",
+            job.id, job.attempts
+        ),
     }
 }
 
