@@ -29245,6 +29245,16 @@ export type PrimaryEndpointResponse = {
 
 export type PrimaryEndpointsResponse = {
     endpoints: Array<PrimaryEndpointResponse>;
+    /**
+     * `false` until the control plane has started every cluster's
+     * reconciler since it started: the worker changes nothing meanwhile.
+     */
+    loaded: boolean;
+    /**
+     * Clusters whose primary is not known yet: the worker keeps the
+     * endpoint it has for each.
+     */
+    pending: Array<number>;
 };
 
 /**

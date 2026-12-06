@@ -62007,10 +62007,24 @@
               "$ref": "#/components/schemas/PrimaryEndpointResponse"
             },
             "type": "array"
+          },
+          "loaded": {
+            "description": "`false` until the control plane has started every cluster's\nreconciler since it started: the worker changes nothing meanwhile.",
+            "type": "boolean"
+          },
+          "pending": {
+            "description": "Clusters whose primary is not known yet: the worker keeps the\nendpoint it has for each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "endpoints"
+          "loaded",
+          "endpoints",
+          "pending"
         ],
         "type": "object"
       },
