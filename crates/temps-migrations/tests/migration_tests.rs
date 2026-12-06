@@ -12476,7 +12476,9 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
         .await?;
     assert_eq!(orphaned_container_count(&db).await?, 0);
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    // Only migrations up to the target are applied, so one step is exactly
+    // the target; `steps_back_to` counts from the newest registered migration.
+    Migrator::down(&db, Some(1)).await?;
     assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
