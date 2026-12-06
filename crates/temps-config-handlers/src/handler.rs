@@ -1171,6 +1171,11 @@ pub struct AgentSandboxSettingsMasked {
     /// Most live sandboxes per user; `null` = unlimited.
     #[schema(minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Days a stopped ephemeral sandbox is kept before it is destroyed;
+    /// `null` = the default (7), `0` = keep stopped sandboxes forever.
+    /// Workspace sandboxes are never destroyed by this.
+    #[schema(minimum = 0, maximum = 3650)]
+    pub stopped_sandbox_retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1344,6 +1349,9 @@ impl From<AppSettings> for AppSettingsResponse {
                 max_memory_limit_mb: settings.agent_sandbox.max_memory_limit_mb,
                 max_pids_limit: settings.agent_sandbox.max_pids_limit,
                 max_sandboxes_per_user: settings.agent_sandbox.max_sandboxes_per_user,
+                stopped_sandbox_retention_days: settings
+                    .agent_sandbox
+                    .stopped_sandbox_retention_days,
             },
             ai_config: settings.ai_config,
             preview_gateway: PreviewGatewaySettingsMasked {
@@ -3315,6 +3323,16 @@ fn validate_sandbox_limits(sandbox: &temps_config::AgentSandboxSettings) -> Resu
             "agent_sandbox.max_sandboxes_per_user must be at least 1, or null for no cap"
                 .to_string(),
         );
+    }
+    if let Some(days) = sandbox.stopped_sandbox_retention_days {
+        if days > temps_config::MAX_STOPPED_SANDBOX_RETENTION_DAYS {
+            return reject(format!(
+                "agent_sandbox.stopped_sandbox_retention_days must be at most {} days, 0 to keep \
+                 stopped sandboxes forever, or null for the default of {} (got {days})",
+                temps_config::MAX_STOPPED_SANDBOX_RETENTION_DAYS,
+                temps_config::DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS
+            ));
+        }
     }
     Ok(())
 }
@@ -5292,6 +5310,8 @@ mod tests {
             max_memory_limit_mb: Some(4096),
             max_pids_limit: Some(256),
             max_sandboxes_per_user: Some(5),
+            // Zero keeps stopped sandboxes forever; it is not a limit of zero.
+            stopped_sandbox_retention_days: Some(0),
             ..Default::default()
         };
         assert!(validate_sandbox_limits(&ok).is_ok());
@@ -5329,6 +5349,13 @@ mod tests {
                 "max_sandboxes_per_user",
                 AgentSandboxSettings {
                     max_sandboxes_per_user: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "stopped_sandbox_retention_days",
+                AgentSandboxSettings {
+                    stopped_sandbox_retention_days: Some(3651),
                     ..Default::default()
                 },
             ),
@@ -7111,6 +7138,7 @@ mod tests {
                 max_memory_limit_mb: None,
                 max_pids_limit: None,
                 max_sandboxes_per_user: None,
+                stopped_sandbox_retention_days: Some(14),
             },
             ..Default::default()
         };
@@ -7121,6 +7149,10 @@ mod tests {
         assert_eq!(response.agent_sandbox.memory_limit_mb, 16_384);
         assert_eq!(response.agent_sandbox.runtime, "python");
         assert_eq!(response.agent_sandbox.network_mode, "restricted");
+        assert_eq!(
+            response.agent_sandbox.stopped_sandbox_retention_days,
+            Some(14)
+        );
         assert!(response.agent_sandbox.enabled);
         let provider = response
             .agent_sandbox

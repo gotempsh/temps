@@ -6,7 +6,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { QueryKey } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router'
-import { getSandboxOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getSandboxOptions,
+  listEventsOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import SandboxDetail from './SandboxDetail'
 
@@ -53,6 +56,24 @@ test('verified 404 shows sandbox not found', () => {
   const html = render(client)
   expect(html).toContain('Sandbox not found')
   expect(html).toContain('Back to sandboxes')
+  client.clear()
+})
+
+test('a sandbox retention destroyed says so instead of not found', () => {
+  const client = createClient()
+  fail(client, sandboxKey, { title: 'Not Found', status: 404 })
+  client.setQueryData(listEventsOptions({ path: { id: 'sbx-1' } }).queryKey, {
+    events: [
+      {
+        event_type: 'destroyed_by_retention',
+        at: Date.parse('2026-06-10T12:00:00Z'),
+      },
+      { event_type: 'stopped', at: Date.parse('2026-06-01T12:00:00Z') },
+    ],
+  })
+  const html = render(client)
+  expect(html).toContain('Destroyed by retention')
+  expect(html).not.toContain('Sandbox not found')
   client.clear()
 })
 
