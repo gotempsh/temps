@@ -145,8 +145,10 @@ const DRAIN_STATUSES: [&str; 2] = ["draining", "drained"];
 /// been silent for the staleness window, counted from `watching_since` at
 /// the earliest (see [`temps_core::node_liveness::heartbeat_is_stale`]):
 /// right after a control-plane restart a reachable node's stored heartbeat
-/// is old until its next report. Draining changes where work goes, not
-/// whether the node answers.
+/// is old until its next report. That grace is for an outage nobody has
+/// seen yet: one already recorded (`failover_at`, cleared only by a
+/// heartbeat) stands through a restart. Draining changes where work goes,
+/// not whether the node answers.
 pub(super) fn lost_node_of(
     node: &nodes::Model,
     now: chrono::DateTime<Utc>,
@@ -155,7 +157,8 @@ pub(super) fn lost_node_of(
     let silent =
         || temps_core::node_liveness::heartbeat_is_stale(node.last_heartbeat, watching_since, now);
     let lost = node.status == NODE_STATUS_OFFLINE
-        || (DRAIN_STATUSES.contains(&node.status.as_str()) && silent());
+        || (DRAIN_STATUSES.contains(&node.status.as_str())
+            && (node.failover_at.is_some() || silent()));
     lost.then(|| LostNode {
         node_id: node.id,
         node_name: node.name.clone(),
@@ -659,6 +662,25 @@ mod tests {
             );
         }
         assert!(lost_node_of(&node(4, "offline"), now, just_started).is_some());
+    }
+
+    /// Greptile on #2287: an outage already recorded (a failover stamp,
+    /// which only a heartbeat clears) stands through a control-plane
+    /// restart, so a drained node failed over before it is still lost
+    /// within the observation window.
+    #[test]
+    fn a_recorded_outage_stands_through_the_observation_window() {
+        let now = Utc::now();
+        let just_started = now - chrono::Duration::seconds(30);
+        for status in ["draining", "drained"] {
+            let mut failed_over = node(4, status);
+            failed_over.last_heartbeat = Some(now - chrono::Duration::hours(2));
+            failed_over.failover_at = Some(now - chrono::Duration::hours(1));
+            assert!(
+                lost_node_of(&failed_over, now, just_started).is_some(),
+                "{status}"
+            );
+        }
     }
 
     /// Mock transaction log as `sql values` strings, one per logged entry

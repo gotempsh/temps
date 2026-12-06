@@ -714,9 +714,16 @@ async fn a_health_result_is_dropped_when_the_counter_changed_since_it_was_read()
             }])
             .into_connection(),
     );
-    let stored = write_health_result(db.as_ref(), 7, 0, "unavailable", &probe_result(1))
-        .await
-        .expect("write runs");
+    let stored = write_health_result(
+        db.as_ref(),
+        7,
+        0,
+        "unavailable",
+        chrono::Utc::now(),
+        &probe_result(1),
+    )
+    .await
+    .expect("write runs");
     assert!(!stored, "the restore's counter is kept");
 
     let log = Arc::try_unwrap(db)
@@ -737,6 +744,10 @@ async fn a_health_result_is_dropped_when_the_counter_changed_since_it_was_read()
         filter.contains("\"status\" = $") && sql.contains("unavailable"),
         "and on the lifecycle status the check decided on: {sql}"
     );
+    assert!(
+        filter.contains("\"updated_at\" = $"),
+        "and on the row version it read: {sql}"
+    );
 }
 
 #[tokio::test]
@@ -748,9 +759,11 @@ async fn a_health_result_is_stored_when_the_counter_is_unchanged() {
             rows_affected: 1,
         }])
         .into_connection();
-    assert!(write_health_result(&db, 7, 2, "running", &probe_result(3))
-        .await
-        .expect("write runs"));
+    assert!(
+        write_health_result(&db, 7, 2, "running", chrono::Utc::now(), &probe_result(3))
+            .await
+            .expect("write runs")
+    );
 }
 
 /// Greptile on #2287: a background and an on-demand check of one service
@@ -1143,4 +1156,84 @@ async fn a_failed_preparation_refuses_the_deletion() {
     );
     let monitor = monitor_over(db);
     assert!(!monitor.prepare_service_deletion(42).await);
+}
+
+/// CodeRabbit on #2287, against a real database: a healthy result read
+/// before a lost node was marked and restored is not stored, even though the
+/// restore put the status and failure count back as the check read them.
+/// The count stays at the alert threshold and the last check time is not
+/// moved, so the down-alarm sweep (which needs a later healthy probe with no
+/// failures) cannot close that outage's alarm on the stale result.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_result_read_before_a_lost_node_was_restored_is_dropped() {
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    let database = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker runtime unavailable, skipping");
+            return;
+        }
+        Err(error) => panic!("could not create the test database: {error}"),
+    };
+    let db = database.connection_arc();
+    let read_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let service = external_services::ActiveModel {
+        name: Set("orders-db".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("standalone".to_string()),
+        consecutive_health_failures: Set(6),
+        last_health_check_at: Set(Some(read_at)),
+        created_at: Set(read_at),
+        updated_at: Set(read_at),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("service");
+
+    // Failover marks it lost, then the node's heartbeat restores it with the
+    // count kept at the threshold: status and count as the check read them.
+    for status in ["unavailable", "running"] {
+        let mut changed: external_services::ActiveModel =
+            external_services::Entity::find_by_id(service.id)
+                .one(db.as_ref())
+                .await
+                .expect("load")
+                .expect("service")
+                .into();
+        changed.status = Set(status.to_string());
+        changed.updated_at = Set(chrono::Utc::now());
+        changed.update(db.as_ref()).await.expect("lifecycle write");
+    }
+
+    let stored = write_health_result(
+        db.as_ref(),
+        service.id,
+        6,
+        "running",
+        service.updated_at,
+        &HealthResult {
+            status: HealthProbeStatus::Operational.as_str().to_string(),
+            error_message: None,
+            consecutive_failures: 0,
+            metadata: None,
+            checked_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .expect("write runs");
+    assert!(!stored, "the result predates the outage");
+    let row = external_services::Entity::find_by_id(service.id)
+        .one(db.as_ref())
+        .await
+        .expect("load")
+        .expect("service");
+    assert_eq!(row.consecutive_health_failures, 6);
+    assert_eq!(
+        row.last_health_check_at.map(|at| at.timestamp_micros()),
+        Some(read_at.timestamp_micros()),
+        "no healthy probe is recorded after the alarm"
+    );
 }

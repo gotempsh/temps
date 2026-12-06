@@ -1411,10 +1411,12 @@ fn reachable_data_members<'a>(
         .collect()
 }
 
-/// The lost node of a cluster whose running data members are all on lost
-/// nodes, so `reachable` is empty only because of node loss: a deployment
-/// must then be refused rather than given credentials without addresses.
-/// `None` when a data member remains, or none was running anyway.
+/// The lost node of a cluster with no reachable data member because its
+/// data members sit on lost nodes, whether still `running` (failover not
+/// done yet) or already marked `unreachable` by it: a deployment must then
+/// be refused rather than provision a database or get credentials without
+/// addresses. `None` when a data member remains, or none was running or
+/// lost (a stopped cluster).
 fn all_data_members_lost<'a>(
     members: &[ServiceMemberInfo],
     reachable: &[&ServiceMemberInfo],
@@ -1425,7 +1427,11 @@ fn all_data_members_lost<'a>(
     }
     members
         .iter()
-        .filter(|member| !is_role_monitor(&member.role) && member.status == "running")
+        .filter(|member| {
+            !is_role_monitor(&member.role)
+                && (member.status == "running"
+                    || member.status == super::node_loss::MEMBER_STATUS_UNREACHABLE)
+        })
         .find_map(|member| member.node_id.and_then(|node_id| lost.get(&node_id)))
 }
 
@@ -1531,6 +1537,18 @@ mod tests {
         )]);
         let reachable = reachable_data_members(&members, &one_lost);
         assert!(all_data_members_lost(&members, &reachable, &one_lost).is_none());
+
+        // CodeRabbit on #2287: once failover marked them `unreachable` they
+        // are still lost, and the deployment is still refused.
+        let mut marked = two_members();
+        for member in &mut marked {
+            member.status = "unreachable".to_string();
+        }
+        let reachable = reachable_data_members(&marked, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&marked, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
 
         let mut stopped = two_members();
         for member in &mut stopped {

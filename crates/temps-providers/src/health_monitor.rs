@@ -696,6 +696,7 @@ impl ExternalServiceHealthMonitor {
             service.id,
             was_failing,
             &service.status,
+            service.updated_at,
             &HealthResult {
                 status: status.as_str().to_string(),
                 error_message: error_message.clone(),
@@ -1979,12 +1980,17 @@ pub(crate) struct HealthResult {
 /// stale cycle writing `1` over that would leave the alarm open for good.
 /// The lifecycle status the check decided on (`read_status`) must also be
 /// unchanged: a synthetic `Down` for an `unavailable` service is not stored
-/// on a service a restore put back to `running` meanwhile.
+/// on a service a restore put back to `running` meanwhile. So must the row's
+/// `read_updated_at`: a lost node marked and restored meanwhile can put the
+/// status and count back as they were, and a healthy result from before
+/// that outage stored over it would let the down-alarm sweep close the
+/// outage's alarm as if a later probe had found the service healthy.
 pub(crate) async fn write_health_result(
     db: &DatabaseConnection,
     service_id: i32,
     read_failures: i32,
     read_status: &str,
+    read_updated_at: chrono::DateTime<Utc>,
     result: &HealthResult,
 ) -> Result<bool, sea_orm::DbErr> {
     use sea_orm::sea_query::Expr;
@@ -2019,6 +2025,7 @@ pub(crate) async fn write_health_result(
         .filter(external_services::Column::Id.eq(service_id))
         .filter(external_services::Column::ConsecutiveHealthFailures.eq(read_failures))
         .filter(external_services::Column::Status.eq(read_status))
+        .filter(external_services::Column::UpdatedAt.eq(read_updated_at))
         .exec(db)
         .await?;
     Ok(written.rows_affected > 0)
