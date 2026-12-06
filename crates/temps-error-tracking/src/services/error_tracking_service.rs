@@ -61,6 +61,10 @@ pub struct ErrorTrackingService {
     /// links it, so only users who can open the project receive it. Unset
     /// when no access control is installed, in which case every assignee can.
     project_access: OnceCell<Arc<dyn temps_core::ProjectAccessChecker>>,
+    /// Issues alert rules ask for (ADR 111, D5), queued for a worker.
+    issue_automation: super::source_control::automation::IssueAutomation,
+    issue_automation_worker:
+        std::sync::Mutex<Option<super::source_control::automation::IssueAutomationWorker>>,
 }
 
 impl ErrorTrackingService {
@@ -70,6 +74,20 @@ impl ErrorTrackingService {
         let ownership = Arc::new(super::source_control::ownership::OwnershipService::new(
             db.clone(),
         ));
+        let source_control = Arc::new(super::source_control::SourceControlService::new(
+            db.clone(),
+            ownership.clone(),
+        ));
+        let (issue_automation, issue_queue) =
+            super::source_control::automation::IssueAutomation::new(
+                super::source_control::automation::AUTO_ISSUE_QUEUE,
+            );
+        let issue_automation_worker = super::source_control::automation::IssueAutomationWorker::new(
+            issue_queue,
+            source_control.clone(),
+            db.clone(),
+            issue_automation.stats(),
+        );
         Self {
             db: db.clone(),
             ingestion: ErrorIngestionService::new(db.clone()).with_ownership(ownership.clone()),
@@ -80,10 +98,7 @@ impl ErrorTrackingService {
             releases: super::release_service::ReleaseService::new(db.clone()),
             release_health: Arc::new(super::release_health::ReleaseHealthService::new(db.clone())),
             attachments: Arc::new(super::attachments::AttachmentService::new(db.clone())),
-            source_control: Arc::new(super::source_control::SourceControlService::new(
-                db.clone(),
-                ownership.clone(),
-            )),
+            source_control,
             workflow: GroupWorkflowService::new(db.clone()),
             inbound_filters: super::inbound_filters::InboundFilterService::new(
                 db.clone(),
@@ -97,6 +112,8 @@ impl ErrorTrackingService {
             job_queue: OnceCell::new(),
             assignment_mailer: OnceCell::new(),
             project_access: OnceCell::new(),
+            issue_automation,
+            issue_automation_worker: std::sync::Mutex::new(Some(issue_automation_worker)),
         }
     }
 
@@ -309,12 +326,48 @@ impl ErrorTrackingService {
         }
     }
 
+    /// The worker that opens the issues alert rules ask for; taken once,
+    /// by the plugin, which runs it.
+    pub fn take_issue_automation_worker(
+        &self,
+    ) -> Option<super::source_control::automation::IssueAutomationWorker> {
+        self.issue_automation_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// What the issue automation did since the server started.
+    pub fn issue_automation_stats(
+        &self,
+    ) -> Arc<super::source_control::automation::IssueAutomationStats> {
+        self.issue_automation.stats()
+    }
+
+    /// Queue an issue for every group a rule with `open_issue` fired for,
+    /// once per group in this batch. Never waits: a full queue drops.
+    fn queue_rule_issues(&self, notifications: &[AlertNotification]) {
+        let mut queued: Vec<i32> = Vec::new();
+        for notification in notifications.iter().filter(|n| n.open_issue) {
+            if queued.contains(&notification.group_id) {
+                continue;
+            }
+            queued.push(notification.group_id);
+            self.issue_automation
+                .offer(super::source_control::automation::AutoIssueJob {
+                    project_id: notification.project_id,
+                    group_id: notification.group_id,
+                });
+        }
+    }
+
     /// Send notifications for alert results
     async fn send_alert_notifications(&self, notifications: Vec<AlertNotification>) {
         if notifications.is_empty() {
             tracing::debug!("No alert notifications to send");
             return;
         }
+        self.queue_rule_issues(&notifications);
         if let Some(callback) = self.notification_callback.get() {
             tracing::info!("Sending {} alert notification(s)", notifications.len());
             for notification in &notifications {
@@ -524,6 +577,14 @@ impl ErrorTrackingService {
 
         let project_id = error_data.project_id;
         let event_release = error_data.release_version.clone();
+        // The event's level, for rules that filter on it; an event without
+        // one is an error, as SDKs send it.
+        let event_level = error_data
+            .raw_sentry_event
+            .as_ref()
+            .and_then(|event| event.get("level"))
+            .and_then(|level| level.as_str())
+            .map(str::to_string);
         let outcome = match submitted_fingerprint {
             Some((fingerprint, previous)) => {
                 self.ingestion
@@ -594,7 +655,7 @@ impl ErrorTrackingService {
 
             let notifications = if is_new_group {
                 self.alerts
-                    .evaluate_new_group(&group, has_user_context)
+                    .evaluate_new_group(&group, has_user_context, event_level.as_deref())
                     .await
             } else {
                 self.alerts
@@ -602,6 +663,7 @@ impl ErrorTrackingService {
                         &group,
                         has_user_context,
                         &pre_ingestion_status,
+                        event_level.as_deref(),
                     )
                     .await
             };

@@ -12653,3 +12653,124 @@ async fn test_dsn_forwarding_column_is_added_and_removed() -> anyhow::Result<()>
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_error_issue_automation_columns_default_off_and_are_checked() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping issue automation migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping issue automation migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000006_error_issue_automation";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_project_settings (project_id, auto_resolve_after_hours) \
+         VALUES ({project}, 24);
+         INSERT INTO error_alert_rules (project_id, name, trigger_type, trigger_config, \
+             notification_priority, cooldown_minutes, enabled, created_at, updated_at) \
+         VALUES ({project}, 'New issue', 'new_issue', '{{}}', 'High', 30, TRUE, now(), now());"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let rule = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT open_issue, min_event_count, min_level FROM error_alert_rules \
+                 WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("rule row");
+    assert!(!rule.try_get::<bool>("", "open_issue")?, "off by default");
+    assert_eq!(rule.try_get::<Option<i32>>("", "min_event_count")?, None);
+    assert_eq!(rule.try_get::<Option<String>>("", "min_level")?, None);
+    let settings = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT issue_title_prefix, cardinality(issue_labels) AS labels, \
+                        issue_body_footer \
+                 FROM error_project_settings WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("settings row");
+    assert_eq!(
+        settings.try_get::<Option<String>>("", "issue_title_prefix")?,
+        None
+    );
+    assert_eq!(settings.try_get::<i32>("", "labels")?, 0);
+    for invalid in ["min_event_count = 0", "min_level = 'loud'"] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE error_alert_rules SET {invalid} WHERE project_id = {project}"
+            ))
+            .await
+            .is_err(),
+            "{invalid} is refused"
+        );
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE error_alert_rules SET open_issue = TRUE, min_event_count = 10, \
+         min_level = 'warning' WHERE project_id = {project}"
+    ))
+    .await?;
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE (table_name = 'error_alert_rules' \
+                    AND column_name IN ('open_issue', 'min_event_count', 'min_level')) \
+                OR (table_name = 'error_project_settings' \
+                    AND column_name IN ('issue_title_prefix', 'issue_labels', 'issue_body_footer'))"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the columns are gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

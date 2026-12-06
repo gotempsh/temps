@@ -69,6 +69,85 @@ impl AlertTriggerType {
     }
 }
 
+/// Event levels, most severe first. An event that names none is `error`,
+/// as Sentry SDKs default to.
+pub const EVENT_LEVELS: [&str; 5] = ["fatal", "error", "warning", "info", "debug"];
+
+/// Largest `min_event_count` a rule may require.
+pub const MAX_MIN_EVENT_COUNT: i32 = 1_000_000;
+
+/// What a rule does besides notifying, and its filters on the group's event
+/// count and the event's level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleActions {
+    /// When the rule fires, also open an issue for the group in the
+    /// project's repository, once per group.
+    pub open_issue: bool,
+    /// Fire only for a group with at least this many events.
+    pub min_event_count: Option<i32>,
+    /// Fire only for an event at this level or a more severe one.
+    pub min_level: Option<String>,
+}
+
+/// A change to [`RuleActions`]: `None` keeps a field; `Some(None)` clears a
+/// filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleActionsUpdate {
+    pub open_issue: Option<bool>,
+    pub min_event_count: Option<Option<i32>>,
+    pub min_level: Option<Option<String>>,
+}
+
+/// Where `level` ranks among [`EVENT_LEVELS`]; an unknown level ranks as
+/// `error`. `warn` and `critical` are read as `warning` and `fatal`.
+fn level_rank(level: &str) -> usize {
+    let level = level.trim().to_ascii_lowercase();
+    let level = match level.as_str() {
+        "warn" => "warning",
+        "critical" => "fatal",
+        other => other,
+    };
+    EVENT_LEVELS
+        .iter()
+        .position(|known| *known == level)
+        .unwrap_or(1)
+}
+
+/// Whether an event at `event_level` passes a rule's `min_level`. With no
+/// event (a status change) the filter does not apply.
+pub(crate) fn event_meets_level(min_level: Option<&str>, event_level: Option<&str>) -> bool {
+    match (min_level, event_level) {
+        (Some(filter), Some(level)) => level_rank(level) <= level_rank(filter),
+        _ => true,
+    }
+}
+
+fn normalize_min_level(filter: Option<String>) -> Result<Option<String>, ErrorTrackingError> {
+    let Some(filter) = filter
+        .map(|filter| filter.trim().to_ascii_lowercase())
+        .filter(|filter| !filter.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !EVENT_LEVELS.contains(&filter.as_str()) {
+        return Err(invalid_rule(
+            "min_level",
+            format!("'{filter}' is not one of {}", EVENT_LEVELS.join(", ")),
+        ));
+    }
+    Ok(Some(filter))
+}
+
+fn validate_min_event_count(count: Option<i32>) -> Result<(), ErrorTrackingError> {
+    match count {
+        Some(count) if !(1..=MAX_MIN_EVENT_COUNT).contains(&count) => Err(invalid_rule(
+            "min_event_count",
+            format!("must be 1 to {MAX_MIN_EVENT_COUNT}, got {count}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Longest alert rule name, in characters.
 pub const MAX_ALERT_RULE_NAME_CHARS: usize = 255;
 
@@ -395,6 +474,8 @@ pub struct AlertNotification {
     pub total_count: i32,
     pub first_seen: String,
     pub last_seen: String,
+    /// The rule also opens an issue for the group in the repository.
+    pub open_issue: bool,
 }
 
 /// Service for evaluating error alert rules and firing notifications
@@ -413,6 +494,7 @@ impl ErrorAlertService {
         &self,
         group: &error_groups::Model,
         has_user_context: bool,
+        event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
         let mut notifications = Vec::new();
 
@@ -428,7 +510,7 @@ impl ErrorAlertService {
         };
 
         for rule in &rules {
-            if !self.matches_filters(rule, group) {
+            if !self.matches_filters(rule, group, event_level) {
                 continue;
             }
 
@@ -461,6 +543,7 @@ impl ErrorAlertService {
         group: &error_groups::Model,
         has_user_context: bool,
         pre_ingestion_status: &str,
+        event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
         let mut notifications = Vec::new();
 
@@ -476,7 +559,7 @@ impl ErrorAlertService {
         };
 
         for rule in &rules {
-            if !self.matches_filters(rule, group) {
+            if !self.matches_filters(rule, group, event_level) {
                 continue;
             }
 
@@ -529,7 +612,7 @@ impl ErrorAlertService {
         };
 
         for rule in &rules {
-            if !self.matches_filters(rule, group) {
+            if !self.matches_filters(rule, group, None) {
                 continue;
             }
 
@@ -605,7 +688,7 @@ impl ErrorAlertService {
             }
             let candidates: Vec<&error_groups::Model> = groups
                 .iter()
-                .filter(|group| self.matches_filters(rule, group))
+                .filter(|group| self.matches_filters(rule, group, None))
                 .collect();
             if candidates.is_empty() {
                 continue;
@@ -646,6 +729,7 @@ impl ErrorAlertService {
                     total_count: group.total_count,
                     first_seen: group.first_seen.to_rfc3339(),
                     last_seen: group.last_seen.to_rfc3339(),
+                    open_issue: rule.open_issue,
                 });
             }
         }
@@ -827,8 +911,11 @@ impl ErrorAlertService {
         notification_priority: String,
         cooldown_minutes: i32,
         enabled: bool,
+        actions: RuleActions,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
         let name = normalize_rule_name(&name)?;
+        validate_min_event_count(actions.min_event_count)?;
+        let min_level = normalize_min_level(actions.min_level)?;
         validate_trigger_type(&trigger_type)?;
         validate_priority(&notification_priority)?;
         validate_cooldown(cooldown_minutes)?;
@@ -847,6 +934,9 @@ impl ErrorAlertService {
             notification_priority: Set(notification_priority),
             cooldown_minutes: Set(cooldown_minutes),
             enabled: Set(enabled),
+            open_issue: Set(actions.open_issue),
+            min_event_count: Set(actions.min_event_count),
+            min_level: Set(min_level),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -891,8 +981,13 @@ impl ErrorAlertService {
         notification_priority: Option<String>,
         cooldown_minutes: Option<i32>,
         enabled: Option<bool>,
+        actions: RuleActionsUpdate,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
         let name = name.as_deref().map(normalize_rule_name).transpose()?;
+        if let Some(count) = actions.min_event_count {
+            validate_min_event_count(count)?;
+        }
+        let min_level = actions.min_level.map(normalize_min_level).transpose()?;
         if let Some(trigger_type) = trigger_type.as_deref() {
             validate_trigger_type(trigger_type)?;
         }
@@ -966,6 +1061,15 @@ impl ErrorAlertService {
         if let Some(enabled) = enabled {
             rule.enabled = Set(enabled);
         }
+        if let Some(open_issue) = actions.open_issue {
+            rule.open_issue = Set(open_issue);
+        }
+        if let Some(min_event_count) = actions.min_event_count {
+            rule.min_event_count = Set(min_event_count);
+        }
+        if let Some(min_level) = min_level {
+            rule.min_level = Set(min_level);
+        }
 
         rule.updated_at = Set(Utc::now());
         let result = rule.update(&txn).await?;
@@ -1016,6 +1120,7 @@ impl ErrorAlertService {
                 "High".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await?,
         );
@@ -1032,6 +1137,7 @@ impl ErrorAlertService {
                 "High".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await?,
         );
@@ -1062,7 +1168,17 @@ impl ErrorAlertService {
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        event_level: Option<&str>,
     ) -> bool {
+        if rule
+            .min_event_count
+            .is_some_and(|min| group.total_count < min)
+        {
+            return false;
+        }
+        if !event_meets_level(rule.min_level.as_deref(), event_level) {
+            return false;
+        }
         // Check environment filter
         if let Some(env_filter) = rule.environment_filter {
             if group.environment_id != Some(env_filter) {
@@ -1156,6 +1272,7 @@ impl ErrorAlertService {
             total_count: group.total_count,
             first_seen: group.first_seen.to_rfc3339(),
             last_seen: group.last_seen.to_rfc3339(),
+            open_issue: rule.open_issue,
         })
     }
 
@@ -1464,6 +1581,184 @@ mod tests {
         assert_eq!(config.statuses, vec!["resolved", "assigned"]);
     }
 
+    #[test]
+    fn event_levels_rank_from_fatal_to_debug() {
+        assert!(event_meets_level(Some("error"), Some("fatal")));
+        assert!(event_meets_level(Some("error"), Some("error")));
+        assert!(!event_meets_level(Some("error"), Some("warning")));
+        assert!(event_meets_level(Some("warning"), Some("WARN")));
+        assert!(event_meets_level(Some("fatal"), Some("critical")));
+        // An unknown level is an error, as is an event that names none.
+        assert!(event_meets_level(Some("error"), Some("severe")));
+        assert!(!event_meets_level(Some("fatal"), Some("severe")));
+        // No filter, or no event (a status change): the filter does not apply.
+        assert!(event_meets_level(None, Some("debug")));
+        assert!(event_meets_level(Some("fatal"), None));
+    }
+
+    #[test]
+    fn rule_filters_are_validated() {
+        assert!(validate_min_event_count(None).is_ok());
+        assert!(validate_min_event_count(Some(1)).is_ok());
+        assert!(validate_min_event_count(Some(MAX_MIN_EVENT_COUNT)).is_ok());
+        for bad in [0, -1, MAX_MIN_EVENT_COUNT + 1] {
+            let error = validate_min_event_count(Some(bad)).expect_err("out of range");
+            assert!(
+                matches!(
+                    error,
+                    ErrorTrackingError::InvalidAlertRule {
+                        field: "min_event_count",
+                        ..
+                    }
+                ),
+                "{bad}: {error}"
+            );
+        }
+        assert_eq!(
+            normalize_min_level(Some(" Warning ".into())).expect("valid"),
+            Some("warning".to_string())
+        );
+        assert_eq!(normalize_min_level(Some("  ".into())).expect("blank"), None);
+        let error = normalize_min_level(Some("loud".into())).expect_err("unknown level");
+        assert!(
+            matches!(
+                error,
+                ErrorTrackingError::InvalidAlertRule {
+                    field: "min_level",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    /// A rule fires only for a group with enough events and an event at
+    /// its level, and says whether it opens an issue.
+    #[tokio::test]
+    async fn a_rule_filters_on_event_count_and_level_and_carries_open_issue() {
+        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert rule filter test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert rule filter test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let rule = service
+            .create_rule(
+                project,
+                "Loud errors".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    open_issue: true,
+                    min_event_count: Some(5),
+                    min_level: Some("Error".into()),
+                },
+            )
+            .await
+            .expect("create rule");
+        assert_eq!(rule.min_level.as_deref(), Some("error"));
+        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let load = || async {
+            error_groups::Entity::find_by_id(group_id)
+                .one(db.as_ref())
+                .await
+                .expect("load group")
+                .expect("group")
+        };
+
+        // 3 events: below the rule's count.
+        let group = load().await;
+        assert!(service
+            .evaluate_new_group(&group, false, Some("fatal"))
+            .await
+            .is_empty());
+
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_groups SET total_count = 10 WHERE id = $1",
+            [group_id.into()],
+        ))
+        .await
+        .expect("count events");
+        let group = load().await;
+        assert!(
+            service
+                .evaluate_new_group(&group, false, Some("warning"))
+                .await
+                .is_empty(),
+            "a warning is below the rule's level"
+        );
+        let fired = service
+            .evaluate_new_group(&group, false, Some("fatal"))
+            .await;
+        assert_eq!(fired.len(), 1);
+        assert!(fired[0].open_issue);
+
+        // Clearing the filters on update; omitted fields are kept.
+        let updated = service
+            .update_rule(
+                rule.id,
+                project,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                RuleActionsUpdate {
+                    open_issue: None,
+                    min_event_count: Some(None),
+                    min_level: Some(None),
+                },
+            )
+            .await
+            .expect("update rule");
+        assert!(updated.open_issue);
+        assert_eq!(updated.min_event_count, None);
+        assert_eq!(updated.min_level, None);
+        let refused = service
+            .update_rule(
+                rule.id,
+                project,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                RuleActionsUpdate {
+                    min_event_count: Some(Some(0)),
+                    ..RuleActionsUpdate::default()
+                },
+            )
+            .await
+            .expect_err("zero events");
+        assert!(matches!(
+            refused,
+            ErrorTrackingError::InvalidAlertRule {
+                field: "min_event_count",
+                ..
+            }
+        ));
+    }
+
     async fn create_numbered_rule(
         service: &ErrorAlertService,
         project_id: i32,
@@ -1480,6 +1775,7 @@ mod tests {
                 "Normal".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await
     }

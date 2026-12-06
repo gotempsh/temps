@@ -660,6 +660,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
                     "Git provider integration not available - issues cannot be opened from errors"
                 ),
             }
+            // Issues alert rules ask for are opened by one worker, which
+            // answers that no integration is installed when there is none.
+            if let Some(worker) = context
+                .require_service::<ErrorTrackingService>()
+                .take_issue_automation_worker()
+            {
+                tokio::spawn(worker.run());
+                tracing::debug!("Issue automation worker started");
+            }
             if let Err(error) = source_control.ownership.reload().await {
                 tracing::warn!(%error, "Ownership rules could not be loaded at startup; they load when the first new group arrives");
             }
@@ -848,6 +857,10 @@ impl TempsPlugin for ErrorTrackingPlugin {
             <crate::handlers::performance_handler::PerformanceApiDoc as OpenApiTrait>::openapi(),
         );
         schema.merge(
+            <crate::handlers::issue_template_handler::IssueTemplateApiDoc as OpenApiTrait>::openapi(
+            ),
+        );
+        schema.merge(
             <crate::handlers::client_outcome_handler::ClientOutcomeApiDoc as OpenApiTrait>::openapi(
             ),
         );
@@ -937,6 +950,7 @@ mod tests {
             "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
             "/projects/{project_id}/performance-issues/thresholds",
             "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+            "/projects/{project_id}/error-issue-template",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

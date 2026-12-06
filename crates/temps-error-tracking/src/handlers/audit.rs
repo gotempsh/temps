@@ -421,6 +421,8 @@ pub struct ErrorAlertRuleCreatedAudit {
     pub name: String,
     pub trigger_type: String,
     pub enabled: bool,
+    /// The rule opens an issue in the repository when it fires.
+    pub open_issue: bool,
 }
 impl_user_audit_operation!(ErrorAlertRuleCreatedAudit, "ERROR_ALERT_RULE_CREATED");
 
@@ -434,6 +436,8 @@ pub struct ErrorAlertRuleUpdatedAudit {
     pub name: String,
     pub trigger_type: String,
     pub enabled: bool,
+    /// The rule opens an issue in the repository when it fires.
+    pub open_issue: bool,
 }
 impl_user_audit_operation!(ErrorAlertRuleUpdatedAudit, "ERROR_ALERT_RULE_UPDATED");
 
@@ -696,6 +700,7 @@ mod tests {
             name: "Regression detected".to_string(),
             trigger_type: "regression".to_string(),
             enabled: true,
+            open_issue: true,
         };
         assert_eq!(created.operation_type(), "ERROR_ALERT_RULE_CREATED");
         assert_eq!(AuditOperation::user_id(&created), Some(9));
@@ -712,6 +717,7 @@ mod tests {
             name: "Renamed".to_string(),
             trigger_type: "regression".to_string(),
             enabled: false,
+            open_issue: false,
         };
         assert_eq!(updated.operation_type(), "ERROR_ALERT_RULE_UPDATED");
         let json = payload(&updated);

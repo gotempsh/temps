@@ -24,8 +24,10 @@ use temps_core::source_control::{
 use super::group_workflow::{activity, ActivityDetails, ActivityKind};
 use super::types::ErrorTrackingError;
 
+pub mod automation;
 pub mod frames;
 pub mod ownership;
+pub mod template;
 
 #[cfg(test)]
 mod tests;
@@ -701,8 +703,16 @@ impl SourceControlService {
             txn.rollback().await?;
         }
         let title = title.unwrap_or_else(|| truncate_chars(&source.title, MAX_ISSUE_TITLE_CHARS));
+        let rendered = template::issue_template(self.db.as_ref(), project_id)
+            .await?
+            .apply(&title, &issue_body(&source));
         let issue = source_control
-            .create_issue(project_id, &title, &issue_body(&source))
+            .create_issue(
+                project_id,
+                &rendered.title,
+                &rendered.body,
+                &rendered.labels,
+            )
             .await
             .map_err(|error| ErrorTrackingError::SourceControl {
                 project_id,
@@ -740,6 +750,57 @@ impl SourceControlService {
                 source: Box::new(error),
             }
         })
+    }
+
+    /// Open an issue for a group because an alert rule asked for one: once
+    /// per group, so a group with any issue linked, open or closed, or one
+    /// being opened, is skipped.
+    pub async fn auto_open_issue(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        console_base_url: Option<&str>,
+    ) -> Result<automation::AutoIssueOutcome, ErrorTrackingError> {
+        let linked = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS linked FROM error_group_issue_links \
+                 WHERE error_group_id = $1 LIMIT 1",
+                [group_id.into()],
+            ))
+            .await?;
+        if linked.is_some() {
+            return Ok(automation::AutoIssueOutcome::Skipped);
+        }
+        match self
+            .create_issue(project_id, group_id, None, None, console_base_url)
+            .await
+        {
+            Ok(link) => Ok(automation::AutoIssueOutcome::Opened(link)),
+            Err(
+                ErrorTrackingError::IssueAlreadyLinked { .. }
+                | ErrorTrackingError::IssueCreationInProgress { .. },
+            ) => Ok(automation::AutoIssueOutcome::Skipped),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The project's issue template.
+    pub async fn issue_template(
+        &self,
+        project_id: i32,
+    ) -> Result<template::IssueTemplate, ErrorTrackingError> {
+        template::issue_template(self.db.as_ref(), project_id).await
+    }
+
+    /// Save the project's issue template.
+    pub async fn set_issue_template(
+        &self,
+        project_id: i32,
+        issue_template: template::IssueTemplate,
+    ) -> Result<template::IssueTemplate, ErrorTrackingError> {
+        template::set_issue_template(self.db.as_ref(), project_id, issue_template).await
     }
 
     /// Remove a link. The issue itself is left as it is.

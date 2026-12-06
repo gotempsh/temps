@@ -16,6 +16,8 @@ pub mod handler;
 pub mod inbound_filter_handler;
 /// State of the durable error ingest spool.
 pub mod ingest_status_handler;
+/// The template issues opened from errors follow.
+pub mod issue_template_handler;
 pub mod performance_handler;
 pub mod sentry_compat_handlers;
 pub mod source_control_handler;

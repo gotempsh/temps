@@ -124,12 +124,15 @@ pub trait ProjectSourceControl: Send + Sync {
         project_id: i32,
     ) -> Result<Option<ProjectRepository>, SourceControlError>;
 
-    /// Open an issue in the project's repository.
+    /// Open an issue in the project's repository, with `labels` (none when
+    /// empty; a label the repository does not have is created by GitHub and
+    /// GitLab).
     async fn create_issue(
         &self,
         project_id: i32,
         title: &str,
         body: &str,
+        labels: &[String],
     ) -> Result<RepositoryIssue, SourceControlError>;
 
     /// Read an issue of the project's repository.

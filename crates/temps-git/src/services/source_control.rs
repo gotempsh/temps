@@ -337,14 +337,19 @@ async fn create_issue(
     api: &Api,
     title: &str,
     body: &str,
+    labels: &[String],
 ) -> Result<RepositoryIssue, SourceControlError> {
     let base = api.api_base.trim_end_matches('/');
     match api.flavor {
         Flavor::GitHub => {
             let url = format!("{base}/repos/{}/{}/issues", api.owner, api.repo);
-            let request = api
-                .request(http, reqwest::Method::POST, &url)
-                .json(&serde_json::json!({ "title": title, "body": body }));
+            let request =
+                api.request(http, reqwest::Method::POST, &url)
+                    .json(&if labels.is_empty() {
+                        serde_json::json!({ "title": title, "body": body })
+                    } else {
+                        serde_json::json!({ "title": title, "body": body, "labels": labels })
+                    });
             let issue: GhIssue = api.send(request, "create an issue", "repository").await?;
             Ok(RepositoryIssue {
                 number: issue.number,
@@ -355,9 +360,18 @@ async fn create_issue(
         }
         Flavor::GitLab => {
             let url = format!("{base}/api/v4/projects/{}/issues", api.gitlab_project());
-            let request = api
-                .request(http, reqwest::Method::POST, &url)
-                .json(&serde_json::json!({ "title": title, "description": body }));
+            let request =
+                api.request(http, reqwest::Method::POST, &url)
+                    .json(&if labels.is_empty() {
+                        serde_json::json!({ "title": title, "description": body })
+                    } else {
+                        // GitLab takes labels as one comma-separated string.
+                        serde_json::json!({
+                            "title": title,
+                            "description": body,
+                            "labels": labels.join(","),
+                        })
+                    });
             let issue: GlIssue = api.send(request, "create an issue", "repository").await?;
             Ok(RepositoryIssue {
                 number: issue.iid,
@@ -634,9 +648,10 @@ impl ProjectSourceControl for GitSourceControl {
         project_id: i32,
         title: &str,
         body: &str,
+        labels: &[String],
     ) -> Result<RepositoryIssue, SourceControlError> {
         let (api, http) = self.api(project_id).await?;
-        create_issue(http, &api, title, body).await
+        create_issue(http, &api, title, body, labels).await
     }
 
     async fn issue(
@@ -685,7 +700,8 @@ mod tests {
             .match_header("authorization", "Bearer tok")
             .match_body(Matcher::PartialJson(serde_json::json!({
                 "title": "TypeError: x is undefined",
-                "body": "details"
+                "body": "details",
+                "labels": ["bug", "from-temps"]
             })))
             .with_status(201)
             .with_body(r#"{"number":12,"html_url":"https://github.com/acme/shop/issues/12","title":"TypeError: x is undefined","state":"open"}"#)
@@ -699,7 +715,8 @@ mod tests {
             .await;
         let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
-        let issue = create_issue(&http, &api, "TypeError: x is undefined", "details")
+        let labels = ["bug".to_string(), "from-temps".to_string()];
+        let issue = create_issue(&http, &api, "TypeError: x is undefined", "details", &labels)
             .await
             .expect("created");
         assert_eq!(issue.number, 12);
@@ -718,7 +735,8 @@ mod tests {
             .match_header("private-token", "tok")
             .match_body(Matcher::PartialJson(serde_json::json!({
                 "title": "Boom",
-                "description": "details"
+                "description": "details",
+                "labels": "bug,from-temps"
             })))
             .with_status(201)
             .with_body(r#"{"iid":3,"web_url":"https://gitlab.example/acme/shop/-/issues/3","title":"Boom","state":"opened"}"#)
@@ -730,6 +748,7 @@ mod tests {
             &api(Flavor::GitLab, &server.url()),
             "Boom",
             "details",
+            &["bug".to_string(), "from-temps".to_string()],
         )
         .await
         .expect("created");
@@ -754,7 +773,9 @@ mod tests {
             .await;
         let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
-        let error = create_issue(&http, &api, "t", "b").await.expect_err("403");
+        let error = create_issue(&http, &api, "t", "b", &[])
+            .await
+            .expect_err("403");
         assert!(matches!(
             error,
             SourceControlError::Forbidden {
@@ -780,7 +801,9 @@ mod tests {
             .await;
         let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
-        let error = create_issue(&http, &api, "t", "b").await.expect_err("403");
+        let error = create_issue(&http, &api, "t", "b", &[])
+            .await
+            .expect_err("403");
         match &error {
             SourceControlError::MissingPermission {
                 project_id,
@@ -990,7 +1013,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let error = create_issue(&http, &api, "t", "b")
+        let error = create_issue(&http, &api, "t", "b", &[])
             .await
             .expect_err("a failed create is not retried");
         assert!(

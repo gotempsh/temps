@@ -18,6 +18,8 @@ use std::sync::Arc;
 use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::{problemdetails::Problem, RequestMetadata};
 use temps_entities::error_alert_rules;
+
+use crate::services::error_alert_service::{RuleActions, RuleActionsUpdate};
 use utoipa::{OpenApi, ToSchema};
 
 #[derive(OpenApi)]
@@ -68,6 +70,14 @@ pub struct AlertRuleResponse {
     pub notification_priority: String,
     pub cooldown_minutes: i32,
     pub enabled: bool,
+    /// When the rule fires, it also opens an issue for the group in the
+    /// project's repository, once per group.
+    pub open_issue: bool,
+    /// The rule fires only for a group with at least this many events.
+    pub min_event_count: Option<i32>,
+    /// The rule fires only for an event at this level or a more severe one:
+    /// `fatal`, `error`, `warning`, `info` or `debug`.
+    pub min_level: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -102,6 +112,19 @@ pub struct CreateAlertRuleRequest {
     pub cooldown_minutes: i32,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Also open an issue for the group in the project's repository when
+    /// the rule fires, once per group. Issues follow the project's issue
+    /// template.
+    #[serde(default)]
+    pub open_issue: bool,
+    /// Fire only for a group with at least this many events (1 to
+    /// 1,000,000). Omit or `null` for any count.
+    #[schema(minimum = 1, maximum = 1000000)]
+    pub min_event_count: Option<i32>,
+    /// Fire only for an event at this level or a more severe one: `fatal`,
+    /// `error`, `warning`, `info` or `debug`. An event that names no level
+    /// is an `error`. Omit or `null` for every level.
+    pub min_level: Option<String>,
 }
 
 /// A partial update: an omitted field keeps its value.
@@ -126,6 +149,16 @@ pub struct UpdateAlertRuleRequest {
     pub notification_priority: Option<String>,
     pub cooldown_minutes: Option<i32>,
     pub enabled: Option<bool>,
+    pub open_issue: Option<bool>,
+    /// 1 to 1,000,000, or `null` to fire for any count. Omit to keep it.
+    #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
+    #[schema(value_type = Option<i32>, nullable, minimum = 1, maximum = 1000000)]
+    pub min_event_count: Option<Option<i32>>,
+    /// `fatal`, `error`, `warning`, `info` or `debug`, or `null` for every
+    /// level. Omit to keep it.
+    #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
+    #[schema(value_type = Option<String>, nullable)]
+    pub min_level: Option<Option<String>>,
 }
 
 fn default_trigger_config() -> serde_json::Value {
@@ -157,6 +190,9 @@ impl From<error_alert_rules::Model> for AlertRuleResponse {
             notification_priority: rule.notification_priority,
             cooldown_minutes: rule.cooldown_minutes,
             enabled: rule.enabled,
+            open_issue: rule.open_issue,
+            min_event_count: rule.min_event_count,
+            min_level: rule.min_level,
             created_at: rule.created_at.to_rfc3339(),
             updated_at: rule.updated_at.to_rfc3339(),
         }
@@ -264,6 +300,11 @@ pub async fn create_alert_rule(
             request.notification_priority,
             request.cooldown_minutes,
             request.enabled,
+            RuleActions {
+                open_issue: request.open_issue,
+                min_event_count: request.min_event_count,
+                min_level: request.min_level,
+            },
         )
         .await?;
 
@@ -274,6 +315,7 @@ pub async fn create_alert_rule(
         name: rule.name.clone(),
         trigger_type: rule.trigger_type.clone(),
         enabled: rule.enabled,
+        open_issue: rule.open_issue,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         tracing::error!(
@@ -328,6 +370,11 @@ pub async fn update_alert_rule(
             request.notification_priority,
             request.cooldown_minutes,
             request.enabled,
+            RuleActionsUpdate {
+                open_issue: request.open_issue,
+                min_event_count: request.min_event_count,
+                min_level: request.min_level,
+            },
         )
         .await?;
 
@@ -338,6 +385,7 @@ pub async fn update_alert_rule(
         name: rule.name.clone(),
         trigger_type: rule.trigger_type.clone(),
         enabled: rule.enabled,
+        open_issue: rule.open_issue,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         tracing::error!(
@@ -509,6 +557,9 @@ mod tests {
             notification_priority: default_priority(),
             cooldown_minutes: default_cooldown(),
             enabled: default_enabled(),
+            open_issue: false,
+            min_event_count: None,
+            min_level: None,
         }
     }
 
@@ -776,6 +827,9 @@ mod tests {
                 notification_priority: None,
                 cooldown_minutes: None,
                 enabled: Some(false),
+                open_issue: None,
+                min_event_count: None,
+                min_level: None,
             }),
         )
         .await

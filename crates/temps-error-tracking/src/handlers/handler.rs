@@ -68,6 +68,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .merge(super::activity_handler::routes())
         .merge(super::saved_search_handler::routes())
         .merge(super::performance_handler::routes())
+        .merge(super::issue_template_handler::routes())
         .merge(super::inbound_filter_handler::routes())
         .merge(super::auto_resolve_handler::routes())
         .merge(super::event_lookup_handler::routes())

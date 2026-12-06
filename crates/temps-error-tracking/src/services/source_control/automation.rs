@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Issues opened by alert rules. A rule with `open_issue` that fires hands
+//! the group to a bounded queue without waiting; one worker opens the issue
+//! in the project's repository, once per group, retrying a provider that
+//! failed for a reason that can pass.
+//!
+//! Ingest only offers a job when a rule fires, which is at most once per
+//! group per cooldown, never per event. A full queue drops the job, counted
+//! in [`IssueAutomationStats::dropped`]; the group keeps its alert and can
+//! have its issue opened from the console.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sea_orm::{DatabaseConnection, EntityTrait};
+use temps_core::retry::RetryConfig;
+use temps_core::source_control::SourceControlError;
+use tokio::sync::mpsc;
+
+use super::{IssueLink, SourceControlService};
+use crate::services::types::ErrorTrackingError;
+
+/// Groups waiting for an issue, at most.
+pub const AUTO_ISSUE_QUEUE: usize = 256;
+/// Tries to open one issue, the first included.
+pub const AUTO_ISSUE_ATTEMPTS: u32 = 3;
+
+/// A group a rule asked an issue for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoIssueJob {
+    pub project_id: i32,
+    pub group_id: i32,
+}
+
+/// What the automation did since the server started.
+#[derive(Debug, Default)]
+pub struct IssueAutomationStats {
+    pub queued: AtomicU64,
+    /// Jobs refused because the queue was full or the worker stopped.
+    pub dropped: AtomicU64,
+    pub opened: AtomicU64,
+    /// Groups that already had an issue, or one being opened.
+    pub skipped: AtomicU64,
+    pub failed: AtomicU64,
+}
+
+/// The sending half: ingest offers jobs here.
+pub struct IssueAutomation {
+    tx: mpsc::Sender<AutoIssueJob>,
+    stats: Arc<IssueAutomationStats>,
+}
+
+impl IssueAutomation {
+    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<AutoIssueJob>) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        (
+            Self {
+                tx,
+                stats: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    /// Queue `job` without waiting; false, and counted, when it is dropped.
+    pub fn offer(&self, job: AutoIssueJob) -> bool {
+        match self.tx.try_send(job) {
+            Ok(()) => {
+                self.stats.queued.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(error) => {
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                let reason = match error {
+                    mpsc::error::TrySendError::Full(_) => "the queue is full",
+                    mpsc::error::TrySendError::Closed(_) => "the worker stopped",
+                };
+                tracing::warn!(
+                    project_id = job.project_id,
+                    group_id = job.group_id,
+                    "Not opening an issue for error group {} of project {}: {reason}",
+                    job.group_id,
+                    job.project_id
+                );
+                false
+            }
+        }
+    }
+
+    pub fn stats(&self) -> Arc<IssueAutomationStats> {
+        self.stats.clone()
+    }
+}
+
+/// What opening an issue for a group came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoIssueOutcome {
+    Opened(IssueLink),
+    /// The group already has an issue linked, or one is being opened.
+    Skipped,
+}
+
+/// Whether a failure to open an issue can pass on its own: the provider
+/// failed or could not be reached. A refusal (no repository, no permission,
+/// an unsupported provider) does not, and neither does an issue that was
+/// opened but not linked, which a retry would open twice.
+pub fn is_retryable(error: &ErrorTrackingError) -> bool {
+    matches!(
+        error,
+        ErrorTrackingError::SourceControl {
+            source: SourceControlError::Provider { .. } | SourceControlError::Lookup { .. },
+            ..
+        }
+    )
+}
+
+/// The console's external URL, which issues link back to; `None` when the
+/// server has none set.
+async fn console_base_url(db: &DatabaseConnection) -> Option<String> {
+    temps_entities::settings::Entity::find_by_id(1)
+        .one(db)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| temps_config::AppSettings::from_json(row.data))
+        .and_then(|settings| settings.external_url)
+}
+
+/// The receiving half: opens the issues, one at a time.
+pub struct IssueAutomationWorker {
+    rx: mpsc::Receiver<AutoIssueJob>,
+    service: Arc<SourceControlService>,
+    db: Arc<DatabaseConnection>,
+    stats: Arc<IssueAutomationStats>,
+    retry: RetryConfig,
+}
+
+impl IssueAutomationWorker {
+    pub fn new(
+        rx: mpsc::Receiver<AutoIssueJob>,
+        service: Arc<SourceControlService>,
+        db: Arc<DatabaseConnection>,
+        stats: Arc<IssueAutomationStats>,
+    ) -> Self {
+        Self {
+            rx,
+            service,
+            db,
+            stats,
+            retry: RetryConfig::new(AUTO_ISSUE_ATTEMPTS)
+                .with_base_delay(Duration::from_secs(2))
+                .with_max_delay(Duration::from_secs(30)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub async fn run(mut self) {
+        while let Some(job) = self.rx.recv().await {
+            self.handle(job).await;
+        }
+        tracing::debug!("Issue automation worker stopped: its queue closed");
+    }
+
+    /// Handle the jobs already queued, then return.
+    #[cfg(test)]
+    pub(crate) async fn drain(&mut self) {
+        while let Ok(job) = self.rx.try_recv() {
+            self.handle(job).await;
+        }
+    }
+
+    async fn handle(&self, job: AutoIssueJob) {
+        let base_url = console_base_url(&self.db).await;
+        let result = self
+            .retry
+            .retry_if(
+                || {
+                    self.service
+                        .auto_open_issue(job.project_id, job.group_id, base_url.as_deref())
+                },
+                is_retryable,
+            )
+            .await;
+        match result {
+            Ok(AutoIssueOutcome::Opened(link)) => {
+                self.stats.opened.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    project_id = job.project_id,
+                    group_id = job.group_id,
+                    url = %link.url,
+                    "An alert rule opened an issue for error group {}",
+                    job.group_id
+                );
+            }
+            Ok(AutoIssueOutcome::Skipped) => {
+                self.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    project_id = job.project_id,
+                    group_id = job.group_id,
+                    "Error group {} already has an issue; not opening another",
+                    job.group_id
+                );
+            }
+            Err(error) => {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    project_id = job.project_id,
+                    group_id = job.group_id,
+                    %error,
+                    "An alert rule could not open an issue for error group {} of project {}",
+                    job.group_id,
+                    job.project_id
+                );
+            }
+        }
+    }
+}

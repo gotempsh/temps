@@ -151,6 +151,10 @@ fn an_issue_body_lists_frames_by_repository_path_and_leaves_out_the_rest() {
 pub(crate) struct FakeRepository {
     pub repository: Mutex<Option<ProjectRepository>>,
     pub opened: Mutex<Vec<(String, String)>>,
+    /// The labels each issue was opened with.
+    pub labels: Mutex<Vec<Vec<String>>>,
+    /// `create_issue` fails with a provider error this many more times.
+    pub provider_failures: std::sync::atomic::AtomicUsize,
     pub states: Mutex<HashMap<i64, IssueState>>,
     pub commit_calls: Mutex<Vec<(String, Option<String>)>>,
     pub refuse: AtomicBool,
@@ -181,11 +185,27 @@ impl ProjectSourceControl for FakeRepository {
         project_id: i32,
         title: &str,
         body: &str,
+        labels: &[String],
     ) -> Result<RepositoryIssue, SourceControlError> {
         let hold = self.hold.lock().expect("lock").clone();
         if let Some(hold) = hold {
             self.entered.notify_one();
             hold.notified().await;
+        }
+        if self
+            .provider_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(SourceControlError::Provider {
+                project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "502 Bad Gateway".into(),
+            });
         }
         if self.refuse.load(Ordering::SeqCst) {
             return Err(SourceControlError::Forbidden {
@@ -196,6 +216,7 @@ impl ProjectSourceControl for FakeRepository {
                 status: 403,
             });
         }
+        self.labels.lock().expect("lock").push(labels.to_vec());
         let mut opened = self.opened.lock().expect("lock");
         opened.push((title.to_string(), body.to_string()));
         let number = opened.len() as i64;
@@ -475,6 +496,185 @@ mod database {
             2,
             "{activity:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn issues_follow_the_project_template() {
+        let test_db = test_db!("issue template");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        assert_eq!(
+            service.issue_template(project).await.expect("template"),
+            template::IssueTemplate::default()
+        );
+        let saved = service
+            .set_issue_template(
+                project,
+                template::IssueTemplate {
+                    title_prefix: Some(" [prod] ".into()),
+                    labels: vec!["bug".into(), "from-temps".into()],
+                    body_footer: Some("Triage in the weekly review.".into()),
+                },
+            )
+            .await
+            .expect("save");
+        assert_eq!(saved.title_prefix.as_deref(), Some("[prod]"));
+        assert_eq!(service.issue_template(project).await.expect("read"), saved);
+        let missing = service
+            .set_issue_template(project + 1000, template::IssueTemplate::default())
+            .await
+            .expect_err("no such project");
+        assert!(
+            matches!(missing, ErrorTrackingError::ProjectNotFound { project_id } if project_id == project + 1000)
+        );
+
+        service
+            .create_issue(project, group, Some("Cart total fails"), None, None)
+            .await
+            .expect("opened");
+        let opened = fake.opened.lock().expect("lock").clone();
+        assert_eq!(opened[0].0, "[prod] Cart total fails");
+        assert!(
+            opened[0]
+                .1
+                .ends_with("---\n\nTriage in the weekly review.\n"),
+            "{}",
+            opened[0].1
+        );
+        assert_eq!(
+            fake.labels.lock().expect("lock")[0],
+            ["bug".to_string(), "from-temps".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rule_opens_one_issue_per_group_however_often_it_fires() {
+        let test_db = test_db!("automatic issues");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let mut worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        );
+        for _ in 0..3 {
+            assert!(automation.offer(automation::AutoIssueJob {
+                project_id: project,
+                group_id: group,
+            }));
+        }
+        worker.drain().await;
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        let stats = automation.stats();
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.skipped.load(Ordering::SeqCst), 2);
+
+        // Closed in the repository, the group still had its issue: a rule
+        // does not open another.
+        fake.states
+            .lock()
+            .expect("lock")
+            .insert(1, IssueState::Closed);
+        service
+            .refresh_links(project, group)
+            .await
+            .expect("refresh");
+        assert_eq!(
+            service
+                .auto_open_issue(project, group, None)
+                .await
+                .expect("skipped"),
+            automation::AutoIssueOutcome::Skipped
+        );
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_issue_retries_a_failing_provider_but_not_a_refusal() {
+        let test_db = test_db!("automatic issue retries");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let flaky = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let refused = create_group(
+            db.as_ref(),
+            project,
+            GroupSpec {
+                title: "RangeError: refused",
+                ..GroupSpec::default()
+            },
+        )
+        .await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let mut worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        )
+        .with_retry(
+            temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(1))
+                .with_max_delay(std::time::Duration::from_millis(5)),
+        );
+
+        // Two 502s, then it opens.
+        fake.provider_failures.store(2, Ordering::SeqCst);
+        automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: flaky,
+        });
+        worker.drain().await;
+        assert_eq!(fake.provider_failures.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+
+        // A refusal is tried once.
+        fake.refuse.store(true, Ordering::SeqCst);
+        fake.provider_failures.store(0, Ordering::SeqCst);
+        automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: refused,
+        });
+        worker.drain().await;
+        let stats = automation.stats();
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.failed.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(!automation::is_retryable(
+            &ErrorTrackingError::SourceControl {
+                project_id: project,
+                source: SourceControlError::NotConnected {
+                    project_id: project
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_the_job() {
+        let (automation, _rx) = automation::IssueAutomation::new(1);
+        let job = automation::AutoIssueJob {
+            project_id: 1,
+            group_id: 2,
+        };
+        assert!(automation.offer(job));
+        assert!(!automation.offer(job));
+        assert_eq!(automation.stats().dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(automation.stats().queued.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -977,6 +1177,63 @@ mod database {
             ]}}]}})),
             ..Default::default()
         }
+    }
+
+    /// An ingested event that fires a rule with `open_issue` opens one
+    /// issue; an event below the rule's level does not.
+    #[tokio::test]
+    async fn an_ingested_error_that_fires_an_open_issue_rule_opens_an_issue() {
+        let test_db = test_db!("rule-opened issues on ingest");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let tracking = ErrorTrackingService::new(db.clone());
+        let fake = FakeRepository::on(github());
+        tracking.source_control.set_source_control(fake.clone());
+        let mut worker = tracking
+            .take_issue_automation_worker()
+            .expect("the worker is taken once");
+        assert!(tracking.take_issue_automation_worker().is_none());
+        tracking
+            .alerts
+            .create_rule(
+                project,
+                "Open an issue".into(),
+                "new_issue".into(),
+                json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                crate::services::error_alert_service::RuleActions {
+                    open_issue: true,
+                    min_event_count: None,
+                    min_level: Some("error".into()),
+                },
+            )
+            .await
+            .expect("rule");
+
+        let mut warning = sentry_event(project, "slowCheckout", "src/checkout.ts");
+        if let Some(event) = warning.raw_sentry_event.as_mut() {
+            event["level"] = json!("warning");
+        }
+        tracking
+            .process_error_event_with_receipt(warning)
+            .await
+            .expect("ingest warning");
+        tracking
+            .process_error_event_with_receipt(sentry_event(project, "chargeCard", "src/pay.ts"))
+            .await
+            .expect("ingest error");
+        worker.drain().await;
+
+        let opened = fake.opened.lock().expect("lock").clone();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].1.contains("chargeCard"), "{}", opened[0].1);
+        let stats = tracking.issue_automation_stats();
+        assert_eq!(stats.queued.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
