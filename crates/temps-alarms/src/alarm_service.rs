@@ -1033,6 +1033,29 @@ impl AlarmService {
     }
 
     /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// about an environment that was deleted: for a condition only a later
+    /// look at the environment ends, which a deleted one never gets.
+    /// Returns the IDs this call closed.
+    pub async fn resolve_alarms_of_deleted_environments(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = alarms::Entity::find()
+            .filter(sea_orm::sea_query::Expr::cust(
+                "EXISTS (SELECT 1 FROM environments WHERE environments.id = \
+                 alarms.environment_id AND environments.deleted_at IS NOT NULL)",
+            ))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
     /// about service `service_id`, whichever project it was scoped to: the
     /// project a service's alarms are scoped to can change while one is open
     /// (a link removed or added), and an acknowledgement does not end the
@@ -4580,6 +4603,119 @@ mod tests {
         );
         let error = service
             .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
+    }
+
+    /// Against a real database: only the open alarms of that type about a
+    /// deleted environment are closed, an acknowledged one included. One
+    /// about a live environment, or of another type, stays open.
+    #[tokio::test]
+    async fn only_the_alarms_of_deleted_environments_are_closed() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait};
+        use temps_entities::environments;
+        let Some(fixture) =
+            test_support::alarm_db("only_the_alarms_of_deleted_environments_are_closed").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let now = Utc::now();
+        let unreachable = AlarmType::AddressUnreachable.as_str();
+        // The fixture's environment, which is deleted below.
+        let firing = fixture.alarm(None, unreachable, "firing", now).await;
+        let acknowledged = fixture.alarm(None, unreachable, "acknowledged", now).await;
+        let other_type = fixture
+            .alarm(None, AlarmType::DeploymentFailed.as_str(), "firing", now)
+            .await;
+        // Another environment of the project, which stays.
+        let doomed = environments::Entity::find_by_id(fixture.environment_id)
+            .one(db.as_ref())
+            .await
+            .expect("read the environment")
+            .expect("the environment exists");
+        let live = environments::ActiveModel {
+            project_id: Set(fixture.project_id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.example.com".to_string()),
+            subdomain: Set("staging.example.com".to_string()),
+            upstreams: Set(doomed.upstreams.clone()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert the live environment");
+        let elsewhere = alarms::ActiveModel {
+            project_id: Set(Some(fixture.project_id)),
+            environment_id: Set(Some(live.id)),
+            alarm_type: Set(unreachable.to_string()),
+            severity: Set("critical".to_string()),
+            status: Set("firing".to_string()),
+            title: Set("staging.example.com is not reachable".to_string()),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert the alarm of the live environment");
+
+        let none = fixture
+            .service
+            .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("nothing is deleted yet");
+        assert!(none.is_empty(), "{none:?}");
+
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE environments SET deleted_at = now() WHERE id = $1",
+            [fixture.environment_id.into()],
+        ))
+        .await
+        .expect("delete the environment");
+
+        let mut closed = fixture
+            .service
+            .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("closed");
+        closed.sort_unstable();
+        assert_eq!(closed, vec![firing.id, acknowledged.id]);
+        for alarm in [firing.id, acknowledged.id] {
+            let alarm = fixture.reload(alarm).await;
+            assert_eq!(alarm.status, "resolved");
+            assert!(alarm.resolved_at.is_some());
+        }
+        for kept in [other_type.id, elsewhere.id] {
+            assert_eq!(fixture.reload(kept).await.status, "firing");
+        }
+        // Asked again, nothing is left to close.
+        assert!(fixture
+            .service
+            .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("again")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_the_alarms_of_deleted_environments_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let service = AlarmService::new(
+            Arc::new(db),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let error = service
+            .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
             .await
             .expect_err("a database error is returned");
         assert!(error.to_string().contains("connection lost"), "{error}");

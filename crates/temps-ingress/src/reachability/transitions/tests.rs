@@ -380,6 +380,8 @@ struct StoredAlarms {
     slow: std::sync::atomic::AtomicBool,
     /// Held by a test to keep an open from answering.
     busy: tokio::sync::Mutex<()>,
+    /// Times the alarms of deleted environments were asked to be closed.
+    swept: AtomicUsize,
 }
 
 impl StoredAlarms {
@@ -450,14 +452,24 @@ impl RouteAlarms for StoredAlarms {
         Ok(true)
     }
 
-    async fn close(&self, scope: &TransitionScope) -> Result<(), TransitionError> {
+    async fn close(&self, project_id: i32, environment_id: i32) -> Result<(), TransitionError> {
         if Self::take(&self.failures) {
-            return Err(self.failure(scope));
+            let scope = TransitionScope {
+                project_id,
+                environment_id,
+                ..scope()
+            };
+            return Err(self.failure(&scope));
         }
         if self.open.swap(false, Ordering::SeqCst) {
             self.resolved.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError> {
+        self.swept.fetch_add(1, Ordering::SeqCst);
+        Ok(usize::from(self.open.swap(false, Ordering::SeqCst)))
     }
 }
 
@@ -752,6 +764,189 @@ async fn overlapping_judgments_of_one_outage_ask_for_its_alarm_once() {
     assert_eq!(alarms.asked.load(Ordering::SeqCst), 1);
     assert_eq!(alarms.raised(), 1);
     assert_eq!(reads(&log_of_after(transitions, db)), 1);
+}
+
+/// Nothing judges a deleted environment again, so its alarm is closed when
+/// it is deleted. A judgment made from addresses read before the deletion
+/// arrives afterwards and is not taken: it would raise the alarm again for
+/// an environment that no longer exists. One read afterwards (the
+/// environment was restored) is taken as usual.
+#[tokio::test]
+async fn a_deleted_environment_closes_its_alarm_and_takes_no_judgment_made_before() {
+    let db = database(vec![
+        // The break, confirmed at once.
+        latest_row(None, REACHABLE),
+        latest_row(None, REACHABLE),
+        // The restored environment, still broken.
+        latest_row(Some(REACHABLE), NOT_REACHABLE),
+    ]);
+    let alarms = Arc::new(StoredAlarms::default());
+    let transitions =
+        ReachabilityTransitions::new(db.clone(), alarms.clone()).with_confirm_after(Duration::ZERO);
+    let down = [broken("a.example.com")];
+
+    let before = scope();
+    transitions.record(&before, &down).await.expect("suspected");
+    transitions.record(&before, &down).await.expect("recorded");
+    assert_eq!(alarms.raised(), 1);
+    // Its addresses were read before the deletion; it arrives after it.
+    let under_way = scope();
+
+    transitions
+        .environment_deleted(before.project_id, before.environment_id)
+        .await
+        .expect("the alarm is closed");
+    assert_eq!(alarms.resolved(), 1);
+    assert!(!alarms.open.load(Ordering::SeqCst));
+
+    assert!(
+        !transitions
+            .record(&under_way, &down)
+            .await
+            .expect("dropped"),
+        "a judgment of the environment as it was before it was deleted is not taken"
+    );
+    assert_eq!(alarms.raised(), 1, "and raises nothing");
+
+    // Restored: its addresses are read again, and the outage is told again.
+    assert!(transitions.record(&scope(), &down).await.expect("taken"));
+    assert_eq!(alarms.raised(), 2);
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(
+        reads(&log),
+        3,
+        "the dropped judgment read nothing, and what was remembered of the environment went \
+         with it: {log}"
+    );
+}
+
+/// A deletion that arrives while a judgment is raising the alarm waits for
+/// it: closed first, the alarm would be raised right after and stay open.
+#[tokio::test]
+async fn a_deletion_waits_for_the_alarm_being_raised_and_then_closes_it() {
+    let db = database(vec![
+        latest_row(None, REACHABLE),
+        latest_row(None, REACHABLE),
+    ]);
+    let alarms = Arc::new(StoredAlarms::default());
+    let transitions = Arc::new(
+        ReachabilityTransitions::new(db, alarms.clone()).with_confirm_after(Duration::ZERO),
+    );
+    let scope = scope();
+    let down = [broken("a.example.com")];
+    transitions.record(&scope, &down).await.expect("suspected");
+
+    // The alarm store does not answer yet.
+    let busy = alarms.busy.lock().await;
+    let raising = tokio::spawn({
+        let transitions = transitions.clone();
+        let scope = scope.clone();
+        let down = down.clone();
+        async move { transitions.record(&scope, &down).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alarms.asked.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the alarm is being raised");
+    let deleting = tokio::spawn({
+        let transitions = transitions.clone();
+        async move {
+            transitions
+                .environment_deleted(scope.project_id, scope.environment_id)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(alarms.resolved(), 0, "it waits for its turn");
+    assert!(!deleting.is_finished());
+
+    drop(busy);
+    raising.await.expect("joined").expect("raised");
+    deleting.await.expect("joined").expect("closed");
+    assert_eq!(alarms.raised(), 1);
+    assert_eq!(alarms.resolved(), 1);
+    assert!(
+        !alarms.open.load(Ordering::SeqCst),
+        "no alarm is left open about the deleted environment"
+    );
+}
+
+/// Jobs handed to the recorder one by one.
+struct Handed(tokio::sync::mpsc::Receiver<temps_core::Job>);
+
+#[async_trait]
+impl temps_core::JobReceiver for Handed {
+    async fn recv(&mut self) -> Result<temps_core::Job, temps_core::QueueError> {
+        self.0
+            .recv()
+            .await
+            .ok_or(temps_core::QueueError::ChannelClosed)
+    }
+}
+
+/// The recorder listens for deletions: the alarm of an environment deleted
+/// while nothing was listening is closed when it starts, and the alarm of
+/// one deleted afterwards when its deletion is announced. Other jobs are
+/// not its concern.
+#[tokio::test]
+async fn the_alarm_of_a_deleted_environment_is_closed_when_the_deletion_is_announced() {
+    let alarms = Arc::new(StoredAlarms::already_open());
+    let transitions = Arc::new(ReachabilityTransitions::new(
+        database(vec![]),
+        alarms.clone(),
+    ));
+    let (jobs, handed) = tokio::sync::mpsc::channel(4);
+    transitions.follow_deletions(Box::new(Handed(handed)));
+
+    let until = |what: &'static str, done: Box<dyn Fn() -> bool + Send>| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    until(
+        "the alarms of deleted environments are closed at the start",
+        {
+            let alarms = alarms.clone();
+            Box::new(move || alarms.swept.load(Ordering::SeqCst) == 1)
+        },
+    )
+    .await;
+    assert!(!alarms.open.load(Ordering::SeqCst));
+
+    // A new outage, and then its environment is deleted.
+    alarms.open.store(true, Ordering::SeqCst);
+    jobs.send(temps_core::Job::ProjectDeleted(
+        temps_core::ProjectDeletedJob {
+            project_id: 3,
+            project_name: "shop".to_string(),
+        },
+    ))
+    .await
+    .expect("handed");
+    jobs.send(temps_core::Job::EnvironmentDeleted(
+        temps_core::EnvironmentDeletedJob {
+            environment_id: 7,
+            environment_name: "production".to_string(),
+            project_id: 3,
+        },
+    ))
+    .await
+    .expect("handed");
+    until("the alarm of the deleted environment is closed", {
+        let alarms = alarms.clone();
+        Box::new(move || alarms.resolved() == 1)
+    })
+    .await;
+    assert!(!alarms.open.load(Ordering::SeqCst));
+    assert_eq!(alarms.swept.load(Ordering::SeqCst), 1, "only at the start");
 }
 
 /// The deployment path gives up on a judgment after a timeout. The alarm
@@ -1670,7 +1865,10 @@ async fn the_alarm_service_raises_an_outage_once_and_says_when_it_holds_one_back
         .expect("already open"));
     assert_eq!(stored().await, ["firing"]);
 
-    alarms.close(&scope).await.expect("closed");
+    alarms
+        .close(scope.project_id, scope.environment_id)
+        .await
+        .expect("closed");
     assert_eq!(stored().await, ["resolved"]);
 
     // A second outage minutes later is inside the cooldown: no alarm, and

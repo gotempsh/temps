@@ -159,7 +159,11 @@ into one colour.
     row of an address is always kept). A break counts once seen twice, 30
     seconds apart. An address that was reachable and stops being so raises
     one `address_unreachable` alarm per environment (the D5 episode rule),
-    closed when every such address is reachable again. An address already
+    closed when every such address is reachable again, or when the
+    environment is deleted (nothing judges a deleted environment again; a
+    judgment made before the deletion that arrives after it is dropped,
+    and an alarm whose deletion was missed is closed at the next start).
+    An address already
     broken when first observed raises none. An address that was recorded as
     reachable had a way in: a generated host whose DNS record goes away is
     a break, not an address to forget. The alarm follows the recorded

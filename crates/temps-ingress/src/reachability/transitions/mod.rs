@@ -433,6 +433,14 @@ pub enum TransitionError {
         #[source]
         source: tokio::task::JoinError,
     },
+    #[error(
+        "Failed to close the unreachable-address alarms of the environments that were deleted: \
+         {source}"
+    )]
+    CloseDeletedAlarms {
+        #[source]
+        source: AlarmError,
+    },
 }
 
 /// Where the alarm goes. A trait so the recorder is tested without the alarm
@@ -453,9 +461,14 @@ pub trait RouteAlarms: Send + Sync {
         another_is_reachable: bool,
     ) -> Result<bool, TransitionError>;
 
-    /// Every broken address of the environment is reachable again. A no-op
-    /// when no alarm is open.
-    async fn close(&self, scope: &TransitionScope) -> Result<(), TransitionError>;
+    /// Every broken address of the environment is reachable again, or the
+    /// environment is gone. A no-op when no alarm is open.
+    async fn close(&self, project_id: i32, environment_id: i32) -> Result<(), TransitionError>;
+
+    /// Close the alarms left open about environments that were deleted, and
+    /// say how many: nothing judges a deleted environment again, so nothing
+    /// else would ever close them.
+    async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError>;
 }
 
 /// [`RouteAlarms`] on the alarm service: one open `address_unreachable`
@@ -578,14 +591,14 @@ impl RouteAlarms for AlarmServiceRouteAlarms {
             })
     }
 
-    async fn close(&self, scope: &TransitionScope) -> Result<(), TransitionError> {
+    async fn close(&self, project_id: i32, environment_id: i32) -> Result<(), TransitionError> {
         self.retry
             .retry_if(
                 || async move {
                     self.alarms
                         .resolve_environment_alarms(
-                            scope.project_id,
-                            scope.environment_id,
+                            project_id,
+                            environment_id,
                             AlarmType::AddressUnreachable,
                         )
                         .await
@@ -595,10 +608,25 @@ impl RouteAlarms for AlarmServiceRouteAlarms {
             .await
             .map(|_| ())
             .map_err(|source| TransitionError::CloseAlarm {
-                project_id: scope.project_id,
-                environment_id: scope.environment_id,
+                project_id,
+                environment_id,
                 source,
             })
+    }
+
+    async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError> {
+        self.retry
+            .retry_if(
+                || async move {
+                    self.alarms
+                        .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
+                        .await
+                },
+                is_transient,
+            )
+            .await
+            .map(|closed| closed.len())
+            .map_err(|source| TransitionError::CloseDeletedAlarms { source })
     }
 }
 
@@ -629,6 +657,23 @@ struct Memory {
     /// judgment whose addresses were read before that is one they no longer
     /// order, and is dropped.
     order_floor: Option<Instant>,
+}
+
+impl Memory {
+    /// Note the newest reading of an environment's addresses taken. A
+    /// judgment made from an older one is dropped.
+    fn note_newest(&mut self, environment_id: i32, at: Instant) {
+        if self.newest.len() >= MAX_REMEMBERED && !self.newest.contains_key(&environment_id) {
+            // The order is forgotten for every environment at once. A
+            // judgment still under way somewhere was made before this
+            // moment: it is dropped when it arrives, as one that might be
+            // older than what was recorded since, and the next one counts.
+            self.newest.clear();
+            self.written.clear();
+            self.order_floor = Some(Instant::now());
+        }
+        self.newest.insert(environment_id, at);
+    }
 }
 
 /// Records transitions and drives the alarm; see the module documentation.
@@ -843,7 +888,10 @@ impl ReachabilityTransitions {
                         .open(&scope, address, reason, *another_is_reachable)
                         .await
                 }
-                Episode::Closed => alarms.close(&scope).await.map(|()| true),
+                Episode::Closed => alarms
+                    .close(scope.project_id, scope.environment_id)
+                    .await
+                    .map(|()| true),
             };
             (stands, turn)
         });
@@ -867,17 +915,92 @@ impl ReachabilityTransitions {
         if before(memory.newest.get(&environment_id)) || before(memory.order_floor.as_ref()) {
             return true;
         }
-        if memory.newest.len() >= MAX_REMEMBERED && !memory.newest.contains_key(&environment_id) {
-            // The order is forgotten for every environment at once. A
-            // judgment still under way somewhere was made before this
-            // moment: it is dropped when it arrives, as one that might be
-            // older than what was recorded since, and the next one counts.
-            memory.newest.clear();
-            memory.written.clear();
-            memory.order_floor = Some(Instant::now());
-        }
-        memory.newest.insert(environment_id, gathered_at);
+        memory.note_newest(environment_id, gathered_at);
         false
+    }
+
+    /// The environment was deleted: close the alarm open about its
+    /// addresses, and take no judgment of it made before now.
+    ///
+    /// Nothing judges a deleted environment again, so its alarm would stay
+    /// open until someone closed it by hand. It waits for the judgment
+    /// under way, which may be raising that alarm, and one whose addresses
+    /// were read before the deletion is dropped when it arrives: it is
+    /// about an environment that no longer exists. An environment restored
+    /// later is judged again from its next reading.
+    pub async fn environment_deleted(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), TransitionError> {
+        let turn = self.turn(environment_id).lock_owned().await;
+        if let Ok(mut memory) = self.memory.lock() {
+            memory.last.remove(&environment_id);
+            memory.alarm_matches.remove(&environment_id);
+            memory.suspects.retain(|(id, _), _| *id != environment_id);
+            memory.note_newest(environment_id, Instant::now());
+        }
+        let alarms = Arc::clone(&self.alarms);
+        // In a task of its own, with the turn, like every alarm call: a
+        // caller that gives up does not leave it half done.
+        let task = tokio::spawn(async move {
+            let closed = alarms.close(project_id, environment_id).await;
+            drop(turn);
+            closed
+        });
+        task.await
+            .map_err(|source| TransitionError::AlarmInterrupted {
+                environment_id,
+                source,
+            })?
+    }
+
+    /// Close the alarms left open about deleted environments: the ones
+    /// whose deletion this process never heard of (it was restarted before
+    /// the deletion reached it).
+    pub async fn close_alarms_of_deleted_environments(&self) -> Result<usize, TransitionError> {
+        self.alarms.close_of_deleted_environments().await
+    }
+
+    /// Close the alarm of every environment that is deleted from now on,
+    /// after closing the ones deleted while nothing was listening.
+    pub fn follow_deletions(self: Arc<Self>, mut jobs: Box<dyn temps_core::JobReceiver>) {
+        tokio::spawn(async move {
+            match self.close_alarms_of_deleted_environments().await {
+                Ok(0) => {}
+                Ok(closed) => info!(
+                    closed,
+                    "closed the unreachable-address alarms of environments that were deleted"
+                ),
+                Err(error) => warn!(%error, "could not close the alarms of deleted environments"),
+            }
+            loop {
+                match jobs.recv().await {
+                    Ok(temps_core::Job::EnvironmentDeleted(job)) => {
+                        if let Err(error) = self
+                            .environment_deleted(job.project_id, job.environment_id)
+                            .await
+                        {
+                            error!(
+                                project_id = job.project_id,
+                                environment_id = job.environment_id,
+                                %error,
+                                "could not close the unreachable-address alarm of a deleted \
+                                 environment"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(temps_core::QueueError::ChannelClosed) => break,
+                    Err(error) => {
+                        // Jobs were missed. The ones about deletions are
+                        // made up for at the next start.
+                        warn!(%error, "reachability missed jobs from the queue");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
     }
 
     /// Note that a judgment of the environment is being written, and say

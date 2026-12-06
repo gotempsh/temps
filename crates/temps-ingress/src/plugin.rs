@@ -143,13 +143,21 @@ impl TempsPlugin for IngressPlugin {
                 context.require_service::<dyn temps_core::JobQueue>(),
             ),
         )));
+        let transitions = Arc::new(ReachabilityTransitions::new(
+            context.require_service::<DatabaseConnection>(),
+            route_alarms,
+        ));
+        // Nothing judges a deleted environment again: its alarm is closed
+        // when it is deleted.
+        transitions.clone().follow_deletions(
+            context
+                .require_service::<dyn temps_core::JobQueue>()
+                .subscribe(),
+        );
         let addresses = Arc::new(EnvironmentAddressService::new(
             reachability.clone(),
             notifications,
-            Arc::new(ReachabilityTransitions::new(
-                context.require_service::<DatabaseConnection>(),
-                route_alarms,
-            )),
+            transitions,
         ));
         context
             .require_service::<temps_core::environment_address::EnvironmentAddressSlot>()
