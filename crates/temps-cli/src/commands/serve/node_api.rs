@@ -428,6 +428,7 @@ fn is_node_route(path: &str) -> bool {
                 | "dns/ack"
                 | "state"
                 | "state/ack"
+                | "postgres/primary-endpoints"
         ) || route
             .strip_prefix("instances/")
             .and_then(|rest| rest.strip_suffix("/env"))
@@ -836,6 +837,8 @@ mod tests {
             "/api/internal/nodes/7/state/ack",
             "/api/internal/nodes/7/instances/12/env",
             "/api/internal/nodes/7/instances/3000000000/env",
+            // The agent's PostgreSQL HA primary endpoint sync.
+            "/api/internal/nodes/7/postgres/primary-endpoints",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
             // The proxy lets these through on an unused application hostname.

@@ -15,6 +15,25 @@ use tracing::{debug, error, info, warn};
 /// Why a cluster Stop could not stop one member
 /// (see `ExternalServiceManager::stop_member_recorded_first`). Its text
 /// goes into the Stop's report, after the member's name.
+/// A Stop's or Start's claim on a cluster: the token it wrote (see
+/// `external_services.claim_token`). Refreshed and released only while the
+/// row still carries that token, so a holder that stalled and was taken
+/// over cannot write over the new holder's claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClusterClaim {
+    pub(super) service_id: i32,
+    pub(super) action: ClusterLifecycleAction,
+    token: uuid::Uuid,
+}
+
+impl ClusterClaim {
+    /// The token this claim wrote.
+    #[cfg(test)]
+    pub(super) fn token(&self) -> uuid::Uuid {
+        self.token
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MemberStopError {
     /// Nothing changed: the container was not touched.
@@ -112,6 +131,7 @@ impl ExternalServiceManager {
         };
         if candidates.is_empty() {
             debug!("No running cluster services found at startup");
+            self.primary_endpoints.mark_loaded();
         } else {
             info!(
                 count = candidates.len(),
@@ -120,6 +140,11 @@ impl ExternalServiceManager {
             for svc in &candidates {
                 self.spawn_role_reconciler(svc.id, svc.name.clone()).await;
             }
+            // Every cluster is now in the endpoint table or pending in it,
+            // so workers may drop one that is neither. Until then (and if
+            // the clusters could not be listed above) they keep the
+            // endpoints they had before this process started.
+            self.primary_endpoints.mark_loaded();
             // Upgrade clusters created before SCRAM auth (and re-converge
             // upgraded ones). Sequential and after the reconcilers are up:
             // a slow or unreachable member delays only this loop.
@@ -222,6 +247,7 @@ impl ExternalServiceManager {
 
     pub(super) async fn spawn_role_reconciler(&self, service_id: i32, service_name: String) {
         let registry = self.dns_registry.clone();
+        let primary_endpoints = self.primary_endpoints.clone();
 
         let mut shutdowns = self.reconciler_shutdowns.lock().await;
         if shutdowns.contains_key(&service_id) {
@@ -231,103 +257,26 @@ impl ExternalServiceManager {
         let shutdown = crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown::new();
         shutdowns.insert(service_id, shutdown.clone());
         drop(shutdowns);
+        primary_endpoints.expect(service_id);
 
         let db = self.db.clone();
         let encryption = self.encryption_service.clone();
-        // Supervised loop: a panic inside `run` (e.g. unexpected enum
-        // value from a future pg_auto_failover release that breaks
-        // `query_monitor`) used to silently kill DNS sync for one
-        // cluster forever. Now we re-spawn after a 30s backoff. Bounded
-        // restart rate (max 6 panics per hour) so a deterministic crash
-        // doesn't become an infinite restart loop hammering the
-        // monitor.
-        const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-        const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
-        const MAX_RESTARTS_PER_WINDOW: usize = 6;
-
-        tokio::spawn(async move {
-            let mut crash_times: Vec<std::time::Instant> = Vec::new();
-            loop {
-                let task_db = db.clone();
-                let task_encryption = encryption.clone();
-                let task_registry = registry.clone();
-                let task_name = service_name.clone();
-                let task_shutdown = shutdown.clone();
-                // Wrap the future in AssertUnwindSafe + catch_unwind so
-                // a panic in the reconciler returns Err instead of
-                // killing this supervisor task.
-                use futures::future::FutureExt;
-                let result = std::panic::AssertUnwindSafe(
-                    crate::externalsvc::postgres_role_reconciler::run(
-                        task_db,
-                        task_encryption,
-                        task_registry,
-                        service_id,
-                        task_name,
-                        task_shutdown,
-                    ),
-                )
-                .catch_unwind()
-                .await;
-
-                match result {
-                    Ok(()) => {
-                        // Clean exit (shutdown was notified). Don't restart.
-                        debug!(service_id, "role reconciler exited cleanly");
-                        return;
-                    }
-                    Err(panic) => {
-                        let now = std::time::Instant::now();
-                        crash_times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-                        crash_times.push(now);
-
-                        let panic_msg = panic
-                            .downcast_ref::<&'static str>()
-                            .map(|s| s.to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "<non-string panic payload>".to_string());
-
-                        if crash_times.len() > MAX_RESTARTS_PER_WINDOW {
-                            error!(
-                                service_id,
-                                panic = %panic_msg,
-                                crashes_in_last_hour = crash_times.len(),
-                                "Role reconciler crashed too many times; giving up. \
-                                 DNS records for this cluster will go stale until \
-                                 the control plane is restarted."
-                            );
-                            return;
-                        }
-
-                        error!(
-                            service_id,
-                            panic = %panic_msg,
-                            crashes_in_last_hour = crash_times.len(),
-                            backoff_secs = RESTART_BACKOFF.as_secs(),
-                            "Role reconciler panicked; restarting after backoff"
-                        );
-                    }
-                }
-
-                // Backoff respects shutdown so a delete_service called
-                // mid-backoff doesn't have to wait the full 30s. Also
-                // re-checks `is_stopped()` after waking in case the signal
-                // landed just before this select armed (same race the loop
-                // in `run()` guards against — see `ReconcilerShutdown`).
-                if shutdown.is_stopped() {
-                    debug!(
-                        service_id,
-                        "role reconciler shutdown during restart backoff"
-                    );
-                    return;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(RESTART_BACKOFF) => {}
-                    _ = shutdown.wait() => {
-                        debug!(service_id, "role reconciler shutdown during restart backoff");
-                        return;
-                    }
-                }
+        let reconcilers = self.reconciler_shutdowns.clone();
+        tokio::spawn({
+            let endpoints = primary_endpoints.clone();
+            let shutdown = shutdown.clone();
+            let supervised = supervise_role_reconciler(
+                db,
+                encryption,
+                registry,
+                primary_endpoints,
+                service_id,
+                service_name,
+                shutdown.clone(),
+            );
+            async move {
+                supervised.await;
+                release_primary_endpoint(&reconcilers, &endpoints, service_id, &shutdown).await;
             }
         });
     }
@@ -584,8 +533,8 @@ impl ExternalServiceManager {
         service_id: i32,
         action: ClusterLifecycleAction,
     ) -> Result<(), ExternalServiceError> {
-        let service = self.claim_cluster(service_id, action, false).await?;
-        self.drive_claimed_cluster(service, action).await
+        let (service, claim) = self.claim_cluster(service_id, action, false).await?;
+        self.drive_claimed_cluster(service, claim).await
     }
 
     /// Finish a Start of cluster `service_id` whose process died: run it
@@ -598,19 +547,32 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
         let action = ClusterLifecycleAction::Start;
-        let service = self.claim_cluster(service_id, action, true).await?;
-        self.drive_claimed_cluster(service, action).await
+        let (service, claim) = self.claim_cluster(service_id, action, true).await?;
+        self.drive_claimed_cluster(service, claim).await
     }
 
-    /// Act on the members of cluster `service`, claimed for `action`, and
+    /// Act on the members of cluster `service`, held by `claim`, and
     /// release the claim with the result.
-    async fn drive_claimed_cluster(
+    pub(super) async fn drive_claimed_cluster(
         &self,
         service: external_services::Model,
-        action: ClusterLifecycleAction,
+        claim: ClusterClaim,
     ) -> Result<(), ExternalServiceError> {
         let service_id = service.id;
-        let outcome = self.drive_cluster_members(&service, action).await;
+        let action = claim.action;
+        let outcome = self.drive_cluster_members(&service, &claim).await;
+        // Taken over, or ownership unknown, possibly after some members
+        // changed: neither is "nothing changed", so the claim is not
+        // released to the previous status. A new holder decides the
+        // cluster; an unconfirmed claim is left to go stale, and stale
+        // recovery finishes a Start (or the operator a Stop).
+        if let Err(
+            lost @ (ExternalServiceError::ClusterClaimTakenOver { .. }
+            | ExternalServiceError::ClusterClaimUnconfirmed { .. }),
+        ) = outcome
+        {
+            return Err(lost);
+        }
 
         let previous = cluster_status_before_claim(&service.status);
         let (status, error_message) = match &outcome {
@@ -665,9 +627,22 @@ impl ExternalServiceManager {
                 _ => {}
             }
         }
-        if handed_off {
-            self.release_cluster_claim(service_id, action, status, error_message)
-                .await?;
+        if handed_off
+            && !self
+                .release_cluster_claim(&claim, status, error_message)
+                .await?
+        {
+            // Taken over after the last member: this action's result was
+            // not recorded, and the new holder decides the cluster.
+            let done = match &outcome {
+                Ok(report) => report.progress(),
+                Err(_) => "none".to_string(),
+            };
+            return Err(ExternalServiceError::ClusterClaimTakenOver {
+                service_id,
+                action: action.verb(),
+                done,
+            });
         }
 
         self.spawn_server_tls_pass_after_start(service_id, action, &outcome);
@@ -745,12 +720,12 @@ impl ExternalServiceManager {
     /// Retry check the status under the same lock, so once the claim
     /// commits neither can change the member set a Stop/Start is acting
     /// on, and a second Stop/Start is refused as busy.
-    async fn claim_cluster(
+    pub(super) async fn claim_cluster(
         &self,
         service_id: i32,
         action: ClusterLifecycleAction,
         only_abandoned_claim: bool,
-    ) -> Result<external_services::Model, ExternalServiceError> {
+    ) -> Result<(external_services::Model, ClusterClaim), ExternalServiceError> {
         let txn = self.db.begin().await?;
         let claimed = async {
             let service = external_services::Entity::find_by_id(service_id)
@@ -770,60 +745,91 @@ impl ExternalServiceManager {
             cluster_claim_decision(
                 service_id,
                 &service.status,
-                service.updated_at,
+                cluster_claim_refreshed_at(&service),
                 Utc::now(),
                 action,
             )?;
-            external_services::ActiveModel {
-                id: Set(service_id),
-                status: Set(action.claim_status().to_string()),
-                updated_at: Set(Utc::now()),
-                ..Default::default()
-            }
-            .update(&txn)
-            .await?;
-            Ok(service)
+            // A fresh token, also when taking over a stale claim: the
+            // former holder's writes, filtered by its own token, then
+            // match nothing.
+            let claim = ClusterClaim {
+                service_id,
+                action,
+                token: uuid::Uuid::new_v4(),
+            };
+            let now = Utc::now();
+            external_services::Entity::update_many()
+                .col_expr(
+                    external_services::Column::Status,
+                    sea_orm::sea_query::Expr::value(action.claim_status()),
+                )
+                .col_expr(
+                    external_services::Column::ClaimToken,
+                    sea_orm::sea_query::Expr::value(Some(claim.token)),
+                )
+                .col_expr(
+                    external_services::Column::ClaimHeartbeatAt,
+                    sea_orm::sea_query::Expr::value(Some(now)),
+                )
+                .col_expr(
+                    external_services::Column::UpdatedAt,
+                    sea_orm::sea_query::Expr::value(now),
+                )
+                .filter(external_services::Column::Id.eq(service_id))
+                .exec(&txn)
+                .await?;
+            Ok((service, claim))
         }
         .await;
-        let service = match claimed {
-            Ok(service) => service,
+        let claimed = match claimed {
+            Ok(claimed) => claimed,
             Err(error) => return Err(rollback_before_error(txn, error).await),
         };
         txn.commit().await?;
-        Ok(service)
+        Ok(claimed)
     }
 
-    /// Refresh this action's claim so it is not mistaken for one whose
-    /// process died (see [`CLUSTER_CLAIM_STALE_AFTER`]).
-    async fn refresh_cluster_claim(&self, service_id: i32, action: ClusterLifecycleAction) {
-        if let Err(e) = external_services::Entity::update_many()
+    /// Refresh `claim`'s heartbeat so it is not mistaken for one whose
+    /// process died (see [`CLUSTER_CLAIM_STALE_AFTER`]). Returns whether the
+    /// cluster still holds this claim; `false` once another action took it
+    /// over.
+    pub(super) async fn refresh_cluster_claim(
+        &self,
+        claim: &ClusterClaim,
+    ) -> Result<bool, sea_orm::DbErr> {
+        let now = Utc::now();
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(now)),
+            )
+            // Also `updated_at`, which a binary older than the heartbeat
+            // column (after a rollback) ages a claim by.
             .col_expr(
                 external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(Utc::now()),
+                sea_orm::sea_query::Expr::value(now),
             )
-            .filter(external_services::Column::Id.eq(service_id))
-            .filter(external_services::Column::Status.eq(action.claim_status()))
+            .filter(external_services::Column::Id.eq(claim.service_id))
+            .filter(external_services::Column::Status.eq(claim.action.claim_status()))
+            .filter(cluster_claim_token_is(Some(claim.token)))
             .exec(self.db.as_ref())
             .await
-        {
-            warn!(
-                service_id,
-                error = %e,
-                "Could not refresh the cluster's {} claim", action.verb()
-            );
-        }
+            .map(|result| result.rows_affected > 0)
     }
 
-    /// End this action's claim with the cluster's resulting status. Only a
-    /// claim this action still holds is replaced.
+    /// End `claim` with the cluster's resulting status. Only a claim this
+    /// action still holds is replaced: one another action took over is
+    /// left to it. Returns whether the claim was released.
     pub(super) async fn release_cluster_claim(
         &self,
-        service_id: i32,
-        action: ClusterLifecycleAction,
+        claim: &ClusterClaim,
         status: &str,
         error_message: Option<String>,
-    ) -> Result<(), ExternalServiceError> {
-        external_services::Entity::update_many()
+    ) -> Result<bool, ExternalServiceError> {
+        let ClusterClaim {
+            service_id, action, ..
+        } = *claim;
+        let released = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
                 sea_orm::sea_query::Expr::value(status),
@@ -833,11 +839,20 @@ impl ExternalServiceManager {
                 sea_orm::sea_query::Expr::value(error_message),
             )
             .col_expr(
+                external_services::Column::ClaimToken,
+                sea_orm::sea_query::Expr::value(Option::<uuid::Uuid>::None),
+            )
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<Utc>>::None),
+            )
+            .col_expr(
                 external_services::Column::UpdatedAt,
                 sea_orm::sea_query::Expr::value(Utc::now()),
             )
             .filter(external_services::Column::Id.eq(service_id))
             .filter(external_services::Column::Status.eq(action.claim_status()))
+            .filter(cluster_claim_token_is(Some(claim.token)))
             .exec(self.db.as_ref())
             .await
             .map_err(|e| {
@@ -851,19 +866,31 @@ impl ExternalServiceManager {
                     CLUSTER_CLAIM_STALE_AFTER.num_minutes()
                 );
                 ExternalServiceError::from(e)
-            })?;
-        Ok(())
+            })?
+            .rows_affected
+            > 0;
+        if !released {
+            warn!(
+                service_id,
+                "Cluster {} finished, but another action took the cluster over after this one \
+                 stalled; left the cluster's status to that action",
+                action.verb()
+            );
+        }
+        Ok(released)
     }
 
-    /// Act on the members of a claimed cluster. `Err` only when nothing
-    /// was done: the members could not be read, or one is still being
-    /// provisioned.
-    async fn drive_cluster_members(
+    /// Act on the members of a cluster held by `claim`. `Err` when nothing
+    /// was done (the members could not be read, or one is still being
+    /// provisioned), or when another action took the cluster over: then
+    /// this one stops before its next member.
+    pub(super) async fn drive_cluster_members(
         &self,
         service: &external_services::Model,
-        action: ClusterLifecycleAction,
+        claim: &ClusterClaim,
     ) -> Result<ClusterLifecycleReport, ExternalServiceError> {
         let service_id = service.id;
+        let action = claim.action;
         let mut members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .order_by_asc(service_members::Column::Ordinal)
@@ -922,6 +949,13 @@ impl ExternalServiceManager {
                 report.not_attempted.push(member.container_name.clone());
                 continue;
             }
+            // Before every member, the first included: a holder that was
+            // taken over, or cannot confirm it still holds the claim, acts
+            // on no further member. One member's operation is bounded
+            // (300 s at most), well under the stale window, so the claim
+            // cannot be taken over between this check and the member's
+            // status write.
+            self.confirm_cluster_claim(claim, &report).await?;
             let result = match (action, recorded_member_status(member, action)) {
                 // Stop records the member stopped before stopping its
                 // container: a container stopped while its row still said
@@ -975,9 +1009,58 @@ impl ExternalServiceManager {
                     report.failed_member_ids.push(member.id);
                 }
             }
-            self.refresh_cluster_claim(service_id, action).await;
         }
         Ok(report)
+    }
+
+    /// Refresh `claim` before acting on another member. `Err` when the
+    /// cluster no longer holds it ([`ExternalServiceError::ClusterClaimTakenOver`])
+    /// or the refresh failed, so ownership is unknown
+    /// ([`ExternalServiceError::ClusterClaimUnconfirmed`]); either names the
+    /// members already acted on.
+    async fn confirm_cluster_claim(
+        &self,
+        claim: &ClusterClaim,
+        report: &ClusterLifecycleReport,
+    ) -> Result<(), ExternalServiceError> {
+        let ClusterClaim {
+            service_id, action, ..
+        } = *claim;
+        let done = || report.progress();
+        match self.refresh_cluster_claim(claim).await {
+            Ok(true) => Ok(()),
+            // Taken over after this action stalled past the stale window:
+            // the new holder decides the remaining members.
+            Ok(false) => {
+                warn!(
+                    service_id,
+                    done = ?report.done,
+                    "Another action took over the cluster during its {}; stopping before its \
+                     next member",
+                    action.verb()
+                );
+                Err(ExternalServiceError::ClusterClaimTakenOver {
+                    service_id,
+                    action: action.verb(),
+                    done: done(),
+                })
+            }
+            Err(e) => {
+                warn!(
+                    service_id,
+                    done = ?report.done,
+                    error = %e,
+                    "Could not refresh the cluster's {} claim; stopping before its next member",
+                    action.verb()
+                );
+                Err(ExternalServiceError::ClusterClaimUnconfirmed {
+                    service_id,
+                    action: action.verb(),
+                    done: done(),
+                    reason: e.to_string(),
+                })
+            }
+        }
     }
 
     /// Record member `member_id` as `status`.
@@ -1073,8 +1156,14 @@ impl ExternalServiceManager {
                     .await
                     .map_err(|e| format!("on node {node_id}: cannot read its state: {e}"))
             };
-            if let Some(outcome) = remote_member_outcome(member, action, &observe().await?) {
-                return outcome;
+            // A Start of a running container is skipped. A Stop is always
+            // sent, even to a container that already reads stopped: the
+            // agent records it, and refuses a start issued before it that
+            // arrives later (a member restart whose wait timed out here).
+            if action == ClusterLifecycleAction::Start {
+                if let Some(outcome) = remote_member_outcome(member, action, &observe().await?) {
+                    return outcome;
+                }
             }
             let result = match action {
                 ClusterLifecycleAction::Stop => client.stop_service(&member.container_name).await,
@@ -1086,7 +1175,10 @@ impl ExternalServiceManager {
                 // (it was stopped or started concurrently): judge by state.
                 Err(e) => match remote_member_outcome(member, action, &observe().await?) {
                     Some(Ok(())) => Ok(()),
-                    _ => Err(format!("on node {node_id}: {e}")),
+                    // What the container's state says is wrong (it does
+                    // not exist), rather than the agent's error.
+                    Some(Err(reason)) => Err(reason),
+                    None => Err(format!("on node {node_id}: {e}")),
                 },
             };
         }
@@ -1136,6 +1228,144 @@ impl ExternalServiceManager {
     }
 }
 
+/// Run the reconciler of `service_id` until it is stopped, restarting it
+/// after a panic.
+fn supervise_role_reconciler(
+    db: Arc<sea_orm::DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+    registry: Arc<temps_dns::DnsRegistry>,
+    primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    service_id: i32,
+    service_name: String,
+    shutdown: Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Supervised loop: a panic inside `run` (e.g. unexpected enum
+    // value from a future pg_auto_failover release that breaks
+    // `query_monitor`) used to silently kill DNS sync for one
+    // cluster forever. Now we re-spawn after a 30s backoff. Bounded
+    // restart rate (max 6 panics per hour) so a deterministic crash
+    // doesn't become an infinite restart loop hammering the
+    // monitor.
+    const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+    const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+    const MAX_RESTARTS_PER_WINDOW: usize = 6;
+
+    async move {
+        let mut crash_times: Vec<std::time::Instant> = Vec::new();
+        loop {
+            let task_db = db.clone();
+            let task_encryption = encryption.clone();
+            let task_registry = registry.clone();
+            let task_endpoints = primary_endpoints.clone();
+            let task_name = service_name.clone();
+            let task_shutdown = shutdown.clone();
+            // Wrap the future in AssertUnwindSafe + catch_unwind so
+            // a panic in the reconciler returns Err instead of
+            // killing this supervisor task.
+            use futures::future::FutureExt;
+            let result =
+                std::panic::AssertUnwindSafe(crate::externalsvc::postgres_role_reconciler::run(
+                    task_db,
+                    task_encryption,
+                    task_registry,
+                    task_endpoints,
+                    service_id,
+                    task_name,
+                    task_shutdown,
+                ))
+                .catch_unwind()
+                .await;
+
+            match result {
+                Ok(()) => {
+                    // Clean exit (shutdown was notified). Don't restart.
+                    debug!(service_id, "role reconciler exited cleanly");
+                    return;
+                }
+                Err(panic) => {
+                    let now = std::time::Instant::now();
+                    crash_times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    crash_times.push(now);
+
+                    let panic_msg = panic
+                        .downcast_ref::<&'static str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-string panic payload>".to_string());
+
+                    if crash_times.len() > MAX_RESTARTS_PER_WINDOW {
+                        error!(
+                            service_id,
+                            panic = %panic_msg,
+                            crashes_in_last_hour = crash_times.len(),
+                            "Role reconciler crashed too many times; giving up. \
+                             DNS records for this cluster will go stale until \
+                             the control plane is restarted."
+                        );
+                        return;
+                    }
+
+                    error!(
+                        service_id,
+                        panic = %panic_msg,
+                        crashes_in_last_hour = crash_times.len(),
+                        backoff_secs = RESTART_BACKOFF.as_secs(),
+                        "Role reconciler panicked; restarting after backoff"
+                    );
+                }
+            }
+
+            // Backoff respects shutdown so a delete_service called
+            // mid-backoff doesn't have to wait the full 30s. Also
+            // re-checks `is_stopped()` after waking in case the signal
+            // landed just before this select armed (same race the loop
+            // in `run()` guards against — see `ReconcilerShutdown`).
+            if shutdown.is_stopped() {
+                debug!(
+                    service_id,
+                    "role reconciler shutdown during restart backoff"
+                );
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RESTART_BACKOFF) => {}
+                _ = shutdown.wait() => {
+                    debug!(service_id, "role reconciler shutdown during restart backoff");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Stop serving `service_id`'s primary endpoint once its reconciler (the run
+/// `shutdown` stops) has exited: the cluster is gone or no longer reconciled,
+/// so no node should keep forwarding to its members. Not when a newer
+/// reconciler already took the cluster over, whose endpoint this would
+/// delete until its next tick.
+async fn release_primary_endpoint(
+    reconcilers: &tokio::sync::Mutex<
+        HashMap<i32, Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>>,
+    >,
+    endpoints: &temps_network::primary_endpoint::PrimaryEndpointTable,
+    service_id: i32,
+    shutdown: &Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>,
+) {
+    // Held while removing, so a reconciler starting now registers after.
+    let reconcilers = reconcilers.lock().await;
+    let replaced = reconcilers
+        .get(&service_id)
+        .is_some_and(|current| !Arc::ptr_eq(current, shutdown));
+    if replaced {
+        debug!(
+            service_id,
+            "A newer role reconciler serves this cluster's primary endpoint"
+        );
+        return;
+    }
+    endpoints.remove(service_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1144,6 +1374,45 @@ mod tests {
     #[cfg(feature = "docker-tests")]
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
     use std::sync::Arc;
+
+    /// A stopped reconciler stops its cluster's endpoint, unless a newer
+    /// one already took the cluster over: deleting that one's endpoint
+    /// would leave apps without it until its next tick.
+    #[tokio::test]
+    async fn a_stopped_reconciler_releases_the_endpoint_only_while_nothing_replaced_it() {
+        use crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown;
+        use temps_network::primary_endpoint::{ClusterPrimary, PrimaryEndpointTable, Upstream};
+        let served = |table: &PrimaryEndpointTable| {
+            table.set(
+                7,
+                ClusterPrimary {
+                    listen_port: 6040,
+                    control_plane: None,
+                    workers: Some(Upstream {
+                        member: "db-node-1".into(),
+                        host: "10.0.0.2".into(),
+                        port: 5432,
+                    }),
+                },
+            )
+        };
+        let table = PrimaryEndpointTable::new();
+        let old = ReconcilerShutdown::new();
+        let newer = ReconcilerShutdown::new();
+        let reconcilers = tokio::sync::Mutex::new(HashMap::from([(7, newer.clone())]));
+
+        served(&table);
+        release_primary_endpoint(&reconcilers, &table, 7, &old).await;
+        assert_eq!(table.workers().endpoints.len(), 1, "the newer one keeps it");
+
+        release_primary_endpoint(&reconcilers, &table, 7, &newer).await;
+        assert!(table.workers().endpoints.is_empty(), "its own run ended");
+
+        served(&table);
+        reconcilers.lock().await.clear();
+        release_primary_endpoint(&reconcilers, &table, 7, &old).await;
+        assert!(table.workers().endpoints.is_empty(), "nothing replaced it");
+    }
     use temps_entities::{external_services, service_members};
 
     /// CodeRabbit on #2267: a member whose container stop failed had its
@@ -1300,15 +1569,15 @@ mod tests {
             .append_query_results([Vec::<external_services::Model>::new()])
             .append_query_results([vec![cluster.clone()]]);
         if let Some(members) = members {
-            let mut claimed = cluster.clone();
-            claimed.status = format!("{action}ping").replace("startping", "starting");
+            // The claim's write, the members, then the release.
+            let one_row = sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            };
             db = db
-                .append_query_results([vec![claimed]])
+                .append_exec_results([one_row.clone()])
                 .append_query_results([members])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }]);
+                .append_exec_results([one_row]);
         }
         let db = Arc::new(db.into_connection());
         let manager = mock_service_manager_with_db(db.clone());
@@ -1450,15 +1719,15 @@ mod tests {
             insert_cluster_at_auth_version(&manager, "claim-test", None, &[("monitor", "running")])
                 .await;
 
-        let before = manager
+        let (before, stop) = manager
             .claim_cluster(service_id, ClusterLifecycleAction::Stop, false)
             .await
             .unwrap();
         assert_eq!(before.status, "running");
-        assert_eq!(
-            manager.get_service(service_id).await.unwrap().status,
-            "stopping"
-        );
+        let claimed = manager.get_service(service_id).await.unwrap();
+        assert_eq!(claimed.status, "stopping");
+        assert_eq!(claimed.claim_token, Some(stop.token));
+        assert!(claimed.claim_heartbeat_at.is_some());
 
         let busy = manager
             .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
@@ -1469,46 +1738,112 @@ mod tests {
             "{busy:?}"
         );
 
-        // A release by an action that no longer holds the claim changes nothing.
-        manager
-            .release_cluster_claim(service_id, ClusterLifecycleAction::Start, "running", None)
+        // A release by an action that does not hold the claim changes nothing.
+        let other = ClusterClaim {
+            service_id,
+            action: ClusterLifecycleAction::Stop,
+            token: uuid::Uuid::new_v4(),
+        };
+        assert!(!manager
+            .release_cluster_claim(&other, "stopped", None)
             .await
-            .unwrap();
+            .unwrap());
         assert_eq!(
             manager.get_service(service_id).await.unwrap().status,
             "stopping"
         );
 
-        manager
-            .release_cluster_claim(service_id, ClusterLifecycleAction::Stop, "stopped", None)
+        assert!(manager
+            .release_cluster_claim(&stop, "stopped", None)
             .await
-            .unwrap();
-        assert_eq!(
-            manager.get_service(service_id).await.unwrap().status,
-            "stopped"
-        );
+            .unwrap());
+        let released = manager.get_service(service_id).await.unwrap();
+        assert_eq!(released.status, "stopped");
+        assert_eq!(released.claim_token, None);
+        assert_eq!(released.claim_heartbeat_at, None);
 
-        // A claim whose process died is taken over once stale.
-        manager
+        // A claim whose process died is taken over once stale, judged by
+        // its heartbeat, and the takeover writes a fresh token.
+        let (_, start) = manager
             .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
             .await
             .unwrap();
         external_services::Entity::update_many()
             .col_expr(
-                external_services::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(
                     Utc::now() - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::minutes(1),
-                ),
+                )),
             )
             .filter(external_services::Column::Id.eq(service_id))
             .exec(manager.db.as_ref())
             .await
             .unwrap();
-        let taken_over = manager
+        let (taken_over, stop) = manager
             .claim_cluster(service_id, ClusterLifecycleAction::Stop, false)
             .await
             .unwrap();
         assert_eq!(taken_over.status, "starting");
+        assert_ne!(stop.token, start.token);
+    }
+
+    /// CodeRabbit on #2267: a Start that stalled past the stale window was
+    /// taken over, then refreshed and released the replacement's claim,
+    /// because both filtered on the status alone. They filter on the
+    /// claim's own token: the stalled Start's refresh reports the loss and
+    /// its release leaves the new holder's claim in place.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_stalled_start_never_releases_the_claim_that_replaced_it() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let service_id =
+            insert_cluster_at_auth_version(&manager, "stalled", None, &[("monitor", "stopped")])
+                .await;
+        let (_, stalled) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(
+                    Utc::now() - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::minutes(1),
+                )),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        // Recovery takes the abandoned Start over.
+        let (_, recovery) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, true)
+            .await
+            .unwrap();
+
+        assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
+        assert!(!manager
+            .release_cluster_claim(&stalled, "running", None)
+            .await
+            .unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(recovery.token));
+
+        let before = manager.get_service(service_id).await.unwrap().updated_at;
+        assert!(manager.refresh_cluster_claim(&recovery).await.unwrap());
+        let refreshed = manager.get_service(service_id).await.unwrap();
+        // A binary older than the heartbeat (after a rollback) ages the
+        // claim by `updated_at`: the heartbeat moves it too.
+        assert!(refreshed.updated_at > before);
+        assert_eq!(Some(refreshed.updated_at), refreshed.claim_heartbeat_at);
+        assert!(manager
+            .release_cluster_claim(&recovery, "running", None)
+            .await
+            .unwrap());
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
+        );
     }
 
     #[cfg(feature = "docker-tests")]

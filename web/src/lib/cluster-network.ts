@@ -121,16 +121,38 @@ export interface OverlayStatusView {
 
 /**
  * How a node's cross-node overlay reads in the node list, with the last
- * automatic move of its subnet when there was one.
+ * automatic move of its subnet when there was one. `nodeStatus` is the
+ * node's own status: the overlay state is whatever its agent last reported,
+ * so for an offline node it says nothing about now.
  */
-export function nodeOverlayStatus(node: ClusterNetworkNode): OverlayStatusView {
-  const view = overlayStatusOf(node)
+export function nodeOverlayStatus(
+  node: ClusterNetworkNode,
+  nodeStatus?: string | null
+): OverlayStatusView {
+  const view =
+    nodeStatus === 'offline' && node.compute_cidr
+      ? offlineOverlayStatus(node)
+      : overlayStatusOf(node)
   return node.overlay_remediation
     ? {
         ...view,
         description: `${view.description} Automatically ${node.overlay_remediation}.`,
       }
     : view
+}
+
+function offlineOverlayStatus(node: ClusterNetworkNode): OverlayStatusView {
+  const last =
+    node.overlay_status === 'ready'
+      ? ` Its agent last reported it up on ${node.compute_cidr}.`
+      : node.overlay_status === 'unavailable'
+        ? ' Its agent last reported it unavailable.'
+        : ''
+  return {
+    label: 'Offline',
+    tone: 'muted',
+    description: `The node is offline, so its cross-node network is not known until its agent reports again.${last}`,
+  }
 }
 
 function overlayStatusOf(node: ClusterNetworkNode): OverlayStatusView {

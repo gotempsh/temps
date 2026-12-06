@@ -379,7 +379,11 @@ impl ComposeExecutor {
         // network, so compose services can reach Temps-managed external
         // services). Unconditional — unlike the env override above, this
         // doesn't depend on the project having any configured env vars.
-        let network_content = self.generate_network_override(&request.compose_content);
+        let node_hosts = match &self.node_hosts {
+            Some(hosts) => hosts.hosts().await,
+            None => Vec::new(),
+        };
+        let network_content = self.generate_network_override(&request.compose_content, &node_hosts);
         if !network_content.is_empty() {
             let network_override_path = Self::confined_write_path(
                 project_dir,

@@ -814,6 +814,7 @@ impl ContainerDeployer for DockerRuntime {
             network: temps_workload::NetworkAttachment {
                 primary: Some(self.network_name.clone()),
                 dns: dns_for_container,
+                hosts: self.node_host_entries().await,
                 ..Default::default()
             },
             volumes: Vec::new(),

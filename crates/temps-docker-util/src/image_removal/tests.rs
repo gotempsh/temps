@@ -330,35 +330,79 @@ async fn build_unique_image(docker: &Docker, tag: &str) -> Result<(), Box<dyn st
 }
 
 /// [`build_unique_image`] with one extra label baked into the image.
+///
+/// The image is committed from a labelled container, not built: the classic
+/// builder leaves an untagged image between steps, and on a daemon other
+/// tests share, any client cleaning up images can delete that image
+/// mid-build ("unable to find image sha256:..."). A commit names the image
+/// as it creates it, so there is nothing untagged to lose.
 async fn build_labelled_unique_image(
     docker: &Docker,
     tag: &str,
     label: &str,
     value: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use bollard::query_parameters::BuildImageOptionsBuilder;
-    use futures::StreamExt as _;
+    commit_unique_image(docker, tag, [(label, value)]).await
+}
 
-    let dockerfile = format!(
-        "FROM {}\nLABEL sh.temps.test.nonce={}\nLABEL {label}={value}\n",
-        crate::test_support::TEST_IMAGE,
-        uuid::Uuid::new_v4()
+/// Creates the image `tag` with its own ID and `extra_labels`, as
+/// [`build_labelled_unique_image`] explains.
+async fn commit_unique_image<'a>(
+    docker: &Docker,
+    tag: &str,
+    extra_labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use bollard::models::{ContainerConfig, ContainerCreateBody};
+    use bollard::query_parameters::{CommitContainerOptionsBuilder, CreateContainerOptionsBuilder};
+
+    let (repo, version) = tag
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{tag} has no tag after a ':'"))?;
+    // The nonce gives every image its own ID, as a per-deployment build has.
+    let mut labels = std::collections::HashMap::from([(
+        "sh.temps.test.nonce".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    )]);
+    labels.extend(
+        extra_labels
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
     );
-    let mut header = tar::Header::new_gnu();
-    header.set_size(dockerfile.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    let mut archive = tar::Builder::new(Vec::new());
-    archive.append_data(&mut header, "Dockerfile", dockerfile.as_bytes())?;
-    let context = archive.into_inner()?;
-    let mut build = docker.build_image(
-        BuildImageOptionsBuilder::default().t(tag).rm(true).build(),
-        None,
-        Some(bollard::body_full(bytes::Bytes::from(context))),
-    );
-    while let Some(step) = build.next().await {
-        step?;
-    }
+    let source = crate::test_support::unique_name("image-source");
+    docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&source).build()),
+            ContainerCreateBody {
+                image: Some(crate::test_support::TEST_IMAGE.to_string()),
+                cmd: Some(vec!["true".to_string()]),
+                labels: Some(labels.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let committed = docker
+        .commit_container(
+            CommitContainerOptionsBuilder::new()
+                .container(&source)
+                .repo(repo)
+                .tag(version)
+                .build(),
+            ContainerConfig {
+                labels: Some(labels),
+                ..Default::default()
+            },
+        )
+        .await;
+    let _ = docker
+        .remove_container(
+            &source,
+            Some(bollard::query_parameters::RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    committed?;
     Ok(())
 }
 
@@ -526,8 +570,7 @@ async fn removes_only_unused_images_on_a_real_daemon() {
 async fn lists_only_labelled_images_with_their_usage_on_a_real_daemon() {
     use crate::pull::{pull_image, PullSpec};
     use bollard::models::ContainerCreateBody;
-    use bollard::query_parameters::{BuildImageOptionsBuilder, CreateContainerOptionsBuilder};
-    use futures::StreamExt as _;
+    use bollard::query_parameters::CreateContainerOptionsBuilder;
 
     let Some(docker) = crate::test_support::docker_or_skip(
         "lists_only_labelled_images_with_their_usage_on_a_real_daemon",
@@ -548,35 +591,15 @@ async fn lists_only_labelled_images_with_their_usage_on_a_real_daemon() {
     let build = |tag: String, owner: String| {
         let docker = docker.clone();
         async move {
-            let dockerfile = format!(
-                "FROM {}\nLABEL sh.temps.test.nonce={}\n",
-                crate::test_support::TEST_IMAGE,
-                uuid::Uuid::new_v4()
-            );
-            let mut header = tar::Header::new_gnu();
-            header.set_size(dockerfile.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            let mut archive = tar::Builder::new(Vec::new());
-            archive.append_data(&mut header, "Dockerfile", dockerfile.as_bytes())?;
-            let context = archive.into_inner()?;
-            let labels = HashMap::from([
-                ("sh.temps.test.owner".to_string(), owner),
-                ("unrelated.label".to_string(), "x".to_string()),
-            ]);
-            let mut stream = docker.build_image(
-                BuildImageOptionsBuilder::default()
-                    .t(&tag)
-                    .labels(&labels)
-                    .rm(true)
-                    .build(),
-                None,
-                Some(bollard::body_full(bytes::Bytes::from(context))),
-            );
-            while let Some(step) = stream.next().await {
-                step?;
-            }
-            Ok::<(), Box<dyn std::error::Error>>(())
+            commit_unique_image(
+                &docker,
+                &tag,
+                [
+                    ("sh.temps.test.owner", owner.as_str()),
+                    ("unrelated.label", "x"),
+                ],
+            )
+            .await
         }
     };
     let mut prepared: Result<(), String> = Ok(());
