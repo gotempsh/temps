@@ -1,0 +1,1184 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::*;
+
+fn observed(pairs: &[(&'static str, &str)]) -> HashMap<&'static str, IpAddr> {
+    pairs
+        .iter()
+        .map(|(name, ip)| (*name, ip.parse().unwrap()))
+        .collect()
+}
+
+/// A record left on .7 after the stored address already moved to .9:
+/// the alarm names .7, not .9 twice.
+#[test]
+fn the_address_moved_from_is_the_stale_one() {
+    let actual: IpAddr = "10.0.4.9".parse().unwrap();
+    assert_eq!(
+        recorded_before(Some("10.0.4.7"), &["10.0.4.7".to_string()], actual).as_deref(),
+        Some("10.0.4.7")
+    );
+    assert_eq!(
+        recorded_before(Some("10.0.4.9"), &["10.0.4.7".to_string()], actual).as_deref(),
+        Some("10.0.4.7")
+    );
+    assert_eq!(
+        recorded_before(None, &["10.0.4.7".to_string()], actual).as_deref(),
+        Some("10.0.4.7")
+    );
+    assert_eq!(
+        recorded_before(None, &[], actual),
+        None,
+        "nothing was recorded before"
+    );
+}
+
+/// Without the addresses other records name, a create could hand one
+/// of them to the new container: it is refused instead.
+#[tokio::test]
+async fn a_create_is_refused_when_the_reserved_addresses_cannot_be_read() {
+    use crate::services::test_support::*;
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+            .into_connection(),
+    );
+    let Some(manager) = mock_manager(db) else {
+        eprintln!("Skipping: no Docker client configuration to build the manager with");
+        return;
+    };
+    let parameters = HashMap::from([(COMPUTE_IP.to_string(), "10.0.4.254".into())]);
+    let error = manager
+        .overlay_hint_for(21, 4, &parameters)
+        .await
+        .expect_err("the create does not go ahead");
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error,
+            ExternalServiceError::InitializationFailed { id: 21, .. }
+        ) && message.contains("node 4"),
+        "{message}"
+    );
+}
+
+/// A new cluster member on a node never gets an address another record
+/// there still names: it is created with those reserved, as a
+/// standalone create is, and no address to keep.
+#[tokio::test]
+async fn a_cluster_member_create_reserves_the_addresses_other_records_name() {
+    use crate::services::test_support::*;
+    let row = |ip: &str| {
+        std::collections::BTreeMap::from([(
+            "ip".to_string(),
+            sea_orm::Value::String(Some(Box::new(ip.to_string()))),
+        )])
+    };
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![row("10.0.4.9"), row("10.0.4.12")]])
+            .into_connection(),
+    );
+    let Some(manager) = mock_manager(db.clone()) else {
+        eprintln!("Skipping: no Docker client configuration to build the manager with");
+        return;
+    };
+    let hint = manager
+        .cluster_member_overlay_hint(21, 4)
+        .await
+        .expect("the reserved addresses are read");
+    assert_eq!(hint.preferred, None);
+    assert_eq!(
+        hint.reserved,
+        vec![
+            "10.0.4.9".parse::<Ipv4Addr>().unwrap(),
+            "10.0.4.12".parse::<Ipv4Addr>().unwrap()
+        ]
+    );
+    drop(manager);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log()
+    );
+    assert!(log.contains("Int(Some(4))"), "read for node 4: {log}");
+}
+
+/// A heartbeat that moves nothing costs two queries however many
+/// services the node runs: its services, whose parameters come from the
+/// rows read, and the records of those on the report, in one batch.
+#[tokio::test]
+async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
+    use crate::services::test_support::*;
+    let service = |id: i32, container: &str, ip: &str| {
+        let mut model = encrypted_service_model(
+            id,
+            serde_json::json!({
+                "container_name": container,
+                "port": "5432",
+                "compute_ip": ip,
+            }),
+        );
+        model.node_id = Some(4);
+        model
+    };
+    let record = |id: i64, owner_id: i64, ip: &str| temps_entities::service_endpoints::Model {
+        id,
+        fqdn: format!("svc-{owner_id}.temps.local"),
+        record_type: "A".to_string(),
+        target_ip: Some(ip.to_string()),
+        target_port: Some(5432),
+        ttl: 30,
+        owner_kind: "service_role".to_string(),
+        owner_id,
+        node_id: Some(4),
+        generation: 1,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![
+                service(11, "postgres-a", "10.0.4.254"),
+                service(12, "postgres-b", "10.0.4.253"),
+                service(13, "postgres-gone", "10.0.4.252"),
+            ]])
+            .append_query_results([vec![
+                record(1, 11, "10.0.4.254"),
+                record(2, 12, "10.0.4.253"),
+            ]])
+            .into_connection(),
+    );
+    let Some(manager) = mock_manager(db.clone()) else {
+        eprintln!("Skipping: no Docker client configuration to build the manager with");
+        return;
+    };
+    let observed = [
+        ("postgres-a".to_string(), "10.0.4.254".parse().unwrap()),
+        ("postgres-b".to_string(), "10.0.4.253".parse().unwrap()),
+    ];
+
+    let moved = manager
+        .follow_standalone_service_addresses(4, &observed, &|_| {})
+        .await
+        .unwrap();
+
+    assert!(moved.is_empty(), "{moved:?}");
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert_eq!(log.len(), 2, "{log:#?}");
+    let records = format!("{:?}", log[1]);
+    assert!(
+        records.contains("service_endpoints") && records.contains("IN"),
+        "{records}"
+    );
+}
+
+/// A settings save that lands while a moved address is being stored is
+/// kept: the address is merged into the configuration under the row
+/// lock, not into a copy read before the save.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn storing_an_address_keeps_a_setting_saved_meanwhile() {
+    use crate::services::test_support::*;
+    use sea_orm::TransactionTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let parameters = |max_connections: &str| -> HashMap<String, serde_json::Value> {
+        HashMap::from([
+            ("container_name".to_string(), "postgres-limitsdb".into()),
+            ("max_connections".to_string(), max_connections.into()),
+            (COMPUTE_IP.to_string(), "10.0.4.254".into()),
+        ])
+    };
+    let service = external_services::ActiveModel {
+        name: Set("limitsdb".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("standalone".to_string()),
+        config: Set(Some(
+            manager.encrypt_parameters(&parameters("100")).unwrap(),
+        )),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+
+    // A settings save holds the row lock while the address is stored.
+    let save = db.begin().await.unwrap();
+    let locked = external_services::Entity::find_by_id(service.id)
+        .lock_exclusive()
+        .one(&save)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .store_compute_ip_if(service.id, None, "10.0.4.252")
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut update: external_services::ActiveModel = locked.into();
+    update.config = Set(Some(
+        manager.encrypt_parameters(&parameters("200")).unwrap(),
+    ));
+    update.update(&save).await.unwrap();
+    save.commit().await.unwrap();
+    store.await.unwrap().unwrap();
+
+    let stored = manager.get_service_parameters(service.id).await.unwrap();
+    assert_eq!(
+        stored.get("max_connections"),
+        Some(&serde_json::Value::from("200")),
+        "the setting saved meanwhile is kept: {stored:?}"
+    );
+    assert_eq!(stored_compute_ip(&stored).as_deref(), Some("10.0.4.252"));
+}
+
+/// The reported failure: the recreated container holds .9 while the
+/// stored address and the record still name .7.
+#[test]
+fn a_container_on_another_address_than_recorded_has_drifted() {
+    let seen = observed(&[("postgres-appdb", "10.0.4.9"), ("redis-cache", "10.0.4.7")]);
+    assert_eq!(
+        drifted_address(
+            "postgres-appdb",
+            Some("10.0.4.7"),
+            &["10.0.4.7".to_string()],
+            &seen
+        ),
+        Some("10.0.4.9".parse().unwrap())
+    );
+}
+
+#[test]
+fn a_record_left_behind_is_drift_even_when_the_stored_address_moved() {
+    let seen = observed(&[("postgres-appdb", "10.0.4.9")]);
+    assert_eq!(
+        drifted_address(
+            "postgres-appdb",
+            Some("10.0.4.9"),
+            &["10.0.4.7".to_string()],
+            &seen
+        ),
+        Some("10.0.4.9".parse().unwrap())
+    );
+    // A service that never stored one gets the one its container holds.
+    assert_eq!(
+        drifted_address("postgres-appdb", None, &[], &seen),
+        Some("10.0.4.9".parse().unwrap())
+    );
+}
+
+#[test]
+fn nothing_moves_when_everything_names_the_held_address_or_it_is_not_running() {
+    let seen = observed(&[("postgres-appdb", "10.0.4.9")]);
+    assert_eq!(
+        drifted_address(
+            "postgres-appdb",
+            Some(" 10.0.4.9 "),
+            &["10.0.4.9".to_string()],
+            &seen
+        ),
+        None
+    );
+    // Not running on the overlay: the report says nothing about it.
+    assert_eq!(
+        drifted_address(
+            "postgres-other",
+            Some("10.0.4.7"),
+            &["10.0.4.7".to_string()],
+            &seen
+        ),
+        None
+    );
+}
+
+#[test]
+fn the_alarm_names_the_service_node_and_both_addresses() {
+    let drift = ServiceAddressDrift {
+        service_id: 12,
+        service_name: "appdb".into(),
+        node_id: 3,
+        container_name: "postgres-appdb".into(),
+        recorded: Some("10.0.4.7".into()),
+        actual: "10.0.4.9".parse().unwrap(),
+    };
+    let alarm = StandaloneAddressFollower::alarm_for(&drift);
+    assert_eq!(alarm.alarm_type, AlarmType::ServiceAddressDrift);
+    assert_eq!(alarm.service_id, Some(12));
+    assert!(alarm.title.contains("appdb") && alarm.title.contains("node 3"));
+    assert!(alarm.message.contains("10.0.4.7") && alarm.message.contains("10.0.4.9"));
+    assert_eq!(alarm.metadata.unwrap()["node_id"], 3);
+}
+
+/// The follower finds a service still running under the legacy bare
+/// name, stores the address of a service whose name has no DNS label
+/// without reporting a move it never published, and the live lookup
+/// never stores over an address stored while it asked.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_heartbeat_follows_legacy_names_and_skips_services_without_a_record() {
+    use crate::services::test_support::*;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id: i32 = db
+        .query_one(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+             labels, capacity, compute_cidr) VALUES ('legacy-name-node', \
+             'legacy-name-hash', 'http://127.0.0.1:9', '10.0.0.3', 'worker', 'active', \
+             '{}', '{}', '10.0.4.0/24') RETURNING id"
+                .to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    let insert = |name: &str, parameters: HashMap<String, serde_json::Value>| {
+        external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            node_id: Set(Some(node_id)),
+            config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+            ..Default::default()
+        }
+    };
+    // Created by an earlier release: no persisted container name, and
+    // the container runs under the bare service name.
+    let orders = insert(
+        "orders",
+        HashMap::from([
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), "10.0.4.254".into()),
+        ]),
+    )
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    manager
+        .register_standalone_service_dns(orders.id)
+        .await
+        .unwrap()
+        .expect("record published");
+    // A name with no DNS label: it never has a record.
+    let unnamed = insert(
+        "!!!",
+        HashMap::from([
+            ("container_name".to_string(), "postgres-unnamed".into()),
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), "10.0.4.250".into()),
+        ]),
+    )
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+
+    let observed = [
+        ("orders".to_string(), "10.0.4.252".parse().unwrap()),
+        (
+            "postgres-unnamed".to_string(),
+            "10.0.4.249".parse().unwrap(),
+        ),
+    ];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1, "only the published move: {moved:?}");
+    assert_eq!(moved[0].service_id, orders.id);
+    assert_eq!(moved[0].container_name, "orders");
+    let records = manager
+        .dns_registry
+        .list_by_owner(
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(orders.id),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !records.is_empty()
+            && records
+                .iter()
+                .all(|r| r.target_ip.as_deref() == Some("10.0.4.252")),
+        "{records:?}"
+    );
+    let stored = |id: i32| {
+        let manager = manager.clone();
+        async move { stored_compute_ip(&manager.get_service_parameters(id).await.unwrap()) }
+    };
+    assert_eq!(stored(unnamed.id).await.as_deref(), Some("10.0.4.249"));
+    assert!(manager
+        .dns_registry
+        .list_by_owner(
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(unnamed.id),
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A lookup that read .254 before a heartbeat stored .252 does not
+    // store its answer over it, and is told the newer address.
+    let now = manager
+        .store_compute_ip_if(orders.id, Some(Some("10.0.4.254")), "10.0.4.9")
+        .await
+        .unwrap();
+    assert_eq!(now.as_deref(), Some("10.0.4.252"));
+    assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.252"));
+    let now = manager
+        .store_compute_ip_if(orders.id, Some(Some("10.0.4.252")), "10.0.4.9")
+        .await
+        .unwrap();
+    assert_eq!(now.as_deref(), Some("10.0.4.9"));
+    assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.9"));
+}
+
+/// Inserts a worker node for a Docker DB test and returns its ID.
+#[cfg(feature = "docker-tests")]
+async fn insert_worker_node(db: &sea_orm::DatabaseConnection, name: &str) -> i32 {
+    use sea_orm::ConnectionTrait;
+    db.query_one(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+         labels, capacity, compute_cidr) VALUES ($1, $2, 'http://127.0.0.1:9', \
+         '10.0.0.4', 'worker', 'active', '{}', '{}', '10.0.4.0/24') RETURNING id",
+        [name.into(), format!("{name}-hash").into()],
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "id")
+    .unwrap()
+}
+
+/// A worker standalone postgres service stored on `ip`, for Docker DB
+/// tests.
+#[cfg(feature = "docker-tests")]
+fn worker_service(
+    manager: &ExternalServiceManager,
+    node_id: i32,
+    name: &str,
+    topology: &str,
+    ip: &str,
+) -> external_services::ActiveModel {
+    let parameters: HashMap<String, serde_json::Value> = HashMap::from([
+        (
+            "container_name".to_string(),
+            format!("postgres-{name}").into(),
+        ),
+        ("port".to_string(), "5432".into()),
+        (COMPUTE_IP.to_string(), ip.into()),
+    ]);
+    external_services::ActiveModel {
+        name: Set(name.to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set(topology.to_string()),
+        node_id: Set(Some(node_id)),
+        config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+        ..Default::default()
+    }
+}
+
+/// A new cluster member never gets an address one of its own cluster's
+/// members is recorded on: the cluster's role records may still name
+/// it after that member's container is gone.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_cluster_member_create_reserves_its_own_clusters_member_addresses() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "cluster-hint-node").await;
+    let cluster = worker_service(&manager, node_id, "pgcluster", "cluster", "10.0.4.20")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    temps_entities::service_members::ActiveModel {
+        service_id: Set(cluster.id),
+        node_id: Set(Some(node_id)),
+        role: Set("primary".to_string()),
+        container_name: Set("pgcluster-0".to_string()),
+        compute_ip: Set(Some("10.0.4.5".to_string())),
+        status: Set("running".to_string()),
+        ordinal: Set(0),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+
+    let hint = manager
+        .cluster_member_overlay_hint(cluster.id, node_id)
+        .await
+        .unwrap();
+    assert_eq!(hint.preferred, None);
+    assert!(
+        hint.reserved.contains(&"10.0.4.5".parse().unwrap()),
+        "{hint:?}"
+    );
+}
+
+/// A publish that set out with an address older than the one stored
+/// since writes the stored one, and waits for a publish holding the
+/// service's record lock instead of interleaving with it.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "record-lock-node").await;
+    let service = worker_service(&manager, node_id, "racedb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let record_ips = || {
+        let manager = manager.clone();
+        async move {
+            manager
+                .dns_registry
+                .list_by_owner(
+                    temps_dns::InternalOwnerKind::ServiceRole,
+                    i64::from(service.id),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.target_ip)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // A heartbeat stored .252; a publish that read .254 before it runs
+    // now, and writes .252.
+    manager
+        .store_compute_ip_if(service.id, None, "10.0.4.252")
+        .await
+        .unwrap();
+    let published = manager
+        .publish_standalone_service_record_at(service.id, Some("10.0.4.254"))
+        .await
+        .unwrap()
+        .expect("record published");
+    assert_eq!(published.1, "10.0.4.252");
+    let ips = record_ips().await;
+    assert!(
+        !ips.is_empty() && ips.iter().all(|ip| ip == "10.0.4.252"),
+        "{ips:?}"
+    );
+
+    // While another publish holds the lock, this one waits for it.
+    let (held, _) = manager.lock_worker_record(service.id).await.unwrap();
+    let waiting = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .publish_standalone_service_record_at(service.id, Some("10.0.4.252"))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "waits for the record lock");
+    held.commit().await.unwrap();
+    waiting.await.unwrap().unwrap().expect("record published");
+}
+
+/// Each move is handed off as soon as its record is written, before
+/// the rest of the report is followed: a follow cut short after a move
+/// still raises that move's alarm.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_move_is_handed_off_before_the_rest_is_followed() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "hand-off-node").await;
+    for (name, ip) in [("firstdb", "10.0.4.254"), ("seconddb", "10.0.4.253")] {
+        let service = worker_service(&manager, node_id, name, "standalone", ip)
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        manager
+            .register_standalone_service_dns(service.id)
+            .await
+            .unwrap()
+            .expect("record published");
+    }
+    let observed = [
+        (
+            "postgres-firstdb".to_string(),
+            "10.0.4.252".parse().unwrap(),
+        ),
+        (
+            "postgres-seconddb".to_string(),
+            "10.0.4.251".parse().unwrap(),
+        ),
+    ];
+    let handed = std::sync::Mutex::new(Vec::new());
+    let first_moved = tokio::sync::Notify::new();
+    let on_moved = |drift: &ServiceAddressDrift| {
+        handed.lock().unwrap().push(drift.clone());
+        first_moved.notify_one();
+    };
+    // Cut the follow short as soon as the first move is handed off.
+    tokio::select! {
+        biased;
+        () = first_moved.notified() => {}
+        _ = manager.follow_standalone_service_addresses(node_id, &observed, &on_moved) => {
+            panic!("the follow ran to its end before the first move was handed off")
+        }
+    }
+    let handed = handed.lock().unwrap().clone();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+}
+
+/// Every write of a worker service's address goes through the node's
+/// overlay subnet: a heartbeat move to an address outside it, a store
+/// (the sweep's and the live lookup's), and a publish of an address
+/// stored before the node's subnet was reallocated are all refused,
+/// leaving the stored address and the record as they were.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn addresses_outside_the_nodes_subnet_are_never_stored_or_published() {
+    use crate::services::test_support::*;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "subnet-check-node").await;
+    let service = worker_service(&manager, node_id, "fencedb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+    let stored = || {
+        let manager = manager.clone();
+        async move { stored_compute_ip(&manager.get_service_parameters(service.id).await.unwrap()) }
+    };
+    let record_ips = || {
+        let manager = manager.clone();
+        async move {
+            manager
+                .dns_registry
+                .list_by_owner(
+                    temps_dns::InternalOwnerKind::ServiceRole,
+                    i64::from(service.id),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.target_ip)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Heartbeat follow.
+    let observed = [("postgres-fencedb".to_string(), "10.0.9.9".parse().unwrap())];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .await
+        .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    // A store, conditional (the live lookup's) or not.
+    assert_eq!(
+        manager
+            .store_compute_ip_if(service.id, None, "10.0.9.9")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("10.0.4.254")
+    );
+    assert_eq!(
+        manager
+            .store_compute_ip_if(service.id, Some(Some("10.0.4.254")), "10.0.9.9")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("10.0.4.254")
+    );
+    assert_eq!(stored().await.as_deref(), Some("10.0.4.254"));
+    assert_eq!(record_ips().await, vec!["10.0.4.254".to_string()]);
+
+    // The node's subnet is reallocated: the address stored before is no
+    // longer published.
+    db.execute_unprepared(&format!(
+        "UPDATE nodes SET compute_cidr = '10.0.7.0/24' WHERE id = {node_id}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        manager
+            .publish_standalone_service_record_at(service.id, Some("10.0.4.254"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(record_ips().await, vec!["10.0.4.254".to_string()]);
+}
+
+/// The live lookup trusts only the service's own container: one
+/// answering to the legacy bare name is not asked (the status call
+/// cannot tell it is this service's), and an answer outside the node's
+/// subnet is not stored. A canonical container inside it is.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn the_live_lookup_trusts_only_the_services_own_container_inside_the_subnet() {
+    use crate::services::test_support::*;
+    use axum::{extract::Path, routing::get, Json, Router};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    // A foreign container runs as `orders`; `postgres-orders` is absent.
+    let app = Router::new().route(
+        "/agent/services/{name}/status",
+        get(|Path(name): Path<String>| async move {
+            let address = match name.as_str() {
+                "orders" => Some("10.0.4.9"),
+                "postgres-outdb" => Some("10.0.9.9"),
+                "postgres-gooddb" => Some("10.0.4.7"),
+                _ => None,
+            };
+            Json(serde_json::json!({
+                "success": true,
+                "data": {
+                    "container_name": name,
+                    "container_id": address.map(|_| format!("id-{name}")),
+                    "running": address.is_some(),
+                    "health": null,
+                    "compute_ip": address,
+                },
+                "error": null,
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_port = listener.local_addr().unwrap().port();
+    let agent = tokio::spawn(async move { axum::serve(listener, app).await });
+    let token = manager
+        .encryption_service
+        .encrypt_string("agent-token")
+        .unwrap();
+    let node_id: i32 = db
+        .query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO nodes (name, token_hash, token_encrypted, address, \
+             private_address, role, status, labels, capacity, compute_cidr) VALUES \
+             ('live-lookup-node', 'live-lookup-hash', $1, $2, '10.0.0.5', 'worker', \
+             'active', '{}', '{}', '10.0.4.0/24') RETURNING id",
+            [
+                token.into(),
+                format!("http://127.0.0.1:{agent_port}").into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    let insert = |name: &str, parameters: HashMap<String, serde_json::Value>| {
+        external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            node_id: Set(Some(node_id)),
+            config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+            ..Default::default()
+        }
+    };
+    let orders = insert(
+        "orders",
+        HashMap::from([
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), "10.0.4.254".into()),
+        ]),
+    )
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    let stored_on = |name: &str, ip: &str| {
+        HashMap::from([
+            (
+                "container_name".to_string(),
+                serde_json::Value::from(format!("postgres-{name}")),
+            ),
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), ip.into()),
+        ])
+    };
+    let outdb = insert("outdb", stored_on("outdb", "10.0.4.253"))
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let gooddb = insert("gooddb", stored_on("gooddb", "10.0.4.252"))
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+    for (service, expected) in [
+        (&orders, "10.0.4.254"),
+        (&outdb, "10.0.4.253"),
+        (&gooddb, "10.0.4.7"),
+    ] {
+        manager
+            .register_standalone_service_dns(service.id)
+            .await
+            .unwrap()
+            .expect("record published");
+        let stored = stored_compute_ip(&manager.get_service_parameters(service.id).await.unwrap());
+        assert_eq!(stored.as_deref(), Some(expected), "{}", service.name);
+        let records = manager
+            .dns_registry
+            .list_by_owner(
+                temps_dns::InternalOwnerKind::ServiceRole,
+                i64::from(service.id),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !records.is_empty()
+                && records
+                    .iter()
+                    .all(|r| r.target_ip.as_deref() == Some(expected)),
+            "{}: {records:?}",
+            service.name
+        );
+    }
+    agent.abort();
+}
+
+/// With a one-connection pool, a worker record is still published: the
+/// record lock and the write share one connection.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_worker_record_is_published_on_a_one_connection_pool() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let node_id = insert_worker_node(test_db.db.as_ref(), "one-connection-node").await;
+    let service = worker_service(&manager, node_id, "tinydb", "standalone", "10.0.4.254")
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+    let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(5));
+    let single = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+    let docker = Arc::new(bollard::Docker::connect_with_local_defaults().unwrap());
+    let small = ExternalServiceManager::new(
+        single.clone(),
+        manager.encryption_service.clone(),
+        docker,
+        Arc::new(temps_dns::DnsRegistry::new(single)),
+    );
+    let published = tokio::time::timeout(
+        Duration::from_secs(20),
+        small.publish_standalone_service_record_at(service.id, Some("10.0.4.254")),
+    )
+    .await
+    .expect("never waits for a second connection")
+    .expect("published");
+    assert_eq!(published.map(|(_, ip)| ip).as_deref(), Some("10.0.4.254"));
+}
+
+/// A node whose agent API accepts connections but never answers (its
+/// heartbeats still arrive) gets its records moved and republished
+/// within the heartbeat's budget, on the reported address: following
+/// never waits on the agent.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_heartbeat_repairs_records_when_the_agent_api_never_answers() {
+    use crate::services::test_support::*;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    // Accepts every connection and never writes a byte back.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent_port = listener.local_addr().unwrap().port();
+    let silent_agent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    // With a token, so the lookup really dials the agent and waits.
+    let token = manager
+        .encryption_service
+        .encrypt_string("agent-token")
+        .unwrap();
+    let node_id: i32 = db
+        .query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO nodes (name, token_hash, token_encrypted, address, \
+             private_address, role, status, labels, capacity, compute_cidr) VALUES \
+             ('silent-agent-node', 'silent-agent-hash', $1, $2, '10.0.0.2', 'worker', \
+             'active', '{}', '{}', '10.0.4.0/24') RETURNING id",
+            [
+                token.into(),
+                format!("http://127.0.0.1:{agent_port}").into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    let parameters: HashMap<String, serde_json::Value> = HashMap::from([
+        ("container_name".to_string(), "postgres-quietdb".into()),
+        ("port".to_string(), "5432".into()),
+        (COMPUTE_IP.to_string(), "10.0.4.254".into()),
+    ]);
+    let service = external_services::ActiveModel {
+        name: Set("quietdb".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("standalone".to_string()),
+        node_id: Set(Some(node_id)),
+        config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    // Published on the stored .254 (the live lookup gives up on the
+    // silent agent and falls back).
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+    let record_ips = || {
+        let manager = manager.clone();
+        async move {
+            manager
+                .dns_registry
+                .list_by_owner(
+                    temps_dns::InternalOwnerKind::ServiceRole,
+                    i64::from(service.id),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.target_ip)
+                .collect::<Vec<_>>()
+        }
+    };
+    // The heartbeat path's budget (`STANDALONE_FOLLOW_BUDGET` in
+    // temps-nodes).
+    let budget = Duration::from_secs(3);
+
+    // The container was recreated on .252.
+    let observed = [(
+        "postgres-quietdb".to_string(),
+        "10.0.4.252".parse().unwrap(),
+    )];
+    let moved = tokio::time::timeout(
+        budget,
+        manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
+    )
+    .await
+    .expect("following never waits on the silent agent")
+    .unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].actual, "10.0.4.252".parse::<IpAddr>().unwrap());
+    let ips = record_ips().await;
+    assert!(
+        !ips.is_empty() && ips.iter().all(|ip| ip == "10.0.4.252"),
+        "{ips:?}"
+    );
+
+    // A record lost after the address was stored is republished from
+    // the next report, also without waiting on the agent.
+    manager
+        .dns_registry
+        .delete_by_owner(
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service.id),
+        )
+        .await
+        .unwrap();
+    let moved = tokio::time::timeout(
+        budget,
+        manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
+    )
+    .await
+    .expect("republishing never waits on the silent agent")
+    .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    let ips = record_ips().await;
+    assert!(
+        !ips.is_empty() && ips.iter().all(|ip| ip == "10.0.4.252"),
+        "{ips:?}"
+    );
+    silent_agent.abort();
+}
+
+/// The reported failure end to end on a real database: a worker's
+/// database was recreated on another overlay address while its stored
+/// address and record kept the old one. The node's next heartbeat moves
+/// both, and leaves the service on the old address's new holder alone.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
+    use crate::services::test_support::*;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    // An agent address nothing listens on: the live lookup falls back.
+    let node_id: i32 = db
+        .query_one(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+             labels, capacity, compute_cidr) VALUES ('addr-follow-node', \
+             'addr-follow-hash', 'http://127.0.0.1:9', '10.0.0.1', 'worker', 'active', \
+             '{}', '{}', '10.0.4.0/24') RETURNING id"
+                .to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    let insert = |name: &str, ip: &str| {
+        let parameters: HashMap<String, serde_json::Value> = HashMap::from([
+            (
+                "container_name".to_string(),
+                format!("postgres-{name}").into(),
+            ),
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), ip.into()),
+        ]);
+        external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            node_id: Set(Some(node_id)),
+            config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+            ..Default::default()
+        }
+    };
+    let appdb = insert("appdb", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let other = insert("otherdb", "10.0.4.253")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    for service in [&appdb, &other] {
+        manager
+            .register_standalone_service_dns(service.id)
+            .await
+            .unwrap()
+            .expect("record published");
+    }
+
+    // appdb's container was recreated on .252.
+    let observed = [
+        ("postgres-appdb".to_string(), "10.0.4.252".parse().unwrap()),
+        (
+            "postgres-otherdb".to_string(),
+            "10.0.4.253".parse().unwrap(),
+        ),
+    ];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].service_id, appdb.id);
+    assert_eq!(moved[0].recorded.as_deref(), Some("10.0.4.254"));
+    assert_eq!(moved[0].actual, "10.0.4.252".parse::<IpAddr>().unwrap());
+
+    let stored = stored_compute_ip(&manager.get_service_parameters(appdb.id).await.unwrap());
+    assert_eq!(stored.as_deref(), Some("10.0.4.252"));
+    let record_ips = |id: i32| {
+        let manager = manager.clone();
+        async move {
+            manager
+                .dns_registry
+                .list_by_owner(temps_dns::InternalOwnerKind::ServiceRole, i64::from(id))
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.target_ip)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(record_ips(appdb.id)
+        .await
+        .iter()
+        .all(|ip| ip == "10.0.4.252"));
+    let other_ips = record_ips(other.id).await;
+    assert!(
+        !other_ips.is_empty() && other_ips.iter().all(|ip| ip == "10.0.4.253"),
+        "otherdb keeps its record: {other_ips:?}"
+    );
+
+    // A new service on the node never gets appdb's address, and keeps
+    // the one stored for it.
+    let parameters = HashMap::from([(COMPUTE_IP.to_string(), "10.0.4.253".into())]);
+    let hint = manager
+        .overlay_hint_for(other.id, node_id, &parameters)
+        .await
+        .expect("the reserved addresses are read");
+    assert_eq!(hint.preferred, Some("10.0.4.253".parse().unwrap()));
+    assert!(
+        hint.reserved.contains(&"10.0.4.252".parse().unwrap()),
+        "{hint:?}"
+    );
+    assert!(
+        !hint.reserved.contains(&"10.0.4.253".parse().unwrap()),
+        "{hint:?}"
+    );
+
+    // Followed once: the next report changes nothing.
+    let again = manager
+        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+
+    // A record whose publish failed after its address was stored is
+    // published from the next report, without reporting a move.
+    manager
+        .dns_registry
+        .delete_by_owner(
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(other.id),
+        )
+        .await
+        .unwrap();
+    assert!(record_ips(other.id).await.is_empty());
+    let republished = manager
+        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .await
+        .unwrap();
+    assert!(republished.is_empty(), "{republished:?}");
+    assert_eq!(record_ips(other.id).await, vec!["10.0.4.253".to_string()]);
+}
