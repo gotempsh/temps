@@ -4,8 +4,9 @@
 //! The statistics behind an impact comparison (ADR-126 D4).
 //!
 //! Plain closed forms, no sampling: a 95% interval on the difference of two
-//! proportions (normal approximation), of two rates (Poisson), and of two
-//! summed amounts per hour (compound Poisson). Each returns `None` when the
+//! proportions (normal approximation), and a prediction interval for a
+//! count or an amount against the same hours of earlier periods (its spread
+//! from history, floored at Poisson noise). Each returns `None` when the
 //! inputs cannot support an interval, never a made-up one.
 
 /// Two-sided 95% normal quantile.
@@ -52,60 +53,55 @@ pub fn proportion_difference(
     })
 }
 
-/// Counts over windows of different lengths, compared per hour.
-pub fn rate_difference(
-    before_count: i64,
-    before_hours: f64,
-    after_count: i64,
-    after_hours: f64,
-) -> Option<Difference> {
-    if before_hours <= 0.0 || after_hours <= 0.0 || before_count < 0 || after_count < 0 {
+/// Two-sided 95% Student t quantile for `df` degrees of freedom.
+pub fn t95(df: usize) -> f64 {
+    const TABLE: [f64; 10] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    ];
+    match df {
+        0 => f64::INFINITY,
+        1..=10 => TABLE[df - 1],
+        11..=30 => 2.042 + (2.201 - 2.042) * (30 - df) as f64 / 19.0,
+        _ => Z95,
+    }
+}
+
+/// `after` against earlier periods of the same length at the same clock
+/// hours. The interval is a t prediction interval for one more period:
+/// `t(n-1) * sqrt(var * (1 + 1/n))`, where `var` is the periods' own
+/// spread (day-to-day variation included), never below `noise_floor`, the
+/// variance chance alone gives a period this size (a Poisson count's mean,
+/// a compound Poisson sum's mean of squares). `None` below two periods.
+pub fn baseline_difference(baseline: &[f64], after: f64, noise_floor: f64) -> Option<Difference> {
+    let n = baseline.len();
+    if n < 2 || baseline.iter().any(|v| !v.is_finite()) || !after.is_finite() {
         return None;
     }
-    let r1 = before_count as f64 / before_hours;
-    let r2 = after_count as f64 / after_hours;
-    let se = (before_count as f64 / before_hours.powi(2)
-        + after_count as f64 / after_hours.powi(2))
-    .sqrt();
-    let change = r2 - r1;
+    let mean = baseline.iter().sum::<f64>() / n as f64;
+    let spread = baseline.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    let variance = spread.max(noise_floor.max(0.0));
+    let half = t95(n - 1) * (variance * (1.0 + 1.0 / n as f64)).sqrt();
+    let change = after - mean;
     Some(Difference {
-        before: r1,
-        after: r2,
+        before: mean,
+        after,
         change,
-        lower: change - Z95 * se,
-        upper: change + Z95 * se,
+        lower: change - half,
+        upper: change + half,
     })
 }
 
-/// A summed amount per hour, where the amounts arrive as a Poisson process
-/// of sizes `x`: the variance of the sum is `Σx²`.
-pub fn amount_rate_difference(
-    before_sum: f64,
-    before_sum_squares: f64,
-    before_hours: f64,
-    after_sum: f64,
-    after_sum_squares: f64,
-    after_hours: f64,
-) -> Option<Difference> {
-    if before_hours <= 0.0
-        || after_hours <= 0.0
-        || before_sum_squares < 0.0
-        || after_sum_squares < 0.0
-    {
-        return None;
+impl Difference {
+    /// Every value divided by `by` (a total over a window, per hour).
+    pub fn scaled(self, by: f64) -> Option<Self> {
+        (by > 0.0).then(|| Self {
+            before: self.before / by,
+            after: self.after / by,
+            change: self.change / by,
+            lower: self.lower / by,
+            upper: self.upper / by,
+        })
     }
-    let r1 = before_sum / before_hours;
-    let r2 = after_sum / after_hours;
-    let se = (before_sum_squares / before_hours.powi(2) + after_sum_squares / after_hours.powi(2))
-        .sqrt();
-    let change = r2 - r1;
-    Some(Difference {
-        before: r1,
-        after: r2,
-        change,
-        lower: change - Z95 * se,
-        upper: change + Z95 * se,
-    })
 }
 
 /// `(after - before) / before`, when `before` is not zero.
@@ -154,26 +150,42 @@ mod tests {
     }
 
     #[test]
-    fn rates_are_compared_per_hour_across_unequal_windows() {
-        // 240 in 24 h before, 50 in 5 h after: 10/h and 10/h.
-        let d = rate_difference(240, 24.0, 50, 5.0).unwrap();
-        assert!(close(d.change, 0.0));
-        assert!(!d.significant());
-        let d = rate_difference(2_400, 24.0, 250, 5.0).unwrap();
-        assert!(d.significant() && d.change < 0.0);
-        assert!(rate_difference(1, 0.0, 1, 1.0).is_none());
+    fn a_value_inside_the_day_to_day_spread_is_not_a_change() {
+        // Earlier days: 100, 120, 90, 110, 80 visitors at the same hours.
+        let days = [100.0, 120.0, 90.0, 110.0, 80.0];
+        let d = baseline_difference(&days, 125.0, 100.0).unwrap();
+        assert!(close(d.before, 100.0) && close(d.change, 25.0));
+        assert!(!d.significant(), "{d:?}");
+        // Twice the usual is.
+        let d = baseline_difference(&days, 200.0, 100.0).unwrap();
+        assert!(d.significant() && d.lower > 0.0);
+        // As is an outage.
+        assert!(baseline_difference(&days, 5.0, 100.0).unwrap().upper < 0.0);
     }
 
     #[test]
-    fn amounts_use_the_spread_of_payments() {
-        // The same total from one huge payment is far less certain than
-        // from many small ones.
-        let many =
-            amount_rate_difference(1_000.0, 10_000.0, 10.0, 2_000.0, 20_000.0, 10.0).unwrap();
-        let one =
-            amount_rate_difference(1_000.0, 1_000_000.0, 10.0, 2_000.0, 4_000_000.0, 10.0).unwrap();
-        assert!(many.significant());
-        assert!(!one.significant());
+    fn identical_earlier_days_still_leave_room_for_chance() {
+        // No spread at all: the Poisson floor keeps 105 from being called
+        // a change against a steady 100.
+        let d = baseline_difference(&[100.0; 5], 105.0, 100.0).unwrap();
+        assert!(!d.significant(), "{d:?}");
+        assert!(baseline_difference(&[100.0], 105.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn the_t_quantile_widens_with_few_periods() {
+        assert!(close(t95(4), 2.776));
+        assert!(t95(2) > t95(4) && t95(4) > t95(30));
+        assert!(close(t95(500), Z95));
+        let d = Difference {
+            before: 240.0,
+            after: 480.0,
+            change: 240.0,
+            lower: 120.0,
+            upper: 360.0,
+        };
+        assert!(close(d.scaled(24.0).unwrap().after, 20.0));
+        assert!(d.scaled(0.0).is_none());
     }
 
     #[test]

@@ -3,10 +3,17 @@
 
 //! One impact service (ADR-126 D4): did this change move this metric?
 //!
-//! Every comparison takes the same length before and after the change (the
-//! after window cut at now, or at an alarm's resolution), measures the
-//! metric on both sides through the storage-neutral path ADR-126 D2 names
-//! for it, and states a verdict in the metric's own direction.
+//! The after window runs from the change for the requested hours, cut at
+//! now or at an alarm's resolution. Ratios (conversion, bounce, errors) and
+//! p95 compare it with the same length right before the change. Counts and
+//! amounts (visitors, revenue) do not: a partial after window at night
+//! against a full day before would always look like a drop, and distinct
+//! visitors do not add up across hours. They compare the after window with
+//! the same clock hours on up to five earlier days (or earlier spans of the
+//! window's own length, for windows over a day), with an interval from
+//! those days' own spread. Every metric is measured through the
+//! storage-neutral path ADR-126 D2 names for it, with a verdict in the
+//! metric's own direction.
 
 use std::sync::Arc;
 
@@ -34,6 +41,11 @@ pub const MIN_SAMPLE: i64 = 30;
 pub const MIN_AFTER_MINUTES: i64 = 60;
 /// p95 has no interval; a relative move this large is called a change.
 pub const P95_CHANGE_THRESHOLD: f64 = 0.2;
+/// Earlier periods at the same clock hours a count or an amount is judged
+/// against, and how many must exist (after the project was created).
+pub const BASELINE_PERIODS: i64 = 5;
+pub const MIN_BASELINE_PERIODS: usize = 3;
+pub const SEASONAL_METHOD: &str = "seasonal_baseline";
 
 /// Two windows around a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +80,34 @@ impl Windows {
     fn hours(window: (DateTime<Utc>, DateTime<Utc>)) -> f64 {
         (window.1 - window.0).num_seconds() as f64 / 3600.0
     }
+
+    /// The after window moved back by whole days, newest first: one day at a
+    /// time for windows up to a day, otherwise by the window's length
+    /// rounded up to whole days, so no period overlaps another or the after
+    /// window. Periods starting before `not_before` are left out.
+    pub fn baseline_periods(
+        &self,
+        not_before: DateTime<Utc>,
+    ) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        let length = (self.after.1 - self.after.0).num_seconds().max(0);
+        let step_days = ((length + 86_399) / 86_400).max(1);
+        (1..=BASELINE_PERIODS)
+            .map(|k| {
+                let shift = Duration::days(step_days * k);
+                (self.after.0 - shift, self.after.1 - shift)
+            })
+            .filter(|(start, _)| *start >= not_before)
+            .collect()
+    }
+}
+
+/// One period of a seasonal comparison: its total, its sample (visitors or
+/// payments) and the variance chance alone would give it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeriodTotal {
+    pub total: f64,
+    pub sample: i64,
+    pub noise: f64,
 }
 
 /// What one side of a comparison measured.
@@ -180,6 +220,11 @@ struct RevenueRow {
     payments: i64,
     total: Option<f64>,
     total_squares: Option<f64>,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct CreatedRow {
+    created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -518,30 +563,28 @@ impl ImpactService {
         };
         match metric {
             ImpactMetric::Visitors => {
-                let before = self
-                    .visitors(project_id, windows.before)
-                    .await
-                    .map_err(failed)?;
+                let periods = self.periods(project_id, windows).await.map_err(failed)?;
+                let mut baseline = Vec::with_capacity(periods.len());
+                for period in &periods {
+                    let count = self.visitors(project_id, *period).await.map_err(failed)?;
+                    baseline.push(PeriodTotal {
+                        total: count as f64,
+                        sample: count,
+                        noise: count as f64,
+                    });
+                }
                 let after = self
                     .visitors(project_id, windows.after)
                     .await
                     .map_err(failed)?;
-                let diff = stats::rate_difference(
-                    before,
-                    Windows::hours(windows.before),
-                    after,
-                    Windows::hours(windows.after),
-                );
-                Ok(build(
+                Ok(seasonal_comparison(
                     metric,
-                    None,
                     None,
                     "visitors_per_hour",
                     windows,
-                    (before, after),
-                    diff,
-                    "poisson",
-                    None,
+                    &periods,
+                    &baseline,
+                    (after as f64, after),
                 ))
             }
             ImpactMetric::Conversion => {
@@ -623,44 +666,72 @@ impl ImpactService {
                 }
             }
             ImpactMetric::Revenue => {
-                let currency = self.main_currency(project_id, windows).await.map_err(failed)?.ok_or(Unavailable {
+                let periods = self.periods(project_id, windows).await.map_err(failed)?;
+                let since = periods.last().map_or(windows.before.0, |p| p.0);
+                let currency = self.main_currency(project_id, since, windows.after.1).await.map_err(failed)?.ok_or(Unavailable {
                     reason: "No payment with an amount was recorded around this change; connect a revenue integration to measure revenue".into(),
                     setup_path: Some(format!("/projects/{project_id}/revenue/integrations")),
                 })?;
-                let b = self
-                    .revenue(project_id, &currency, windows.before)
-                    .await
-                    .map_err(failed)?;
+                let mut baseline = Vec::with_capacity(periods.len());
+                for period in &periods {
+                    let row = self
+                        .revenue(project_id, &currency, *period)
+                        .await
+                        .map_err(failed)?;
+                    baseline.push(PeriodTotal {
+                        total: row.total.unwrap_or(0.0),
+                        sample: row.payments,
+                        noise: row.total_squares.unwrap_or(0.0),
+                    });
+                }
                 let a = self
                     .revenue(project_id, &currency, windows.after)
                     .await
                     .map_err(failed)?;
-                let diff = stats::amount_rate_difference(
-                    b.total.unwrap_or(0.0),
-                    b.total_squares.unwrap_or(0.0),
-                    Windows::hours(windows.before),
-                    a.total.unwrap_or(0.0),
-                    a.total_squares.unwrap_or(0.0),
-                    Windows::hours(windows.after),
-                );
-                Ok(build(
+                Ok(seasonal_comparison(
                     metric,
-                    None,
                     Some(currency),
                     "minor_units_per_hour",
                     windows,
-                    (b.payments, a.payments),
-                    diff,
-                    "compound_poisson",
-                    None,
+                    &periods,
+                    &baseline,
+                    (a.total.unwrap_or(0.0), a.payments),
                 ))
             }
         }
     }
 
+    /// The earlier periods a count or an amount is judged against, left out
+    /// before the project existed.
+    async fn periods(
+        &self,
+        project_id: i32,
+        windows: Windows,
+    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, InsightsError> {
+        let mut b = Binds::default();
+        let sql = format!(
+            "SELECT created_at FROM projects WHERE id = {}",
+            b.push(project_id)
+        );
+        let created = CreatedRow::find_by_statement(statement(sql, b))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                "load the project's creation time",
+            ))?
+            .ok_or(InsightsError::ResourceNotFound {
+                project_id,
+                resource: "Project",
+                id: project_id.to_string(),
+            })?;
+        Ok(windows.baseline_periods(created.created_at))
+    }
+
     /// Deployments that became ready, newest first, each with its impact
     /// on one metric. Every row costs one comparison (two to four bounded
-    /// queries), run one after another, so a page of 100 stays a bounded
+    /// queries; up to eight for visitors or revenue, one per earlier
+    /// period), run one after another, so a page of 100 stays a bounded
     /// amount of work.
     pub async fn list_deployment_impacts(
         &self,
@@ -862,7 +933,8 @@ impl ImpactService {
     async fn main_currency(
         &self,
         project_id: i32,
-        windows: Windows,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
     ) -> Result<Option<String>, InsightsError> {
         let mut b = Binds::default();
         let sql = format!(
@@ -871,8 +943,8 @@ impl ImpactService {
                AND amount_minor > 0 AND currency IS NOT NULL \
              GROUP BY currency ORDER BY COUNT(*) DESC, currency LIMIT 1",
             b.push(project_id),
-            b.push(windows.before.0),
-            b.push(windows.after.1)
+            b.push(start),
+            b.push(end)
         );
         Ok(CurrencyRow::find_by_statement(statement(sql, b))
             .one(self.db.as_ref())
@@ -1026,9 +1098,151 @@ fn build(
             upper: d.upper,
             method: method.into(),
         }),
+        baseline: Vec::new(),
         verdict,
         verdict_reason,
         approximation,
+    }
+}
+
+/// Verdict of a count or an amount against earlier periods.
+pub fn seasonal_verdict(
+    metric: ImpactMetric,
+    windows: Windows,
+    periods: usize,
+    mean_sample: f64,
+    diff: Option<&Difference>,
+) -> (ImpactVerdict, String) {
+    let unit = if metric == ImpactMetric::Revenue {
+        "payments"
+    } else {
+        "visitors"
+    };
+    if windows.after_minutes() < MIN_AFTER_MINUTES {
+        return (
+            ImpactVerdict::NotEnoughData,
+            format!(
+                "Only {} minutes have passed since the change; at least {MIN_AFTER_MINUTES} are needed",
+                windows.after_minutes().max(0)
+            ),
+        );
+    }
+    if periods < MIN_BASELINE_PERIODS {
+        return (
+            ImpactVerdict::NotEnoughData,
+            format!(
+                "Only {periods} earlier period(s) at the same clock hours to compare with; \
+                 {MIN_BASELINE_PERIODS} are needed"
+            ),
+        );
+    }
+    if mean_sample < MIN_SAMPLE as f64 {
+        return (
+            ImpactVerdict::NotEnoughData,
+            format!(
+                "The earlier periods average {mean_sample:.1} {unit}; at least {MIN_SAMPLE} are needed"
+            ),
+        );
+    }
+    let Some(diff) = diff else {
+        return (
+            ImpactVerdict::NotEnoughData,
+            "There was nothing to measure in the after window".into(),
+        );
+    };
+    if !diff.significant() {
+        return (
+            ImpactVerdict::NoSignificantChange,
+            format!(
+                "Within the usual range of the same clock hours on {periods} earlier periods (95% prediction interval)"
+            ),
+        );
+    }
+    let went_up = diff.change > 0.0;
+    let side = if went_up { "above" } else { "below" };
+    let verdict = if went_up == metric.higher_is_better() {
+        ImpactVerdict::Improved
+    } else {
+        ImpactVerdict::Regressed
+    };
+    (
+        verdict,
+        format!(
+            "Outside the usual range, {side} the same clock hours on {periods} earlier periods (95% prediction interval)"
+        ),
+    )
+}
+
+/// A count or an amount over the after window against the same clock hours
+/// of earlier periods, reported per hour. `before` spans the periods and
+/// holds their mean; `baseline` lists each one.
+pub fn seasonal_comparison(
+    metric: ImpactMetric,
+    currency: Option<String>,
+    unit: &str,
+    windows: Windows,
+    periods: &[(DateTime<Utc>, DateTime<Utc>)],
+    baseline: &[PeriodTotal],
+    after: (f64, i64),
+) -> ImpactComparison {
+    let hours = Windows::hours(windows.after);
+    let n = baseline.len();
+    let mean_sample = if n == 0 {
+        0.0
+    } else {
+        baseline.iter().map(|p| p.sample as f64).sum::<f64>() / n as f64
+    };
+    let noise = if n == 0 {
+        0.0
+    } else {
+        baseline.iter().map(|p| p.noise).sum::<f64>() / n as f64
+    };
+    let totals: Vec<f64> = baseline.iter().map(|p| p.total).collect();
+    let diff = stats::baseline_difference(&totals, after.0, noise).and_then(|d| d.scaled(hours));
+    let (verdict, verdict_reason) =
+        seasonal_verdict(metric, windows, n, mean_sample, diff.as_ref());
+    let per_hour = |total: f64| (hours > 0.0).then(|| total / hours);
+    let (start, end) = match (periods.last(), periods.first()) {
+        (Some(oldest), Some(newest)) => (oldest.0, newest.1),
+        _ => windows.before,
+    };
+    ImpactComparison {
+        metric,
+        goal_id: None,
+        unit: unit.into(),
+        currency,
+        before: ImpactWindow {
+            start,
+            end,
+            value: diff.map(|d| d.before),
+            sample_size: mean_sample.round() as i64,
+        },
+        after: ImpactWindow {
+            start: windows.after.0,
+            end: windows.after.1,
+            value: per_hour(after.0),
+            sample_size: after.1,
+        },
+        absolute_change: diff.map(|d| d.change),
+        relative_change: diff.and_then(|d| stats::relative_change(d.before, d.after)),
+        interval: diff.map(|d| ChangeInterval {
+            lower: d.lower,
+            upper: d.upper,
+            method: SEASONAL_METHOD.into(),
+        }),
+        baseline: periods
+            .iter()
+            .zip(baseline)
+            .map(|(period, total)| ImpactWindow {
+                start: period.0,
+                end: period.1,
+                value: per_hour(total.total),
+                sample_size: total.sample,
+            })
+            .collect(),
+        verdict,
+        verdict_reason,
+        approximation: None,
     }
 }
 
@@ -1101,6 +1315,7 @@ pub fn p95_comparison(
         absolute_change: change,
         relative_change: relative,
         interval: None,
+        baseline: Vec::new(),
         verdict: verdict_value,
         verdict_reason: reason,
         approximation: Some(

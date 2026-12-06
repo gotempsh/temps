@@ -69,8 +69,11 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// (`instant&at=<ISO 8601>`). Each metric comes back with both windows'
 /// values and sample sizes, the change, a 95% interval and a verdict:
 /// `improved`, `regressed`, `no_significant_change` or `not_enough_data`
-/// with the reason. Metrics the project cannot answer (no goal, no revenue
-/// integration) are listed under `unavailable` with where to set them up.
+/// with the reason. Visitors and revenue are compared with the same clock
+/// hours on earlier days (listed under `baseline`), not with the hours just
+/// before, so a deploy at night is not read as a drop. Metrics the project
+/// cannot answer (no goal, no revenue integration) are listed under
+/// `unavailable` with where to set them up.
 /// Example: `GET /projects/12/insights/impact?change_kind=deployment&change_id=345&metrics=error_rate,p95_latency`.
 #[utoipa::path(
     tag = "Insights",

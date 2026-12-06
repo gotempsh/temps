@@ -11,7 +11,8 @@ use utoipa::{IntoParams, ToSchema};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImpactMetric {
-    /// Distinct visitors per hour.
+    /// Distinct visitors over the after window, per hour, against the same
+    /// clock hours on earlier days.
     Visitors,
     /// Share of visitors who converted on `goal_id`.
     Conversion,
@@ -21,7 +22,8 @@ pub enum ImpactMetric {
     ErrorRate,
     /// 95th percentile response time, in milliseconds.
     P95Latency,
-    /// Revenue per hour, in minor units of the project's main currency.
+    /// Revenue per hour over the after window, in minor units of the
+    /// project's main currency, against the same clock hours on earlier days.
     Revenue,
 }
 
@@ -120,7 +122,9 @@ pub struct ImpactWindow {
 pub struct ChangeInterval {
     pub lower: f64,
     pub upper: f64,
-    /// `normal_approximation`, `poisson` or `compound_poisson`.
+    /// `normal_approximation` (a difference of two proportions) or
+    /// `seasonal_baseline` (a 95% prediction interval from the spread of the
+    /// same clock hours on earlier periods, never narrower than chance).
     pub method: String,
 }
 
@@ -134,12 +138,18 @@ pub struct ImpactComparison {
     pub unit: String,
     /// ISO 4217 code of a `revenue` comparison.
     pub currency: Option<String>,
+    /// The window compared with. For `visitors` and `revenue` it spans the
+    /// earlier periods in `baseline`, and its value is their mean.
     pub before: ImpactWindow,
     pub after: ImpactWindow,
     pub absolute_change: Option<f64>,
     /// `absolute_change / before`, when `before` is not zero.
     pub relative_change: Option<f64>,
     pub interval: Option<ChangeInterval>,
+    /// For `visitors` and `revenue`: the same clock hours on each earlier
+    /// period (one day back each, or the window's length in whole days for
+    /// longer windows), newest first. Empty for the other metrics.
+    pub baseline: Vec<ImpactWindow>,
     pub verdict: ImpactVerdict,
     /// Why the verdict is what it is, in one sentence.
     pub verdict_reason: String,

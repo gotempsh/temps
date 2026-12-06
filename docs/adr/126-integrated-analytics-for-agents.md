@@ -140,17 +140,31 @@ change move this metric?" for any pair:
   change (from the audit log), an alarm or incident window.
 - **Metrics:** visitors, conversion on a goal, bounce rate, request error
   rate, p95 latency, revenue.
-- **Windows:** the same length before and after the change (default 24 h,
-  at most 7 days), the after window cut at now.
+- **Windows:** the after window runs from the change for the requested
+  length (default 24 h, at most 7 days), cut at now. Ratios (conversion,
+  bounce, error rate) and p95 compare it with the same length right before
+  the change.
+- **Counts and amounts (visitors, revenue)** compare the after window with
+  the same clock hours on up to five earlier days (for windows over a day,
+  earlier spans of the window's own length in whole days), left out before
+  the project existed. A before window of a different length or time of
+  day would mislead: five hours after a midnight deploy against the full
+  day before always looks like a drop, and distinct visitors do not add up
+  across hours. The interval is a 95% prediction interval (Student t on the
+  earlier periods), whose variance is the periods' own spread, so
+  day-to-day variation is part of it, never below Poisson noise (the count,
+  or for revenue the sum of squared payments). It needs three earlier
+  periods; the response lists them under `baseline`.
 - **Answer:** baseline, after value, absolute and relative change, a 95%
   interval on the difference where one exists (normal approximation for
-  proportions, Poisson for counts, compound Poisson for revenue, whose
-  variance is the sum of squared payments), and a verdict: `not_enough_data`,
-  `no_significant_change`, `improved` or `regressed`, read in the metric's
-  own direction (fewer errors is an improvement).
+  proportions, `seasonal_baseline` for counts and amounts), and a verdict:
+  `not_enough_data`, `no_significant_change`, `improved` or `regressed`,
+  read in the metric's own direction (fewer errors is an improvement).
 - **Minimum data:** at least 30 visitors, sessions, requests or payments in
-  each window and one hour of after window. Below that the verdict is
-  `not_enough_data` and says what is missing.
+  each window (for counts and amounts, on average over the earlier
+  periods, so an outage that empties the after window is still judged) and
+  one hour of after window. Below that the verdict is `not_enough_data` and
+  says what is missing.
 - p95 latency has no interval: the request-log service returns per-bucket
   percentiles, and the window value is their request-weighted mean. The
   response says it is an approximation, and the verdict moves only on a

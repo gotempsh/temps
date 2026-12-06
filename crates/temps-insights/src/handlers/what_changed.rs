@@ -45,7 +45,8 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// yesterday?".
 ///
 /// Compares the metric in a window (default the last 24 hours, 1 hour to 7
-/// days) with the window of the same length before it, then lists candidate
+/// days) with the window of the same length before it (visitors and revenue
+/// with the same clock hours on earlier days), then lists candidate
 /// causes ranked by a deterministic score (no model call; `scoring` says
 /// how): deployments, flag changes and experiments in or just before the
 /// window, each with its own before/after impact on the metric; uptime

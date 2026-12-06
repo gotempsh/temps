@@ -72,31 +72,28 @@ async fn fewer_visitors_are_explained_by_the_changes_and_the_channel_that_lost_t
     let (project_id, env) = create_project(db.as_ref(), "what-changed").await;
     let now = Utc::now();
 
-    // 150 visitors in the previous day, 31 in this one, all from search.
-    for i in 0..150 {
-        let visitor = create_visitor(
-            db.as_ref(),
-            project_id,
-            env,
-            &format!("v-{i}"),
-            None,
-            None,
-            3,
-        )
-        .await;
-        create_event(
-            db.as_ref(),
-            project_id,
-            env,
-            visitor,
-            "page_view",
-            None,
-            "/",
-            "Firefox",
-            30,
-        )
-        .await;
-        if i < 31 {
+    // About 150 visitors on each of the five earlier days, six hours into
+    // the same clock hours as now; 31 today, all from search.
+    db.execute(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE projects SET created_at = $2 WHERE id = $1",
+        [project_id.into(), (now - Duration::days(30)).into()],
+    ))
+    .await
+    .expect("backdate the project");
+    for (day, visitors) in [150, 140, 160, 145, 155].into_iter().enumerate() {
+        let day = day as i64 + 1;
+        for i in 0..visitors {
+            let visitor = create_visitor(
+                db.as_ref(),
+                project_id,
+                env,
+                &format!("v-{day}-{i}"),
+                None,
+                None,
+                8,
+            )
+            .await;
             create_event(
                 db.as_ref(),
                 project_id,
@@ -106,9 +103,23 @@ async fn fewer_visitors_are_explained_by_the_changes_and_the_channel_that_lost_t
                 None,
                 "/",
                 "Firefox",
-                2,
+                24 * day + 6,
             )
             .await;
+            if day == 1 && i < 31 {
+                create_event(
+                    db.as_ref(),
+                    project_id,
+                    env,
+                    visitor,
+                    "page_view",
+                    None,
+                    "/",
+                    "Firefox",
+                    2,
+                )
+                .await;
+            }
         }
     }
     db.execute(Statement::from_sql_and_values(

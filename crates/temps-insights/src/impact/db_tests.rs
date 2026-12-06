@@ -304,3 +304,161 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
         .expect("visitor buckets");
     assert_eq!(visitor_buckets.iter().map(|(_, v)| *v).sum::<f64>(), 3.0);
 }
+
+/// A site with a daily rhythm: 8 visitors an hour at night (00:00 to 08:00
+/// UTC) and 30 by day, each day up to 10% off, for the seven days before
+/// `anchor`. Every visitor views one page once.
+async fn seed_daily_traffic(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    anchor: DateTime<Utc>,
+) {
+    use sea_orm::ConnectionTrait;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE projects SET created_at = $2 WHERE id = $1",
+        [project_id.into(), (anchor - Duration::days(30)).into()],
+    ))
+    .await
+    .expect("backdate the project");
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "WITH hours AS ( \
+             SELECT g AS hour_start, extract(hour FROM g)::int AS h, \
+                    (extract(epoch FROM g)::bigint / 86400) AS d \
+             FROM generate_series($3::timestamptz - interval '7 days', $3::timestamptz - interval '1 hour', interval '1 hour') g \
+         ), slots AS ( \
+             SELECT hour_start, n FROM hours, \
+                    generate_series(1, round((CASE WHEN h < 8 THEN 8 ELSE 30 END) \
+                                             * (1.0 + 0.05 * ((d * 7) % 5 - 2)))::int) n \
+         ), visitors AS ( \
+             INSERT INTO visitor (visitor_id, project_id, environment_id, first_seen, last_seen, is_crawler, has_activity) \
+             SELECT 'v-' || extract(epoch FROM hour_start)::bigint || '-' || n, $1, $2, \
+                    hour_start + (n % 60) * interval '1 minute', hour_start + (n % 60) * interval '1 minute', false, true \
+             FROM slots RETURNING id, first_seen \
+         ) \
+         INSERT INTO events (project_id, environment_id, visitor_id, session_id, event_type, pathname, page_path, \
+                             hostname, href, timestamp, is_crawler, is_entry, is_exit, is_bounce) \
+         SELECT $1, $2, id, 's-' || id, 'page_view', '/', '/', 'site.example', 'https://site.example/', \
+                first_seen, false, true, true, true FROM visitors",
+        [project_id.into(), environment_id.into(), anchor.into()],
+    ))
+    .await
+    .expect("seed daily traffic");
+}
+
+/// 05:00 UTC today, or yesterday when it is not 05:00 yet.
+fn early_morning() -> DateTime<Utc> {
+    let today = Utc::now().duration_trunc(Duration::days(1)).expect("day");
+    let anchor = today + Duration::hours(5);
+    if anchor > Utc::now() {
+        anchor - Duration::days(1)
+    } else {
+        anchor
+    }
+}
+
+async fn visitor_impact(slug: &str, extra_after: i64) -> Option<ImpactComparison> {
+    let test_db = test_db().await?;
+    let db = test_db.connection_arc();
+    let (project_id, environment_id) = create_project(db.as_ref(), slug).await;
+    let anchor = early_morning();
+    seed_daily_traffic(db.as_ref(), project_id, environment_id, anchor).await;
+    for n in 0..extra_after {
+        let key = format!("extra-{n}");
+        let visitor =
+            create_visitor(db.as_ref(), project_id, environment_id, &key, None, None, 0).await;
+        create_event(
+            db.as_ref(),
+            project_id,
+            environment_id,
+            visitor,
+            "page_view",
+            None,
+            "/",
+            "Firefox",
+            0,
+        )
+        .await;
+        sea_orm::ConnectionTrait::execute(
+            db.as_ref(),
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "UPDATE events SET timestamp = $2 WHERE visitor_id = $1",
+                [
+                    visitor.into(),
+                    (anchor - Duration::minutes(5 + 7 * n)).into(),
+                ],
+            ),
+        )
+        .await
+        .expect("move into the after window");
+    }
+    // Deployed at midnight; five hours later, at night all along.
+    let deployment = create_deployment(
+        db.as_ref(),
+        project_id,
+        environment_id,
+        anchor - Duration::hours(5),
+        "chore: nothing visible",
+    )
+    .await;
+    let impact = ImpactService::new(
+        db.clone(),
+        Arc::new(AnalyticsGoalService::new(db.clone())),
+        Arc::new(AnalyticsEventsService::new(db.clone())),
+        Arc::new(PivotTraffic { pivot: anchor }),
+    );
+    let change = impact
+        .deployment(project_id, deployment)
+        .await
+        .expect("deployment");
+    let response = impact
+        .compare(
+            project_id,
+            change,
+            &[ImpactMetric::Visitors],
+            None,
+            24,
+            anchor,
+        )
+        .await
+        .expect("compare");
+    assert!(
+        response.unavailable.is_empty(),
+        "{:?}",
+        response.unavailable
+    );
+    response.comparisons.into_iter().next()
+}
+
+#[tokio::test]
+async fn a_recent_deploy_at_night_is_not_a_drop_in_visitors() {
+    let Some(c) = visitor_impact("impact-night", 0).await else {
+        return;
+    };
+    assert_eq!(c.verdict, ImpactVerdict::NoSignificantChange, "{c:?}");
+    assert_eq!(c.baseline.len(), 5);
+    assert_eq!(
+        c.interval.as_ref().map(|i| i.method.as_str()),
+        Some("seasonal_baseline")
+    );
+    // Night hours against night hours: about 8 an hour on both sides.
+    let before = c.before.value.expect("before");
+    let after = c.after.value.expect("after");
+    assert!(
+        (6.0..10.0).contains(&before) && (6.0..10.0).contains(&after),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_real_step_change_in_visitors_is_still_detected() {
+    // 40 more visitors in the five hours after the deploy: double the usual.
+    let Some(c) = visitor_impact("impact-step", 40).await else {
+        return;
+    };
+    assert_eq!(c.verdict, ImpactVerdict::Improved, "{c:?}");
+    assert!(c.interval.as_ref().is_some_and(|i| i.lower > 0.0));
+}
