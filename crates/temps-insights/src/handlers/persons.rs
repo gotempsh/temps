@@ -118,7 +118,7 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         (status = 200, description = "Matching persons, most recently seen first", body = PersonSearchResponse),
         (status = 400, description = "Empty or too long query, or an invalid page"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -129,6 +129,8 @@ pub async fn search_analytics_persons(
     Path(project_id): Path<i32>,
     Query(query): Query<PersonSearchQuery>,
 ) -> Result<impl IntoResponse, Problem> {
+    // A machine token never reads a person's data.
+    deny_deployment_token!(auth);
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
         auth,
@@ -157,7 +159,7 @@ pub async fn search_analytics_persons(
         (status = 200, description = "The person", body = PersonProfile),
         (status = 400, description = "Neither or both of user_id and visitor_id"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "No visitor carries this user_id, or the visitor does not exist"),
         (status = 500, description = "Internal server error")
     ),
@@ -169,6 +171,8 @@ pub async fn get_analytics_person(
     Path(project_id): Path<i32>,
     Query(selector): Query<PersonSelector>,
 ) -> Result<impl IntoResponse, Problem> {
+    // A machine token never reads a person's data.
+    deny_deployment_token!(auth);
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
         auth,
@@ -203,7 +207,7 @@ pub async fn get_analytics_person(
         (status = 200, description = "One page of the person's timeline, newest first", body = TimelineResponse),
         (status = 400, description = "Invalid selector, window, limit or cursor"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "Person not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -216,6 +220,8 @@ pub async fn get_analytics_person_timeline(
     Query(query): Query<TimelineQuery>,
     ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
 ) -> Result<impl IntoResponse, Problem> {
+    // A machine token never reads a person's data.
+    deny_deployment_token!(auth);
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
         auth,
@@ -382,7 +388,7 @@ pub async fn delete_analytics_person(
     responses(
         (status = 200, description = "Deletions, newest first", body = PersonDeletionListResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -393,6 +399,8 @@ pub async fn list_analytics_person_deletions(
     Path(project_id): Path<i32>,
     Query(query): Query<PageQuery>,
 ) -> Result<impl IntoResponse, Problem> {
+    // A machine token never reads a person's data.
+    deny_deployment_token!(auth);
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
         auth,
@@ -426,7 +434,7 @@ pub async fn list_analytics_person_deletions(
     responses(
         (status = 200, description = "The deletion", body = PersonDeletionResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions (requires analytics:read)"),
+        (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "Deletion not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -437,6 +445,8 @@ pub async fn get_analytics_person_deletion(
     State(state): State<Arc<InsightsAppState>>,
     Path((project_id, deletion_id)): Path<(i32, i32)>,
 ) -> Result<impl IntoResponse, Problem> {
+    // A machine token never reads a person's data.
+    deny_deployment_token!(auth);
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
         auth,
@@ -526,6 +536,28 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_deployment_token_cannot_read_a_persons_data() {
+        for uri in [
+            "/projects/1/analytics/persons?q=ada@example.com",
+            "/projects/1/analytics/persons/profile?user_id=u-1",
+            "/projects/1/analytics/persons/timeline?user_id=u-1",
+            "/projects/1/analytics/persons/deletions",
+            "/projects/1/analytics/persons/deletions/5",
+        ] {
+            let (status, body) = send(
+                state(empty_db()),
+                "GET",
+                uri,
+                Some(deployment_token(1)),
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        }
     }
 
     #[tokio::test]
