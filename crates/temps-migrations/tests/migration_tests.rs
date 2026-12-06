@@ -12163,7 +12163,7 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
 }
 
 // ---------------------------------------------------------------------------
-// m20261205_000002 — reachability_transitions + status_page_monitors.counts_unreachable
+// m20261206_000001 — reachability_transitions + status_page_monitors.counts_unreachable
 // ---------------------------------------------------------------------------
 
 /// `(display_name, counts_unreachable)` of every status page component.
@@ -12200,7 +12200,7 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     ))
     .await?;
 
-    let target = "m20261205_000002_address_reachability_status";
+    let target = "m20261206_000001_address_reachability_status";
     let pre_target_count = Migrator::migrations()
         .iter()
         .position(|m| m.name() == target)
