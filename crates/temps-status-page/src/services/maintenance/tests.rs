@@ -208,11 +208,13 @@ async fn fixture() -> Option<Fx> {
                     monitor_id: monitors[0],
                     display_name: "API".to_string(),
                     group_name: None,
+                    counts_unreachable: None,
                 },
                 StatusPageMonitorInput {
                     monitor_id: monitors[1],
                     display_name: "Web".to_string(),
                     group_name: None,
+                    counts_unreachable: None,
                 },
             ],
             appearance: None,
@@ -457,6 +459,7 @@ async fn completed_days_follow_a_page_dropping_the_monitor_its_window_covered() 
                 monitor_id: fx.api_monitor,
                 display_name: "API".to_string(),
                 group_name: None,
+                counts_unreachable: None,
             }],
             appearance: None,
         })
@@ -503,6 +506,7 @@ async fn completed_days_follow_a_page_dropping_the_monitor_its_window_covered() 
                     monitor_id: fx.web_monitor,
                     display_name: "Web".to_string(),
                     group_name: None,
+                    counts_unreachable: None,
                 }]),
                 ..Default::default()
             },

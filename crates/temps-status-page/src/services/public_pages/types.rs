@@ -80,6 +80,12 @@ pub struct StatusPageMonitorInput {
     /// string) to show it on its own.
     #[serde(default)]
     pub group_name: Option<String>,
+    /// Show an outage while visitors cannot reach the monitor's environment,
+    /// even though the app answers. Only a managed monitor of an environment
+    /// has it; it is ignored for any other. Omit to keep what the page has
+    /// for this monitor; a monitor new to the page starts with it on.
+    #[serde(default)]
+    pub counts_unreachable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -186,6 +192,11 @@ pub struct StatusPageMonitorResponse {
     pub display_name: String,
     /// Group the component is shown in, `None` when on its own.
     pub group_name: Option<String>,
+    /// Whether the page shows an outage while visitors cannot reach the
+    /// monitor's environment, even though the app answers. `None` for a
+    /// monitor it does not apply to: one created by hand probes the address
+    /// visitors use itself.
+    pub counts_unreachable: Option<bool>,
     pub position: i32,
     /// Project the monitor belongs to.
     pub project_id: i32,

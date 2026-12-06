@@ -127,6 +127,108 @@ domain:
 Self-hosted installs that turn nothing on keep exactly today's behaviour: the
 label under `localho.st`, nothing published.
 
+### D4 amendment — Up and Reachable are two statuses (2026-12-05)
+
+A reported install served its console over HTTPS on a port of its own and
+its apps on a host that only resolves locally. Every app was drawn Down
+while answering: the managed monitor took the scheme and listener for its
+probe from the visitor's address, and was sent to a TLS listener with no
+certificate for that host.
+
+**Up** says the app answers. **Reachable** says visitors can get to it
+(ADR 064 D3). Neither is derived from the other, and no surface merges them
+into one colour.
+
+- A managed monitor of an app this machine runs asks this machine's own
+  proxy: the local HTTP listener, the environment's generated host as
+  `Host`, signed with the probe credential, following only the proxy's own
+  marked redirect to the local TLS listener. Nothing about the probe is read
+  from the primary address or the console URL. The proxy lets a signed probe
+  past its HTTP to HTTPS redirect, and past the answer it gives while a
+  certificate is being issued, since a certificate is a visitor's concern. DNS, the console URL, certificates and CDNs cannot make a managed
+  monitor Down. This replaces "the uptime monitor" in the list of surfaces
+  that use the primary address, and the two paragraphs below about a managed
+  monitor probing a broken way in.
+- A way in that was set up and broke is a **reachability** outage. It is
+  announced three ways, all read from what reachability last judged, never
+  by resolving a name per row:
+  - `GET /monitors-health/projects` carries `reachable` (state, how many of
+    how many, the reason) beside the uptime status;
+  - a row is written to `reachability_transitions` only when an address
+    changes between reachable and not reachable, kept 90 days (the newest
+    row of an address is always kept). A break counts once seen twice, 30
+    seconds apart. An address that was reachable and stops being so raises
+    one `address_unreachable` alarm per environment (the D5 episode rule),
+    closed when every such address is reachable again, or when the
+    environment is deleted (nothing judges a deleted environment again; a
+    judgment made before the deletion that arrives after it is dropped).
+    The alarm store closes it only while the environment is still gone, so
+    a deletion heard after the environment was restored closes nothing. An
+    alarm whose deletion was missed is closed at the next start, and those
+    of a project's environments once the project is deleted, a bounded
+    batch at a time.
+    An address already
+    broken when first observed raises none. An address that was recorded as
+    reachable had a way in: a generated host whose DNS record goes away is
+    a break, not an address to forget. The alarm follows the recorded
+    state, so one that failed to open or was lost to a restart is set
+    right by the next judgment, and one held back by the alarm cooldown by
+    the first judgment the cooldown allows. Judgments of an environment
+    are taken one at a time, and one made from an older reading of its
+    addresses than the last one taken is dropped. A recorded address is
+    forgotten only by a judgment that read the addresses after the last
+    one was written, and the address kept for the lists is never replaced
+    by one judged from an older reading;
+  - a public status page counts it when the component says so:
+    `status_page_monitors.counts_unreachable`, on for managed monitors
+    already on a page at upgrade and for new ones, off when the operator
+    turns it off. The component shows an outage while the environment has
+    an address recorded as not reachable and none recorded as reachable;
+    with one address broken and another still working, the alarm is raised
+    and the component stays up. It changes the component's current status
+    only, not its uptime history.
+- Reachability judges the certificate of an address whose TLS ends at this
+  Temps (the control plane's proxy or a worker's direct ingress), from what
+  is stored and with no network: the certificate the proxy would serve for
+  the name, exact or the one-label wildcard (with both stored the proxy
+  may answer with either, so an address is called broken only when neither
+  is valid). A worker's direct ingress is judged by what it is sent: the
+  certificate named exactly like the address, while its row serves, and
+  never a wildcard, whose key is not given to a worker. It issues none on
+  demand and does not send plain HTTP on to HTTPS, so its generated host
+  is an HTTPS address only where generated hosts are linked over HTTPS.
+  None, or an expired one, is
+  not reachable; one being issued, or a custom domain added in the last 15
+  minutes that has none yet, is checking (a generated host with none counts
+  as being issued only when on-demand TLS admits its name, a direct
+  subdomain of its zone, by the function the proxy's gate asks); one that
+  expires within 7 days
+  after a failed renewal stays reachable with a warning. A certificate
+  Temps does not serve is not judged: a tunnel host, an address behind a CDN
+  or a reverse proxy in front, a private address. Nor is a generated host
+  that visitors open over plain HTTP: one whose environment never
+  redirects to HTTPS, or, on an install whose console URL is plain HTTP,
+  one that inherits the proxy's default and has no certificate stored (with
+  one stored the proxy sends visitors on to HTTPS, and it is judged). With
+  no console URL set the proxy sends every app on to HTTPS, so its
+  generated hosts are judged like any HTTPS address. An
+  address behind a sign-in that this Temps serves is judged like a public
+  one. When what is stored cannot be read, the address is one Temps cannot
+  tell about, neither broken nor recovered.
+  Where reachability already asks an address over HTTPS, a certificate the
+  handshake refuses is not reachable.
+- An address that only opens on this computer is not an outage. Lists say
+  "This computer only", and the Domains row is shown before any domain is
+  added.
+- One case keeps the earlier behaviour: an app whose containers run on a
+  worker and that has a public primary address (a custom domain, a tunnel
+  host, or its generated host when that is the reachable one) is still
+  asked at that address, because the control plane cannot ask a worker's app through its
+  own proxy (ADR 096). The same holds for a check during which the address
+  could not be told. It ends when the worker's runtime health is the Up
+  signal for such apps.
+- A monitor created by hand is unchanged, `no_address` included.
+
 ### D4. One primary address per environment
 
 Reachability (ADR 064 D3) names one **primary address** per environment: the

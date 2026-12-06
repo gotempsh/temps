@@ -31,7 +31,7 @@ mod lost_node_services;
 mod pinned_recovery;
 pub use lost_node_services::{
     mark_services_on_silent_drained_nodes, reconcile_failed_over_node_services,
-    restore_services_on_recovered_nodes,
+    restore_services_on_recovered_nodes, spawn_member_removal_cleanup, spawn_serial_pass,
 };
 mod replica_return;
 use pinned_recovery::{

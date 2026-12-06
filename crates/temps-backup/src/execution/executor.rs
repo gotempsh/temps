@@ -55,6 +55,9 @@ use crate::execution::engine_v2::{BackupContext, BackupEngine, BackupError, Back
 use crate::execution::notifier::{BackupFailureContext, BackupFailureNotifier};
 use crate::execution::queue::{fail_live_backup, mark_schedule_run_finished_if_done};
 
+/// Recorded on a backup that stopped as cancelled with no reason written yet.
+const CANCELLED_REASON: &str = "cancelled";
+
 // ── Configuration ─────────────────────────────────────────────────────────────
 
 /// Hard cap on concurrent in-flight backups across all engines. Set this
@@ -494,13 +497,7 @@ SELECT (SELECT COUNT(*) FROM failed_backups)  AS backups,
                     }
                 }
                 Err(BackupError::Cancelled) => {
-                    // The cancel path is finalized by `BackupService::cancel_backup`
-                    // which already flipped the row to failed with a "cancelled"
-                    // reason. We don't overwrite that — but we still need to
-                    // close the parent schedule_runs row.
-                    let _ =
-                        mark_schedule_run_finished_if_done(executor.inner.db.as_ref(), backup_id)
-                            .await;
+                    executor.finalize_cancelled(backup_id, &params.engine).await;
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -527,10 +524,8 @@ SELECT (SELECT COUNT(*) FROM failed_backups)  AS backups,
         let acquired = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                // As for a cancelled engine: `BackupService::cancel_backup`
-                // already failed the row, only its schedule run may be open.
                 info!(backup_id, "BackupExecutor: backup cancelled while waiting for a slot");
-                let _ = mark_schedule_run_finished_if_done(self.inner.db.as_ref(), backup_id).await;
+                self.finalize_cancelled(backup_id, engine_key).await;
                 return None;
             }
             acquired = Arc::clone(&self.inner.semaphore).acquire_owned() => acquired,
@@ -579,6 +574,38 @@ UPDATE external_service_backups
             ))
             .await?;
         Ok(())
+    }
+
+    /// Terminal state of a cancelled backup: `failed`, with when it ended.
+    ///
+    /// `BackupService::cancel_backup` usually wrote it before the engine
+    /// stopped, and then this changes nothing (`COALESCE` keeps the time it
+    /// recorded). An engine also stops as cancelled on its own (its copy-out
+    /// or its container was interrupted): without this the row stayed
+    /// `running` with no end time until the next restart. The schedule run is
+    /// closed either way. Only the call that ends the backup announces it,
+    /// so subscribers that saw it start also see it fail, exactly once.
+    async fn finalize_cancelled(&self, backup_id: i32, engine_key: &str) {
+        match self.mark_backup_failed(backup_id, CANCELLED_REASON).await {
+            Ok(true) => {
+                info!(
+                    backup_id,
+                    "BackupExecutor: backup stopped as cancelled; recorded it as failed and ended"
+                );
+                self.announce_failure(backup_id, engine_key, CANCELLED_REASON);
+            }
+            Ok(false) => {}
+            Err(error) => error!(
+                backup_id,
+                %error,
+                "BackupExecutor: could not record the end of a cancelled backup"
+            ),
+        }
+        if let Err(error) =
+            mark_schedule_run_finished_if_done(self.inner.db.as_ref(), backup_id).await
+        {
+            error!(backup_id, %error, "BackupExecutor: could not finish a cancelled backup's schedule run");
+        }
     }
 
     /// Atomically fail parent and child, reporting the parent transition even
@@ -922,7 +949,7 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use sea_orm::{
-        ActiveModelTrait, DatabaseBackend, EntityTrait, MockDatabase, MockExecResult, Set,
+        ActiveModelTrait, DatabaseBackend, EntityTrait, MockDatabase, MockExecResult, Set, Values,
     };
 
     use super::*;
@@ -1890,6 +1917,146 @@ pub(super) mod tests {
         );
     }
 
+    /// An engine that stops as cancelled on its own, with nobody having
+    /// cancelled the backup through the service.
+    struct SelfCancellingEngine;
+
+    #[async_trait]
+    impl BackupEngine for SelfCancellingEngine {
+        fn engine(&self) -> &'static str {
+            "self-cancelling"
+        }
+
+        async fn run(&self, _ctx: &BackupContext) -> Result<BackupOutcome, BackupError> {
+            Err(BackupError::Cancelled)
+        }
+    }
+
+    /// Reported: a cancelled backup stayed `running` with no `finished_at`.
+    /// The executor now records the terminal state and the end time itself,
+    /// then closes the schedule run.
+    #[tokio::test]
+    async fn a_backup_that_stops_as_cancelled_is_failed_and_ended() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // fail_live_backup: the parent was still live.
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "id",
+                    SValue::from(42),
+                )])]])
+                // mark_backup_running, then the schedule run's close.
+                .append_exec_results([
+                    MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 2,
+                    },
+                    MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                ])
+                .into_connection(),
+        );
+        let executor = BackupExecutorBuilder::new(db.clone())
+            .with_max_concurrent(1)
+            .register_engine(Arc::new(SelfCancellingEngine))
+            .build();
+
+        executor
+            .spawn(SpawnParams {
+                backup_id: 42,
+                engine: "self-cancelling".to_string(),
+                params: serde_json::json!({}),
+                max_runtime_secs: 3600,
+            })
+            .await
+            .expect("the task starts");
+        wait_until_nothing_is_in_flight(&executor).await;
+
+        drop(executor);
+        let statements: Vec<_> = Arc::try_unwrap(db)
+            .expect("executor should release the mock database")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|txn| txn.statements().to_vec())
+            .collect();
+        let failed = statements
+            .iter()
+            .position(|s| s.sql.contains("state         = 'failed'"))
+            .unwrap_or_else(|| panic!("the cancelled backup is failed: {statements:?}"));
+        assert!(
+            statements[failed]
+                .sql
+                .contains("finished_at   = COALESCE(finished_at, NOW())"),
+            "{}",
+            statements[failed].sql
+        );
+        assert_eq!(
+            statements[failed].values,
+            Some(Values(vec![
+                SValue::from(CANCELLED_REASON.to_string()),
+                SValue::from(42),
+            ]))
+        );
+        let closed = statements
+            .iter()
+            .position(|s| s.sql.contains("UPDATE schedule_runs"))
+            .unwrap_or_else(|| panic!("the schedule run is closed: {statements:?}"));
+        assert!(failed < closed, "the run closes after its backup ended");
+    }
+
+    /// The backup announced as started must also be announced as failed
+    /// when cancellation is what ends it, and only by the call that ends it.
+    #[tokio::test]
+    async fn a_cancellation_that_ends_the_backup_announces_its_failure_once() {
+        for (still_live, announced) in [(true, true), (false, false)] {
+            let failed_rows = if still_live {
+                vec![std::collections::BTreeMap::from([("id", SValue::from(42))])]
+            } else {
+                Vec::new()
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([failed_rows])
+                    .append_exec_results([MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let queue = Arc::new(CapturingQueue::default());
+            let executor = BackupExecutorBuilder::new(db)
+                .with_event_publisher(queue.clone())
+                .build();
+
+            executor.finalize_cancelled(42, "postgres_walg").await;
+
+            let published = tokio::time::timeout(Duration::from_millis(500), async {
+                while queue.0.lock().expect("captured jobs lock").is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(published, announced, "still live: {still_live}");
+            if announced {
+                let jobs = queue.0.lock().expect("captured jobs lock");
+                assert_eq!(jobs.len(), 1, "{jobs:?}");
+                assert!(
+                    matches!(
+                        &jobs[0],
+                        Job::BackupFailed(job)
+                            if job.backup_id == 42
+                                && job.engine == "postgres_walg"
+                                && job.error_message == CANCELLED_REASON
+                    ),
+                    "{:?}",
+                    jobs[0],
+                );
+            }
+        }
+    }
+
     /// A cleanup that panics as well still ends in a recorded failure.
     #[tokio::test]
     async fn a_panic_in_cleanup_does_not_lose_the_failure() {
@@ -2177,6 +2344,55 @@ pub(super) mod tests {
         assert_eq!(parent.error_message.as_deref(), Some("cancelled by user 7"));
         assert_eq!(child.state, "failed");
         assert_eq!(engine.runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// The reported cancelled backup with no `finished_at`, against a real
+    /// database: an engine that stops as cancelled leaves both rows failed
+    /// and ended.
+    #[tokio::test]
+    async fn a_backup_that_stops_as_cancelled_records_when_it_ended() {
+        use temps_entities::{backups, external_service_backups};
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!("Docker/TestDatabase unavailable; skipping self-cancel test: {error}");
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let (backup, child) = setup_real_backup_pair(db.as_ref()).await;
+        let executor = BackupExecutorBuilder::new(db.clone())
+            .with_max_concurrent(1)
+            .register_engine(Arc::new(SelfCancellingEngine))
+            .build();
+
+        executor
+            .spawn(SpawnParams {
+                backup_id: backup.id,
+                engine: "self-cancelling".to_string(),
+                params: serde_json::json!({}),
+                max_runtime_secs: 3600,
+            })
+            .await
+            .expect("the task starts");
+        wait_until_nothing_is_in_flight(&executor).await;
+
+        let parent = backups::Entity::find_by_id(backup.id)
+            .one(db.as_ref())
+            .await
+            .expect("query parent")
+            .expect("parent exists");
+        let child = external_service_backups::Entity::find_by_id(child.id)
+            .one(db.as_ref())
+            .await
+            .expect("query child")
+            .expect("child exists");
+        assert_eq!(parent.state, "failed");
+        assert_eq!(parent.error_message.as_deref(), Some(CANCELLED_REASON));
+        assert!(parent.finished_at.is_some(), "{parent:?}");
+        assert_eq!(child.state, "failed");
+        assert!(child.finished_at.is_some(), "{child:?}");
     }
 
     /// Records every job the executor publishes.

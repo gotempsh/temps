@@ -177,6 +177,13 @@ impl LoadBalancer {
         // (1) Cert-state 503 — served purely from the in-process cache, no DB.
         if let Some(ref manager) = self.on_demand_cert_manager {
             if let Some(state) = manager.state_of(&ctx.host) {
+                // Temps' own uptime probe asks whether the app answers, and
+                // a certificate is a visitor's concern: it goes on to the
+                // app. Read only here, for a host with certificate state, so
+                // ordinary traffic never pays for the lookup.
+                if self.authenticated_probe(session) {
+                    return Ok(false);
+                }
                 let (status, body) = on_demand_cert_state_response(&state);
 
                 let body_bytes = Bytes::from_static(body);
