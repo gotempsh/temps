@@ -1967,14 +1967,19 @@ impl LoadBalancer {
         ctx: &ProxyContext,
     ) -> Result<()> {
         let duration = ctx.start_time.elapsed();
-        info!(
+        // One line per proxied request, so DEBUG, not INFO: the access log of
+        // record is `proxy_logs` (batched off the request path). At INFO every
+        // proxy thread formats and writes this line to stdout under the stdout
+        // lock, which serialises them: at 2,000 concurrent connections it cost
+        // about 30% of throughput and a third of p99 latency.
+        debug!(
             "[{}] {} {} {} - {}ms - {}",
             ctx.method,
             ctx.host,
             temps_core::plugin_page::path_for_log(&ctx.path),
             upstream_response.status.as_u16(),
             duration.as_millis(),
-            ctx.ip_address.clone().unwrap_or_default()
+            ctx.ip_address.as_deref().unwrap_or_default()
         );
         if !self.expose_platform_identity() {
             return Ok(());
