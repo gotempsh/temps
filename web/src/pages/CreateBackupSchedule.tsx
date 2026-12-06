@@ -42,7 +42,7 @@ import {
   coverageError,
   coverageRequest,
 } from '@/lib/backup-coverage'
-import { scheduleOptions } from '@/lib/schedule-options'
+import { CRON_FORMAT_HINT, scheduleOptions } from '@/lib/schedule-options'
 import { returnToFromSearch } from '@/lib/safe-return-to'
 import { preselectedServiceId } from '@/lib/service-backup-setup'
 import { useMutation, useQuery } from '@tanstack/react-query'
@@ -358,11 +358,13 @@ export function CreateBackupSchedule() {
                   <Label htmlFor="custom-cron">Custom cron expression</Label>
                   <Input
                     id="custom-cron"
-                    placeholder="0 0 * * *"
+                    placeholder="0 0 2 * * *"
                     value={customCron}
                     aria-invalid={fieldErrors.cron ? true : undefined}
                     aria-describedby={
-                      fieldErrors.cron ? 'custom-cron-error' : undefined
+                      fieldErrors.cron
+                        ? 'custom-cron-error custom-cron-format'
+                        : 'custom-cron-format'
                     }
                     onChange={(e) => {
                       clearFieldError('cron')
@@ -370,6 +372,12 @@ export function CreateBackupSchedule() {
                     }}
                     className="mt-1"
                   />
+                  <p
+                    id="custom-cron-format"
+                    className="mt-1 text-xs text-muted-foreground"
+                  >
+                    {CRON_FORMAT_HINT}
+                  </p>
                   {fieldErrors.cron && (
                     <p
                       id="custom-cron-error"

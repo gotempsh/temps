@@ -50,7 +50,7 @@ import {
   coverageModeOf,
   coverageRequest,
 } from '@/lib/backup-coverage'
-import { scheduleOptions } from '@/lib/schedule-options'
+import { CRON_FORMAT_HINT, scheduleOptions } from '@/lib/schedule-options'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -396,14 +396,13 @@ export function EditBackupSchedule() {
                     </Label>
                     <Input
                       id="edit-custom-cron"
-                      placeholder="0 0 * * *"
+                      placeholder="0 0 2 * * *"
                       value={customCron}
                       onChange={(e) => setCustomCron(e.target.value)}
                       className="mt-1"
                     />
                     <p className="text-xs text-muted-foreground mt-1">
-                      Format: second minute hour day month weekday. Use names
-                      such as SUN for weekdays.
+                      {CRON_FORMAT_HINT}
                     </p>
                   </div>
                 )}
