@@ -255,7 +255,7 @@ impl AiCostService {
             .iter()
             .filter_map(|p| p.customer_ref.clone())
             .collect();
-        let mut mrr = self.mrr(project_id, refs).await?;
+        let mrr = self.mrr(project_id, refs).await?;
 
         let attributed_cost: i64 = plans.iter().map(|p| p.cost).sum();
         let mut b = Binds::default();
@@ -294,7 +294,8 @@ impl AiCostService {
                 let mrr: Vec<Money> = p
                     .customer_ref
                     .as_ref()
-                    .and_then(|r| mrr.remove(r))
+                    // People sharing a billing customer each see its revenue.
+                    .and_then(|r| mrr.get(r).cloned())
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(currency, amount_minor)| Money {

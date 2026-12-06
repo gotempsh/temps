@@ -177,3 +177,76 @@ async fn cost_is_attributed_only_to_tagged_known_persons() {
         .expect_err("bad trait");
     assert!(error.to_string().contains("plan_trait"), "{error}");
 }
+
+#[tokio::test]
+async fn people_sharing_a_billing_customer_each_see_its_revenue() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, environment_id) = create_project(db.as_ref(), "ai-cost-shared").await;
+    for (key, user) in [("owner", "u-owner"), ("teammate", "u-teammate")] {
+        create_visitor(
+            db.as_ref(),
+            project_id,
+            environment_id,
+            key,
+            Some(user),
+            Some(serde_json::json!({"plan": "team", "customer_ref": "cus_shared"})),
+            1,
+        )
+        .await;
+        usage(
+            db.as_ref(),
+            project_id,
+            &[&format!("user:{user}")],
+            100_000_000,
+            true,
+        )
+        .await;
+    }
+    let now = Utc::now();
+    let integration = revenue_integrations::ActiveModel {
+        project_id: Set(project_id),
+        provider: Set("stripe".into()),
+        webhook_path_token: Set("token-ai-cost-shared".into()),
+        webhook_signing_secret_encrypted: Set("sealed".into()),
+        status: Set("active".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("integration");
+    revenue_subscriptions_state::ActiveModel {
+        project_id: Set(project_id),
+        integration_id: Set(integration.id),
+        provider: Set("stripe".into()),
+        provider_subscription_id: Set("sub_shared".into()),
+        customer_ref: Set(Some("cus_shared".into())),
+        status: Set("active".into()),
+        mrr_minor: Set(5_000),
+        currency: Set(Some("usd".into())),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("subscription");
+
+    let response = AiCostService::new(db.clone())
+        .by_customer(project_id, &query(), Utc::now())
+        .await
+        .expect("ai cost");
+    assert_eq!(response.customers.len(), 2);
+    for customer in &response.customers {
+        assert_eq!(
+            customer.mrr.first().map(|m| m.amount_minor),
+            Some(5_000),
+            "{} lost the shared customer's revenue",
+            customer.user_id
+        );
+        assert!(customer.cost_share_of_mrr.is_some(), "{}", customer.user_id);
+    }
+}
