@@ -630,6 +630,18 @@ struct HeartbeatAck {
     labels_refused: Option<String>,
 }
 
+/// Put the overlay addresses just listed into heartbeat `body`, stamped
+/// once, now ([`crate::observation::next`]). The heartbeat's retries resend
+/// this body, so a resent report carries the stamp of its listing and the
+/// control plane can tell it from a newer one.
+fn add_overlay_addresses(
+    body: &mut serde_json::Value,
+    addresses: &[crate::overlay_addresses::OverlayAddress],
+) {
+    body["overlay_addresses"] = serde_json::json!(addresses);
+    body["overlay_addresses_observed"] = serde_json::json!(crate::observation::next());
+}
+
 /// What a successful heartbeat's response says, or `None` for one that cannot
 /// be read: nothing it carried counts as recorded then.
 fn heartbeat_ack(body: &[u8]) -> Option<HeartbeatAck> {
@@ -1000,7 +1012,7 @@ fn spawn_heartbeat_loop(
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
                         {
-                            body["overlay_addresses"] = serde_json::json!(addresses);
+                            add_overlay_addresses(&mut body, &addresses);
                             addresses_to_send = Some(addresses);
                         }
                     }
@@ -1764,6 +1776,34 @@ pub(crate) async fn serve_mtls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The overlay report is stamped when its body is built, not when it is
+    /// sent: a retry resends the same stamp, and the next listing gets a
+    /// newer one.
+    #[test]
+    fn an_overlay_report_is_stamped_once_when_listed() {
+        let addresses = vec![crate::overlay_addresses::OverlayAddress {
+            container_name: "postgres-appdb".to_string(),
+            ip: "10.0.4.12".to_string(),
+        }];
+        let mut body = serde_json::json!({});
+        add_overlay_addresses(&mut body, &addresses);
+        let sent: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(body["overlay_addresses_observed"].clone()).unwrap();
+        // What a retry sends is this same body.
+        let resent: temps_service_protocol::ObservationStamp = serde_json::from_slice(
+            &serde_json::to_vec(&body["overlay_addresses_observed"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resent, sent);
+        assert_eq!(body["overlay_addresses"][0]["ip"], "10.0.4.12");
+
+        let mut next = serde_json::json!({});
+        add_overlay_addresses(&mut next, &addresses);
+        let listed_again: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(next["overlay_addresses_observed"].clone()).unwrap();
+        assert!(listed_again.is_newer_than(&sent));
+    }
 
     /// What a TLS accept fails with when the peer sends `bytes` and closes.
     async fn accept_error_after(bytes: &[u8]) -> std::io::Error {

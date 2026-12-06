@@ -11,8 +11,8 @@
 //! providers crate implements.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use std::net::IpAddr;
+use temps_service_protocol::ObservationStamp;
 use thiserror::Error;
 
 /// A standalone service whose recorded overlay address differed from the
@@ -42,15 +42,16 @@ pub enum ServiceAddressFollowError {
 /// move, and returns them. A service that could not be followed is logged
 /// and the others still go ahead.
 ///
-/// `observed_at` is when the report was received. A report followed after
-/// waiting in a queue is older than an address stored meanwhile (from the
-/// agent, or a recreate), and does not replace it.
+/// `stamp` is the [`ObservationStamp`] the agent gave the report when it
+/// listed its containers (`None` from an agent that does not stamp). An
+/// address stored from a later observation of the same agent process (its
+/// answer to a status call, a create) is not replaced by it.
 #[async_trait]
 pub trait ServiceAddressFollower: Send + Sync {
     async fn follow_service_addresses(
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
-        observed_at: DateTime<Utc>,
+        stamp: Option<&ObservationStamp>,
     ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError>;
 }

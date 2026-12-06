@@ -40,6 +40,7 @@ pub mod netpol_guard;
 pub mod network_policy;
 pub mod network_sync;
 pub mod node_runtime;
+pub mod observation;
 mod output_buffer;
 pub mod overlay_addresses;
 mod overlay_driver;
@@ -705,6 +706,10 @@ pub struct ServiceCreateResponse {
     /// and the DNS registry's A record (ADR-011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Request to execute a command inside a service container (for backups, etc.).
@@ -802,6 +807,10 @@ pub struct ServiceStatus {
     /// runs there. The control plane keeps the service's record on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +959,7 @@ mod tests {
             health: None,
             state: None,
             compute_ip: None,
+            observed: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());

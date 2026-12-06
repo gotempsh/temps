@@ -128,6 +128,10 @@ pub struct RemoteServiceCreateResponse {
     /// servers' responses still parse). See ADR-011.
     #[serde(default)]
     pub compute_ip: Option<String>,
+    /// When the agent read `compute_ip`, in its own order of observations.
+    /// `None` from agents that predate it.
+    #[serde(default)]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Status of a service on a remote node.
@@ -145,6 +149,10 @@ pub struct RemoteServiceStatus {
     /// runs. `None` from agents that predate it.
     #[serde(default)]
     pub compute_ip: Option<String>,
+    /// When the agent read `compute_ip`, in its own order of observations.
+    /// `None` from agents that predate it.
+    #[serde(default)]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Request body for `exec_in_service`. Mirrors `temps_node_agent::ServiceExecRequest`

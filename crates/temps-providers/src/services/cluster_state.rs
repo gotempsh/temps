@@ -1563,6 +1563,7 @@ mod tests {
             health: None,
             state: None,
             compute_ip: None,
+            observed: None,
         };
         let healthy = cluster_member(2, "replica", "running");
         let failed = cluster_member(2, "replica", "failed");

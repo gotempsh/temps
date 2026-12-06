@@ -615,9 +615,9 @@ impl ExternalServiceManager {
                 // is recreated, so it must be refreshed like `port` rather
                 // than treated as user-provided config.
                 | "compute_ip"
-                // When that IP was observed, so an older report cannot
-                // replace it.
-                | "compute_ip_observed_at"
+                // When the agent observed that IP, so an older report
+                // cannot replace it.
+                | "compute_ip_observed"
                 // S3/MinIO server kind (`rustfs`/`minio`) that `init()`
                 // resolved from the image metadata for a service created
                 // without one; an explicit value comes back unchanged.

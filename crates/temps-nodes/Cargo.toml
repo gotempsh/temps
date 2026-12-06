@@ -26,6 +26,7 @@ temps-node-dns = { path = "../temps-node-dns" }
 hickory-proto = { workspace = true }
 temps-monitoring = { path = "../temps-monitoring" }
 temps-entities = { path = "../temps-entities" }
+temps-service-protocol = { path = "../temps-service-protocol" }
 temps-log-aggregator = { path = "../temps-log-aggregator" }
 temps-metrics = { path = "../temps-metrics" }
 temps-network = { path = "../temps-network", features = ["control_plane"] }

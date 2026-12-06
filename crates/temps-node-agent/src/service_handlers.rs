@@ -666,11 +666,13 @@ async fn run_service_create(
                 "Service container created and started"
             );
 
+            let observed = compute_ip.as_ref().map(|_| crate::observation::next());
             ok_response(ServiceCreateResponse {
                 container_id: response.id,
                 container_name,
                 host_port: first_host_port,
                 compute_ip,
+                observed,
             })
             .into_response()
         }
@@ -1114,11 +1116,13 @@ pub async fn create_service_workload(
         workload_mode = "enforce",
         "Database container created from its workload spec and started"
     );
+    let observed = compute_ip.as_ref().map(|_| crate::observation::next());
     ok_response(ServiceCreateResponse {
         container_id,
         container_name,
         host_port,
         compute_ip,
+        observed,
     })
     .into_response()
 }
@@ -1480,6 +1484,8 @@ pub async fn service_status(
             } else {
                 None
             };
+            // Stamped after the inspect: never older than what it read.
+            let observed = compute_ip.as_ref().map(|_| crate::observation::next());
             ok_response(ServiceStatus {
                 container_name: name,
                 container_id,
@@ -1487,6 +1493,7 @@ pub async fn service_status(
                 health,
                 state: lifecycle,
                 compute_ip,
+                observed,
             })
             .into_response()
         }
@@ -1500,6 +1507,7 @@ pub async fn service_status(
                     health: None,
                     state: None,
                     compute_ip: None,
+                    observed: None,
                 })
                 .into_response()
             } else {
@@ -2245,6 +2253,7 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         health: c.status.clone(),
                         state: c.state.as_ref().map(|s| s.to_string()),
                         compute_ip: None,
+                        observed: None,
                     }
                 })
                 .collect();

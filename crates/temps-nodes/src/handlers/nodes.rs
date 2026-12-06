@@ -379,6 +379,12 @@ pub struct HeartbeatApiRequest {
     /// when the set changes. Absent from older agents.
     #[serde(default)]
     pub overlay_addresses: Option<Vec<OverlayAddressReport>>,
+    /// When the agent listed `overlay_addresses`, in its own order of
+    /// observations. A retry of a heartbeat carries the stamp it was first
+    /// sent with. Absent from older agents, whose reports are followed in
+    /// arrival order.
+    #[serde(default)]
+    pub overlay_addresses_observed: Option<temps_service_protocol::ObservationStamp>,
     /// The VXLAN network ID this node's overlay follows (ADR 062): that of
     /// the last peer list it acted on. Absent from older agents, which run
     /// every overlay on 42.
@@ -922,6 +928,7 @@ pub struct ClusterDnsStatusResponse {
         crate::services::cluster_network::NetworkIdChange,
         OccupiedRangeReport,
         OverlayAddressReport,
+        temps_service_protocol::ObservationStamp,
         OverlayHeartbeat,
         crate::handlers::node_pairings::CreateNodePairingRequest,
         crate::handlers::node_pairings::CreateNodePairingResponse,
@@ -2700,7 +2707,7 @@ async fn node_heartbeat(
             );
             // Even empty: it replaces a report still waiting, so an older
             // one never runs after it.
-            queue.submit(node_id, parsed);
+            queue.submit(node_id, parsed, request.overlay_addresses_observed.clone());
         }
         if let Err(error) = app_state
             .node_service

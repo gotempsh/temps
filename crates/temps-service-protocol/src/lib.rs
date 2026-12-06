@@ -25,6 +25,8 @@ mod mariadb;
 pub use mariadb::*;
 pub mod overlay_address;
 pub use overlay_address::OverlayAddressHint;
+pub mod observation;
+pub use observation::ObservationStamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {
