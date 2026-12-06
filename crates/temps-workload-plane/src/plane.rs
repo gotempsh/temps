@@ -1411,18 +1411,22 @@ impl WorkloadPlane {
         events::list(self.db.as_ref(), id).await
     }
 
-    /// The attachments for an instance created on the control plane: the
-    /// template's, with the cluster resolver filled in when one is set.
+    /// The attachments for an instance with `security` placed on `node_id`:
+    /// the template's, with the cluster resolver filled in when one is set,
+    /// and the control plane's own host entries for an instance it runs (a
+    /// worker's instance gets its node's from that node).
     pub(crate) async fn local_attachments(
         &self,
         attachments: &temps_workload::Attachments,
+        security: temps_workload::SecurityProfile,
+        node_id: Option<i32>,
     ) -> temps_workload::Attachments {
         let mut attachments = attachments.clone();
         if let Some(dns) = &self.config.cluster_dns {
             dns.apply(&mut attachments.network);
         }
-        if let Some(hosts) = &self.config.node_hosts {
-            hosts.apply(&mut attachments.network).await;
+        if let (Some(hosts), None) = (&self.config.node_hosts, node_id) {
+            hosts.apply(security, &mut attachments.network).await;
         }
         attachments
     }

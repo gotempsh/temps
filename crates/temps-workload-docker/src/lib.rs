@@ -145,22 +145,11 @@ pub const DEPLOYMENT_HOST_GATEWAY: &str = "host.docker.internal:host-gateway";
 /// their own egress), databases, or a container sharing another's network
 /// namespace (Docker refuses host entries there).
 fn deployment_host_gateway(spec: &InstanceSpec, attach: &Attachments) -> Option<Vec<String>> {
-    let shares_namespace = attach
-        .network
-        .primary
-        .as_deref()
-        .is_some_and(|mode| mode.starts_with("container:"));
-    match spec.security {
-        SecurityProfile::Trusted | SecurityProfile::HostPrivileged if !shares_namespace => Some(
-            std::iter::once(DEPLOYMENT_HOST_GATEWAY.to_string())
-                .chain(attach.network.hosts.iter().cloned())
-                .collect(),
-        ),
-        SecurityProfile::Trusted
-        | SecurityProfile::HostPrivileged
-        | SecurityProfile::Untrusted
-        | SecurityProfile::Data => None,
-    }
+    temps_workload::takes_host_entries(spec.security, &attach.network).then(|| {
+        std::iter::once(DEPLOYMENT_HOST_GATEWAY.to_string())
+            .chain(attach.network.hosts.iter().cloned())
+            .collect()
+    })
 }
 
 /// Whether the daemon can resolve `host-gateway` in a host entry.

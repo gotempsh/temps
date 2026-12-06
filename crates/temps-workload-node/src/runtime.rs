@@ -656,7 +656,9 @@ impl NodeRuntime {
             dns.apply(&mut attach.network);
         }
         if let Some(hosts) = &self.node_hosts {
-            hosts.apply(&mut attach.network).await;
+            hosts
+                .apply(instance.template.security, &mut attach.network)
+                .await;
         }
         let mut spec = instance
             .template

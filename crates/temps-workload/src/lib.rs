@@ -35,11 +35,11 @@ pub use condition::{
     Condition, ConditionKind, ConditionStatus, WorkloadEvent, WorkloadPhase, WorkloadStatus,
 };
 pub use driver::{
-    ArtifactKinds, AttachmentKind, Attachments, DriverCapabilities, DriverError, ExecSpec,
-    ExecStream, HostsSource, InstanceHandle, InstanceLimits, InstanceSpec, InstanceState,
-    InstanceStats, InstanceStatus, LimitSupport, ListedInstance, LogLine, LogQuery, LogRotation,
-    LogStream, NetworkAttachment, PortBinding, PreparedArtifact, ResolverSource, RuntimeDriver,
-    SecretFile, SnapshotRef, VolumeKinds,
+    takes_host_entries, ArtifactKinds, AttachmentKind, Attachments, DriverCapabilities,
+    DriverError, ExecSpec, ExecStream, HostsSource, InstanceHandle, InstanceLimits, InstanceSpec,
+    InstanceState, InstanceStats, InstanceStatus, LimitSupport, ListedInstance, LogLine, LogQuery,
+    LogRotation, LogStream, NetworkAttachment, PortBinding, PreparedArtifact, ResolverSource,
+    RuntimeDriver, SecretFile, SnapshotRef, VolumeKinds,
 };
 pub use egress::{
     never_reachable, EgressDenial, EgressMode, EgressPolicyError, EgressRule, SandboxEgressPolicy,
