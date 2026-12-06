@@ -46,12 +46,16 @@ where
         let mut live = std::pin::pin!(live);
         let mut ended = std::pin::pin!(ended);
         loop {
-            // Items first: a line produced before the revocation was
-            // already readable.
+            // The access check first, on every turn: polled after `live`,
+            // a stream that always has another line buffered (a command
+            // writing faster than the client reads) would never let it run,
+            // and a revoked member would keep reading. Polling it is cheap
+            // while it waits for its next recheck; once it resolves, lines
+            // still buffered are not delivered.
             let step = tokio::select! {
                 biased;
-                item = live.next() => Step::Item(item),
                 error = &mut ended => Step::Ended(error),
+                item = live.next() => Step::Item(item),
             };
             match step {
                 Step::Item(Some(item)) => yield item,
@@ -147,6 +151,46 @@ mod tests {
         // The sender is still open: the stream stopped because access did.
         assert!(out.next().await.is_none());
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn ended_access_stops_a_stream_that_always_has_output_ready() {
+        // A command writing faster than the client reads: `live` is never
+        // pending. The check still has to get its turn and end the stream.
+        let ended = async {
+            tokio::task::yield_now().await;
+            gone()
+        };
+        let out: Vec<String> = until_access_ends(
+            stream::repeat("line".to_string()),
+            ended,
+            |error| format!("ended: {error}"),
+            Some("done".to_string()),
+        )
+        .take(1_000)
+        .collect()
+        .await;
+        let last = out.last().expect("at least one item");
+        assert!(last.starts_with("ended: "), "{last}");
+        assert!(
+            out.len() < 1_000,
+            "the check never ran: {} items",
+            out.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_access_drops_output_still_buffered() {
+        let out: Vec<String> = until_access_ends(
+            stream::iter(["buffered".to_string()]),
+            std::future::ready(gone()),
+            |error| format!("ended: {error}"),
+            Some("done".to_string()),
+        )
+        .collect()
+        .await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].starts_with("ended: "), "{out:?}");
     }
 
     #[test]

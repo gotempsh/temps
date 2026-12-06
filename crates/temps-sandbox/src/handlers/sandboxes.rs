@@ -1003,6 +1003,9 @@ pub struct SandboxAccessResponse {
     /// Both what the sandbox allows the caller (the creator: all four; a
     /// project member: what their project role allows) and what the
     /// credential's scopes allow, so a read-only API key reports `read` only.
+    /// Taking a snapshot needs the `sandboxes:write` scope itself: a key
+    /// that reports `write` through the older `projects:write` scope alone
+    /// can do everything else `write` lists, but not snapshot.
     pub actions: Vec<SandboxAction>,
 }
 
