@@ -164,7 +164,9 @@ into one colour.
     reachable had a way in: a generated host whose DNS record goes away is
     a break, not an address to forget. The alarm follows the recorded
     state, so one that failed to open, was held back by the alarm cooldown
-    or was lost to a restart is set right by the next judgment;
+    or was lost to a restart is set right by the next judgment. Judgments
+    of an environment are taken one at a time, and one made from an older
+    reading of its addresses than the last one taken is dropped;
   - a public status page counts it when the component says so:
     `status_page_monitors.counts_unreachable`, on for managed monitors
     already on a page at upgrade and for new ones, off when the operator
@@ -181,7 +183,8 @@ into one colour.
   worker and that has a public primary address (a custom domain, a tunnel
   host, or its generated host when that is the reachable one) is still
   asked at that address, because the control plane cannot ask a worker's app through its
-  own proxy (ADR 096). It ends when the worker's runtime health is the Up
+  own proxy (ADR 096). The same holds for a check during which the address
+  could not be told. It ends when the worker's runtime health is the Up
   signal for such apps.
 - A monitor created by hand is unchanged, `no_address` included.
 

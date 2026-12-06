@@ -43,6 +43,7 @@ fn scope() -> TransitionScope {
         environment_name: "production".to_string(),
         deployment_id: Some(11),
         deployed: true,
+        gathered_at: Instant::now(),
     }
 }
 
@@ -377,8 +378,8 @@ struct StoredAlarms {
     asked: AtomicUsize,
     /// The next open takes a while to answer.
     slow: std::sync::atomic::AtomicBool,
-    /// The next open never answers.
-    hangs: std::sync::atomic::AtomicBool,
+    /// Held by a test to keep an open from answering.
+    busy: tokio::sync::Mutex<()>,
 }
 
 impl StoredAlarms {
@@ -431,9 +432,7 @@ impl RouteAlarms for StoredAlarms {
         _another_is_reachable: bool,
     ) -> Result<bool, TransitionError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        if self.hangs.swap(false, Ordering::SeqCst) {
-            std::future::pending::<()>().await;
-        }
+        drop(self.busy.lock().await);
         if self.slow.swap(false, Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -755,11 +754,12 @@ async fn overlapping_judgments_of_one_outage_ask_for_its_alarm_once() {
     assert_eq!(reads(&log_of_after(transitions, db)), 1);
 }
 
-/// The deployment path gives up on a judgment after a timeout. One that
-/// is dropped while the alarm store has not answered leaves nothing
-/// remembered, so the next judgment raises the alarm.
+/// The deployment path gives up on a judgment after a timeout. The alarm
+/// it was raising is raised to the end all the same (stopped half way, it
+/// could be stored without anyone being told), and the next judgment waits
+/// for it instead of raising a second one.
 #[tokio::test]
-async fn a_judgment_dropped_while_its_alarm_is_raised_is_taken_up_by_the_next() {
+async fn an_alarm_is_raised_to_the_end_when_its_caller_gives_up() {
     let db = database(vec![
         latest_row(None, REACHABLE),
         latest_row(None, REACHABLE),
@@ -772,19 +772,231 @@ async fn a_judgment_dropped_while_its_alarm_is_raised_is_taken_up_by_the_next() 
     let down = [broken("a.example.com")];
 
     transitions.record(&scope, &down).await.expect("suspected");
-    alarms.hangs.store(true, Ordering::SeqCst);
-    let dropped =
-        tokio::time::timeout(Duration::from_millis(50), transitions.record(&scope, &down)).await;
+    let busy = alarms.busy.lock().await;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        transitions.record(&scope, &down),
+    )
+    .await;
     assert!(dropped.is_err(), "the caller gave up on the alarm store");
-    assert_eq!(alarms.raised(), 0);
+    assert_eq!(alarms.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(alarms.raised(), 0, "the alarm store has not answered yet");
+    drop(busy);
 
+    // The next judgment waits for the alarm, then finds it standing.
     transitions.record(&scope, &down).await.expect("again");
     assert_eq!(alarms.raised(), 1);
+    assert_eq!(alarms.asked.load(Ordering::SeqCst), 2);
     transitions.record(&scope, &down).await.expect("memory");
     assert_eq!(alarms.asked.load(Ordering::SeqCst), 2);
 
     let log = log_of_after(transitions, db);
     assert_eq!(inserts(&log), 1, "the break is written once: {log}");
+}
+
+fn rows(addresses: &[&str]) -> Vec<BTreeMap<&'static str, Value>> {
+    addresses
+        .iter()
+        .map(|address| {
+            BTreeMap::from([
+                ("address", Value::from(*address)),
+                ("from_state", Value::from(None::<String>)),
+                ("state", Value::from(REACHABLE)),
+            ])
+        })
+        .collect()
+}
+
+/// Times the rows of an address that left its environment were removed.
+fn forgotten(log: &str) -> usize {
+    log.matches("WHERE environment_id = $1 AND address = $2")
+        .count()
+}
+
+/// A check that read the environment's addresses before a domain was added
+/// can finish after a check that read them later. It does not know the new
+/// address, and must not take it for a removed one. A newer reading without
+/// the address still removes it.
+#[tokio::test]
+async fn a_judgment_made_from_an_older_reading_does_not_forget_a_newer_address() {
+    let db = database(vec![
+        nothing_recorded(),
+        rows(&["a.example.com", "b.example.com"]),
+    ]);
+    let transitions = ReachabilityTransitions::new(db.clone(), Arc::new(StoredAlarms::default()));
+    let older = scope();
+    let newer = TransitionScope {
+        gathered_at: older.gathered_at + Duration::from_millis(5),
+        ..scope()
+    };
+    let newest = TransitionScope {
+        gathered_at: older.gathered_at + Duration::from_millis(10),
+        ..scope()
+    };
+    let before = [reachable("a.example.com")];
+    let after = [reachable("a.example.com"), reachable("b.example.com")];
+
+    transitions.record(&newer, &after).await.expect("newer");
+    transitions.record(&older, &before).await.expect("older");
+    {
+        let memory = transitions.memory.lock().expect("memory");
+        let (_, last) = memory.last.get(&7).expect("remembered");
+        assert!(last.contains_key("b.example.com"), "{last:?}");
+    }
+    // The domain was removed, and a check that read the addresses after
+    // that says so.
+    transitions.record(&newest, &before).await.expect("newest");
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(reads(&log), 2, "the older judgment read nothing: {log}");
+    assert_eq!(inserts(&log), 2, "{log}");
+    assert_eq!(forgotten(&log), 1, "only the newest reading removes: {log}");
+}
+
+/// While a judgment that found the address reachable again is being
+/// written, one that finds it broken is not compared with the answer about
+/// to be replaced: it waits, and is then taken as the first sight of a
+/// break.
+#[tokio::test]
+async fn a_judgment_is_compared_with_what_is_remembered_only_in_its_turn() {
+    let db = database(vec![
+        latest_row(Some(REACHABLE), NOT_REACHABLE),
+        latest_row(Some(NOT_REACHABLE), REACHABLE),
+    ]);
+    let alarms = Arc::new(StoredAlarms::already_open());
+    let transitions = Arc::new(ReachabilityTransitions::new(db.clone(), alarms.clone()));
+    let down = [broken("a.example.com")];
+    transitions.record(&scope(), &down).await.expect("broken");
+
+    // The recovery holds the turn; the broken judgment arrives meanwhile.
+    let turn = transitions.turn(7);
+    let held = turn.lock().await;
+    let waiting = tokio::spawn({
+        let transitions = transitions.clone();
+        async move {
+            transitions
+                .record(&scope(), &[broken("a.example.com")])
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "it waits for its turn");
+    // What the recovery leaves behind.
+    {
+        let mut memory = transitions.memory.lock().expect("memory");
+        memory
+            .last
+            .insert(7, (Instant::now(), judged(&[reachable("a.example.com")])));
+    }
+    drop(held);
+    waiting.await.expect("joined").expect("recorded");
+
+    let suspects = transitions
+        .memory
+        .lock()
+        .expect("memory")
+        .suspects
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(suspects, vec![(7, "a.example.com".to_string())]);
+}
+
+/// A break is confirmed by being seen twice with nothing else in between.
+/// A judgment that saw the address reachable ends the suspicion even when
+/// the database fails under it.
+#[tokio::test]
+async fn an_address_seen_reachable_in_between_is_not_a_confirmed_break() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([latest_row(None, REACHABLE)])
+            .append_exec_results([done(), done()])
+            // The judgment that sees it reachable again cannot read.
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .append_query_results([latest_row(None, REACHABLE)])
+            .append_exec_results((0..8).map(|_| done()))
+            .into_connection(),
+    );
+    let alarms = Arc::new(StoredAlarms::default());
+    let transitions = ReachabilityTransitions::new(db.clone(), alarms.clone())
+        .with_confirm_after(Duration::from_millis(20));
+    let down = [broken("a.example.com")];
+
+    transitions
+        .record(&scope(), &down)
+        .await
+        .expect("suspected");
+    transitions
+        .record(&scope(), &[reachable("a.example.com")])
+        .await
+        .expect_err("the database failed");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    transitions
+        .record(&scope(), &down)
+        .await
+        .expect("suspected again");
+
+    assert_eq!(
+        alarms.raised(),
+        0,
+        "seen broken once since it was reachable"
+    );
+    assert_eq!(inserts(&log_of_after(transitions, db)), 0);
+}
+
+/// Judgments of several environments finish at the same moment. One of
+/// them removes old history; the others leave it to that one.
+#[tokio::test]
+async fn history_is_removed_by_one_judgment_at_a_time() {
+    let db = database(vec![nothing_recorded(), nothing_recorded()]);
+    let transitions = ReachabilityTransitions::new(db.clone(), Arc::new(StoredAlarms::default()));
+    let other = TransitionScope {
+        environment_id: 8,
+        ..scope()
+    };
+
+    let running = transitions.pruning.lock().await;
+    transitions
+        .record(&scope(), &[reachable("a.example.com")])
+        .await
+        .expect("while a removal runs");
+    drop(running);
+    transitions
+        .record(&other, &[reachable("b.example.com")])
+        .await
+        .expect("after it");
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(inserts(&log), 2, "{log}");
+    assert_eq!(prunes(&log), 1, "{log}");
+}
+
+/// The longest hostname there can be still gets its alarm: the title is
+/// cut to what the alarm store takes, and the message and metadata keep
+/// the whole address.
+#[test]
+fn the_alarm_title_of_a_very_long_address_fits_the_alarm_store() {
+    let short = alarm_request(&scope(), "shop.example.com", "No DNS record.", false);
+    assert_eq!(short.title, "shop.example.com is not reachable");
+
+    let label = "a".repeat(63);
+    let long = format!("{label}.{label}.{label}.{}.example.com", "b".repeat(49));
+    assert_eq!(long.len(), 253);
+    let request = alarm_request(&scope(), &long, "No DNS record.", false);
+    assert_eq!(request.title.chars().count(), 255);
+    assert!(
+        request.title.ends_with("… is not reachable"),
+        "{}",
+        request.title
+    );
+    assert!(request.message.contains(&long));
+    assert_eq!(
+        request
+            .metadata
+            .as_ref()
+            .and_then(|m| m["address"].as_str()),
+        Some(long.as_str())
+    );
 }
 
 /// A break counts once it has been seen twice, `confirm_after` apart,
@@ -991,6 +1203,7 @@ async fn stored_scope(db: &Arc<DatabaseConnection>) -> TransitionScope {
         environment_name: "production".into(),
         deployment_id: None,
         deployed: true,
+        gathered_at: Instant::now(),
     }
 }
 

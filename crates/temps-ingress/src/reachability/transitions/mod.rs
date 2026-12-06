@@ -27,7 +27,13 @@
 //!
 //! The alarm follows what is recorded, not the moment it changed: when
 //! opening or closing it fails, is held back by the alarm cooldown, or the
-//! server stops between the two, the next judgment sets it right.
+//! server stops between the two, the next judgment sets it right. A caller
+//! that gives up on a judgment (the deployment path has a timeout) does not
+//! stop an alarm that is being opened or closed: that runs to its end.
+//!
+//! Judgments of one environment are taken one at a time, and one made from
+//! an older reading of the environment's addresses than the last one taken
+//! is dropped: it would forget an address added since.
 //!
 //! Cost: one comparison in memory per judgment. The database is read once per
 //! environment after a start and once a day ([`REVISIT_AFTER`]), and written
@@ -357,6 +363,9 @@ pub struct TransitionScope {
     /// Whether anything is deployed to it. With nothing deployed there is no
     /// route to judge.
     pub deployed: bool,
+    /// When the environment's addresses were read for this judgment, before
+    /// any of them was checked. It orders the judgments of an environment.
+    pub gathered_at: Instant,
 }
 
 #[derive(Debug, Error)]
@@ -388,6 +397,15 @@ pub enum TransitionError {
         environment_id: i32,
         #[source]
         source: AlarmError,
+    },
+    #[error(
+        "The unreachable-address alarm of environment {environment_id} was interrupted before \
+         it was opened or closed: {source}"
+    )]
+    AlarmInterrupted {
+        environment_id: i32,
+        #[source]
+        source: tokio::task::JoinError,
     },
 }
 
@@ -434,6 +452,22 @@ fn is_transient(error: &AlarmError) -> bool {
     matches!(error, AlarmError::Database { .. })
 }
 
+/// Longest alarm title the alarm store takes (`alarms.title`), in characters.
+const ALARM_TITLE_MAX: usize = 255;
+
+/// The title of the alarm: the address, cut short when it is one of the
+/// longest hostnames there can be, so it fits the alarm store. The message
+/// and the metadata keep the whole address.
+pub(crate) fn alarm_title(address: &str) -> String {
+    const REST: &str = " is not reachable";
+    let room = ALARM_TITLE_MAX - REST.len();
+    if address.chars().count() <= room {
+        return format!("{address}{REST}");
+    }
+    let start: String = address.chars().take(room - 1).collect();
+    format!("{start}…{REST}")
+}
+
 /// The alarm an unreachable address raises.
 pub(crate) fn alarm_request(
     scope: &TransitionScope,
@@ -460,7 +494,7 @@ pub(crate) fn alarm_request(
         } else {
             AlarmSeverity::Critical
         },
-        title: format!("{address} is not reachable"),
+        title: alarm_title(address),
         message: format!(
             "{address} ({} / {}) was reachable and no longer is: {reason} {rest} This is about \
              the route to the app, not the app: its uptime monitor says whether it answers. \
@@ -558,6 +592,9 @@ struct Memory {
     /// The lock that gives one judgment of an environment its turn, from
     /// the write to its alarm. [`MAX_REMEMBERED`] entries.
     turns: HashMap<i32, Arc<tokio::sync::Mutex<()>>>,
+    /// When the addresses of the newest judgment taken for an environment
+    /// were read. [`MAX_REMEMBERED`] entries.
+    newest: HashMap<i32, Instant>,
 }
 
 /// Records transitions and drives the alarm; see the module documentation.
@@ -568,6 +605,9 @@ pub struct ReachabilityTransitions {
     revisit_after: Duration,
     suspect_kept: Duration,
     memory: Mutex<Memory>,
+    /// Held while history beyond the retention is removed, so judgments of
+    /// several environments do not all run that removal at once.
+    pruning: tokio::sync::Mutex<()>,
 }
 
 impl ReachabilityTransitions {
@@ -579,6 +619,7 @@ impl ReachabilityTransitions {
             revisit_after: REVISIT_AFTER,
             suspect_kept: SUSPECT_KEPT,
             memory: Mutex::new(Memory::default()),
+            pruning: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -620,22 +661,31 @@ impl ReachabilityTransitions {
     ) -> Result<(), TransitionError> {
         let environment_id = scope.environment_id;
         let seen = seen(addresses, scope.deployed);
-        if self.unchanged(environment_id, &seen) {
-            return Ok(());
-        }
         // When this judgment was made. Waiting for a turn or for the
         // database must not age a suspected break into a confirmed one.
         let observed = Instant::now();
         // One judgment of an environment at a time, from the write to its
         // alarm: two that overlap (a deployment going live during a monitor
         // check) would otherwise both raise the alarm of one outage, or
-        // raise it after a newer judgment had closed it.
-        let turn = self.turn(environment_id);
-        let _turn = turn.lock().await;
-        if self.unchanged(environment_id, &seen) {
-            // Settled by the judgment this one waited for.
+        // raise it after a newer judgment had closed it. Every judgment
+        // waits for its turn, the one that says what is remembered too:
+        // compared before, it would be dropped against an answer the
+        // judgment holding the turn is about to replace.
+        let turn = self.turn(environment_id).lock_owned().await;
+        if self.superseded(environment_id, scope.gathered_at) {
+            debug!(
+                environment_id,
+                "a judgment made from an older reading of the addresses than the last one \
+                 taken is dropped"
+            );
             return Ok(());
         }
+        if self.unchanged(environment_id, &seen) {
+            return Ok(());
+        }
+        // Before anything that can fail: an address seen reachable in
+        // between is not one that stayed broken.
+        self.drop_suspicions_not_seen(environment_id, &seen);
         let confirm_after = self.confirm_after;
         let suspected_since: HashMap<String, Instant> = self
             .memory
@@ -699,30 +749,105 @@ impl ReachabilityTransitions {
             // next one reads the recorded state and sets the alarm right.
             self.forget(environment_id);
         }
-        let settled = match &wanted {
-            Episode::Unchanged => Ok(true),
-            Episode::Opened {
-                address,
-                reason,
-                another_is_reachable,
-            } => {
-                self.alarms
-                    .open(scope, address, reason, *another_is_reachable)
-                    .await
-            }
-            Episode::Closed => self.alarms.close(scope).await.map(|()| true),
-        };
-        match settled {
-            Ok(true) => self.remember(environment_id, seen, &plan),
-            Ok(false) => debug!(
+        let (stands, _turn) = self.settle_alarm(scope, wanted, turn).await?;
+        if stands {
+            self.remember(environment_id, seen, &plan);
+        } else {
+            debug!(
                 environment_id,
                 "the alarm for an unreachable address is held back by the alarm cooldown; \
                  asking again at the next check"
-            ),
-            Err(error) => return Err(error),
+            );
         }
         self.prune_if_due().await;
         Ok(())
+    }
+
+    /// Open or close the alarm, and say whether it now stands as `wanted`
+    /// asks (`false`: held back, ask again).
+    ///
+    /// It runs in a task of its own, with the environment's turn, so that
+    /// a caller giving up does not stop it half way: the alarm store sends
+    /// the notification of an alarm after it stores it, and the next
+    /// judgment, finding the alarm stored, would not ask again. The task
+    /// ends with the alarm call, which is bounded by its retries. The turn
+    /// comes back with the answer.
+    async fn settle_alarm(
+        &self,
+        scope: &TransitionScope,
+        wanted: Episode,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(bool, tokio::sync::OwnedMutexGuard<()>), TransitionError> {
+        if wanted == Episode::Unchanged {
+            return Ok((true, turn));
+        }
+        let alarms = Arc::clone(&self.alarms);
+        let scope = scope.clone();
+        let environment_id = scope.environment_id;
+        let task = tokio::spawn(async move {
+            let stands = match &wanted {
+                Episode::Unchanged => Ok(true),
+                Episode::Opened {
+                    address,
+                    reason,
+                    another_is_reachable,
+                } => {
+                    alarms
+                        .open(&scope, address, reason, *another_is_reachable)
+                        .await
+                }
+                Episode::Closed => alarms.close(&scope).await.map(|()| true),
+            };
+            (stands, turn)
+        });
+        let (stands, turn) = task
+            .await
+            .map_err(|source| TransitionError::AlarmInterrupted {
+                environment_id,
+                source,
+            })?;
+        Ok((stands?, turn))
+    }
+
+    /// Whether a judgment was made from an older reading of the
+    /// environment's addresses than the newest one taken. Its list of
+    /// addresses may lack one added since, which it would then forget.
+    fn superseded(&self, environment_id: i32, gathered_at: Instant) -> bool {
+        let Ok(mut memory) = self.memory.lock() else {
+            return false;
+        };
+        if memory
+            .newest
+            .get(&environment_id)
+            .is_some_and(|newest| gathered_at < *newest)
+        {
+            return true;
+        }
+        if memory.newest.len() >= MAX_REMEMBERED {
+            memory.newest.clear();
+        }
+        memory.newest.insert(environment_id, gathered_at);
+        false
+    }
+
+    /// Drop the suspected breaks of an environment that this judgment does
+    /// not see as broken.
+    fn drop_suspicions_not_seen(&self, environment_id: i32, seen: &BTreeMap<String, Seen>) {
+        let Ok(mut memory) = self.memory.lock() else {
+            return;
+        };
+        memory.suspects.retain(|(id, address), _| {
+            *id != environment_id
+                || matches!(
+                    seen.get(address),
+                    Some(
+                        Seen::Settled {
+                            reachable: false,
+                            ..
+                        } | Seen::NothingSetUp { .. }
+                    )
+                )
+        });
     }
 
     /// The lock that gives one judgment of an environment its turn.
@@ -769,8 +894,12 @@ impl ReachabilityTransitions {
     /// Remove history beyond the retention for every environment, at most
     /// once every [`PRUNE_EVERY`]. Never the newest row of an address: that
     /// one is its current state. A failure, or a caller that gave up while
-    /// it ran, leaves it due, and the next write tries again.
+    /// it ran, leaves it due, and the next write tries again. One removal
+    /// at a time: a judgment that finds one running leaves it to that one.
     async fn prune_if_due(&self) {
+        let Ok(_pruning) = self.pruning.try_lock() else {
+            return;
+        };
         let due = self
             .memory
             .lock()

@@ -207,6 +207,9 @@ impl EnvironmentAddressService {
         environment_id: i32,
     ) -> Result<EnvironmentAddress, ReachabilityError> {
         let reach = &self.reachability;
+        // Before anything is read: it orders this judgment among the
+        // others of the environment.
+        let gathered_at = Instant::now();
         let scope = reach.scope(project_id, environment_id).await?;
         let settings = reach.settings().await?;
         let gathered = reach
@@ -234,6 +237,7 @@ impl EnvironmentAddressService {
                     environment_name: scope.environment.name.clone(),
                     deployment_id: scope.environment.current_deployment_id,
                     deployed: gathered.deployed,
+                    gathered_at,
                 },
                 &addresses,
             )
