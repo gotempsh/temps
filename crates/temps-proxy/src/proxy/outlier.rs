@@ -9,7 +9,7 @@
 //! Both hooks run once per new upstream connection, touch only the
 //! replica's atomics and allocate nothing unless a replica is ejected.
 
-use pingora::{Error, ErrorType};
+use pingora::{Error, ErrorSource, ErrorType};
 use temps_routes::replica_policy::{ConnectFailureKind, ConnectFailureOutcome, InFlightGuard};
 use tracing::warn;
 
@@ -28,11 +28,15 @@ fn connect_failure_kind(error: &Error) -> Option<ConnectFailureKind> {
 /// Whether an error on an established connection means the replica's host
 /// stopped answering: the kernel gave up on unacknowledged data or on
 /// keep-alive probes (`ETIMEDOUT`, see `upstream_tcp_keepalive`), or the
-/// host or its network became unreachable. A slow application is not one:
-/// the proxy's own read timeout is `ReadTimedout`, and a closed or reset
-/// connection is a live host answering.
+/// host or its network became unreachable. Only an error on the upstream
+/// side counts: the client's connection timing out says nothing about the
+/// replica. A slow application is not one either: the proxy's own read
+/// timeout is `ReadTimedout`, and a closed or reset connection is a live
+/// host answering.
 fn is_dead_peer(error: &Error) -> bool {
-    if !matches!(error.etype(), ErrorType::ReadError | ErrorType::WriteError) {
+    if error.esource() != &ErrorSource::Upstream
+        || !matches!(error.etype(), ErrorType::ReadError | ErrorType::WriteError)
+    {
         return false;
     }
     let mut cause: Option<&(dyn std::error::Error + 'static)> = error
@@ -173,7 +177,26 @@ mod tests {
     }
 
     fn io_error(etype: ErrorType, kind: std::io::ErrorKind) -> Box<Error> {
-        Error::because(etype, "upstream", std::io::Error::from(kind))
+        Error::because(etype, "upstream", std::io::Error::from(kind)).into_up()
+    }
+
+    /// A client whose connection times out during a large response is a
+    /// downstream error with the same kind: its replica stays in rotation.
+    #[test]
+    fn a_client_timing_out_does_not_eject_the_replica() {
+        let state = Arc::new(ReplicaState::default());
+        let guard = InFlightGuard::acquire(state.clone());
+        let client_timeout = Error::because(
+            ErrorType::WriteError,
+            "downstream",
+            std::io::Error::from(std::io::ErrorKind::TimedOut),
+        )
+        .into_down();
+        assert_eq!(
+            record_dead_peer(Some(&guard), &"10.0.0.2:3000", &client_timeout),
+            None
+        );
+        assert!(!state.out_of_rotation());
     }
 
     /// A pooled connection reused after its replica's node died: the kernel

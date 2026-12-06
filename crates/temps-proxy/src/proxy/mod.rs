@@ -99,31 +99,44 @@ fn connect_retry_allowed(tries: usize, address_already_failed: bool) -> bool {
 }
 
 /// Records that `address` stopped answering on an established connection,
-/// and says whether to retry on another replica: once per request, and only
-/// while it has not already failed on this address (the request then has no
-/// other replica left to go to).
-fn dead_peer_retries(failed: &mut Vec<String>, tries: usize, address: String) -> bool {
+/// and says whether to retry on another replica: once per request
+/// (`replayed` records it), and only while it has not already failed on this
+/// address (the request then has no other replica left to go to).
+fn dead_peer_retries(
+    failed: &mut Vec<String>,
+    replayed: &mut bool,
+    tries: usize,
+    address: String,
+) -> bool {
     let address_already_failed = failed.contains(&address);
     failed.push(address);
-    tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed
+    let retry = !*replayed && tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed;
+    *replayed |= retry;
+    retry
 }
 
 /// TCP keep-alive on connections to replicas, so one whose host died
 /// without a reset fails within seconds instead of when the node is marked
 /// offline: probes start after 5 s idle, every 2 s, and the connection is
-/// closed after 3 unanswered. On Linux, data a dead host never acknowledges
-/// fails the connection after 5 s (`TCP_USER_TIMEOUT`): a request written on
-/// a pooled connection to it errors out instead of hanging. A live host
-/// acknowledges both in milliseconds however slow its application is, so
-/// neither cuts a slow response or a long-lived stream. One small probe per
-/// idle pooled connection every few seconds; nothing per request.
+/// closed after 3 unanswered. A live host answers the probes however slow
+/// its application is, so they never cut a slow response or a long-lived
+/// stream.
+///
+/// On Linux, data a dead host never acknowledges fails the connection after
+/// 30 s (`TCP_USER_TIMEOUT`): a request written on a pooled connection to it
+/// errors out instead of hanging for the kernel's ~15 minutes of
+/// retransmissions. The kernel applies the same limit to a live replica
+/// that keeps its receive window closed, an application that stops reading
+/// an upload, so it is long enough for such a pause and still bounded. One
+/// small probe per idle pooled connection every few seconds; nothing per
+/// request.
 fn upstream_tcp_keepalive() -> pingora_core::protocols::l4::ext::TcpKeepalive {
     pingora_core::protocols::l4::ext::TcpKeepalive {
         idle: std::time::Duration::from_secs(5),
         interval: std::time::Duration::from_secs(2),
         count: 3,
         #[cfg(target_os = "linux")]
-        user_timeout: std::time::Duration::from_secs(5),
+        user_timeout: std::time::Duration::from_secs(30),
     }
 }
 
@@ -433,6 +446,9 @@ pub struct ProxyContext {
     /// Backends this request failed to connect to, so a retry goes elsewhere.
     /// Empty, and unallocated, unless a connect fails.
     pub failed_upstreams: Vec<String>,
+    /// Whether this request was already replayed on another replica after
+    /// its replica's host stopped answering: that happens at most once.
+    pub dead_peer_replayed: bool,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3875,6 +3891,7 @@ impl ProxyHttp for LoadBalancer {
             markdown_fallback_accept_encoding: None,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
+            dead_peer_replayed: false,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -4792,11 +4809,17 @@ impl ProxyHttp for LoadBalancer {
             e.set_retry(false);
         } else if dead_peer {
             ctx.replica_in_flight.take();
-            let retry = dead_peer_retries(
-                &mut ctx.failed_upstreams,
-                ctx.upstream_connect_tries,
-                peer.address().to_string(),
-            );
+            // A response already started downstream cannot be replaced: the
+            // replay's would be appended to it. The replica still leaves
+            // rotation.
+            let response_started = session.as_ref().response_written().is_some();
+            let retry = !response_started
+                && dead_peer_retries(
+                    &mut ctx.failed_upstreams,
+                    &mut ctx.dead_peer_replayed,
+                    ctx.upstream_connect_tries,
+                    peer.address().to_string(),
+                );
             if retry {
                 ctx.upstream_connect_tries += 1;
                 debug!(

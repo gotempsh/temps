@@ -3684,14 +3684,48 @@ mod upstream_retry_tests {
     #[test]
     fn a_dead_replica_on_a_pooled_connection_is_retried_elsewhere_once() {
         let mut failed = Vec::new();
-        assert!(dead_peer_retries(&mut failed, 0, "10.0.0.1:80".into()));
+        let mut replayed = false;
+        assert!(dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            0,
+            "10.0.0.1:80".into()
+        ));
         assert_eq!(failed, vec!["10.0.0.1:80".to_string()]);
-        assert!(!dead_peer_retries(&mut failed, 1, "10.0.0.1:80".into()));
+        assert!(replayed);
+        assert!(!dead_peer_retries(
+            &mut failed,
+            &mut false,
+            1,
+            "10.0.0.1:80".into()
+        ));
         assert!(!dead_peer_retries(
             &mut Vec::new(),
+            &mut false,
             MAX_UPSTREAM_CONNECT_RETRIES,
             "10.0.0.2:80".into()
         ));
+    }
+
+    /// Replicas A, B and C all on dead hosts: the request is replayed once,
+    /// on B, and fails there rather than going on to C.
+    #[test]
+    fn a_request_is_replayed_after_a_dead_host_only_once() {
+        let mut failed = Vec::new();
+        let mut replayed = false;
+        assert!(dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            0,
+            "10.0.0.1:80".into()
+        ));
+        assert!(!dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            1,
+            "10.0.0.2:80".into()
+        ));
+        assert_eq!(failed.len(), 2, "both are still avoided: {failed:?}");
     }
 
     /// A dead host is noticed in seconds, not when its node is marked
@@ -3704,8 +3738,15 @@ mod upstream_retry_tests {
             idle_failure <= std::time::Duration::from_secs(15),
             "{idle_failure:?}"
         );
+        // Bounded, and long enough for a live replica that pauses reading
+        // an upload: the kernel counts a closed receive window against it.
         #[cfg(target_os = "linux")]
-        assert!(keepalive.user_timeout <= std::time::Duration::from_secs(10));
+        assert!(
+            keepalive.user_timeout >= std::time::Duration::from_secs(30)
+                && keepalive.user_timeout <= std::time::Duration::from_secs(60),
+            "{:?}",
+            keepalive.user_timeout
+        );
     }
 
     #[test]
