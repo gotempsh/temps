@@ -1053,6 +1053,15 @@ async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
         .iter()
         .flat_map(|transaction| transaction.statements().iter().map(|s| s.sql.clone()))
         .collect();
+    let values: Vec<String> = log
+        .iter()
+        .flat_map(|transaction| {
+            transaction
+                .statements()
+                .iter()
+                .map(|s| format!("{:?}", s.values))
+        })
+        .collect();
     // The read, the close, then only the resolved notification's lookup of
     // the service it names.
     assert!(statements.len() >= 2, "{statements:#?}");
@@ -1066,7 +1075,7 @@ async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
         "external_services.status = 'running'",
         "external_services.consecutive_health_failures = 0",
         "external_services.last_health_check_at > alarms.fired_at",
-        "'operational', 'degraded'",
+        "external_services.health_status IN ($",
     ] {
         assert!(
             statements[0].contains(part),
@@ -1080,6 +1089,18 @@ async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
         );
     }
     assert!(statements[1].contains("id IN (31)"), "{}", statements[1]);
+    // Greptile on #2287: the statuses are bound, not written into the SQL.
+    for (index, bound) in values.iter().take(2).enumerate() {
+        assert!(
+            bound.contains("operational") && bound.contains("degraded"),
+            "statement {index}: {bound}"
+        );
+        assert!(
+            !statements[index].contains("'operational'"),
+            "{}",
+            statements[index]
+        );
+    }
 }
 
 /// CodeRabbit on #2287: before a service is deleted, its open down alarms

@@ -31,7 +31,9 @@ use sea_orm::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use temps_alarms::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
+use temps_alarms::alarm_service::{
+    AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest, ObservedService,
+};
 use temps_core::DockerHandle;
 use temps_core::EncryptionService;
 use temps_entities::{
@@ -1484,9 +1486,10 @@ impl ExternalServiceHealthMonitor {
     /// they could not be closed, so the recovery marker stays and the next
     /// probe retries.
     /// [`Self::send_recovered_alert`] for a healthy probe of `service`, read
-    /// with `was_failing` failures: the alarms close only while the row still
-    /// has that status and count. A probe that read the service before
-    /// failover marked it lost cannot close the alarm that outage raised;
+    /// with `was_failing` failures: the alarms close only while the row is
+    /// still the one read (status, count and `updated_at`). A probe that read
+    /// the service before failover marked it lost cannot close the alarm that
+    /// outage raised, even once a restore has put status and count back;
     /// the result is then dropped too (see [`write_health_result`]). `false`
     /// only when the alarms could not be closed, keeping the recovery marker.
     async fn send_observed_recovery(
@@ -1499,8 +1502,11 @@ impl ExternalServiceHealthMonitor {
             .resolve_service_alarms_observed(
                 service.id,
                 AlarmType::ExternalServiceDown,
-                &service.status,
-                was_failing,
+                ObservedService {
+                    status: &service.status,
+                    failures: was_failing,
+                    updated_at: service.updated_at,
+                },
             )
             .await
         {

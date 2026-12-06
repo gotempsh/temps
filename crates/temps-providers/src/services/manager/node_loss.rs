@@ -141,16 +141,19 @@ pub struct ClusterMemberRemoval {
 const DRAIN_STATUSES: [&str; 2] = ["draining", "drained"];
 
 /// `node` is lost when it reports no heartbeat; `None` while it does. An
-/// offline node is lost. A draining or drained node is lost when its last
-/// heartbeat is older than the staleness window
-/// ([`LOST_NODE_RECOVERY_HEARTBEAT_SECS`]), or it never sent one: draining
-/// changes where work goes, not whether the node answers.
-pub(super) fn lost_node_of(node: &nodes::Model, now: chrono::DateTime<Utc>) -> Option<LostNode> {
-    let silent = || {
-        node.last_heartbeat.is_none_or(|at| {
-            now - at > chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)
-        })
-    };
+/// offline node is lost. A draining or drained node is lost when it has
+/// been silent for the staleness window, counted from `watching_since` at
+/// the earliest (see [`temps_core::node_liveness::heartbeat_is_stale`]):
+/// right after a control-plane restart a reachable node's stored heartbeat
+/// is old until its next report. Draining changes where work goes, not
+/// whether the node answers.
+pub(super) fn lost_node_of(
+    node: &nodes::Model,
+    now: chrono::DateTime<Utc>,
+    watching_since: chrono::DateTime<Utc>,
+) -> Option<LostNode> {
+    let silent =
+        || temps_core::node_liveness::heartbeat_is_stale(node.last_heartbeat, watching_since, now);
     let lost = node.status == NODE_STATUS_OFFLINE
         || (DRAIN_STATUSES.contains(&node.status.as_str()) && silent());
     lost.then(|| LostNode {
@@ -185,7 +188,11 @@ impl ExternalServiceManager {
                 .one(self.db.as_ref())
                 .await?
             {
-                Some(node) => lost_node_of(&node, Utc::now()),
+                Some(node) => lost_node_of(
+                    &node,
+                    Utc::now(),
+                    temps_core::node_liveness::process_watching_since(),
+                ),
                 None => Some(LostNode {
                     node_id,
                     node_name: format!("node-{node_id}"),
@@ -204,6 +211,7 @@ impl ExternalServiceManager {
             return Ok(HashMap::new());
         }
         let now = Utc::now();
+        let watching_since = temps_core::node_liveness::process_watching_since();
         let found: HashMap<i32, nodes::Model> = nodes::Entity::find()
             .filter(nodes::Column::Id.is_in(ids.iter().copied()))
             .all(self.db.as_ref())
@@ -215,7 +223,7 @@ impl ExternalServiceManager {
             .into_iter()
             .filter_map(|node_id| {
                 let lost = match found.get(&node_id) {
-                    Some(node) => lost_node_of(node, now)?,
+                    Some(node) => lost_node_of(node, now, watching_since)?,
                     None => LostNode {
                         node_id,
                         node_name: format!("node-{node_id}"),
@@ -585,6 +593,7 @@ mod tests {
     #[test]
     fn only_an_offline_node_is_lost() {
         let now = Utc::now();
+        let watched = now - chrono::Duration::hours(1);
         let heartbeat = |mut node: nodes::Model, secs_ago: i64| {
             node.last_heartbeat = Some(now - chrono::Duration::seconds(secs_ago));
             node
@@ -593,9 +602,18 @@ mod tests {
             node_id: 4,
             node_name: "worker-4".to_string(),
         });
-        assert_eq!(lost_node_of(&heartbeat(node(4, "active"), 10), now), None);
-        assert_eq!(lost_node_of(&heartbeat(node(4, "draining"), 10), now), None);
-        assert_eq!(lost_node_of(&heartbeat(node(4, "offline"), 10), now), lost);
+        assert_eq!(
+            lost_node_of(&heartbeat(node(4, "active"), 10), now, watched),
+            None
+        );
+        assert_eq!(
+            lost_node_of(&heartbeat(node(4, "draining"), 10), now, watched),
+            None
+        );
+        assert_eq!(
+            lost_node_of(&heartbeat(node(4, "offline"), 10), now, watched),
+            lost
+        );
     }
 
     /// Greptile on #2287: draining a node does not mark it offline when it
@@ -605,22 +623,42 @@ mod tests {
     #[test]
     fn a_silent_draining_or_drained_node_is_lost() {
         let now = Utc::now();
+        let watched = now - chrono::Duration::hours(1);
         for status in ["draining", "drained"] {
             let mut silent = node(4, status);
             silent.last_heartbeat =
                 Some(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS + 1));
-            assert!(lost_node_of(&silent, now).is_some(), "{status}");
+            assert!(lost_node_of(&silent, now, watched).is_some(), "{status}");
             silent.last_heartbeat = None;
             assert!(
-                lost_node_of(&silent, now).is_some(),
+                lost_node_of(&silent, now, watched).is_some(),
                 "{status}, never heard"
             );
             silent.last_heartbeat = Some(now - chrono::Duration::seconds(5));
             assert!(
-                lost_node_of(&silent, now).is_none(),
+                lost_node_of(&silent, now, watched).is_none(),
                 "{status}, heartbeating"
             );
         }
+    }
+
+    /// CodeRabbit on #2287: right after the control plane starts watching
+    /// heartbeats, a reachable drained node's stored heartbeat is still old,
+    /// so it is not lost until the whole window has been watched. An offline
+    /// node is lost at once.
+    #[test]
+    fn a_drained_node_is_not_lost_within_the_observation_window() {
+        let now = Utc::now();
+        let just_started = now - chrono::Duration::seconds(30);
+        for status in ["draining", "drained"] {
+            let mut quiet = node(4, status);
+            quiet.last_heartbeat = Some(now - chrono::Duration::hours(2));
+            assert!(
+                lost_node_of(&quiet, now, just_started).is_none(),
+                "{status}, not watched long enough"
+            );
+        }
+        assert!(lost_node_of(&node(4, "offline"), now, just_started).is_some());
     }
 
     /// Mock transaction log as `sql values` strings, one per logged entry

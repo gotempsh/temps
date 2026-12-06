@@ -74,6 +74,22 @@ impl ExternalServiceManager {
             .cloned()
             .unwrap_or_else(|| "postgres".to_string());
 
+        // Running data nodes (not the monitor), in the order drivers try them.
+        // A member whose node is lost is left out even while its row still
+        // reads `running`: a failover queues its redeploys before it marks
+        // the node's members, and a redeploy reading them in between would
+        // name an address nobody answers. Read before anything is provisioned:
+        // a deployment that node loss leaves with no data member is refused.
+        let lost = self
+            .lost_nodes(members.iter().filter_map(|member| member.node_id))
+            .await?;
+        let data_nodes = reachable_data_members(&members, &lost);
+        if purpose == ClusterEnvPurpose::Deployment {
+            if let Some(node) = all_data_members_lost(&members, &data_nodes, &lost) {
+                return Err(super::node_loss::service_node_lost(service, node));
+            }
+        }
+
         // Per-tenant database: when the caller passes a resource name
         // a deployment provisions a dedicated DB on the primary so each app
         // gets its own; a preview only names it, side-effect free. Falls
@@ -87,16 +103,6 @@ impl ExternalServiceManager {
         } else {
             admin_database
         };
-
-        // Running data nodes (not the monitor), in the order drivers try them.
-        // A member whose node is lost is left out even while its row still
-        // reads `running`: a failover queues its redeploys before it marks
-        // the node's members, and a redeploy reading them in between would
-        // name an address nobody answers.
-        let lost = self
-            .lost_nodes(members.iter().filter_map(|member| member.node_id))
-            .await?;
-        let data_nodes = reachable_data_members(&members, &lost);
 
         if data_nodes.is_empty() {
             // No running data nodes — still return credentials but no URL
@@ -1405,6 +1411,24 @@ fn reachable_data_members<'a>(
         .collect()
 }
 
+/// The lost node of a cluster whose running data members are all on lost
+/// nodes, so `reachable` is empty only because of node loss: a deployment
+/// must then be refused rather than given credentials without addresses.
+/// `None` when a data member remains, or none was running anyway.
+fn all_data_members_lost<'a>(
+    members: &[ServiceMemberInfo],
+    reachable: &[&ServiceMemberInfo],
+    lost: &'a HashMap<i32, super::node_loss::LostNode>,
+) -> Option<&'a super::node_loss::LostNode> {
+    if !reachable.is_empty() {
+        return None;
+    }
+    members
+        .iter()
+        .filter(|member| !is_role_monitor(&member.role) && member.status == "running")
+        .find_map(|member| member.node_id.and_then(|node_id| lost.get(&node_id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1467,6 +1491,56 @@ mod tests {
             .map(|member| member.ordinal)
             .collect();
         assert_eq!(all, vec![1, 2, 3], "the monitor is never a data member");
+    }
+
+    /// CodeRabbit on #2287: when node loss leaves a cluster no data member,
+    /// a deployment is refused naming the lost node instead of getting
+    /// credentials without addresses; with one left, or none running anyway,
+    /// nothing is refused.
+    #[test]
+    fn a_cluster_whose_data_members_are_all_lost_names_the_lost_node() {
+        let members = two_members();
+        let both_lost = HashMap::from([
+            (
+                1,
+                super::super::node_loss::LostNode {
+                    node_id: 1,
+                    node_name: "worker-1".to_string(),
+                },
+            ),
+            (
+                2,
+                super::super::node_loss::LostNode {
+                    node_id: 2,
+                    node_name: "worker-2".to_string(),
+                },
+            ),
+        ]);
+        let reachable = reachable_data_members(&members, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&members, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
+
+        let one_lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let reachable = reachable_data_members(&members, &one_lost);
+        assert!(all_data_members_lost(&members, &reachable, &one_lost).is_none());
+
+        let mut stopped = two_members();
+        for member in &mut stopped {
+            member.status = "stopped".to_string();
+        }
+        let reachable = reachable_data_members(&stopped, &both_lost);
+        assert!(
+            all_data_members_lost(&stopped, &reachable, &both_lost).is_none(),
+            "no member was running: not a node loss"
+        );
     }
 
     fn two_members() -> Vec<ServiceMemberInfo> {

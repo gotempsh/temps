@@ -1019,26 +1019,34 @@ impl AlarmService {
     }
 
     /// [`Self::resolve_service_alarms`] for a recovery a health check
-    /// observed: closes them only while the service row still has the
-    /// lifecycle `status` and failure count `failures` the check read,
-    /// checked in the update itself. A check that read the service before it
-    /// changed (its node lost, which marks it `unavailable` before raising
-    /// that outage's alarm) closes nothing. Returns the IDs this call closed.
+    /// observed: closes them only while the service row is still the one the
+    /// check read (`observed`: its lifecycle status, failure count and
+    /// `updated_at`), checked in the update itself. A check that read the
+    /// service before it changed closes nothing: its node lost (marked
+    /// `unavailable` before that outage's alarm is raised), even if a restore
+    /// has put the status and count back since, because both writes move
+    /// `updated_at`. Returns the IDs this call closed.
     pub async fn resolve_service_alarms_observed(
         &self,
         service_id: i32,
         alarm_type: AlarmType,
-        status: &str,
-        failures: i32,
+        observed: ObservedService<'_>,
     ) -> Result<Vec<i32>, AlarmError> {
         let open = self.open_service_alarms(service_id, alarm_type).await?;
-        let condition = format!(
-            "EXISTS (SELECT 1 FROM external_services \
-             WHERE external_services.id = {service_id} \
-             AND external_services.status = '{status}' \
-             AND external_services.consecutive_health_failures = {failures})",
-            status = status.replace('\'', "''"),
-        );
+        let condition = AlarmCondition {
+            sql: "EXISTS (SELECT 1 FROM external_services \
+                  WHERE external_services.id = $1 \
+                  AND external_services.status = $2 \
+                  AND external_services.consecutive_health_failures = $3 \
+                  AND external_services.updated_at = $4)"
+                .to_string(),
+            values: vec![
+                service_id.into(),
+                observed.status.into(),
+                observed.failures.into(),
+                observed.updated_at.into(),
+            ],
+        };
         self.resolve_firing_alarms_where(open, alarm_type, Some(condition))
             .await
     }
@@ -1146,10 +1154,12 @@ impl AlarmService {
         if healthy_statuses.is_empty() {
             return Ok(Vec::new());
         }
+        let condition = recovered_service_condition(healthy_statuses);
         Ok(alarms::Entity::find()
-            .filter(sea_orm::sea_query::Expr::cust(recovered_service_condition(
-                healthy_statuses,
-            )))
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                condition.sql,
+                condition.values,
+            ))
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
@@ -1330,7 +1340,7 @@ impl AlarmService {
         &self,
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
-        condition: Option<String>,
+        condition: Option<AlarmCondition>,
     ) -> Result<Vec<i32>, AlarmError> {
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
@@ -1343,15 +1353,15 @@ impl AlarmService {
             .collect::<Vec<_>>()
             .join(", ");
 
+        let (condition_sql, condition_values) = condition
+            .map(|condition| (format!(" AND {}", condition.sql), condition.values))
+            .unwrap_or_default();
         let update_sql = format!(
             "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
-             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged'){condition} \
+             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged'){condition_sql} \
              RETURNING id",
             now = now.to_rfc3339(),
             id_list = id_list,
-            condition = condition
-                .map(|condition| format!(" AND {condition}"))
-                .unwrap_or_default(),
         );
 
         let database_error = |e: sea_orm::DbErr| AlarmError::Database {
@@ -1363,9 +1373,10 @@ impl AlarmService {
         };
         let closed = self
             .db
-            .query_all(Statement::from_string(
+            .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 update_sql,
+                condition_values,
             ))
             .await
             .map_err(database_error)?
@@ -2106,23 +2117,48 @@ pub struct AlarmFilters {
     pub fired_before: Option<chrono::DateTime<Utc>>,
 }
 
-/// SQL over an `alarms` row: its service is running, counts no failures and
-/// has stored a probe in `healthy_statuses` since the alarm fired. The
-/// statuses are fixed probe outcomes; quotes are escaped all the same.
-fn recovered_service_condition(healthy_statuses: &[&str]) -> String {
-    let statuses = healthy_statuses
-        .iter()
-        .map(|status| format!("'{}'", status.replace('\'', "''")))
+/// The service row a health check read, as it decided a recovery: the
+/// alarms close only while the row is still this one.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedService<'a> {
+    /// Its lifecycle status (`external_services.status`).
+    pub status: &'a str,
+    /// Its consecutive health failures.
+    pub failures: i32,
+    /// Its `updated_at`: moved by every lifecycle write (a lost node's
+    /// marking and its restore included), so an outage that came and went
+    /// since the read no longer matches.
+    pub updated_at: chrono::DateTime<Utc>,
+}
+
+/// An extra SQL condition over an `alarms` row, with its bound values
+/// (`$1`, `$2`, … in `sql`).
+struct AlarmCondition {
+    sql: String,
+    values: Vec<sea_orm::Value>,
+}
+
+/// An `alarms` row's service is running, counts no failures and has stored
+/// a probe in `healthy_statuses` since the alarm fired.
+fn recovered_service_condition(healthy_statuses: &[&str]) -> AlarmCondition {
+    let placeholders = (1..=healthy_statuses.len())
+        .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "EXISTS (SELECT 1 FROM external_services \
-         WHERE external_services.id = alarms.service_id \
-         AND external_services.status = 'running' \
-         AND external_services.consecutive_health_failures = 0 \
-         AND external_services.health_status IN ({statuses}) \
-         AND external_services.last_health_check_at > alarms.fired_at)"
-    )
+    AlarmCondition {
+        sql: format!(
+            "EXISTS (SELECT 1 FROM external_services \
+             WHERE external_services.id = alarms.service_id \
+             AND external_services.status = 'running' \
+             AND external_services.consecutive_health_failures = 0 \
+             AND external_services.health_status IN ({placeholders}) \
+             AND external_services.last_health_check_at > alarms.fired_at)"
+        ),
+        values: healthy_statuses
+            .iter()
+            .map(|status| sea_orm::Value::from(status.to_string()))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -3714,27 +3750,56 @@ mod tests {
         .expect("alarm");
 
         // The check read the service while it was still running.
+        let read_at = service.updated_at - chrono::Duration::minutes(1);
         let stale = fixture
             .service
             .resolve_service_alarms_observed(
                 service.id,
                 AlarmType::ExternalServiceDown,
-                "running",
-                6,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: read_at,
+                },
             )
             .await
             .expect("stale close");
         assert!(stale.is_empty(), "{stale:?}");
         assert_eq!(fixture.reload(alarm.id).await.status, "firing");
 
-        // A recovery observed on the row as it is closes it.
+        // A restore put the status and count back as the check read them;
+        // the row was still written since, so the stale recovery stays out.
+        let mut restored: external_services::ActiveModel = service.clone().into();
+        restored.status = Set("running".to_string());
+        restored.updated_at = Set(Utc::now());
+        let restored = restored.update(db.as_ref()).await.expect("restore");
+        let after_restore = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: read_at,
+                },
+            )
+            .await
+            .expect("stale close after restore");
+        assert!(after_restore.is_empty(), "{after_restore:?}");
+        assert_eq!(fixture.reload(alarm.id).await.status, "firing");
+
+        // A recovery observed on the row as it is now closes it.
         let closed = fixture
             .service
             .resolve_service_alarms_observed(
                 service.id,
                 AlarmType::ExternalServiceDown,
-                "unavailable",
-                6,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: restored.updated_at,
+                },
             )
             .await
             .expect("close");
