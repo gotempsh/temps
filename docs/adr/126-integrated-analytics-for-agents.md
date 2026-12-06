@@ -138,7 +138,10 @@ features reuse the exact matching the Conversions card uses.
     person. AI usage rows keep tokens and cost and lose the `user:<user id>`
     tag.
   - **ClickHouse:** the person's `events` and `proxy_logs` rows are deleted
-    there too. Request logs in ClickHouse have no foreign key, so nothing
+    there too, request logs by visitor and by the person's request sessions
+    (a log can carry only the session), whose ids are kept on the job
+    (`replica_sessions_pending`) since PostgreSQL deletes the sessions in
+    the same batch. Request logs in ClickHouse have no foreign key, so nothing
     clears their visitor link on its own: without the purge they would keep
     the person's IP address, user agent and paths. The ClickHouse `sessions`
     table was dropped unused (analytics migration 0005), so there is nothing

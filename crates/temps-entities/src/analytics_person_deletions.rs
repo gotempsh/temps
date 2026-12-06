@@ -54,6 +54,10 @@ pub struct Model {
     /// Visitors deleted from PostgreSQL whose ClickHouse copies are not
     /// purged yet; the next pass purges them first.
     pub replica_pending: Vec<i32>,
+    /// Request sessions of the deleted visitors whose ClickHouse request
+    /// logs are not purged yet: a log linked only through its session is
+    /// found by these ids once the sessions are deleted.
+    pub replica_sessions_pending: Vec<i32>,
     pub requested_by: Option<i32>,
     pub created_at: DBDateTime,
     pub started_at: Option<DBDateTime>,

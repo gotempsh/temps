@@ -20,6 +20,7 @@ use crate::error::InsightsError;
 struct FlakyReplica {
     failures: AtomicUsize,
     purged: Mutex<Vec<i32>>,
+    purged_sessions: Mutex<Vec<i32>>,
 }
 
 impl FlakyReplica {
@@ -27,7 +28,27 @@ impl FlakyReplica {
         Arc::new(Self {
             failures: AtomicUsize::new(failures),
             purged: Mutex::new(Vec::new()),
+            purged_sessions: Mutex::new(Vec::new()),
         })
+    }
+
+    fn purged_sessions(&self) -> Vec<i32> {
+        let mut ids = self.purged_sessions.lock().unwrap().clone();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn fail_once(&self, project_id: i32) -> Result<(), InsightsError> {
+        let left = self.failures.load(Ordering::SeqCst);
+        if left > 0 {
+            self.failures.store(left - 1, Ordering::SeqCst);
+            return Err(InsightsError::ClickHouse {
+                project_id,
+                operation: "delete ClickHouse events".into(),
+                reason: "connection reset by peer".into(),
+            });
+        }
+        Ok(())
     }
 
     fn purged(&self) -> Vec<i32> {
@@ -44,16 +65,21 @@ impl ReplicaPurge for FlakyReplica {
         project_id: i32,
         visitor_ids: &[i32],
     ) -> Result<(), InsightsError> {
-        let left = self.failures.load(Ordering::SeqCst);
-        if left > 0 {
-            self.failures.store(left - 1, Ordering::SeqCst);
-            return Err(InsightsError::ClickHouse {
-                project_id,
-                operation: "delete ClickHouse events".into(),
-                reason: "connection reset by peer".into(),
-            });
-        }
+        self.fail_once(project_id)?;
         self.purged.lock().unwrap().extend_from_slice(visitor_ids);
+        Ok(())
+    }
+
+    async fn purge_sessions(
+        &self,
+        project_id: i32,
+        session_ids: &[i32],
+    ) -> Result<(), InsightsError> {
+        self.fail_once(project_id)?;
+        self.purged_sessions
+            .lock()
+            .unwrap()
+            .extend_from_slice(session_ids);
         Ok(())
     }
 }
@@ -600,5 +626,78 @@ async fn deleting_a_person_clears_every_table_that_records_them() {
         )
         .await,
         "env:prod,user:u-2"
+    );
+}
+
+#[tokio::test]
+async fn the_replica_purge_covers_request_logs_linked_only_through_a_session() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-replica-sessions").await;
+    let laptop = create_visitor(&db, p, env, "laptop", Some("u-1"), None, 3).await;
+    let stranger = create_visitor(&db, p, env, "stranger", Some("u-2"), None, 3).await;
+    let group = scalar(
+        &db,
+        "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, ignore_user_count, \
+                                   ignore_forever, resolved_in_next_release, issue_type, project_id, created_at, updated_at) \
+         VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+         RETURNING id::bigint AS n",
+        vec![p.into()],
+    )
+    .await as i32;
+    for (visitor, key) in [(laptop, "rs-laptop"), (stranger, "rs-stranger")] {
+        seed_linked_rows(&db, p, visitor, key, group).await;
+    }
+    let session = scalar(
+        &db,
+        "SELECT id::bigint AS n FROM request_sessions WHERE session_id = 'sess-rs-laptop'",
+        vec![],
+    )
+    .await as i32;
+
+    // The first purge fails after PostgreSQL committed and the sessions
+    // are gone: their ids must survive on the job for the retry.
+    let replica = FlakyReplica::new(1);
+    let deletions =
+        PersonDeletionService::with_replica(db.clone(), Some(replica.clone() as Arc<dyn ReplicaPurge>));
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    let first = deletions.run_pass().await.expect("pass").expect("claimed");
+    assert!(!first.completed);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM request_sessions WHERE id = $1",
+            vec![session.into()],
+        )
+        .await,
+        0
+    );
+    make_due(&db, queued.id).await;
+    let second = deletions.run_pass().await.expect("pass").expect("claimed");
+    assert!(second.completed);
+    assert_eq!(replica.purged_sessions(), vec![session]);
+    assert_eq!(replica.purged(), vec![laptop]);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT cardinality(replica_sessions_pending)::bigint AS n \
+             FROM analytics_person_deletions WHERE id = $1",
+            vec![queued.id.into()],
+        )
+        .await,
+        0
+    );
+}
+
+#[test]
+fn the_session_log_purge_binds_one_project_and_every_session() {
+    assert_eq!(
+        super::deletion::session_log_purge_sql(2),
+        "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND session_id IN (?, ?)"
     );
 }

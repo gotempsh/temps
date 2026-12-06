@@ -18,7 +18,8 @@
 //!    emails go; revenue keeps its amounts without customer identifiers; AI
 //!    usage loses its `user:` tag; then the visitor rows go;
 //! 4. records its progress and, when the ClickHouse replica is enabled, the
-//!    visitors whose replica copies still have to be purged.
+//!    visitors and request sessions whose replica copies still have to be
+//!    purged (a request log may be linked only through its session).
 //!
 //! The ClickHouse purge runs after the commit, outside the delivery fence,
 //! so a slow replica never blocks event delivery for every project. A purge
@@ -54,7 +55,7 @@ use crate::error::InsightsError;
 const MAX_REQUEST_VISITORS: i64 = 10_000;
 /// Visitors deleted per transaction, before any halving.
 const BATCH_VISITORS: usize = 50;
-/// Visitors per ClickHouse purge statement.
+/// Visitors, or request sessions, per ClickHouse purge statement.
 const PURGE_VISITORS: usize = 500;
 /// Attempts before a job is marked failed.
 const MAX_ATTEMPTS: i32 = 5;
@@ -93,6 +94,14 @@ pub trait ReplicaPurge: Send + Sync {
         project_id: i32,
         visitor_ids: &[i32],
     ) -> Result<(), InsightsError>;
+
+    /// Remove the request logs linked to deleted visitors only through
+    /// their sessions (`session_ids` are `request_sessions` ids).
+    async fn purge_sessions(
+        &self,
+        project_id: i32,
+        session_ids: &[i32],
+    ) -> Result<(), InsightsError>;
 }
 
 /// The ClickHouse copies of a person's data: their `events`, and their
@@ -115,6 +124,14 @@ pub fn request_log_purge_sql(visitors: usize) -> String {
     format!(
         "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND visitor_id IN ({})",
         vec!["?"; visitors.max(1)].join(", ")
+    )
+}
+
+/// Deletes one project's request logs for `sessions` request session ids.
+pub fn session_log_purge_sql(sessions: usize) -> String {
+    format!(
+        "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND session_id IN ({})",
+        vec!["?"; sessions.max(1)].join(", ")
     )
 }
 
@@ -157,6 +174,38 @@ impl ReplicaPurge for ClickHouseReplica {
             .await
             .map_err(|_| failed("request logs", timed_out.into()))?
             .map_err(|e| failed("request logs", e.to_string()))
+    }
+
+    async fn purge_sessions(
+        &self,
+        project_id: i32,
+        session_ids: &[i32],
+    ) -> Result<(), InsightsError> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+        let mut query = self
+            .client
+            .query(&session_log_purge_sql(session_ids.len()))
+            .with_setting("mutations_sync", "2")
+            .bind(project_id);
+        for id in session_ids {
+            query = query.bind(*id);
+        }
+        let failed = |reason: String| InsightsError::ClickHouse {
+            project_id,
+            operation: format!(
+                "delete ClickHouse request logs for {} request sessions",
+                session_ids.len()
+            ),
+            reason,
+        };
+        tokio::time::timeout(CLICKHOUSE_TIMEOUT, query.execute())
+            .await
+            .map_err(|_| {
+                failed("timed out after 120s; the purge is retried on the next pass".into())
+            })?
+            .map_err(|e| failed(e.to_string()))
     }
 }
 
@@ -243,6 +292,7 @@ struct TotalRow {
 #[derive(Debug, FromQueryResult)]
 struct PendingRow {
     replica_pending: Vec<i32>,
+    replica_sessions_pending: Vec<i32>,
 }
 
 /// What one batch deleted or anonymised.
@@ -948,6 +998,25 @@ impl PersonDeletionService {
                     op("fence ClickHouse delivery"),
                 ))?;
         }
+        // The sessions go with the visitors, and with them the only link to
+        // a request log that carries a session but no visitor: keep their
+        // ids for the replica purge.
+        let owed_sessions: Vec<i32> = if self.replica.is_some() {
+            let mut b = Binds::default();
+            let sql = format!(
+                "SELECT id FROM request_sessions WHERE visitor_id = ANY({}::int4[]) ORDER BY id",
+                b.push(locked.clone())
+            );
+            IdRow::find_by_statement(statement(sql, b))
+                .all(&txn)
+                .await
+                .map_err(InsightsError::db(project_id, op("list request sessions")))?
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let progress = delete_person_rows(&txn, project_id, &locked, since, &traits)
             .await
             .map_err(|(what, e)| InsightsError::db(project_id, op(what))(e))?;
@@ -968,6 +1037,8 @@ impl PersonDeletionService {
                  revenue_events_anonymized = revenue_events_anonymized + {}, \
                  ai_usage_untagged = ai_usage_untagged + {}, \
                  replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
+                 replica_sessions_pending = \
+                     ARRAY(SELECT DISTINCT v FROM unnest(replica_sessions_pending || {}::int4[]) AS v), \
                  lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
              WHERE id = {}",
             b.push(progress.visitors),
@@ -982,6 +1053,7 @@ impl PersonDeletionService {
             b.push(progress.revenue_events_anonymized),
             b.push(progress.ai_usage_untagged),
             b.push(owed),
+            b.push(owed_sessions),
             b.push(job.id)
         );
         txn.execute(statement(sql, b))
@@ -1001,7 +1073,8 @@ impl PersonDeletionService {
         };
         let mut b = Binds::default();
         let sql = format!(
-            "SELECT replica_pending FROM analytics_person_deletions WHERE id = {}",
+            "SELECT replica_pending, replica_sessions_pending FROM analytics_person_deletions \
+             WHERE id = {}",
             b.push(job.id)
         );
         let pending = PendingRow::find_by_statement(statement(sql, b))
@@ -1011,9 +1084,34 @@ impl PersonDeletionService {
                 job.project_id,
                 format!("load the replica purge owed by person deletion {}", job.id),
             ))?
-            .map(|r| r.replica_pending)
-            .unwrap_or_default();
-        for chunk in pending.chunks(PURGE_VISITORS) {
+            .unwrap_or(PendingRow {
+                replica_pending: Vec::new(),
+                replica_sessions_pending: Vec::new(),
+            });
+        for chunk in pending.replica_sessions_pending.chunks(PURGE_VISITORS) {
+            replica.purge_sessions(job.project_id, chunk).await?;
+            let mut b = Binds::default();
+            let sql = format!(
+                "UPDATE analytics_person_deletions \
+                 SET replica_sessions_pending = \
+                         ARRAY(SELECT v FROM unnest(replica_sessions_pending) AS v WHERE v <> ALL({}::int4[])), \
+                     updated_at = now() \
+                 WHERE id = {}",
+                b.push(chunk.to_vec()),
+                b.push(job.id)
+            );
+            self.db
+                .execute(statement(sql, b))
+                .await
+                .map_err(InsightsError::db(
+                    job.project_id,
+                    format!(
+                        "record the replica session purge of person deletion {}",
+                        job.id
+                    ),
+                ))?;
+        }
+        for chunk in pending.replica_pending.chunks(PURGE_VISITORS) {
             replica.purge_visitors(job.project_id, chunk).await?;
             let mut b = Binds::default();
             let sql = format!(
