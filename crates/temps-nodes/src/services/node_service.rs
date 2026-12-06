@@ -665,30 +665,19 @@ pub fn addresses_within_compute_cidr(
     if observed.is_empty() {
         return observed;
     }
-    let Some(subnet) = compute_cidr.and_then(|cidr| cidr.trim().parse::<ipnet::Ipv4Net>().ok())
-    else {
-        tracing::warn!(
-            node_id,
-            reported = observed.len(),
-            compute_cidr = ?compute_cidr,
-            "ignoring the node's reported container overlay addresses: it has no overlay subnet \
-             allocated to check them against"
-        );
-        return Vec::new();
-    };
-    let (inside, outside): (Vec<_>, Vec<_>) = observed.into_iter().partition(|(_, ip)| match ip {
-        std::net::IpAddr::V4(ip) => subnet.contains(ip),
-        std::net::IpAddr::V6(_) => false,
-    });
+    let (inside, outside): (Vec<_>, Vec<_>) = observed
+        .into_iter()
+        .partition(|(_, ip)| temps_core::node_address::in_node_overlay_subnet(compute_cidr, *ip));
     if let Some((container, address)) = outside.first() {
         tracing::warn!(
             node_id,
-            %subnet,
+            compute_cidr = ?compute_cidr,
             rejected = outside.len(),
             container = %container,
             address = %address,
-            "ignoring reported container overlay addresses outside the node's overlay subnet; \
-             their services' stored addresses and DNS records are left as they are"
+            "ignoring reported container overlay addresses outside the node's overlay subnet \
+             (or all of them, when it has none allocated); their services' stored addresses and \
+             DNS records are left as they are"
         );
     }
     inside
@@ -2624,12 +2613,21 @@ impl NodeService {
     /// republish them once they run again (see
     /// `temps_dns::DnsRegistry::follow_member_addresses`). `observed` comes
     /// from the node's heartbeat; entries that are not addresses are dropped.
+    ///
+    /// Only addresses inside `compute_cidr`, the node's allocated overlay
+    /// subnet, are followed ([`addresses_within_compute_cidr`]), as for
+    /// standalone services.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
+        compute_cidr: Option<&str>,
         observed: Vec<(String, String)>,
     ) -> Result<temps_dns::MemberFollow, NodeError> {
-        let observed = parse_observed_addresses(&observed);
+        let observed = addresses_within_compute_cidr(
+            node_id,
+            compute_cidr,
+            parse_observed_addresses(&observed),
+        );
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
             .follow_member_addresses(Some(node_id), &observed)
@@ -4460,6 +4458,30 @@ mod tests {
         // No subnet allocated (or an unreadable one): nothing is trusted.
         assert!(super::addresses_within_compute_cidr(4, None, report()).is_empty());
         assert!(super::addresses_within_compute_cidr(4, Some("not a cidr"), report()).is_empty());
+    }
+
+    /// A cluster member's report goes through the same subnet check: an
+    /// address outside the node's subnet never reaches the member's
+    /// stored address or records (nothing is even read).
+    #[tokio::test]
+    async fn member_addresses_outside_the_nodes_overlay_subnet_are_not_followed() {
+        let db =
+            std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = NodeService::new(db.clone());
+        let followed = service
+            .follow_member_addresses(
+                4,
+                Some("10.0.4.0/24"),
+                vec![("pgcluster-0".to_string(), "10.0.9.5".to_string())],
+            )
+            .await
+            .expect("an empty report changes nothing");
+        assert_eq!(followed, temps_dns::MemberFollow::default());
+        drop(service);
+        let log = std::sync::Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:#?}");
     }
 
     #[tokio::test]

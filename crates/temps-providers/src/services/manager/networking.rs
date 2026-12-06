@@ -372,16 +372,15 @@ impl ExternalServiceManager {
             // record is then written with the address stored, under the
             // service's record lock.
             Some(node_id) => {
-                let candidate = match held {
-                    Some(held) => Some(held.to_string()),
-                    None => {
-                        self.live_compute_ip_of(&service, node_id, &container_name)
-                            .await?
-                    }
-                };
+                // Asked first, outside the lock: a held address was stored
+                // by the caller, and the lookup stores a moved one.
+                if held.is_none() {
+                    self.live_compute_ip_of(&service, node_id, &container_name)
+                        .await?;
+                }
                 let (lock, stored) = self.lock_worker_record(service_id).await?;
                 record_lock = Some(lock);
-                stored.or(candidate)
+                stored
             }
         };
 
@@ -414,22 +413,42 @@ impl ExternalServiceManager {
                 })
                 .collect();
 
-        self.dns_registry
-            .replace_endpoints_for_owner(
-                temps_dns::InternalOwnerKind::ServiceRole,
-                service_id as i64,
-                &drafts,
-            )
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "Failed to publish internal DNS record {} for service {} ({}): {}",
-                    fqdn, service_id, service.name, e
-                ),
-            })?;
-        if let Some(lock) = record_lock {
-            lock.commit().await?;
-        }
+        let owner = (
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service_id),
+        );
+        let published = match record_lock {
+            // Written in the lock's own transaction: holding it while the
+            // registry took a second pool connection would wait forever on
+            // a one-connection pool. A refused name records its conflict in
+            // it, so that is committed too.
+            Some(lock) => {
+                let published = temps_dns::DnsRegistry::replace_endpoints_for_owner_in(
+                    &lock, owner.0, owner.1, &drafts,
+                )
+                .await;
+                if published.is_ok()
+                    || matches!(
+                        published,
+                        Err(temps_dns::DnsRegistryError::NameClaimed { .. })
+                    )
+                {
+                    lock.commit().await?;
+                }
+                published
+            }
+            None => {
+                self.dns_registry
+                    .replace_endpoints_for_owner(owner.0, owner.1, &drafts)
+                    .await
+            }
+        };
+        published.map_err(|e| ExternalServiceError::InternalError {
+            reason: format!(
+                "Failed to publish internal DNS record {} for service {} ({}): {}",
+                fqdn, service_id, service.name, e
+            ),
+        })?;
 
         info!(
             service_id,
@@ -450,36 +469,16 @@ impl ExternalServiceManager {
         node_id: i32,
         container_name: &str,
     ) -> Result<Option<String>, ExternalServiceError> {
-        let service_id = service.id;
-        let parameters = self.get_service_parameters(service_id).await?;
-        let stored = parameters
+        let stored = self
+            .get_service_parameters(service.id)
+            .await?
             .get("compute_ip")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|ip| !ip.is_empty())
             .map(str::to_string);
-        // A service with no persisted container name may run under the
-        // legacy name an earlier release used.
-        let legacy = ServiceType::from_str(&service.service_type)
-            .ok()
-            .and_then(|service_type| {
-                super::remote::expected_remote_container_name(
-                    service_id,
-                    &service.name,
-                    service_type,
-                    &parameters,
-                )
-                .ok()
-            })
-            .and_then(|(_, legacy)| legacy);
-        self.live_remote_compute_ip(
-            service_id,
-            node_id,
-            container_name,
-            legacy.as_deref(),
-            stored,
-        )
-        .await
+        self.live_remote_compute_ip(service.id, node_id, container_name, stored)
+            .await
     }
 
     /// How a container running on a **different node** should address this

@@ -2698,13 +2698,13 @@ async fn node_heartbeat(
                 changes.compute_cidr.as_deref(),
                 crate::services::node_service::parse_observed_addresses(&observed),
             );
-            if !parsed.is_empty() {
-                queue.submit(node_id, parsed);
-            }
+            // Even empty: it replaces a report still waiting, so an older
+            // one never runs after it.
+            queue.submit(node_id, parsed);
         }
         if let Err(error) = app_state
             .node_service
-            .follow_member_addresses(node_id, observed)
+            .follow_member_addresses(node_id, changes.compute_cidr.as_deref(), observed)
             .await
         {
             warn!(node_id, %error, "could not follow the node's container overlay addresses");

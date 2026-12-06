@@ -53,12 +53,17 @@ impl StandaloneAddressQueue {
 
     /// Follow `observed` for `node_id` in the background. Returns at once:
     /// starts the node's task when none runs, else leaves `observed` as the
-    /// report it follows next, in place of any older one waiting.
+    /// report it follows next, in place of any older one waiting. An empty
+    /// report still replaces a waiting one (the containers it named were
+    /// stopped since), and starts nothing on its own.
     pub fn submit(&self, node_id: i32, observed: Report) {
         {
             let mut running = lock(&self.running);
             if let Some(waiting) = running.get_mut(&node_id) {
                 *waiting = Some(observed);
+                return;
+            }
+            if observed.is_empty() {
                 return;
             }
             running.insert(node_id, None);
@@ -225,6 +230,27 @@ mod tests {
         queue.submit(4, report("10.0.4.4"));
         settle().await;
         assert_eq!(follower.calls().last(), Some(&report("10.0.4.4")));
+        assert!(lock(&queue.running).is_empty());
+    }
+
+    /// An empty report replaces one still waiting, so the older report
+    /// (naming containers stopped since) is never followed; on an idle node
+    /// it starts nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_report_replaces_a_waiting_one_and_starts_nothing_alone() {
+        let follower = Recording::new(Duration::ZERO);
+        let queue = StandaloneAddressQueue::new(follower.clone());
+        queue.submit(4, report("10.0.4.1"));
+        settle().await;
+        queue.submit(4, report("10.0.4.2"));
+        queue.submit(4, Vec::new());
+        follower.release.notify_one();
+        settle().await;
+        assert_eq!(follower.calls(), vec![report("10.0.4.1"), Vec::new()]);
+
+        queue.submit(5, Vec::new());
+        settle().await;
+        assert_eq!(follower.calls().len(), 2, "nothing started for node 5");
         assert!(lock(&queue.running).is_empty());
     }
 
