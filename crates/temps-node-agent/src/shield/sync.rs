@@ -9,8 +9,10 @@
 //! that revision differs from the loaded one, decodes it off the request
 //! threads, swaps it in, and keeps the response in the data dir so a
 //! restart without the control plane starts with the same lists and keys.
-//! A 404 is a control plane without Shield on workers: nothing is fetched
-//! again until the route snapshot names a revision.
+//! A 404 is a control plane without Shield on workers, and a 403 a node
+//! that takes no public traffic, so the control plane gives it no Shield:
+//! either way nothing is fetched again until the route snapshot names a
+//! revision, which it does once the node serves public traffic.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -111,6 +113,9 @@ pub enum Fetched {
     Unchanged,
     /// The control plane does not run Shield on workers.
     Unsupported,
+    /// This node takes no public traffic, so the control plane gives it no
+    /// Shield.
+    NotServed,
 }
 
 /// Start the snapshot sync and the event uploader for `shield`.
@@ -156,6 +161,10 @@ async fn run(config: ShieldSyncConfig, shield: Arc<WorkerShield>, shutdown: Arc<
                     Fetched::Unsupported => {
                         debug!("the control plane does not run Shield on workers")
                     }
+                    Fetched::NotServed => debug!(
+                        "this node takes no public traffic, so it runs no Shield until the \
+                         routes name a Shield revision"
+                    ),
                 }
                 None
             }
@@ -230,6 +239,9 @@ pub async fn fetch_once(
             return Ok(Fetched::Unchanged);
         }
         StatusCode::NOT_FOUND => return Ok(Fetched::Unsupported),
+        // Asked before the route snapshot said this node serves no public
+        // traffic: not an error to retry every minute.
+        StatusCode::FORBIDDEN => return Ok(Fetched::NotServed),
         status if !status.is_success() => {
             return Err(ShieldFetchError::Status { url, status });
         }
@@ -558,6 +570,55 @@ mod tests {
         assert_eq!(shield.revision(), 0);
         assert!(!shield.has_engine());
         assert!(!dir.path().join(crate::shield::SNAPSHOT_FILE).exists());
+    }
+
+    /// A node with no public traffic is refused the snapshot (403). The sync
+    /// takes that as "no Shield here", not as a failure to retry every
+    /// minute, and fetches again only once the routes name a revision.
+    #[tokio::test]
+    async fn a_node_without_public_traffic_waits_for_the_routes_to_name_a_revision() {
+        let (private_key, public_key) = keypair();
+        let (plane, url) = control_plane(stored_response(5, &public_key)).await;
+        *plane.answer.lock().unwrap() = Answer::Forbidden;
+        let config = sync_config(&url, Some(private_key));
+        let dir = TempDir::new().unwrap();
+        let shield = Arc::new(WorkerShield::new(
+            dir.path().join(crate::shield::SNAPSHOT_FILE),
+        ));
+        assert_eq!(
+            fetch_once(&config, &shield, None).await.unwrap(),
+            Fetched::NotServed
+        );
+        plane.asked.lock().unwrap().clear();
+
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(super::run(
+            config,
+            Arc::clone(&shield),
+            Arc::clone(&shutdown),
+        ));
+        // Past the first two retries a failure would have made.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(
+            plane.asked.lock().unwrap().len(),
+            1,
+            "asked once at startup, never retried"
+        );
+
+        // Public traffic assigned: the routes name a revision, and it loads.
+        *plane.answer.lock().unwrap() = Answer::Snapshot;
+        shield.set_routes(Default::default(), Some(ShieldRef { revision: 5 }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !shield.has_engine() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(shield.has_engine(), "loaded once the routes name it");
+        assert_eq!(shield.revision(), 5);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the sync stops on shutdown")
+            .unwrap();
     }
 
     #[tokio::test]
