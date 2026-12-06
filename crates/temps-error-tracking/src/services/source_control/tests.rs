@@ -163,6 +163,9 @@ pub(crate) struct FakeRepository {
     /// `create_issue` opens the issue, then answers as if the answer was
     /// lost (a timeout after the provider applied it).
     pub lose_create_answer: AtomicBool,
+    /// `find_issue_with_marker` finds nothing, as when the provider has not
+    /// finished applying a create it timed out on.
+    pub hide_from_search: AtomicBool,
     /// Calls to `create_issue` that reached the provider.
     pub create_calls: std::sync::atomic::AtomicUsize,
     pub entered: tokio::sync::Notify,
@@ -248,6 +251,9 @@ impl ProjectSourceControl for FakeRepository {
         _project_id: i32,
         marker: &str,
     ) -> Result<Option<RepositoryIssue>, SourceControlError> {
+        if self.hide_from_search.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let opened = self.opened.lock().expect("lock");
         Ok(opened
             .iter()
@@ -803,6 +809,98 @@ mod database {
             .expect("opened");
         assert!(matches!(outcome, automation::AutoIssueOutcome::Opened(_)));
         assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The provider timed out on a create it went on to apply, and the
+    /// immediate search ran before the issue was listed: the claim stays,
+    /// so the retry finds and links that issue instead of opening another.
+    #[tokio::test]
+    async fn a_create_that_times_out_before_its_issue_is_listed_is_not_repeated() {
+        let test_db = test_db!("ambiguous create, issue listed later");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+
+        let first = service.create_issue(project, group, None, None, None).await;
+        assert!(
+            matches!(
+                first,
+                Err(ErrorTrackingError::SourceControl {
+                    source: SourceControlError::Ambiguous { .. },
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+
+        // The provider has finished; the user asks again.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        let link = service
+            .create_issue(project, group, None, None, None)
+            .await
+            .expect("linked");
+        assert_eq!(link.number, Some(1));
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "one POST");
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+    }
+
+    /// Another server linked its issue and released its claim between this
+    /// one's link check and its claim: the link is seen with the claim
+    /// held, and no second issue is opened.
+    #[tokio::test]
+    async fn a_link_stored_while_the_claim_is_taken_opens_no_second_issue() {
+        let test_db = test_db!("issue linked before the claim");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        // Taking the claim is the moment the other server's link lands.
+        db.execute_unprepared(
+            "CREATE FUNCTION other_server_links() RETURNS trigger AS $$ BEGIN \
+               INSERT INTO error_group_issue_links \
+                 (project_id, error_group_id, provider, repository, number, url, title, state) \
+               VALUES (NEW.project_id, NEW.error_group_id, 'github', 'acme/shop', 7, \
+                       'https://github.com/acme/shop/issues/7', 'TypeError', 'open'); \
+               RETURN NEW; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER other_server_links AFTER INSERT ON error_group_issue_claims \
+               FOR EACH ROW EXECUTE FUNCTION other_server_links();",
+        )
+        .await
+        .expect("trigger");
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        let outcome = service.create_issue(project, group, None, None, None).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(ErrorTrackingError::IssueAlreadyLinked { ref url, .. })
+                    if url == "https://github.com/acme/shop/issues/7"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            0,
+            "nothing posted"
+        );
+        let claims = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_group_issue_claims",
+            ))
+            .await
+            .expect("count")
+            .expect("row")
+            .try_get::<i64>("", "n")
+            .expect("n");
+        assert_eq!(claims, 0, "the claim is released");
     }
 
     #[tokio::test]

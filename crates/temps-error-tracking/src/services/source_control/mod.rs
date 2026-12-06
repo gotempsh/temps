@@ -707,24 +707,8 @@ impl SourceControlService {
         {
             let txn = self.db.begin().await?;
             Self::reserve_link(&txn, group_id).await?;
-            if let Some(row) = txn
-                .query_one(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    "SELECT url FROM error_group_issue_links \
-                     WHERE error_group_id = $1 AND provider = $2 AND repository = $3 \
-                       AND COALESCE(state, 'open') = 'open' ORDER BY id LIMIT 1",
-                    [
-                        group_id.into(),
-                        repository.provider.clone().into(),
-                        repository.repository.clone().into(),
-                    ],
-                ))
-                .await?
-            {
-                return Err(ErrorTrackingError::IssueAlreadyLinked {
-                    group_id,
-                    url: row.try_get("", "url")?,
-                });
+            if let Some(url) = Self::open_link_url(&txn, group_id, &repository).await? {
+                return Err(ErrorTrackingError::IssueAlreadyLinked { group_id, url });
             }
             txn.rollback().await?;
         }
@@ -758,6 +742,13 @@ impl SourceControlService {
                 return Err(ErrorTrackingError::IssueCreationInProgress { group_id });
             }
         }
+        // Another server may have linked its issue and released its claim
+        // after the check above and before this claim was taken: with the
+        // claim held, no link can appear unseen any more.
+        if let Some(url) = Self::open_link_url(self.db.as_ref(), group_id, &repository).await? {
+            self.release_claim(project_id, group_id).await;
+            return Err(ErrorTrackingError::IssueAlreadyLinked { group_id, url });
+        }
         let title = title.unwrap_or_else(|| truncate_chars(&source.title, MAX_ISSUE_TITLE_CHARS));
         let rendered = template::issue_template(self.db.as_ref(), project_id)
             .await?
@@ -779,7 +770,12 @@ impl SourceControlService {
                         issue
                     }
                     Ok(None) => {
-                        self.release_claim(project_id, group_id).await;
+                        // The provider may still be applying the request,
+                        // so its issue need not be listed yet. Keep the
+                        // claim: the next attempt looks for the issue again
+                        // before opening one, and opens one only once the
+                        // claim is stale.
+                        tracing::warn!(project_id, group_id, %error, "Opening an issue looked like it failed and no issue was found yet; keeping the claim");
                         return Err(ErrorTrackingError::SourceControl {
                             project_id,
                             source: error,
@@ -807,6 +803,29 @@ impl SourceControlService {
         tracing::info!(project_id, group_id, number = issue.number, repository = %repository.repository, "Opened an issue for an error group");
         self.store_opened_issue(project_id, group_id, &repository, issue, actor_user_id)
             .await
+    }
+
+    /// The URL of the group's open issue in the repository, if one is linked.
+    async fn open_link_url<C: ConnectionTrait>(
+        db: &C,
+        group_id: i32,
+        repository: &ProjectRepository,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        db.query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT url FROM error_group_issue_links \
+             WHERE error_group_id = $1 AND provider = $2 AND repository = $3 \
+               AND COALESCE(state, 'open') = 'open' ORDER BY id LIMIT 1",
+            [
+                group_id.into(),
+                repository.provider.clone().into(),
+                repository.repository.clone().into(),
+            ],
+        ))
+        .await?
+        .map(|row| row.try_get("", "url"))
+        .transpose()
+        .map_err(Into::into)
     }
 
     /// Claim opening the group's issue, durably.
