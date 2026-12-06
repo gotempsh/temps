@@ -8,8 +8,14 @@
 //! page whatever the export's size, and the next page is read only when the
 //! client has taken the previous one: a slow reader slows the export, never
 //! the server. At most [`MAX_CONCURRENT_EVENT_EXPORTS`] run at once; more
-//! get 429. Breakdowns and funnels are at most 100 rows and are written in
-//! one chunk.
+//! get 429. A client that stops reading loses its slot after
+//! [`EXPORT_STALL_TIMEOUT`], and no export runs longer than
+//! [`EXPORT_DEADLINE`] ([`super::guard`]).
+//!
+//! Before streaming, the events are counted up to `max_rows + 1`, so an
+//! export that `max_rows` cuts short says so: in the `X-Temps-Export-Truncated`
+//! header and in a last row naming where to resume. Breakdowns and funnels
+//! are at most 100 rows and are written in one chunk.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,10 +30,12 @@ use temps_analytics_events::services::{
 use temps_analytics_events::types::{ExportEvent, PropertyBreakdownResponse};
 use temps_analytics_funnels::services::{FunnelFilter, FunnelMetrics, FunnelService};
 use temps_entities::{funnels, projects};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{error, info};
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
 
 use super::csv::{number, write_header, write_row, Cell};
+use super::guard::{ExportLimits, ExportSlot};
+pub use super::guard::{EXPORT_DEADLINE, EXPORT_STALL_TIMEOUT};
 use super::types::*;
 use crate::common::TimeWindow;
 use crate::error::InsightsError;
@@ -39,7 +47,13 @@ pub type CsvStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + 
 pub struct CsvExport {
     pub file_name: String,
     pub body: CsvStream,
+    /// For an event export, whether `max_rows` leaves matching events out;
+    /// `None` for exports that are never cut.
+    pub truncated: Option<bool>,
 }
+
+/// First cell of the row that ends an export `max_rows` cut short.
+pub const TRUNCATED_MARKER: &str = "#truncated";
 
 pub const EVENT_COLUMNS: [&str; 20] = [
     "id",
@@ -69,6 +83,7 @@ pub struct ExportService {
     events: Arc<dyn AnalyticsEvents>,
     funnels: Arc<FunnelService>,
     running: Arc<Semaphore>,
+    limits: ExportLimits,
 }
 
 impl ExportService {
@@ -82,7 +97,21 @@ impl ExportService {
             events,
             funnels,
             running: Arc::new(Semaphore::new(MAX_CONCURRENT_EVENT_EXPORTS)),
+            limits: ExportLimits::default(),
         }
+    }
+
+    /// Shorter stall timeout and deadline, for tests.
+    pub fn with_limits(
+        mut self,
+        stall_timeout: std::time::Duration,
+        deadline: std::time::Duration,
+    ) -> Self {
+        self.limits = ExportLimits {
+            stall_timeout,
+            deadline,
+        };
+        self
     }
 
     /// A missing project is a 404, not an empty file.
@@ -141,15 +170,13 @@ impl ExportService {
             ));
         }
         self.ensure_project(project_id).await?;
-        let permit = self
-            .running
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| InsightsError::Busy {
+        let slot = ExportSlot::acquire(&self.running, project_id, self.limits).ok_or(
+            InsightsError::Busy {
                 project_id,
                 operation: "Event export",
                 limit: MAX_CONCURRENT_EVENT_EXPORTS,
-            })?;
+            },
+        )?;
         let spec = EventPageSpec {
             scope: AnalyticsScope::project(project_id).with_environment(query.environment_id),
             start: window.start,
@@ -159,21 +186,31 @@ impl ExportService {
             after: None,
             limit: page_rows(0, max_rows),
         };
+        let dependency = |operation: &str, e: temps_analytics_events::services::EventsError| {
+            InsightsError::Dependency {
+                project_id,
+                service: "Analytics events",
+                operation: operation.into(),
+                reason: e.to_string(),
+            }
+        };
+        let matching = self
+            .events
+            .count_event_pages(spec.clone(), max_rows.saturating_add(1))
+            .await
+            .map_err(|e| dependency("count the events to export", e))?;
+        let truncated = matching > max_rows;
         let first = self
             .events
             .query_event_page(spec.clone())
             .await
-            .map_err(|e| InsightsError::Dependency {
-                project_id,
-                service: "Analytics events",
-                operation: "export events".into(),
-                reason: e.to_string(),
-            })?;
+            .map_err(|e| dependency("export events", e))?;
         info!(
             project_id,
             start = %window.start,
             end = %window.end,
             max_rows,
+            truncated,
             "Event export started"
         );
         let state = EventStream {
@@ -183,8 +220,10 @@ impl ExportService {
             sent: 0,
             pending: Some(first),
             header: true,
+            truncated,
             done: false,
-            _permit: permit,
+            slot,
+            limits: self.limits,
         };
         Ok(CsvExport {
             file_name: format!(
@@ -193,6 +232,7 @@ impl ExportService {
                 window.end.format("%Y%m%d")
             ),
             body: Box::pin(stream::unfold(state, EventStream::next)),
+            truncated: Some(truncated),
         })
     }
 
@@ -242,6 +282,7 @@ impl ExportService {
                 window.end.format("%Y%m%d")
             ),
             body: one_chunk(breakdown_csv(&response)),
+            truncated: None,
         })
     }
 
@@ -293,6 +334,7 @@ impl ExportService {
                 window.end.format("%Y%m%d")
             ),
             body: one_chunk(funnel_csv(&metrics)),
+            truncated: None,
         })
     }
 }
@@ -317,9 +359,13 @@ struct EventStream {
     /// The page read before the response started.
     pending: Option<Vec<ExportEvent>>,
     header: bool,
+    /// `max_rows` leaves matching events out: end with a marker row.
+    truncated: bool,
     done: bool,
-    /// Held until the stream is dropped: finished, failed or disconnected.
-    _permit: OwnedSemaphorePermit,
+    /// Held until the stream is dropped (finished, failed or disconnected)
+    /// or the watchdog takes it back.
+    slot: Arc<ExportSlot>,
+    limits: ExportLimits,
 }
 
 impl EventStream {
@@ -327,11 +373,30 @@ impl EventStream {
         if self.done {
             return None;
         }
+        self.slot.touch();
+        if let Some(expiry) = self.slot.expired() {
+            self.done = true;
+            return Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "event export for project {} ended after {} rows: {}",
+                        self.spec.scope.project_id,
+                        self.sent,
+                        expiry.describe(self.limits)
+                    ),
+                )),
+                self,
+            ));
+        }
         let page = match self.pending.take() {
             Some(page) => page,
             None => {
                 self.spec.limit = page_rows(self.sent, self.max_rows);
-                match self.events.query_event_page(self.spec.clone()).await {
+                self.slot.set_reading(true);
+                let read = self.events.query_event_page(self.spec.clone()).await;
+                self.slot.set_reading(false);
+                match read {
                     Ok(page) => page,
                     Err(e) => {
                         error!(
@@ -363,15 +428,41 @@ impl EventStream {
         self.sent += page.len() as u64;
         self.spec.after = page.last().map(|e| (e.timestamp, e.id));
         if (page.len() as u32) < self.spec.limit || self.sent >= self.max_rows {
-            info!(
-                project_id = self.spec.scope.project_id,
-                rows = self.sent,
-                "Event export finished"
-            );
+            if self.truncated && self.sent >= self.max_rows {
+                write_truncation(&mut out, self.max_rows, self.spec.after);
+                warn!(
+                    project_id = self.spec.scope.project_id,
+                    rows = self.sent,
+                    "Event export cut at max_rows; more events match"
+                );
+            } else {
+                info!(
+                    project_id = self.spec.scope.project_id,
+                    rows = self.sent,
+                    "Event export finished"
+                );
+            }
             self.done = true;
         }
         Some((Ok(Bytes::from(out)), self))
     }
+}
+
+/// The last row of an export `max_rows` cut short: what happened and where
+/// to resume. Only the first cell is filled, so it never parses as an event.
+fn write_truncation(out: &mut String, max_rows: u64, last: Option<(DateTime<Utc>, i64)>) {
+    let resume = match last {
+        Some((timestamp, id)) => format!(
+            "; export again with start={} and skip ids up to {id} at that timestamp",
+            timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)
+        ),
+        None => String::new(),
+    };
+    let text =
+        format!("{TRUNCATED_MARKER}: stopped at max_rows={max_rows}, more events match{resume}");
+    let mut cells = vec![Cell::Text(&text)];
+    cells.extend((1..EVENT_COLUMNS.len()).map(|_| Cell::Empty));
+    write_row(out, &cells);
 }
 
 pub fn write_event(out: &mut String, e: &ExportEvent) {

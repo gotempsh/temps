@@ -48,9 +48,18 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         )
 }
 
+/// Whether `max_rows` left matching events out of an event export.
+pub const TRUNCATED_HEADER: &str = "x-temps-export-truncated";
+
 fn csv_response(export: CsvExport) -> Response {
     let mut response = Body::from_stream(export.body).into_response();
     let headers = response.headers_mut();
+    if let Some(truncated) = export.truncated {
+        headers.insert(
+            TRUNCATED_HEADER,
+            HeaderValue::from_static(if truncated { "true" } else { "false" }),
+        );
+    }
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
@@ -73,16 +82,20 @@ fn csv_response(export: CsvExport) -> Response {
 ///
 /// One row per event, oldest first, in pages of 5,000, over at most 366
 /// days (default the last 30) and at most `max_rows` events (default and
-/// most 1,000,000). If the file has exactly `max_rows` rows, more events
-/// remain: export again from the last row's timestamp. Columns: id,
+/// most 1,000,000). When `max_rows` leaves matching events out, the
+/// `X-Temps-Export-Truncated` header is `true` and the last row's first
+/// cell starts with `#truncated` and names the timestamp and id to resume
+/// from; otherwise the header is `false`. Columns: id,
 /// timestamp, environment_id, session_id, visitor_id, event_type,
 /// event_name, pathname, page_title, referrer_hostname, channel,
 /// utm_source, utm_medium, utm_campaign, browser, operating_system,
 /// device_type, country, language, properties (JSON). Query strings, full
 /// URLs and user agents are left out. Text a spreadsheet would run as a
 /// formula is prefixed with `'`. Two exports run at once per server; a
-/// third gets 429. A failure after the first page ends the body early
-/// instead of finishing it. Example:
+/// third gets 429. A client that takes no data for 60 seconds, or an
+/// export running over 30 minutes, is cut off and frees its slot. A
+/// failure after the first page ends the body early instead of finishing
+/// it. Example:
 /// `GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.
 #[utoipa::path(
     tag = "Insights",
@@ -91,12 +104,13 @@ fn csv_response(export: CsvExport) -> Response {
     operation_id = "export_events_csv",
     params(("project_id" = i32, Path, description = "Project ID"), EventExportQuery),
     responses(
-        (status = 200, description = "The events, as CSV", content_type = "text/csv", body = String),
+        (status = 200, description = "The events, as CSV", content_type = "text/csv", body = String,
+            headers(("X-Temps-Export-Truncated" = String, description = "`true` when max_rows left matching events out (the last row is then a `#truncated` marker), else `false`"))),
         (status = 400, description = "Invalid window, max_rows or event_name"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "Project not found"),
-        (status = 429, description = "Two event exports are already running on this server"),
+        (status = 429, description = "Two event exports are already running on this server; a stalled one frees its slot within a minute"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -275,5 +289,24 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body["detail"].as_str().unwrap().contains("max_rows"));
+    }
+
+    #[test]
+    fn an_event_export_says_whether_max_rows_cut_it() {
+        let export = |truncated| super::CsvExport {
+            file_name: "events-1.csv".into(),
+            body: Box::pin(futures_util::stream::empty()),
+            truncated,
+        };
+        let header = |truncated| {
+            super::csv_response(export(truncated))
+                .headers()
+                .get(super::TRUNCATED_HEADER)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        assert_eq!(header(Some(true)).as_deref(), Some("true"));
+        assert_eq!(header(Some(false)).as_deref(), Some("false"));
+        // Breakdowns and funnels are never cut and carry no header.
+        assert_eq!(header(None), None);
     }
 }

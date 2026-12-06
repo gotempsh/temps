@@ -446,9 +446,19 @@ its method and a stable hash, never by its path.
   unreachable store is a Problem; a later failure ends the body early. The
   next page is read only once the client has taken the previous one, so
   memory holds one page and a slow reader slows only its own export. Two
-  event exports run at once per server; a third gets 429. Query strings,
-  full URLs and user agents are not exported, and text a spreadsheet would
-  run as a formula is prefixed with `'`. Breakdowns (at most 100 values)
+  event exports run at once per server; a third gets 429. A client that
+  takes no chunk for 60 seconds without disconnecting, or an export running
+  over 30 minutes, is cut off by a watchdog that frees the slot at once (the
+  body then ends with an error); a disconnect frees it when the stream is
+  dropped. Time spent reading a page from storage does not count as the
+  client's stall. Before streaming, the matching events are counted up to
+  `max_rows + 1` (`AnalyticsEvents::count_event_pages`, both backends), so
+  an export `max_rows` cuts short says so: `X-Temps-Export-Truncated: true`
+  and a last row whose first cell starts with `#truncated` and names the
+  timestamp and id to resume after. Query strings, full URLs and user
+  agents are not exported, and text a spreadsheet would run as a formula
+  (leading `=`, `+`, `-`, `@`, tab, carriage return or line feed) is
+  prefixed with `'`. Breakdowns (at most 100 values)
   and funnels are written in one chunk; a funnel is checked to belong to
   the project before its metrics are read. The exports are not offered to
   the assistant.

@@ -4,6 +4,7 @@
 //! CSV export (ADR-126 D10): events, a breakdown and a funnel, streamed.
 
 pub mod csv;
+pub mod guard;
 pub mod service;
 pub mod types;
 

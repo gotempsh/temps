@@ -12,7 +12,7 @@ use temps_analytics_events::services::AnalyticsEventsService;
 use temps_analytics_funnels::services::FunnelService;
 use temps_entities::{funnel_steps, funnels};
 
-use super::service::{CsvExport, ExportService};
+use super::service::{CsvExport, ExportService, TRUNCATED_MARKER};
 use super::types::*;
 use crate::error::InsightsError;
 use crate::persons::db_tests::{create_event, create_project, create_visitor, test_db};
@@ -95,14 +95,32 @@ async fn events_stream_oldest_first_and_stop_at_max_rows() {
         "no full URL or host is exported"
     );
 
-    let capped = text(
-        service
-            .events(project_id, &events_query(Some(2)), Utc::now())
-            .await
-            .expect("capped"),
-    )
-    .await;
-    assert_eq!(capped.lines().count(), 3, "{capped}");
+    let capped = service
+        .events(project_id, &events_query(Some(2)), Utc::now())
+        .await
+        .expect("capped");
+    assert_eq!(capped.truncated, Some(true), "a third event is left out");
+    let capped = text(capped).await;
+    let lines: Vec<&str> = capped.lines().collect();
+    assert_eq!(lines.len(), 4, "header, two events, the marker: {capped}");
+    assert!(lines[2].contains(",signup,"), "{capped}");
+    let second_id = lines[2].split(',').next().expect("id");
+    assert!(
+        lines[3].starts_with(&format!("\"{TRUNCATED_MARKER}: stopped at max_rows=2"))
+            && lines[3].contains(&format!("skip ids up to {second_id} ")),
+        "the marker names where to resume: {}",
+        lines[3]
+    );
+
+    // Exactly as many events as max_rows: complete, no marker.
+    let exact = service
+        .events(project_id, &events_query(Some(3)), Utc::now())
+        .await
+        .expect("exact");
+    assert_eq!(exact.truncated, Some(false));
+    let exact = text(exact).await;
+    assert_eq!(exact.lines().count(), 4, "{exact}");
+    assert!(!exact.contains(TRUNCATED_MARKER), "{exact}");
 
     let signups = text(
         service
@@ -245,4 +263,62 @@ async fn a_funnel_of_another_project_is_not_found_and_an_own_one_exports() {
     assert!(lines[0].starts_with("step,step_name,completions"), "{csv}");
     assert_eq!(lines.len(), 3, "{csv}");
     assert!(lines[1].starts_with("1,page_view,"), "{csv}");
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_loses_its_export_slot() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, env) = create_project(db.as_ref(), "export-stall").await;
+    let visitor = create_visitor(db.as_ref(), project_id, env, "v-s", None, None, 1).await;
+    for hours in [3, 2] {
+        create_event(
+            db.as_ref(),
+            project_id,
+            env,
+            visitor,
+            "page_view",
+            None,
+            "/",
+            "Firefox",
+            hours,
+        )
+        .await;
+    }
+    let service = service(&db).with_limits(
+        std::time::Duration::from_millis(150),
+        std::time::Duration::from_secs(60),
+    );
+    // Two clients start downloads and never read them, nor disconnect.
+    let stalled = service
+        .events(project_id, &events_query(Some(1)), Utc::now())
+        .await
+        .expect("first");
+    let _also_stalled = service
+        .events(project_id, &events_query(Some(1)), Utc::now())
+        .await
+        .expect("second");
+    assert!(matches!(
+        service
+            .events(project_id, &events_query(None), Utc::now())
+            .await,
+        Err(InsightsError::Busy { .. })
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let csv = text(
+        service
+            .events(project_id, &events_query(None), Utc::now())
+            .await
+            .expect("the stalled exports freed their slots"),
+    )
+    .await;
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    // The stalled body ends with an error instead of resuming.
+    let mut body = stalled.body;
+    let first = body.next().await.expect("an item");
+    let error = first.expect_err("a stalled export is cut off");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert!(body.next().await.is_none());
 }

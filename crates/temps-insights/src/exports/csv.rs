@@ -5,8 +5,9 @@
 //!
 //! Most exported text is written by whoever sends events (paths, titles,
 //! event names, properties), so a text cell that a spreadsheet would read as
-//! a formula (`=`, `+`, `-`, `@`, tab, carriage return) is prefixed with `'`
-//! and kept as text.
+//! a formula (`=`, `+`, `-`, `@`, tab, carriage return, line feed) is
+//! prefixed with `'` and kept as text: some spreadsheets skip a leading line
+//! break and then read what follows as a formula.
 
 /// One cell.
 pub enum Cell<'a> {
@@ -52,7 +53,7 @@ pub fn write_header(out: &mut String, names: &[&str]) {
 }
 
 fn write_text(out: &mut String, text: &str) {
-    let formula = text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text);
+    let formula = text.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) && !is_number(text);
     let quote = formula || text.contains([',', '"', '\n', '\r']);
     if quote {
         out.push('"');
@@ -113,6 +114,9 @@ mod tests {
         for formula in ["+1+1", "-cmd", "@SUM(A1)", "\tx"] {
             assert!(row(&[Cell::Text(formula)]).starts_with("\"'"), "{formula}");
         }
+        // A leading line break hides the formula after it from a naive check.
+        assert_eq!(row(&[Cell::Text("\n=1+1")]), "\"'\n=1+1\"\r\n");
+        assert_eq!(row(&[Cell::Text("\r=1+1")]), "\"'\r=1+1\"\r\n");
         // Negative numbers stay numbers.
         assert_eq!(row(&[Cell::Plain("-1.5".into())]), "-1.5\r\n");
         assert_eq!(row(&[Cell::Text("-inf")]), "\"'-inf\"\r\n");

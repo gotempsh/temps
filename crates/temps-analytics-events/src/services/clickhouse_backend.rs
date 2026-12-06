@@ -1098,6 +1098,39 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .collect())
     }
 
+    async fn count_event_pages(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+        cap: u64,
+    ) -> Result<u64, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        let count = self
+            .client
+            .query(
+                "SELECT count() FROM ( \
+                     SELECT 1 FROM events FINAL \
+                     WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                       AND timestamp < fromUnixTimestamp64Milli(?) \
+                       AND (? = 0 OR environment_id = ?) AND (? = 0 OR event_name = ?) \
+                       AND (? = 1 OR is_crawler = 0) \
+                     LIMIT ? \
+                 )",
+            )
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.start))
+            .bind(to_unix_milli(q.end))
+            .bind(i32::from(q.scope.environment_id.is_some()))
+            .bind(q.scope.environment_id.unwrap_or(0))
+            .bind(i32::from(q.event_name.is_some()))
+            .bind(q.event_name.clone().unwrap_or_default())
+            .bind(i32::from(q.include_crawlers))
+            .bind(cap)
+            .fetch_one::<u64>()
+            .await
+            .map_err(|e| ch_err("count_event_pages", e))?;
+        Ok(count)
+    }
+
     async fn query_event_page(
         &self,
         q: crate::services::queries::EventPageSpec,
@@ -3019,7 +3052,8 @@ mod tests {
     #[tokio::test]
     async fn ch_event_pages_match_the_timescale_export() {
         use crate::services::events_service::tests::{
-            all_event_pages, assert_event_page_expectations, EVENT_PAGE_SEED,
+            all_event_pages, assert_event_count_expectations, assert_event_page_expectations,
+            EVENT_PAGE_SEED,
         };
         use crate::services::queries::EventPageSpec;
         let Some((backend, client, _container)) = setup_clickhouse().await else {
@@ -3065,6 +3099,7 @@ mod tests {
         let all = all_event_pages(&backend, spec(None)).await;
         let page_views = all_event_pages(&backend, spec(Some("page_view"))).await;
         assert_event_page_expectations(&all, &page_views);
+        assert_event_count_expectations(&backend, spec(None), spec(Some("page_view"))).await;
     }
 
     /// Same seed and expectations as

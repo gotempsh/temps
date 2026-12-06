@@ -2853,6 +2853,44 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
             .collect())
     }
 
+    async fn count_event_pages(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+        cap: u64,
+    ) -> Result<u64, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            n: i64,
+        }
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT COUNT(*)::bigint AS n FROM (
+                SELECT 1 FROM events e
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND ($5::text IS NULL OR e.event_name = $5)
+                  AND ($6 OR e.is_crawler = false)
+                LIMIT $7
+            ) capped
+            "#,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                cap.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(0, |r| r.n.max(0) as u64))
+    }
+
     async fn query_retention(
         &self,
         q: crate::services::queries::RetentionSpec,
@@ -7693,6 +7731,30 @@ pub(crate) mod tests {
         assert!(all[1].id < all[2].id, "ties are ordered by id");
     }
 
+    /// What both backends must count for [`EVENT_PAGE_SEED`]: four events,
+    /// three page views, and never more than the cap.
+    pub(crate) async fn assert_event_count_expectations(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        all: crate::services::queries::EventPageSpec,
+        page_views: crate::services::queries::EventPageSpec,
+    ) {
+        assert_eq!(
+            events
+                .count_event_pages(all.clone(), 100)
+                .await
+                .expect("count"),
+            4
+        );
+        assert_eq!(events.count_event_pages(all, 3).await.expect("count"), 3);
+        assert_eq!(
+            events
+                .count_event_pages(page_views, 100)
+                .await
+                .expect("count"),
+            3
+        );
+    }
+
     pub(crate) const RETENTION_SEED: [(u8, &str, i64, bool, Option<&str>); 9] = [
         (1, "page_view", 1, false, None),
         (1, "flag_exposure", 1, false, Some("test")),
@@ -7826,6 +7888,7 @@ pub(crate) mod tests {
         let all = all_event_pages(&service, spec(None)).await;
         let page_views = all_event_pages(&service, spec(Some("page_view"))).await;
         assert_event_page_expectations(&all, &page_views);
+        assert_event_count_expectations(&service, spec(None), spec(Some("page_view"))).await;
 
         let with_crawlers = all_event_pages(
             &service,
