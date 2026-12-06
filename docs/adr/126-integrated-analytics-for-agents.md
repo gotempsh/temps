@@ -448,7 +448,9 @@ its method and a stable hash, never by its path.
   runs. Windows are relative (`window_days`, `window_hours`), and each
   response carries `run_operation_id` and `run_path`, that endpoint's GET
   path with the window resolved to the time of the response. Results are
-  never stored. Names are unique per project; a project keeps at most 500.
+  never stored. Names are unique per project; a project keeps at most 500,
+  counted and inserted under a per-project advisory lock so concurrent
+  creates cannot pass the cap.
 - **CSV export:** breakdowns, event lists and funnels, streamed in pages of
   5,000 rows, bounded by a period of at most 366 days and at most 1,000,000
   rows, with the permission of the view it exports.

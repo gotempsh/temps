@@ -204,3 +204,62 @@ async fn a_missing_project_is_reported_as_such() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn concurrent_creates_never_keep_more_than_the_cap() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, _) = create_project(db.as_ref(), "saved-cap").await;
+    let below = MAX_SAVED_INSIGHTS_PER_PROJECT - 1;
+    db.execute_unprepared(&format!(
+        "INSERT INTO saved_insights (project_id, name, kind, definition, created_at, updated_at) \
+         SELECT {project_id}, 'seed ' || n, 'what_changed', \
+                '{{\"kind\":\"what_changed\",\"metric\":\"visitors\"}}'::jsonb, now(), now() \
+         FROM generate_series(1, {below}) n"
+    ))
+    .await
+    .expect("seed");
+    let service = Arc::new(SavedInsightService::new(db.clone()));
+    // Twenty creates race for the one free place.
+    let tasks: Vec<_> = (0..20)
+        .map(|n| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .create(
+                        project_id,
+                        what_changed(&format!("race {n}")),
+                        None,
+                        Utc::now(),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    let mut created = 0;
+    for task in tasks {
+        match task.await.expect("task") {
+            Ok(_) => created += 1,
+            Err(InsightsError::Conflict { message, .. }) => {
+                assert!(message.contains("the most allowed"), "{message}")
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(created, 1, "exactly one create takes the last place");
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT COUNT(*)::bigint AS n FROM saved_insights WHERE project_id = {project_id}"
+            ),
+        ))
+        .await
+        .expect("count")
+        .expect("row")
+        .try_get::<i64>("", "n")
+        .expect("n");
+    assert_eq!(kept as u64, MAX_SAVED_INSIGHTS_PER_PROJECT);
+}

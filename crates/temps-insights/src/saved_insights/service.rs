@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, Statement,
+    TransactionTrait,
 };
 use temps_entities::saved_insights;
 use tracing::info;
@@ -23,6 +24,11 @@ use crate::common::{normalize_page, url_encode};
 use crate::error::InsightsError;
 use crate::impact::ChangeKind;
 use crate::retention::RetentionSplitKind;
+
+/// First key of the transaction-scoped advisory lock that serialises
+/// creates in one project (the second key is the project id), so two
+/// concurrent creates cannot both see room under the cap.
+const CREATE_LOCK_CLASS: i32 = 0x7369_6e73; // "sins"
 
 /// Longest event name or flag key a definition may carry.
 const MAX_KEY_CHARS: usize = 200;
@@ -111,9 +117,26 @@ impl SavedInsightService {
         let name = validate_name(project_id, &request.name)?;
         let description = validate_description(project_id, request.description)?;
         validate(project_id, &request.definition)?;
+        let definition = definition_json(project_id, &request.definition)?;
+        // Count and insert under one per-project lock: checked apart, two
+        // creates at 499 would both see room and keep 501.
+        let txn = self.db.begin().await.map_err(InsightsError::db(
+            project_id,
+            "begin creating a saved insight",
+        ))?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1, $2)",
+            [CREATE_LOCK_CLASS.into(), project_id.into()],
+        ))
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            "lock saved insights for create",
+        ))?;
         let existing = saved_insights::Entity::find()
             .filter(saved_insights::Column::ProjectId.eq(project_id))
-            .count(self.db.as_ref())
+            .count(&txn)
             .await
             .map_err(InsightsError::db(project_id, "count saved insights"))?;
         if existing >= MAX_SAVED_INSIGHTS_PER_PROJECT {
@@ -125,7 +148,6 @@ impl SavedInsightService {
                 ),
             });
         }
-        let definition = definition_json(project_id, &request.definition)?;
         let model = saved_insights::ActiveModel {
             project_id: Set(project_id),
             name: Set(name.clone()),
@@ -137,9 +159,12 @@ impl SavedInsightService {
             updated_at: Set(now),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await
         .map_err(|e| write_error(project_id, &name, "create saved insight", e))?;
+        txn.commit()
+            .await
+            .map_err(InsightsError::db(project_id, "commit a saved insight"))?;
         info!(
             project_id,
             saved_insight_id = model.id,
