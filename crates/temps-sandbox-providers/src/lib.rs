@@ -1572,6 +1572,20 @@ pub trait SandboxProvider: Send + Sync {
         DefaultResourceLimits::default()
     }
 
+    /// The `TEMPS_API_URL` of a sandbox created on `node_id` (`None` = this
+    /// host) with `backend` (`None` = the host default), when the backend
+    /// gives its sandboxes a route of their own to the Temps API. `None`
+    /// when it does not: the sandbox then reaches the API as a deployed
+    /// container does, at the workload API URL.
+    fn temps_api_url(
+        &self,
+        node_id: Option<i32>,
+        backend: Option<SandboxBackend>,
+    ) -> Option<String> {
+        let _ = (node_id, backend);
+        None
+    }
+
     /// Open a bidirectional channel to the sandbox's PTY agent (ADR-008).
     ///
     /// Powers interactive terminals: the caller speaks the agent's framed

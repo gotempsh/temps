@@ -502,6 +502,21 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         self.local.default_resource_limits(backend)
     }
 
+    /// Only this host's sandboxes: the relays that reach the control plane
+    /// from inside a sandbox are not verified from worker nodes yet
+    /// (ADR-048 §6), so a worker's sandbox reaches the API as a deployed
+    /// container on that worker does.
+    fn temps_api_url(
+        &self,
+        node_id: Option<i32>,
+        backend: Option<SandboxBackend>,
+    ) -> Option<String> {
+        match node_id {
+            None => self.local.temps_api_url(None, backend),
+            Some(_) => None,
+        }
+    }
+
     async fn attach_pty(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {
         self.owner_of(handle).await?.attach_pty(handle).await
     }

@@ -1679,6 +1679,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         created_at: now,
         updated_at: now,
         created_by: None,
+        sandbox_id: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
