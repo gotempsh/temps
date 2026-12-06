@@ -284,6 +284,13 @@ impl ExternalServiceManager {
             .filter(|ip| !ip.is_empty())
         {
             inferred.insert("compute_ip".to_string(), compute_ip.to_string());
+            // Observed now: a heartbeat report received before this
+            // (re)create, still waiting to be followed, is older and does
+            // not move it back.
+            inferred.insert(
+                super::service_addresses::COMPUTE_IP_OBSERVED_AT.to_string(),
+                super::service_addresses::observed_at_parameter(Utc::now()),
+            );
         }
         inferred.insert(
             "container_name".to_string(),

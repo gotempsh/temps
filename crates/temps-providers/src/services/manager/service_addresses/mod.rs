@@ -28,7 +28,7 @@
 
 use crate::externalsvc::ServiceType;
 use crate::services::*;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -48,6 +48,26 @@ const LIVE_ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The parameter a worker service's overlay address is stored under.
 const COMPUTE_IP: &str = "compute_ip";
+
+/// The parameter holding when the stored overlay address was observed
+/// (RFC 3339): a heartbeat report or an agent's answer from before it never
+/// replaces it.
+pub(super) const COMPUTE_IP_OBSERVED_AT: &str = "compute_ip_observed_at";
+
+/// `at` as stored in [`COMPUTE_IP_OBSERVED_AT`].
+pub(super) fn observed_at_parameter(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// When the stored overlay address was observed; `None` for one stored
+/// before observations were dated (any observation may replace it).
+fn stored_observed_at(parameters: &HashMap<String, serde_json::Value>) -> Option<DateTime<Utc>> {
+    parameters
+        .get(COMPUTE_IP_OBSERVED_AT)
+        .and_then(|v| v.as_str())
+        .and_then(|at| DateTime::parse_from_rfc3339(at.trim()).ok())
+        .map(|at| at.with_timezone(&Utc))
+}
 
 /// The address `observed` reports for `container_name`, when it differs from
 /// the stored address or from any published record of the service. `None`
@@ -97,7 +117,11 @@ async fn node_compute_cidr<C: sea_orm::ConnectionTrait>(
     conn: &C,
     node_id: i32,
 ) -> Result<Option<String>, sea_orm::DbErr> {
+    // `FOR SHARE`: a reallocation of the node's subnet waits until the
+    // address checked against it is stored or published, and the next
+    // check sees the new subnet.
     Ok(temps_entities::nodes::Entity::find_by_id(node_id)
+        .lock_shared()
         .one(conn)
         .await?
         .and_then(|node| node.compute_cidr))
@@ -257,8 +281,8 @@ impl ExternalServiceManager {
     ///
     /// Only `container_name` is asked: the agent's status call does not
     /// prove a container is this service's, so a container answering to a
-    /// legacy bare name is never trusted here (heartbeat reports, which
-    /// list only Temps-managed containers, still follow one).
+    /// legacy bare name is never trusted (nor is one in a heartbeat report,
+    /// see [`Self::follow_standalone_service_addresses`]).
     ///
     /// The moved address is stored only if the stored one is still the
     /// `stored` read before asking, and only inside the node's overlay
@@ -286,6 +310,7 @@ impl ExternalServiceManager {
         let Ok(Some(live)) = tokio::time::timeout(LIVE_ADDRESS_TIMEOUT, live).await else {
             return Ok(stored);
         };
+        let observed_at = Utc::now();
         if stored.as_deref() == Some(live.as_str()) {
             return Ok(stored);
         }
@@ -299,7 +324,7 @@ impl ExternalServiceManager {
              the one it holds before publishing its record"
         );
         let now = self
-            .store_compute_ip_if(service_id, Some(stored.as_deref()), &live)
+            .store_compute_ip_if(service_id, Some(stored.as_deref()), &live, observed_at)
             .await?;
         if now.as_deref() != Some(live.as_str()) {
             info!(
@@ -322,21 +347,26 @@ impl ExternalServiceManager {
     /// meanwhile is kept rather than overwritten with the copy read before.
     ///
     /// Only when the stored address is still `expected` (`Some(None)`: none stored) under the row lock; `None`
-    /// stores unconditionally. Returns the address stored once it is done:
-    /// `ip`, or the one found when it was not `expected`, or when `ip` is
-    /// outside the overlay subnet of the service's node (logged): every
-    /// stored address of a worker service passes that check here.
+    /// skips that check. Never over an address observed after `observed_at`
+    /// (when `ip` was seen on the container): a heartbeat report that waited
+    /// in its queue while a newer address was stored is older than it, and
+    /// is not stored over it. Returns the address stored once it is done:
+    /// `ip`, or the one found when it was not `expected` or was observed
+    /// later, or when `ip` is outside the overlay subnet of the service's
+    /// node (logged): every stored address of a worker service passes that
+    /// check here.
     pub(super) async fn store_compute_ip_if(
         &self,
         service_id: i32,
         expected: Option<Option<&str>>,
         ip: &str,
+        observed_at: DateTime<Utc>,
     ) -> Result<Option<String>, ExternalServiceError> {
         const OPERATION: &str = "storing the overlay address of";
         let txn = begin_bounded_transaction(&self.db, service_id, OPERATION, SERVICE_LOCK_TIMEOUT)
             .await?;
         let stored = match self
-            .store_compute_ip_in_transaction(service_id, expected, ip, &txn)
+            .store_compute_ip_in_transaction(service_id, expected, ip, observed_at, &txn)
             .await
         {
             Ok(stored) => stored,
@@ -359,6 +389,7 @@ impl ExternalServiceManager {
         service_id: i32,
         expected: Option<Option<&str>>,
         ip: &str,
+        observed_at: DateTime<Utc>,
         txn: &sea_orm::DatabaseTransaction,
     ) -> Result<Option<String>, ExternalServiceError> {
         let current = external_services::Entity::find_by_id(service_id)
@@ -369,6 +400,19 @@ impl ExternalServiceManager {
         let mut parameters = self.parameters_of(&current)?;
         let found = stored_compute_ip(&parameters);
         if expected.is_some_and(|expected| expected != found.as_deref()) {
+            return Ok(found);
+        }
+        if let Some(newer) = stored_observed_at(&parameters).filter(|at| *at > observed_at) {
+            if found.as_deref() != Some(ip) {
+                info!(
+                    service_id,
+                    address = %ip,
+                    observed_at = %observed_at,
+                    stored = ?found,
+                    stored_observed_at = %newer,
+                    "kept the overlay address observed later than this one"
+                );
+            }
             return Ok(found);
         }
         if let Some(node_id) = current.node_id {
@@ -388,6 +432,10 @@ impl ExternalServiceManager {
         parameters.insert(
             COMPUTE_IP.to_string(),
             serde_json::Value::String(ip.to_string()),
+        );
+        parameters.insert(
+            COMPUTE_IP_OBSERVED_AT.to_string(),
+            serde_json::Value::String(observed_at_parameter(observed_at)),
         );
         let encrypted = self.encrypt_parameters(&parameters)?;
         let mut update: external_services::ActiveModel = current.into();
@@ -415,10 +463,15 @@ impl ExternalServiceManager {
     /// `on_moved` is handed each move as soon as its record is written,
     /// before the next service is followed, so a move outlives a follow cut
     /// short after it.
+    ///
+    /// `observed_at` is when the report was received: an address stored
+    /// from a later observation (an agent asked after it, a recreate) is
+    /// not replaced by it.
     pub async fn follow_standalone_service_addresses(
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
+        observed_at: DateTime<Utc>,
         on_moved: &(dyn Fn(&ServiceAddressDrift) + Send + Sync),
     ) -> Result<Vec<ServiceAddressDrift>, ExternalServiceError> {
         if observed.is_empty() {
@@ -437,15 +490,12 @@ impl ExternalServiceManager {
         let mut reported = Vec::new();
         for service in services {
             match self.container_and_stored_address(&service) {
-                Ok((canonical, legacy, stored)) => {
-                    // The legacy name only when the canonical container is
-                    // not on the report, as the lifecycle resolves it.
-                    let container_name = if observed.contains_key(canonical.as_str()) {
-                        Some(canonical)
-                    } else {
-                        legacy.filter(|legacy| observed.contains_key(legacy.as_str()))
-                    };
-                    if let Some(container_name) = container_name {
+                // Only the persisted or canonical name. A container under the
+                // legacy bare name is not followed: the report says only that
+                // it is Temps-managed, not that it is this service's, so such
+                // a service keeps its stored address.
+                Ok((container_name, stored)) => {
+                    if observed.contains_key(container_name.as_str()) {
                         reported.push((service, container_name, stored));
                     }
                 }
@@ -496,7 +546,10 @@ impl ExternalServiceManager {
                     container_name,
                     stored,
                     &published,
-                    &observed,
+                    Report {
+                        addresses: &observed,
+                        received_at: observed_at,
+                    },
                 )
                 .await
             {
@@ -518,12 +571,12 @@ impl ExternalServiceManager {
     }
 
     /// The container name of worker service `service` (the persisted one,
-    /// else the canonical one and the legacy one it may run as instead) and
-    /// its stored overlay address, from the row already read.
+    /// else the canonical one) and its stored overlay address, from the row
+    /// already read.
     fn container_and_stored_address(
         &self,
         service: &external_services::Model,
-    ) -> Result<(String, Option<String>, Option<String>), ExternalServiceError> {
+    ) -> Result<(String, Option<String>), ExternalServiceError> {
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service.id,
@@ -531,13 +584,13 @@ impl ExternalServiceManager {
             }
         })?;
         let parameters = self.parameters_of(service)?;
-        let (container_name, legacy) = super::remote::expected_remote_container_name(
+        let (container_name, _legacy) = super::remote::expected_remote_container_name(
             service.id,
             &service.name,
             service_type,
             &parameters,
         )?;
-        Ok((container_name, legacy, stored_compute_ip(&parameters)))
+        Ok((container_name, stored_compute_ip(&parameters)))
     }
 
     async fn follow_one_standalone_address(
@@ -547,10 +600,14 @@ impl ExternalServiceManager {
         container_name: String,
         stored: Option<String>,
         published: &[String],
-        observed: &HashMap<&str, IpAddr>,
+        report: Report<'_>,
     ) -> Result<Option<ServiceAddressDrift>, ExternalServiceError> {
-        let Some(actual) = drifted_address(&container_name, stored.as_deref(), published, observed)
-        else {
+        let Some(actual) = drifted_address(
+            &container_name,
+            stored.as_deref(),
+            published,
+            report.addresses,
+        ) else {
             // Stored and held agree, but no record was ever written (its
             // publish failed after the address was stored): publish it now.
             // Not a move, so no drift is reported.
@@ -572,18 +629,19 @@ impl ExternalServiceManager {
         let actual_text = actual.to_string();
         if stored.as_deref() != Some(actual_text.as_str()) {
             let now = self
-                .store_compute_ip_if(service.id, None, &actual_text)
+                .store_compute_ip_if(service.id, None, &actual_text, report.received_at)
                 .await?;
             if now.as_deref() != Some(actual_text.as_str()) {
-                // Refused (outside the node's subnet, logged): nothing moved.
+                // Refused (outside the node's subnet, or an address observed
+                // after this report is stored; logged): nothing moved.
                 return Ok(None);
             }
         }
         // Published on the address the heartbeat reported, without asking the
         // agent again: the heartbeat is its answer, and an agent API that
-        // does not answer must not hold the follow up. A report older than a
-        // later recreate is corrected by the next one, which the agent sends
-        // on every change.
+        // does not answer must not hold the follow up. A report older than an
+        // address stored since (a recreate, an agent's answer) stored nothing
+        // above, and returned already.
         // No record written (a name with no DNS label has none): the address
         // is stored, but nothing was moved to report. A record written
         // reports the address it names, which a store that raced this one
@@ -623,6 +681,14 @@ impl ExternalServiceManager {
         );
         Ok(Some(drift))
     }
+}
+
+/// A heartbeat's report being followed: container name → address, and
+/// when it was received.
+#[derive(Clone, Copy)]
+struct Report<'a> {
+    addresses: &'a HashMap<&'a str, IpAddr>,
+    received_at: DateTime<Utc>,
 }
 
 /// The heartbeat's [`ServiceAddressFollower`]: follows a node's standalone
@@ -682,6 +748,7 @@ impl ServiceAddressFollower for StandaloneAddressFollower {
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
+        observed_at: DateTime<Utc>,
     ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError> {
         // Each move's alarm is raised in a task of its own, started as soon
         // as its record is written: nothing that cuts the follow short
@@ -694,7 +761,7 @@ impl ServiceAddressFollower for StandaloneAddressFollower {
             }
         };
         self.manager
-            .follow_standalone_service_addresses(node_id, observed, &raise)
+            .follow_standalone_service_addresses(node_id, observed, observed_at, &raise)
             .await
             .map_err(|error| ServiceAddressFollowError::List {
                 node_id,

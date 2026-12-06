@@ -44,10 +44,7 @@ async fn a_create_is_refused_when_the_reserved_addresses_cannot_be_read() {
             .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
             .into_connection(),
     );
-    let Some(manager) = mock_manager(db) else {
-        eprintln!("Skipping: no Docker client configuration to build the manager with");
-        return;
-    };
+    let manager = control_plane_manager_with_db(db);
     let parameters = HashMap::from([(COMPUTE_IP.to_string(), "10.0.4.254".into())]);
     let error = manager
         .overlay_hint_for(21, 4, &parameters)
@@ -80,10 +77,7 @@ async fn a_cluster_member_create_reserves_the_addresses_other_records_name() {
             .append_query_results([vec![row("10.0.4.9"), row("10.0.4.12")]])
             .into_connection(),
     );
-    let Some(manager) = mock_manager(db.clone()) else {
-        eprintln!("Skipping: no Docker client configuration to build the manager with");
-        return;
-    };
+    let manager = control_plane_manager_with_db(db.clone());
     let hint = manager
         .cluster_member_overlay_hint(21, 4)
         .await
@@ -151,17 +145,14 @@ async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
             ]])
             .into_connection(),
     );
-    let Some(manager) = mock_manager(db.clone()) else {
-        eprintln!("Skipping: no Docker client configuration to build the manager with");
-        return;
-    };
+    let manager = control_plane_manager_with_db(db.clone());
     let observed = [
         ("postgres-a".to_string(), "10.0.4.254".parse().unwrap()),
         ("postgres-b".to_string(), "10.0.4.253".parse().unwrap()),
     ];
 
     let moved = manager
-        .follow_standalone_service_addresses(4, &observed, &|_| {})
+        .follow_standalone_service_addresses(4, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
 
@@ -221,7 +212,7 @@ async fn storing_an_address_keeps_a_setting_saved_meanwhile() {
         let manager = manager.clone();
         async move {
             manager
-                .store_compute_ip_if(service.id, None, "10.0.4.252")
+                .store_compute_ip_if(service.id, None, "10.0.4.252", Utc::now())
                 .await
         }
     });
@@ -320,13 +311,14 @@ fn the_alarm_names_the_service_node_and_both_addresses() {
     assert_eq!(alarm.metadata.unwrap()["node_id"], 3);
 }
 
-/// The follower finds a service still running under the legacy bare
-/// name, stores the address of a service whose name has no DNS label
-/// without reporting a move it never published, and the live lookup
-/// never stores over an address stored while it asked.
+/// The follower leaves a service whose container runs under the legacy
+/// bare name alone (the report cannot tell it is that service's), stores
+/// the address of a service whose name has no DNS label without reporting
+/// a move it never published, and the live lookup never stores over an
+/// address stored while it asked.
 #[cfg(feature = "docker-tests")]
 #[tokio::test]
-async fn a_heartbeat_follows_legacy_names_and_skips_services_without_a_record() {
+async fn a_heartbeat_ignores_legacy_names_and_skips_services_without_a_record() {
     use crate::services::test_support::*;
     use sea_orm::{ActiveModelTrait, ConnectionTrait, Statement};
     let (manager, test_db) = setup_test_manager_or_skip!();
@@ -394,12 +386,10 @@ async fn a_heartbeat_follows_legacy_names_and_skips_services_without_a_record() 
         ),
     ];
     let moved = manager
-        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
-    assert_eq!(moved.len(), 1, "only the published move: {moved:?}");
-    assert_eq!(moved[0].service_id, orders.id);
-    assert_eq!(moved[0].container_name, "orders");
+    assert!(moved.is_empty(), "nothing published moved: {moved:?}");
     let records = manager
         .dns_registry
         .list_by_owner(
@@ -412,8 +402,8 @@ async fn a_heartbeat_follows_legacy_names_and_skips_services_without_a_record() 
         !records.is_empty()
             && records
                 .iter()
-                .all(|r| r.target_ip.as_deref() == Some("10.0.4.252")),
-        "{records:?}"
+                .all(|r| r.target_ip.as_deref() == Some("10.0.4.254")),
+        "a legacy-named container is not followed: {records:?}"
     );
     let stored = |id: i32| {
         let manager = manager.clone();
@@ -430,16 +420,18 @@ async fn a_heartbeat_follows_legacy_names_and_skips_services_without_a_record() 
         .unwrap()
         .is_empty());
 
-    // A lookup that read .254 before a heartbeat stored .252 does not
-    // store its answer over it, and is told the newer address.
+    assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.254"));
+
+    // A lookup that read .253 before .254 was stored does not store its
+    // answer over it, and is told the newer address.
     let now = manager
-        .store_compute_ip_if(orders.id, Some(Some("10.0.4.254")), "10.0.4.9")
+        .store_compute_ip_if(orders.id, Some(Some("10.0.4.253")), "10.0.4.9", Utc::now())
         .await
         .unwrap();
-    assert_eq!(now.as_deref(), Some("10.0.4.252"));
-    assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.252"));
+    assert_eq!(now.as_deref(), Some("10.0.4.254"));
+    assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.254"));
     let now = manager
-        .store_compute_ip_if(orders.id, Some(Some("10.0.4.252")), "10.0.4.9")
+        .store_compute_ip_if(orders.id, Some(Some("10.0.4.254")), "10.0.4.9", Utc::now())
         .await
         .unwrap();
     assert_eq!(now.as_deref(), Some("10.0.4.9"));
@@ -570,7 +562,7 @@ async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
     // A heartbeat stored .252; a publish that read .254 before it runs
     // now, and writes .252.
     manager
-        .store_compute_ip_if(service.id, None, "10.0.4.252")
+        .store_compute_ip_if(service.id, None, "10.0.4.252", Utc::now())
         .await
         .unwrap();
     let published = manager
@@ -599,6 +591,156 @@ async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
     assert!(!waiting.is_finished(), "waits for the record lock");
     held.commit().await.unwrap();
     waiting.await.unwrap().unwrap().expect("record published");
+}
+
+/// A move reports the address its record was written with: one stored
+/// while the follower waited for the record lock wins, and the drift names
+/// it rather than the address the heartbeat reported.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_move_reports_the_address_its_record_was_written_with() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "reported-address-node").await;
+    let service = worker_service(&manager, node_id, "racedb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+
+    // Another publish holds the record lock while the heartbeat's follow
+    // stores .252 and waits for it; meanwhile .251 is stored.
+    let (held, _) = manager.lock_worker_record(service.id).await.unwrap();
+    let follow = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            let observed = [("postgres-racedb".to_string(), "10.0.4.252".parse().unwrap())];
+            manager
+                .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!follow.is_finished(), "waits for the record lock");
+    manager
+        .store_compute_ip_if(service.id, None, "10.0.4.251", Utc::now())
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+
+    let moved = follow.await.unwrap().unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].actual, "10.0.4.251".parse::<IpAddr>().unwrap());
+}
+
+/// A heartbeat report that waited in its queue while the agent was asked
+/// and a newer address stored does not move the service back: it is
+/// older than that answer, so neither the stored address nor the record
+/// changes. A report received after it still moves it.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_report_older_than_the_stored_address_does_not_move_it_back() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "delayed-report-node").await;
+    let service = worker_service(&manager, node_id, "laterdb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+
+    // Received first, while the container still held .252.
+    let report_received = Utc::now();
+    // The container is recreated on .251, which the agent's answer stores.
+    let answered = report_received + chrono::Duration::milliseconds(10);
+    assert_eq!(
+        manager
+            .store_compute_ip_if(service.id, None, "10.0.4.251", answered)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("10.0.4.251")
+    );
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+
+    // The queued report is followed only now.
+    let observed = [(
+        "postgres-laterdb".to_string(),
+        "10.0.4.252".parse().unwrap(),
+    )];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, report_received, &|_| {})
+        .await
+        .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    let parameters = manager.get_service_parameters(service.id).await.unwrap();
+    assert_eq!(
+        stored_compute_ip(&parameters).as_deref(),
+        Some("10.0.4.251")
+    );
+    assert_eq!(
+        stored_observed_at(&parameters).map(|t| t.timestamp_micros()),
+        Some(answered.timestamp_micros())
+    );
+    let records = manager
+        .dns_registry
+        .list_by_owner(
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service.id),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !records.is_empty()
+            && records
+                .iter()
+                .all(|r| r.target_ip.as_deref() == Some("10.0.4.251")),
+        "{records:?}"
+    );
+
+    // A later report is followed.
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].actual, "10.0.4.252".parse::<IpAddr>().unwrap());
+}
+
+/// The observation time round-trips through its stored form, and a
+/// stored address with none (stored before observations were dated) can
+/// be replaced by any observation.
+#[test]
+fn the_observation_time_round_trips_and_may_be_absent() {
+    let at = Utc::now();
+    let parameters = HashMap::from([(
+        COMPUTE_IP_OBSERVED_AT.to_string(),
+        serde_json::Value::String(observed_at_parameter(at)),
+    )]);
+    let micros = |t: DateTime<Utc>| t.timestamp_micros();
+    assert_eq!(
+        stored_observed_at(&parameters).map(micros),
+        Some(micros(at))
+    );
+    assert_eq!(stored_observed_at(&HashMap::new()), None);
+    let garbled = HashMap::from([(COMPUTE_IP_OBSERVED_AT.to_string(), "soon".into())]);
+    assert_eq!(stored_observed_at(&garbled), None);
 }
 
 /// Each move is handed off as soon as its record is written, before
@@ -643,7 +785,7 @@ async fn a_move_is_handed_off_before_the_rest_is_followed() {
     tokio::select! {
         biased;
         () = first_moved.notified() => {}
-        _ = manager.follow_standalone_service_addresses(node_id, &observed, &on_moved) => {
+        _ = manager.follow_standalone_service_addresses(node_id, &observed, Utc::now(), &on_moved) => {
             panic!("the follow ran to its end before the first move was handed off")
         }
     }
@@ -697,14 +839,14 @@ async fn addresses_outside_the_nodes_subnet_are_never_stored_or_published() {
     // Heartbeat follow.
     let observed = [("postgres-fencedb".to_string(), "10.0.9.9".parse().unwrap())];
     let moved = manager
-        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
     assert!(moved.is_empty(), "{moved:?}");
     // A store, conditional (the live lookup's) or not.
     assert_eq!(
         manager
-            .store_compute_ip_if(service.id, None, "10.0.9.9")
+            .store_compute_ip_if(service.id, None, "10.0.9.9", Utc::now())
             .await
             .unwrap()
             .as_deref(),
@@ -712,7 +854,7 @@ async fn addresses_outside_the_nodes_subnet_are_never_stored_or_published() {
     );
     assert_eq!(
         manager
-            .store_compute_ip_if(service.id, Some(Some("10.0.4.254")), "10.0.9.9")
+            .store_compute_ip_if(service.id, Some(Some("10.0.4.254")), "10.0.9.9", Utc::now())
             .await
             .unwrap()
             .as_deref(),
@@ -998,7 +1140,7 @@ async fn a_heartbeat_repairs_records_when_the_agent_api_never_answers() {
     )];
     let moved = tokio::time::timeout(
         budget,
-        manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
+        manager.follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {}),
     )
     .await
     .expect("following never waits on the silent agent")
@@ -1023,7 +1165,7 @@ async fn a_heartbeat_repairs_records_when_the_agent_api_never_answers() {
         .unwrap();
     let moved = tokio::time::timeout(
         budget,
-        manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
+        manager.follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {}),
     )
     .await
     .expect("republishing never waits on the silent agent")
@@ -1107,7 +1249,7 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
         ),
     ];
     let moved = manager
-        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
     assert_eq!(moved.len(), 1, "{moved:?}");
@@ -1159,7 +1301,7 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
 
     // Followed once: the next report changes nothing.
     let again = manager
-        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
     assert!(again.is_empty(), "{again:?}");
@@ -1176,7 +1318,7 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
         .unwrap();
     assert!(record_ips(other.id).await.is_empty());
     let republished = manager
-        .follow_standalone_service_addresses(node_id, &observed, &|_| {})
+        .follow_standalone_service_addresses(node_id, &observed, Utc::now(), &|_| {})
         .await
         .unwrap();
     assert!(republished.is_empty(), "{republished:?}");

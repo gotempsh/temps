@@ -22,6 +22,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use temps_dns::ServiceAddressFollower;
 use tracing::warn;
 
@@ -34,8 +35,12 @@ const FOLLOW_DEADLINE: Duration = Duration::from_secs(60);
 /// One report: `(container name, overlay address)` pairs.
 type Report = Vec<(String, IpAddr)>;
 
+/// A report and when it was submitted (received from the node): the
+/// follower never stores it over an address observed after that.
+type Received = (Report, DateTime<Utc>);
+
 /// Per node with a follow running: the latest report waiting after it.
-type Running = HashMap<i32, Option<Report>>;
+type Running = HashMap<i32, Option<Received>>;
 
 /// See the [module documentation](self).
 pub struct StandaloneAddressQueue {
@@ -55,15 +60,17 @@ impl StandaloneAddressQueue {
     /// starts the node's task when none runs, else leaves `observed` as the
     /// report it follows next, in place of any older one waiting. An empty
     /// report still replaces a waiting one (the containers it named were
-    /// stopped since), and starts nothing on its own.
+    /// stopped since), and starts nothing on its own. The report is dated
+    /// now, when it was received, however long it then waits.
     pub fn submit(&self, node_id: i32, observed: Report) {
+        let observed = (observed, Utc::now());
         {
             let mut running = lock(&self.running);
             if let Some(waiting) = running.get_mut(&node_id) {
                 *waiting = Some(observed);
                 return;
             }
-            if observed.is_empty() {
+            if observed.0.is_empty() {
                 return;
             }
             running.insert(node_id, None);
@@ -77,7 +84,7 @@ impl StandaloneAddressQueue {
         tokio::spawn(async move {
             let mut observed = observed;
             loop {
-                follow(follower.as_ref(), node_id, &observed).await;
+                follow(follower.as_ref(), node_id, &observed.0, observed.1).await;
                 match slot.next_report() {
                     Some(next) => observed = next,
                     None => break,
@@ -100,7 +107,7 @@ impl NodeSlot {
     /// The report waiting for this node, or `None` after releasing the
     /// node: both under the lock, so a report submitted meanwhile is
     /// either taken here or starts a new task, never lost.
-    fn next_report(&mut self) -> Option<Report> {
+    fn next_report(&mut self) -> Option<Received> {
         let mut running = lock(&self.running);
         if let Some(next) = running.get_mut(&self.node_id).and_then(Option::take) {
             return Some(next);
@@ -129,10 +136,11 @@ async fn follow(
     follower: &dyn ServiceAddressFollower,
     node_id: i32,
     observed: &[(String, IpAddr)],
+    observed_at: DateTime<Utc>,
 ) {
     match tokio::time::timeout(
         FOLLOW_DEADLINE,
-        follower.follow_service_addresses(node_id, observed),
+        follower.follow_service_addresses(node_id, observed, observed_at),
     )
     .await
     {
@@ -162,6 +170,8 @@ mod tests {
     /// `release`, and each takes `takes`.
     struct Recording {
         calls: Mutex<Vec<Report>>,
+        /// `(observed_at, when it was followed)` of each call.
+        dated: Mutex<Vec<(DateTime<Utc>, DateTime<Utc>)>>,
         release: Notify,
         takes: Duration,
     }
@@ -170,6 +180,7 @@ mod tests {
         fn new(takes: Duration) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                dated: Mutex::new(Vec::new()),
                 release: Notify::new(),
                 takes,
             })
@@ -185,7 +196,9 @@ mod tests {
             &self,
             _node_id: i32,
             observed: &[(String, IpAddr)],
+            observed_at: DateTime<Utc>,
         ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError> {
+            self.dated.lock().unwrap().push((observed_at, Utc::now()));
             let first = {
                 let mut calls = self.calls.lock().unwrap();
                 calls.push(observed.to_vec());
@@ -218,13 +231,24 @@ mod tests {
         queue.submit(4, report("10.0.4.1"));
         settle().await;
         queue.submit(4, report("10.0.4.2"));
+        let before = Utc::now();
         queue.submit(4, report("10.0.4.3"));
+        let after = Utc::now();
+        // The waiting report is followed later than it was received.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         follower.release.notify_one();
         settle().await;
         assert_eq!(
             follower.calls(),
             vec![report("10.0.4.1"), report("10.0.4.3")]
         );
+        // It carries when it was received, not when it was followed.
+        let (observed_at, followed_at) = follower.dated.lock().unwrap()[1];
+        assert!(
+            before <= observed_at && observed_at <= after,
+            "{observed_at}"
+        );
+        assert!(observed_at < followed_at, "{observed_at} < {followed_at}");
 
         // Once idle, the node's next report starts a new task.
         queue.submit(4, report("10.0.4.4"));

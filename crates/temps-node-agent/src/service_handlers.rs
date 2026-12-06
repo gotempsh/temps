@@ -1456,7 +1456,11 @@ pub async fn service_status(
                 .filter(|s| *s != bollard::models::ContainerStateStatusEnum::EMPTY)
                 .map(|s| s.to_string());
 
-            let compute_ip = if running {
+            // The control plane stores this address as the service's and
+            // publishes its record on it: only for a container this agent
+            // created as that managed service, never one that merely
+            // answers to the name.
+            let compute_ip = if running && created_as_managed_service(&info, &name) {
                 extract_overlay_ip(&info)
             } else {
                 None
@@ -3133,6 +3137,24 @@ fn extract_overlay_ip(info: &bollard::models::ContainerInspectResponse) -> Optio
     }
 }
 
+/// Whether `info` is a container this agent created as managed service
+/// container `name`: it carries the labels [`create_service`] gives one,
+/// naming that container. A container someone else started under the same
+/// name (a legacy service's canonical name, say) has none of them.
+fn created_as_managed_service(
+    info: &bollard::models::ContainerInspectResponse,
+    name: &str,
+) -> bool {
+    let Some(labels) = info.config.as_ref().and_then(|c| c.labels.as_ref()) else {
+        return false;
+    };
+    let label = |key: &str| labels.get(key).map(String::as_str);
+    label("sh.temps.managed") == Some("true")
+        && label("sh.temps.service") == Some("true")
+        && label("sh.temps.service.type").is_some_and(|kind| !kind.is_empty())
+        && label("sh.temps.service.name") == Some(name)
+}
+
 #[cfg(test)]
 mod overlay_ip_tests {
     use super::*;
@@ -3198,6 +3220,56 @@ mod overlay_ip_tests {
     fn returns_none_when_network_settings_missing() {
         let info = ContainerInspectResponse::default();
         assert!(extract_overlay_ip(&info).is_none());
+    }
+
+    /// Only a container created as that managed service is vouched for: an
+    /// unlabelled one, a deployment replica (whose `sh.temps.service` names
+    /// its compose service) or one labelled for another name is not.
+    #[test]
+    fn only_a_container_created_as_the_service_is_vouched_for() {
+        let with_labels = |labels: &[(&str, &str)]| ContainerInspectResponse {
+            config: Some(bollard::models::ContainerConfig {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let service = [
+            ("sh.temps.managed", "true"),
+            ("sh.temps.service", "true"),
+            ("sh.temps.service.type", "postgres"),
+            ("sh.temps.service.name", "postgres-orders"),
+        ];
+        assert!(created_as_managed_service(
+            &with_labels(&service),
+            "postgres-orders"
+        ));
+        assert!(!created_as_managed_service(
+            &with_labels(&service),
+            "orders"
+        ));
+        assert!(!created_as_managed_service(
+            &ContainerInspectResponse::default(),
+            "postgres-orders"
+        ));
+        assert!(!created_as_managed_service(
+            &with_labels(&[]),
+            "postgres-orders"
+        ));
+        let replica = [
+            ("sh.temps.managed", "true"),
+            ("sh.temps.service", "web"),
+            ("sh.temps.service.name", "postgres-orders"),
+        ];
+        assert!(!created_as_managed_service(
+            &with_labels(&replica),
+            "postgres-orders"
+        ));
     }
 
     #[test]

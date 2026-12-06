@@ -11,6 +11,7 @@
 //! providers crate implements.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::net::IpAddr;
 use thiserror::Error;
 
@@ -40,11 +41,16 @@ pub enum ServiceAddressFollowError {
 /// container holds another address than recorded, logs and alarms each
 /// move, and returns them. A service that could not be followed is logged
 /// and the others still go ahead.
+///
+/// `observed_at` is when the report was received. A report followed after
+/// waiting in a queue is older than an address stored meanwhile (from the
+/// agent, or a recreate), and does not replace it.
 #[async_trait]
 pub trait ServiceAddressFollower: Send + Sync {
     async fn follow_service_addresses(
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
+        observed_at: DateTime<Utc>,
     ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError>;
 }
