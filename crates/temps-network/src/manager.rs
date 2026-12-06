@@ -10,14 +10,11 @@
 use crate::config::{NetworkConfig, NodeAlloc, Peer};
 use crate::error::NetworkError;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-#[cfg(target_os = "linux")]
-use tracing::info;
-use tracing::instrument;
+use tracing::{info, instrument};
 use uuid::Uuid;
 
 /// High-level coordinator for the worker-side network plumbing.
@@ -47,7 +44,81 @@ impl std::fmt::Debug for NetworkManager {
 
 struct Inner {
     config: NetworkConfig,
+    /// Held by bootstrap, reconcile and teardown from the moment they read
+    /// the recorded state until they commit what they applied, so those
+    /// calls run one at a time: an overlapping call reads the state the
+    /// kernel actually has, never one a concurrent apply is about to change.
+    /// Nothing on that path calls back into the manager.
     state: Mutex<State>,
+}
+
+/// The kernel work a reconcile drives: [`LinuxKernel`] in production; tests
+/// substitute a fake to run reconciles against each other.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+trait Dataplane {
+    /// The peers to lay out routed ([`crate::linux::observe_layout`]).
+    fn observe_layout(
+        &self,
+        config: &NetworkConfig,
+        peers: &[Peer],
+        previously: &HashSet<Uuid>,
+    ) -> impl Future<Output = HashSet<Uuid>> + Send;
+
+    /// Apply the diff from `current` to `desired`
+    /// ([`crate::linux::reconcile_peers`]).
+    fn reconcile(
+        &self,
+        config: &NetworkConfig,
+        alloc: &NodeAlloc,
+        current: (&[Peer], &HashSet<Uuid>),
+        desired: (&[Peer], &HashSet<Uuid>),
+    ) -> impl Future<Output = crate::Result<bool>> + Send;
+
+    /// Rewrite after a partial apply ([`crate::linux::repair_peers`]).
+    fn repair(
+        &self,
+        config: &NetworkConfig,
+        alloc: &NodeAlloc,
+        seen: &[Peer],
+        desired: &[Peer],
+        routed: &HashSet<Uuid>,
+    ) -> impl Future<Output = crate::Result<()>> + Send;
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxKernel;
+
+#[cfg(target_os = "linux")]
+impl Dataplane for LinuxKernel {
+    fn observe_layout(
+        &self,
+        config: &NetworkConfig,
+        peers: &[Peer],
+        previously: &HashSet<Uuid>,
+    ) -> impl Future<Output = HashSet<Uuid>> + Send {
+        crate::linux::observe_layout(config, peers, previously)
+    }
+
+    fn reconcile(
+        &self,
+        config: &NetworkConfig,
+        alloc: &NodeAlloc,
+        current: (&[Peer], &HashSet<Uuid>),
+        desired: (&[Peer], &HashSet<Uuid>),
+    ) -> impl Future<Output = crate::Result<bool>> + Send {
+        crate::linux::reconcile_peers(config, alloc, current, desired)
+    }
+
+    fn repair(
+        &self,
+        config: &NetworkConfig,
+        alloc: &NodeAlloc,
+        seen: &[Peer],
+        desired: &[Peer],
+        routed: &HashSet<Uuid>,
+    ) -> impl Future<Output = crate::Result<()>> + Send {
+        crate::linux::repair_peers(config, alloc, seen, desired, routed)
+    }
 }
 
 #[derive(Default)]
@@ -171,7 +242,7 @@ fn union(a: &[Peer], b: &[Peer]) -> Vec<Peer> {
     all
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const FIREWALL_DRIFT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 impl NetworkManager {
@@ -211,16 +282,12 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            let (seen, carried) = {
-                let state = self.inner.state.lock().await;
-                (
-                    kernel_may_hold(&state),
-                    carried_confirmations(&state, &peers),
-                )
-            };
+            // Held until the outcome is committed (see `Inner::state`).
+            let mut state = self.inner.state.lock().await;
+            let seen = kernel_may_hold(&state);
+            let carried = carried_confirmations(&state, &peers);
             let applied =
                 crate::linux::bootstrap(&self.inner.config, &alloc, &seen, &peers, &carried).await;
-            let mut state = self.inner.state.lock().await;
             commit_bootstrap(&mut state, alloc, peers, applied)?;
             info!("network manager bootstrapped");
             Ok(())
@@ -232,73 +299,79 @@ impl NetworkManager {
     /// kernel mutation happened, `Ok(false)` for a no-op.
     #[instrument(level = "info", skip_all, fields(peers = peers.len()))]
     pub async fn reconcile_peers(&self, peers: Vec<Peer>) -> crate::Result<bool> {
-        let alloc = {
-            let state = self.inner.state.lock().await;
-            state.alloc.clone().ok_or(NetworkError::InvalidConfig {
-                reason: "reconcile_peers called before bootstrap".into(),
-            })?
-        };
-        self.inner.config.validate_with(&alloc, &peers)?;
-
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (&alloc, &peers);
+            let alloc = {
+                let state = self.inner.state.lock().await;
+                state.alloc.clone().ok_or(NetworkError::InvalidConfig {
+                    reason: "reconcile_peers called before bootstrap".into(),
+                })?
+            };
+            self.inner.config.validate_with(&alloc, &peers)?;
             return Err(NetworkError::UnsupportedPlatform {
                 target: std::env::consts::OS,
             });
         }
 
         #[cfg(target_os = "linux")]
-        {
-            let config = &self.inner.config;
-            let (routed_before, carried) = {
-                let state = self.inner.state.lock().await;
-                (state.routed.clone(), carried_confirmations(&state, &peers))
-            };
-            let routed = crate::linux::observe_layout(config, &peers, &carried).await;
-            let (current, step) = {
-                let state = self.inner.state.lock().await;
-                let due = state
-                    .last_firewall_check
-                    .is_none_or(|checked| checked.elapsed() >= FIREWALL_DRIFT_CHECK_INTERVAL);
-                (state.peers.clone(), next_step(&state, &peers, &routed, due))
-            };
-            let applied = match &step {
-                Step::Skip => return Ok(false),
-                Step::Diff => {
-                    crate::linux::reconcile_peers(
+        self.reconcile_with(&LinuxKernel, peers).await
+    }
+
+    /// [`Self::reconcile_peers`] against `kernel`. The state lock is held
+    /// from the read of the recorded peers and layout to the commit of what
+    /// was applied (see `Inner::state`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    async fn reconcile_with<D: Dataplane>(
+        &self,
+        kernel: &D,
+        peers: Vec<Peer>,
+    ) -> crate::Result<bool> {
+        let config = &self.inner.config;
+        let mut state = self.inner.state.lock().await;
+        let alloc = state.alloc.clone().ok_or(NetworkError::InvalidConfig {
+            reason: "reconcile_peers called before bootstrap".into(),
+        })?;
+        config.validate_with(&alloc, &peers)?;
+
+        let carried = carried_confirmations(&state, &peers);
+        let routed = kernel.observe_layout(config, &peers, &carried).await;
+        let due = state
+            .last_firewall_check
+            .is_none_or(|checked| checked.elapsed() >= FIREWALL_DRIFT_CHECK_INTERVAL);
+        let applied = match next_step(&state, &peers, &routed, due) {
+            Step::Skip => return Ok(false),
+            Step::Diff => {
+                kernel
+                    .reconcile(
                         config,
                         &alloc,
-                        (&current, &routed_before),
+                        (&state.peers, &state.routed),
                         (&peers, &routed),
                     )
                     .await
+            }
+            Step::Repair { seen } => kernel
+                .repair(config, &alloc, &seen, &peers, &routed)
+                .await
+                .map(|()| true),
+        };
+        match applied {
+            Ok(changed) => {
+                if !state.unsettled.is_empty() {
+                    info!(
+                        peers = peers.len(),
+                        "repaired the overlay after an apply that failed part-way"
+                    );
                 }
-                Step::Repair { seen } => {
-                    crate::linux::repair_peers(config, &alloc, seen, &peers, &routed)
-                        .await
-                        .map(|()| true)
-                }
-            };
-            let mut state = self.inner.state.lock().await;
-            match applied {
-                Ok(changed) => {
-                    if !state.unsettled.is_empty() {
-                        info!(
-                            peers = peers.len(),
-                            "repaired the overlay after an apply that failed part-way"
-                        );
-                    }
-                    state.peers = peers;
-                    state.routed = routed;
-                    state.unsettled.clear();
-                    state.last_firewall_check = Some(Instant::now());
-                    Ok(changed)
-                }
-                Err(error) => {
-                    record_failure(&mut state, &peers);
-                    Err(error)
-                }
+                state.peers = peers;
+                state.routed = routed;
+                state.unsettled.clear();
+                state.last_firewall_check = Some(Instant::now());
+                Ok(changed)
+            }
+            Err(error) => {
+                record_failure(&mut state, &peers);
+                Err(error)
             }
         }
     }
@@ -315,8 +388,9 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            crate::linux::teardown(&self.inner.config).await?;
+            // Held until the state is cleared (see `Inner::state`).
             let mut state = self.inner.state.lock().await;
+            crate::linux::teardown(&self.inner.config).await?;
             state.alloc = None;
             state.peers.clear();
             state.unsettled.clear();
@@ -541,6 +615,96 @@ mod tests {
         );
         let resubnetted = peer(2, "10.244.9.0/24", "192.0.2.12");
         assert!(carried_confirmations(&state, &[resubnetted]).is_empty());
+    }
+
+    /// A kernel that holds a layout, takes `slow_for` peer lists slowly to
+    /// observe, and flags any apply whose "before" is not what it holds.
+    #[derive(Default)]
+    struct FakeKernel {
+        routed: std::sync::Mutex<HashSet<Uuid>>,
+        slow_for: usize,
+        stale_before: std::sync::atomic::AtomicBool,
+    }
+
+    impl Dataplane for FakeKernel {
+        async fn observe_layout(
+            &self,
+            _config: &NetworkConfig,
+            peers: &[Peer],
+            _previously: &HashSet<Uuid>,
+        ) -> HashSet<Uuid> {
+            if peers.len() == self.slow_for {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            peers.iter().map(|peer| peer.node_id).collect()
+        }
+
+        async fn reconcile(
+            &self,
+            _config: &NetworkConfig,
+            _alloc: &NodeAlloc,
+            (_, before): (&[Peer], &HashSet<Uuid>),
+            (_, after): (&[Peer], &HashSet<Uuid>),
+        ) -> crate::Result<bool> {
+            let mut held = self.routed.lock().unwrap();
+            if *held != *before {
+                self.stale_before
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            *held = after.clone();
+            Ok(true)
+        }
+
+        async fn repair(
+            &self,
+            _config: &NetworkConfig,
+            _alloc: &NodeAlloc,
+            _seen: &[Peer],
+            _desired: &[Peer],
+            routed: &HashSet<Uuid>,
+        ) -> crate::Result<()> {
+            *self.routed.lock().unwrap() = routed.clone();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_reconciles_record_the_layout_last_applied() {
+        let mgr = NetworkManager::new(NetworkConfig::default()).unwrap();
+        mgr.inner.state.lock().await.alloc = Some(node_alloc());
+        let a = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let b = peer(3, "10.244.3.0/24", "192.0.2.13");
+        // The first reconcile observes slowly; the second starts while it is
+        // observing.
+        let kernel = FakeKernel {
+            slow_for: 1,
+            ..FakeKernel::default()
+        };
+        let first = mgr.reconcile_with(&kernel, vec![a.clone()]);
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            mgr.reconcile_with(&kernel, vec![a.clone(), b.clone()])
+                .await
+        };
+        let (first, second) = tokio::join!(first, second);
+        first.expect("first reconcile");
+        second.expect("second reconcile");
+
+        assert!(
+            !kernel
+                .stale_before
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "every apply starts from the layout the kernel holds"
+        );
+        let state = mgr.inner.state.lock().await;
+        let held = kernel.routed.lock().unwrap().clone();
+        assert_eq!(
+            state.routed, held,
+            "the recorded layout is the one applied last"
+        );
+        // Run one at a time, in the order they started.
+        assert_eq!(state.peers, vec![a.clone(), b.clone()]);
+        assert_eq!(held, [a.node_id, b.node_id].into_iter().collect());
     }
 
     #[test]
