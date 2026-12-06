@@ -640,6 +640,14 @@ pub trait SandboxExt: RuntimeDriver {
         Ok(())
     }
 
+    /// Like [`release_orphaned`](Self::release_orphaned), for a sandbox that
+    /// comes back under the same name (a rebuild or restore): what it comes
+    /// back to is kept. Default: the same as `release_orphaned`, for drivers
+    /// that keep nothing across one.
+    async fn release_orphaned_keeping_data(&self, name: &str) -> Result<(), DriverError> {
+        self.release_orphaned(name).await
+    }
+
     async fn is_alive(&self, handle: &InstanceHandle) -> Result<bool, DriverError>;
 
     async fn exec_in(
