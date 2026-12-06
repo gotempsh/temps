@@ -14,8 +14,8 @@ test('opened from nowhere in particular, it starts on the first environment', ()
   expect(initialEnvironment(undefined, undefined, environments)).toBe('3')
 })
 
-test('an environment that is not one of the project falls back to the first', () => {
-  expect(initialEnvironment(undefined, 42, environments)).toBe('3')
+test('an environment that is gone is not replaced by another: the user chooses', () => {
+  expect(initialEnvironment(undefined, 42, environments)).toBe('')
 })
 
 test('a domain being edited keeps its own environment', () => {

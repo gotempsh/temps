@@ -228,6 +228,20 @@ test('the Domains row says whether visitors can get to the service', async () =>
   }
 })
 
+test('a domain in trouble is still said on the Domains row of a service visitors can reach', async () => {
+  // Reachability does not judge a certificate: a renewal that failed must
+  // not disappear behind "Reachable".
+  mockUse({
+    reach: { state: 'reachable', reachable: 1, total: 1 },
+    domains: [
+      { domain: 'shop.example.test', status: 'active' },
+      { domain: 'www.shop.example.test', status: 'active_renewal_failed' },
+    ],
+  })
+  const { list } = renderRows('deployments')
+  await domainsRow(list, 'Domains1 renewal failed')
+})
+
 test('a service whose only address is local keeps its Domains row: "This computer only"', async () => {
   // No custom domain, a `localho.st` address: the row is there, says what
   // the app has, and opens the page where a domain is added.

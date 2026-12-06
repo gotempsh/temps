@@ -12,6 +12,7 @@ import {
   projectNodes,
   countedState,
   reachRowState,
+  domainsRowState,
   serverState,
   serviceState,
   withRecent,
@@ -172,6 +173,44 @@ describe('states', () => {
     expect(
       reachRowState({ state: 'unknown', reachable: 0, total: 1 })
     ).toBeUndefined()
+  })
+
+  test('the Domains row keeps a domain in trouble that reachability does not judge', () => {
+    const reachable = { state: 'reachable', reachable: 1, total: 1 }
+    const states = (...statuses: string[]) => statuses.map(domainState)
+    // Nothing in trouble: getting in is what the row says.
+    expect(domainsRowState(reachable, states('active'))).toEqual({
+      tone: 'ok',
+      label: 'Reachable',
+    })
+    // A renewal that failed, a redirect domain not pointed yet: said, not
+    // hidden behind "Reachable".
+    expect(
+      domainsRowState(reachable, states('active', 'active_renewal_failed'))
+    ).toEqual({ tone: 'warn', label: '1 renewal failed' })
+    expect(
+      domainsRowState(reachable, states('active', 'pending', 'pending_dns'))
+    ).toEqual({ tone: 'warn', label: '2 pending' })
+    // A broken route is said first.
+    expect(
+      domainsRowState(
+        { state: 'not_reachable', reachable: 0, total: 1 },
+        states('pending')
+      )
+    ).toEqual({ tone: 'bad', label: 'Not reachable' })
+    // An address that only opens here, with a domain on its way.
+    expect(
+      domainsRowState(
+        { state: 'local_only', reachable: 0, total: 1 },
+        states('pending')
+      )
+    ).toEqual({ tone: 'warn', label: '1 pending' })
+    // Not judged yet: the domains answer, as before.
+    expect(domainsRowState(undefined, states('active'))).toEqual({
+      tone: 'ok',
+      label: 'Active',
+    })
+    expect(domainsRowState(undefined, [])).toBeUndefined()
   })
 
   test('a service with no address is read from its worker health checks', () => {

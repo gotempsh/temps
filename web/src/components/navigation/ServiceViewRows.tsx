@@ -23,7 +23,7 @@ import {
   SidebarMenuSubItem,
   SidebarSeparator,
 } from '@/components/ui/sidebar'
-import { countedState, domainState, reachRowState } from '@/lib/entity-tree'
+import { domainState, domainsRowState } from '@/lib/entity-tree'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { projectRoot } from '@/lib/project-navigation'
 import { scrollElementIntoView } from '@/lib/scroll-to-element'
@@ -147,9 +147,10 @@ export function ServiceViewRows({
       {/* Where visitors get to it: always one row, whatever the number of
           addresses, so each hostname is read in full on their page. It is
           there before any domain is added, saying the app only opens on
-          this computer: what is not set up is shown, not hidden. Until
-          reachability has judged it, the row says how many custom domains
-          are in trouble (DNS not pointed yet, a certificate pending). */}
+          this computer: what is not set up is shown, not hidden. A domain
+          in trouble that the route does not account for (a certificate
+          whose renewal failed, a redirect domain not pointed yet) is still
+          counted on the row. */}
       {servedHere && (
         <SidebarMenuSubItem>
           <SidebarMenuSubButton asChild isActive={onDomains}>
@@ -169,13 +170,10 @@ export function ServiceViewRows({
               <Globe aria-hidden="true" />
               <span className="shrink-0">Domains</span>
               <RowState
-                state={
-                  reachRowState(reach) ??
-                  countedState(
-                    domainList.map((domain) => domainState(domain.status)),
-                    'Active'
-                  )
-                }
+                state={domainsRowState(
+                  reach,
+                  domainList.map((domain) => domainState(domain.status))
+                )}
               />
             </Link>
           </SidebarMenuSubButton>

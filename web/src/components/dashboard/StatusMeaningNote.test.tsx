@@ -17,7 +17,17 @@ test('says once what Down means now, and where a route problem shows', () => {
   const note = view.getByRole('status')
   expect(note.textContent).toContain('Down now means the app does not answer')
   expect(note.textContent).toContain('not reachable')
-  expect(note.textContent).toContain('alarm')
+  // An alarm only for an address that was reachable: a new domain that is
+  // not pointed yet raises none.
+  expect(note.textContent).toContain(
+    'raises an alarm when an address that was reachable stops being so'
+  )
+  // Certificates are not judged by reachability: not promised here.
+  expect(note.textContent).not.toContain('certificate')
+  // The one case still checked at its public address.
+  expect(note.textContent).toContain(
+    'An app on a worker with a public address is still checked at that address'
+  )
 })
 
 test('dismissed, it does not come back', () => {

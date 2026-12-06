@@ -31,8 +31,28 @@ describe('ProjectCard deployment state', () => {
 
     expect(markup).toContain('flex min-w-0 flex-1 items-center gap-3')
     expect(markup).toContain('truncate font-semibold group-hover:underline')
-    expect(markup).toContain('flex min-w-0 items-center gap-2')
     expect(markup).toContain('flex shrink-0 items-center gap-2')
+  })
+
+  test('in every layout the health goes under the name where both do not fit', () => {
+    // Two statuses ("Up · this computer only") are wider than a dot. On a
+    // phone they must not squeeze the name to nothing: the row wraps, and
+    // the name truncates only against the whole line.
+    for (const layout of ['wide', 'compact', 'dense'] as const) {
+      const markup = renderToStaticMarkup(
+        <MemoryRouter>
+          <ProjectCard project={project} layout={layout} />
+        </MemoryRouter>
+      )
+      const row =
+        /<div data-row="name" class="([^"]*)"><span class="([^"]*)">Example<\/span>/.exec(
+          markup
+        )
+      expect(row?.[1].split(' ')).toContain('flex-wrap')
+      expect(row?.[2].split(' ')).toEqual(
+        expect.arrayContaining(['min-w-0', 'max-w-full', 'truncate'])
+      )
+    }
   })
 
   test('compact card drops the traffic block and fixed height on phones', () => {

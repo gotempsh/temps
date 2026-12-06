@@ -5,8 +5,10 @@
  * The environment the domain form starts on, as the value of its select.
  *
  * A domain being edited keeps its own. A new one starts on the environment
- * Add domain was opened from, when it is one of this project's, and on the
- * first environment otherwise.
+ * Add domain was opened from. Opened from nowhere in particular, it starts on
+ * the first environment. When the environment it was opened from is not in
+ * the list (it was deleted meanwhile), nothing is selected: the form never
+ * picks another environment in its place, the user does.
  */
 export function initialEnvironment(
   current: number | undefined,
@@ -15,7 +17,8 @@ export function initialEnvironment(
 ): string {
   if (current !== undefined) return current.toString()
   const chosen =
-    environments?.find((environment) => environment.id === preferred) ??
-    environments?.[0]
+    preferred === undefined
+      ? environments?.[0]
+      : environments?.find((environment) => environment.id === preferred)
   return chosen?.id.toString() ?? ''
 }

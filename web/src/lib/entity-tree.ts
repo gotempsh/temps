@@ -162,6 +162,26 @@ export function reachRowState(
     : state(status.tone, status.label)
 }
 
+/**
+ * What a service's Domains row says, from both things it knows: whether
+ * visitors can get in, and the state of each domain. A broken route is said
+ * first. A domain in trouble that reachability does not judge (a redirect
+ * domain not pointed yet, a certificate whose renewal failed) is still said,
+ * counted, rather than hidden behind "Reachable".
+ */
+export function domainsRowState(
+  reach: ReachSummaryInput | null | undefined,
+  domains: readonly (TreeState | undefined)[]
+): TreeState | undefined {
+  const route = reachRowState(reach)
+  const counted = countedState(domains, 'Active')
+  const inTrouble = (candidate: TreeState | undefined) =>
+    candidate?.tone === 'warn' || candidate?.tone === 'bad'
+  if (inTrouble(route)) return route
+  if (inTrouble(counted)) return counted
+  return route ?? counted
+}
+
 export function databaseState(status: string): TreeState | undefined {
   switch (status) {
     case 'running':

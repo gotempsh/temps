@@ -4,7 +4,7 @@
 /**
  * Whether visitors can get to an app, as the lists say it beside whether the
  * app answers. The two are different statuses and are never merged into one:
- * an app can be up and not reachable (DNS, a tunnel, a certificate), and a
+ * an app can be up and not reachable (DNS, a tunnel), and a
  * route can be fine while the app is down.
  */
 

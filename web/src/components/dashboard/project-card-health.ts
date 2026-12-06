@@ -26,7 +26,7 @@
  *
  * Beside it, and never merged into it: whether visitors can get to the app
  * (`reach`). "Up" and "Down" say whether the app answers this server's own
- * proxy; a broken route (DNS, a tunnel, a certificate) is "not reachable", so
+ * proxy; a broken route (DNS, a tunnel) is "not reachable", so
  * an app reads "Up · not reachable" rather than a red "Down" it did not earn.
  */
 

@@ -48,9 +48,10 @@ export function StatusMeaningNote({ show }: { show: boolean }) {
       />
       <p className="min-w-0 flex-1">
         <span className="font-medium">Down</span> now means the app does not
-        answer. A route problem (DNS, a tunnel, a certificate) shows beside it
-        as <span className="font-medium">not reachable</span>, and raises its
-        own alarm.
+        answer. A route problem (DNS, a tunnel) shows beside it as{' '}
+        <span className="font-medium">not reachable</span>, and raises an alarm
+        when an address that was reachable stops being so. An app on a worker
+        with a public address is still checked at that address.
       </p>
       <Button
         type="button"
