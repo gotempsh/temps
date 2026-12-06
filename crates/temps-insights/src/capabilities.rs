@@ -30,6 +30,15 @@ pub enum InsightsFeature {
     PersonRevenue,
     /// Delete a person and all their analytics data.
     PersonDeletion,
+    /// Before and after a deployment, flag change, alarm or instant:
+    /// visitors, bounce rate, error rate and p95 latency.
+    ChangeImpact,
+    /// Conversion in an impact comparison; needs a goal.
+    ConversionImpact,
+    /// Revenue in an impact comparison; needs a revenue integration.
+    RevenueImpact,
+    /// Metric alert rules on visitors or conversions per window.
+    AnalyticsAlerts,
 }
 
 /// Whether one feature works for this project now.
@@ -142,6 +151,27 @@ impl CapabilityService {
             )
         });
         features.push(ready(InsightsFeature::PersonDeletion));
+        features.push(ready(InsightsFeature::ChangeImpact));
+        features.push(if facts.has_goals {
+            ready(InsightsFeature::ConversionImpact)
+        } else {
+            missing(
+                InsightsFeature::ConversionImpact,
+                "The project defines no conversion goals".into(),
+                format!("/projects/{project_id}/analytics/goals"),
+            )
+        });
+        features.push(if facts.has_revenue_integration {
+            ready(InsightsFeature::RevenueImpact)
+        } else {
+            missing(
+                InsightsFeature::RevenueImpact,
+                "The project has no revenue integration, so there are no payments to compare"
+                    .into(),
+                format!("/projects/{project_id}/revenue/integrations"),
+            )
+        });
+        features.push(ready(InsightsFeature::AnalyticsAlerts));
         let backend = |in_clickhouse: bool| {
             if in_clickhouse {
                 "clickhouse"
@@ -207,6 +237,22 @@ mod tests {
             .unwrap()
             .contains("revenue integration"));
         assert_eq!(caps.events_backend, "postgres");
+
+        // Impact on errors and latency needs nothing; conversion and revenue
+        // impact need what the person features need.
+        let find = |feature| caps.features.iter().find(|f| f.feature == feature).unwrap();
+        assert!(find(InsightsFeature::ChangeImpact).configured);
+        assert!(find(InsightsFeature::AnalyticsAlerts).configured);
+        assert_eq!(
+            find(InsightsFeature::ConversionImpact)
+                .setup_path
+                .as_deref(),
+            Some("/projects/7/analytics/goals")
+        );
+        assert_eq!(
+            find(InsightsFeature::RevenueImpact).setup_path.as_deref(),
+            Some("/projects/7/revenue/integrations")
+        );
     }
 
     #[tokio::test]

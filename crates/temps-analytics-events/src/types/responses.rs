@@ -105,6 +105,22 @@ pub struct UniqueCountsResponse {
     pub count: i64,
 }
 
+/// One epoch-aligned bucket of distinct visitors. Buckets with no visitor
+/// are absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct VisitorBucket {
+    /// Bucket start, seconds since the Unix epoch.
+    pub bucket_start_secs: i64,
+    pub visitors: i64,
+}
+
+/// Sessions with a page view, and those with exactly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SessionBounceCounts {
+    pub sessions: i64,
+    pub bounced_sessions: i64,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AggregatedBucketItem {
     pub timestamp: String,

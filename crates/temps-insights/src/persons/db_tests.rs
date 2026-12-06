@@ -16,7 +16,7 @@ use super::deletion::PersonDeletionService;
 use super::service::{PersonKey, PersonService};
 use super::types::*;
 
-async fn test_db() -> Option<TestDatabase> {
+pub(crate) async fn test_db() -> Option<TestDatabase> {
     match TestDatabase::with_migrations().await {
         Ok(db) => Some(db),
         Err(e) => {
@@ -26,7 +26,7 @@ async fn test_db() -> Option<TestDatabase> {
     }
 }
 
-async fn create_project(db: &DatabaseConnection, slug: &str) -> (i32, i32) {
+pub(crate) async fn create_project(db: &DatabaseConnection, slug: &str) -> (i32, i32) {
     let project = projects::ActiveModel {
         name: Set(slug.to_string()),
         slug: Set(slug.to_string()),
@@ -61,7 +61,7 @@ async fn create_project(db: &DatabaseConnection, slug: &str) -> (i32, i32) {
     (project.id, environment.id)
 }
 
-async fn create_visitor(
+pub(crate) async fn create_visitor(
     db: &DatabaseConnection,
     project_id: i32,
     environment_id: i32,
@@ -94,7 +94,7 @@ async fn create_visitor(
     clippy::too_many_arguments,
     reason = "test fixture: one argument per event column the scenarios vary"
 )]
-async fn create_event(
+pub(crate) async fn create_event(
     db: &DatabaseConnection,
     project_id: i32,
     environment_id: i32,

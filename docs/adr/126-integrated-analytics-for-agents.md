@@ -136,15 +136,20 @@ change move this metric?" for any pair:
   at most 7 days), the after window cut at now.
 - **Answer:** baseline, after value, absolute and relative change, a 95%
   interval on the difference where one exists (normal approximation for
-  proportions, Poisson for counts), and a verdict: `not_enough_data`,
+  proportions, Poisson for counts, compound Poisson for revenue, whose
+  variance is the sum of squared payments), and a verdict: `not_enough_data`,
   `no_significant_change`, `improved` or `regressed`, read in the metric's
   own direction (fewer errors is an improvement).
-- **Minimum data:** at least 30 visitors (or requests) in each window and
-  one hour of after window. Below that the verdict is `not_enough_data` and
-  says what is missing.
+- **Minimum data:** at least 30 visitors, sessions, requests or payments in
+  each window and one hour of after window. Below that the verdict is
+  `not_enough_data` and says what is missing.
 - p95 latency has no interval: the request-log service returns per-bucket
   percentiles, and the window value is their request-weighted mean. The
-  response says it is an approximation.
+  response says it is an approximation, and the verdict moves only on a
+  relative change of 20% or more.
+- Request counts come through the request-log service behind a small
+  `RequestTraffic` trait, so they follow the request logs to ClickHouse
+  when they live there (D2).
 
 Built on it: deploy impact per deployment and a paginated list of recent
 deployments with their impact.
@@ -153,11 +158,15 @@ deployments with their impact.
 
 A metric alert rule gains a third source, `analytics`, next to `metric` and
 `logs` (ADR-108), with `analytics_series` = `visitors` or `conversions` and,
-for conversions, `analytics_goal_id`. The evaluator reaches the series
+for conversions, `analytics_goal_id` (cascading on delete, like a log
+rule's saved search). Windows run from 5 minutes to one day, and a rule
+takes no labels, breakdowns or per-series alerting. The evaluator reaches the series
 through a `temps_core::analytics_series::AnalyticsSeriesSource` trait that
 `temps-insights` registers, as the log aggregator does for logs. Static
 thresholds and the anomaly detector both work: the anomaly baseline is the
-same series over its lookback, bucketed by the rule window. Firing goes
+same series over its lookback, bucketed by the rule window and capped at
+2,016 buckets, and only buckets that end before the scored window feed the
+band. Firing goes
 through `AlarmService`, so the existing notification routes deliver it. One
 bounded query per rule per tick, never on ingest.
 

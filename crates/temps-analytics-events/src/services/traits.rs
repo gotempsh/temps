@@ -20,12 +20,13 @@ use crate::services::events_service::EventsError;
 use crate::services::queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
     EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, SessionEventsSpec, UniqueCountsSpec,
+    PropertyTimelineSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
+    VisitorBucketsSpec,
 };
 use crate::types::{
     AggregatedBucketsResponse, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
     EventCount, EventTimeline, EventTypeBreakdown, PropertyBreakdownResponse,
-    PropertyTimelineResponse, UniqueCountsResponse,
+    PropertyTimelineResponse, SessionBounceCounts, UniqueCountsResponse, VisitorBucket,
 };
 
 /// Read-side analytics queries. Implementations must produce identical
@@ -97,4 +98,17 @@ pub trait AnalyticsEvents: Send + Sync {
         &self,
         q: AggregatedBucketsSpec,
     ) -> Result<AggregatedBucketsResponse, EventsError>;
+
+    /// Sessions with page views in `[start, end)` and those that viewed
+    /// exactly one page, for bounce rate comparisons.
+    async fn query_session_bounce(
+        &self,
+        q: SessionBounceSpec,
+    ) -> Result<SessionBounceCounts, EventsError>;
+
+    /// Distinct page-view visitors per epoch-aligned bucket, oldest first.
+    async fn query_visitor_buckets(
+        &self,
+        q: VisitorBucketsSpec,
+    ) -> Result<Vec<VisitorBucket>, EventsError>;
 }

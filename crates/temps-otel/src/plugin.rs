@@ -2322,6 +2322,16 @@ impl TempsPlugin for OtelPlugin {
                         "No log series source is registered; log alerts will not be evaluated"
                     ),
                 }
+                // Analytics alerts (ADR-126 D5) count visitors and
+                // conversions through the insights plugin, set the same way.
+                match context
+                    .get_service::<dyn temps_core::analytics_series::AnalyticsSeriesSource>()
+                {
+                    Some(source) => evaluator.set_analytics_series(source),
+                    None => debug!(
+                        "No analytics series source is registered; analytics alerts will not be evaluated"
+                    ),
+                }
                 tokio::spawn(async move {
                     evaluator.run().await;
                 });

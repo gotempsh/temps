@@ -9,6 +9,7 @@
 
 pub mod audit;
 pub mod capabilities;
+pub mod impact;
 pub mod persons;
 
 use std::sync::Arc;
@@ -21,12 +22,14 @@ use utoipa::OpenApi;
 
 use crate::capabilities::CapabilityService;
 use crate::error::InsightsError;
+use crate::impact::ImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
 
 pub struct InsightsAppState {
     pub persons: Arc<PersonService>,
     pub deletions: Arc<PersonDeletionService>,
     pub capabilities: Arc<CapabilityService>,
+    pub impact: Arc<ImpactService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -47,6 +50,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     let mut doc = InsightsApiDoc::openapi();
     doc.merge(persons::PersonsApiDoc::openapi());
     doc.merge(capabilities::CapabilitiesApiDoc::openapi());
+    doc.merge(impact::ImpactApiDoc::openapi());
     doc
 }
 
@@ -54,6 +58,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
     Router::new()
         .merge(persons::routes())
         .merge(capabilities::routes())
+        .merge(impact::routes())
 }
 
 pub(crate) fn audit_context(
@@ -175,12 +180,41 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Request traffic with 10,000 requests per window: 1% errors in a
+    /// window that ends more than 36 hours ago, 2% in a later one.
+    pub struct StubTraffic;
+
+    #[async_trait::async_trait]
+    impl crate::impact::RequestTraffic for StubTraffic {
+        async fn window(
+            &self,
+            _project_id: i32,
+            _start: chrono::DateTime<chrono::Utc>,
+            end: chrono::DateTime<chrono::Utc>,
+        ) -> Result<crate::impact::service::RequestWindow, String> {
+            let earlier = end < chrono::Utc::now() - chrono::Duration::hours(36);
+            Ok(crate::impact::service::RequestWindow {
+                requests: 10_000,
+                errors: if earlier { 100 } else { 200 },
+                p95_ms: Some(120.0),
+            })
+        }
+    }
+
     pub fn state(db: MockDatabase) -> Arc<InsightsAppState> {
         let db: Arc<DatabaseConnection> = Arc::new(db.into_connection());
         let goals = Arc::new(temps_analytics_funnels::goals::AnalyticsGoalService::new(
             db.clone(),
         ));
+        let events =
+            Arc::new(temps_analytics_events::services::AnalyticsEventsService::new(db.clone()));
         Arc::new(InsightsAppState {
+            impact: Arc::new(ImpactService::new(
+                db.clone(),
+                goals.clone(),
+                events,
+                Arc::new(StubTraffic),
+            )),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
             capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),

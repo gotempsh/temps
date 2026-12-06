@@ -32,7 +32,10 @@ use tracing::{debug, error, info, warn};
 use utoipa::ToSchema;
 
 use temps_alarms::{AlarmService, AlarmSeverity, AlarmStatus, AlarmType, FireAlarmRequest};
+use temps_core::analytics_series::AnalyticsSeriesSource;
 use temps_core::log_series::{LogSeriesSample, LogSeriesSource};
+
+mod analytics;
 
 use crate::detectors::{
     AnomalyParams, BandModel, Comparator, DetectionConfig, StaticParams, DEFAULT_LOOKBACK_DAYS,
@@ -1081,6 +1084,10 @@ pub struct MetricAlertEvaluator {
     /// no log rule can be evaluated in this process, and each tick says so
     /// rather than treating the rule as healthy.
     log_series: std::sync::OnceLock<Arc<dyn LogSeriesSource>>,
+    /// ADR-126 D5: visitors and conversions per window, for rules whose
+    /// source is `analytics`. Provided by the insights plugin and set once,
+    /// like `log_series`; unset means analytics rules are skipped loudly.
+    analytics_series: std::sync::OnceLock<Arc<dyn AnalyticsSeriesSource>>,
     /// rule_id -> the `config_revision` the last tick evaluated. A different
     /// revision means the rule was edited in a way that changes its verdict,
     /// so a breach that started under the old configuration restarts.
@@ -1142,6 +1149,7 @@ impl MetricAlertEvaluator {
                 Some(source) => std::sync::OnceLock::from(source),
                 None => std::sync::OnceLock::new(),
             },
+            analytics_series: std::sync::OnceLock::new(),
             seen_revision: Arc::new(RwLock::new(HashMap::new())),
             seen_log_query: Arc::new(RwLock::new(HashMap::new())),
             pending_resolves: Arc::new(RwLock::new(HashMap::new())),
@@ -1155,6 +1163,14 @@ impl MetricAlertEvaluator {
     pub fn set_log_series(&self, source: Arc<dyn LogSeriesSource>) {
         if self.log_series.set(source).is_err() {
             warn!("A log series source is already set on the metric alert evaluator; keeping it");
+        }
+    }
+
+    /// Supply the analytics series source (ADR-126 D5) once every plugin
+    /// has registered. Ignored, with a warning, if one is already set.
+    pub fn set_analytics_series(&self, source: Arc<dyn AnalyticsSeriesSource>) {
+        if self.analytics_series.set(source).is_err() {
+            warn!("An analytics series source is already set on the metric alert evaluator; keeping it");
         }
     }
 
@@ -1320,19 +1336,24 @@ impl MetricAlertEvaluator {
         self.note_revision(&rule).await;
         // A log rule counts lines instead of reducing a metric bucket, so it
         // never reaches the metric query paths below (ADR 108 D1).
-        match AlertSeriesSource::from_columns(&rule.source, rule.saved_search_id) {
+        match AlertSeriesSource::from_model(&rule) {
             Some(AlertSeriesSource::Logs { saved_search_id }) => {
                 return self.evaluate_log_rule(rule, saved_search_id).await;
             }
+            Some(AlertSeriesSource::Analytics { series, goal_id }) => {
+                return self.evaluate_analytics_rule(rule, series, goal_id).await;
+            }
             Some(AlertSeriesSource::Metric) => {}
             None => {
-                // The two source columns disagree: skip loudly and preserve
+                // The source columns disagree: skip loudly and preserve
                 // state rather than evaluating a series the rule did not ask
                 // for. `update` refuses such a rule until it is repaired.
                 error!(
                     rule_id = rule.id,
                     source = %rule.source,
                     saved_search_id = ?rule.saved_search_id,
+                    analytics_series = ?rule.analytics_series,
+                    analytics_goal_id = ?rule.analytics_goal_id,
                     "Alert rule has an unreadable series source; skipping it"
                 );
                 self.persist_unchanged(&rule, Utc::now()).await;
@@ -3571,6 +3592,8 @@ mod tests {
             last_evaluated_at: None,
             source: "metric".to_string(),
             saved_search_id: None,
+            analytics_series: None,
+            analytics_goal_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

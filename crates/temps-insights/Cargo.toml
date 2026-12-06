@@ -17,6 +17,9 @@ temps-entities = { path = "../temps-entities" }
 temps-config = { path = "../temps-config" }
 temps-analytics-backend = { path = "../temps-analytics-backend" }
 temps-analytics-funnels = { path = "../temps-analytics-funnels" }
+# Impact (ADR-126 D4): request error rate and p95, and the events read trait
+temps-analytics = { path = "../temps-analytics" }
+temps-analytics-events = { path = "../temps-analytics-events" }
 
 # Web framework
 axum.workspace = true
@@ -44,12 +47,14 @@ sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
 
+# The analytics series behind alert rules is a trait object
+async-trait.workspace = true
+
 # Background workers
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
-async-trait.workspace = true
 tower = { workspace = true, features = ["util"] }
 temps-test-utils = { path = "../temps-test-utils" }
 

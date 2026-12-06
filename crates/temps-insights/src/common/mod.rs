@@ -12,7 +12,7 @@ pub use storage::StorageProfile;
 pub use window::{normalize_page, TimeWindow};
 
 /// Positional parameters of one raw statement.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Binds {
     pub values: Vec<sea_orm::Value>,
 }

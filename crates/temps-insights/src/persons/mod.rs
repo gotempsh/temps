@@ -5,7 +5,7 @@
 //! visitors sharing a `user_id`, their timeline, and their deletion.
 
 #[cfg(test)]
-mod db_tests;
+pub(crate) mod db_tests;
 pub mod deletion;
 pub mod service;
 pub mod timeline;

@@ -11,6 +11,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`analytics identity`](#analytics-identity)
 - [`analytics persons`](#analytics-persons)
 - [`analytics capabilities`](#analytics-capabilities)
+- [`analytics impact`](#analytics-impact)
+- [`analytics deploy-impact`](#analytics-deploy-impact)
 - [`analytics overview`](#analytics-overview-alias-o)
 - [`analytics top`](#analytics-top)
 - [`analytics outbound`](#analytics-outbound)
@@ -76,6 +78,8 @@ View project analytics
 - `identity` - Whether visitors are recognised by a stored id or tracked cookieless, and who may identify them
 - `persons` - Find a person and read their profile and history across visitors
 - `capabilities` - Which analytics answers this project can give now, and what to set up for the rest
+- `impact` - Did a deployment, flag change, alarm or instant move visitors, conversion, bounce, errors, latency or revenue?
+- `deploy-impact` - Recent deployments, newest first, each with its impact on one metric
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -514,6 +518,41 @@ Which analytics answers this project can give now, and what to set up for the re
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics impact`
+
+Did a deployment, flag change, alarm or instant move visitors, conversion, bounce, errors, latency or revenue?
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--deployment <id>` | A deployment: compared around when it became ready | - | No |
+| `--flag-change <id>` | The audit log id of a feature flag change | - | No |
+| `--alarm <id>` | An alarm: the after window is while it fired | - | No |
+| `--at <iso>` | Any instant, ISO 8601 | - | No |
+| `--metrics <list>` | Comma-separated, from visitors, conversion, bounce_rate, error_rate, p95_latency, revenue (default all) | - | No |
+| `--goal-id <id>` | Goal for the conversion metric (default the first goal) | - | No |
+| `--window-hours <n>` | Hours on each side, 1 to 168 (default 24) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics deploy-impact`
+
+Recent deployments, newest first, each with its impact on one metric
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--metric <metric>` | One of visitors, conversion, bounce_rate, error_rate, p95_latency, revenue (default error_rate) | - | No |
+| `--goal-id <id>` | Goal for the conversion metric | - | No |
+| `--environment-id <id>` | Only this environment's deployments | - | No |
+| `--window-hours <n>` | Hours on each side, 1 to 168 (default 24) | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Deployments per page, 1 to 100 (default 20) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

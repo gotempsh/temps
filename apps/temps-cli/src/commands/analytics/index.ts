@@ -24,6 +24,7 @@ import { registerAnalyticsKeysCommands } from './keys.js'
 import { registerAnalyticsConversionsCommands } from './conversions.js'
 import { registerAnalyticsIdentityCommands } from './identity.js'
 import { registerAnalyticsPersonsCommands } from './persons.js'
+import { registerAnalyticsImpactCommands } from './impact.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -41,6 +42,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsConversionsCommands(analytics)
   registerAnalyticsIdentityCommands(analytics)
   registerAnalyticsPersonsCommands(analytics)
+  registerAnalyticsImpactCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -497,6 +499,11 @@ Examples:
   $ temps analytics persons show -p my-site --user-id user_123
   $ temps analytics persons timeline -p my-site --user-id user_123 --limit 50
   $ temps analytics capabilities -p my-site
+
+  Impact of a change (before and after, with a verdict):
+  $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency
+  $ temps analytics impact -p my-site --at 2026-11-20T10:00:00Z --metrics conversion --goal-id 3
+  $ temps analytics deploy-impact -p my-site --metric conversion --goal-id 3
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

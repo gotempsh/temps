@@ -384,6 +384,13 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_analytics_person_deletions",
     "get_analytics_person_deletion",
     "get_insights_capabilities",
+    // Impact (ADR-126 D4): aggregate counts, rates, intervals and verdicts
+    // before and after a change. The change is named by its commit message,
+    // flag key or alarm title, which the deployment, flag and alarm tools
+    // already return; no visitor, request or payment row is exposed.
+    "get_change_impact",
+    "get_deployment_impact",
+    "list_deployment_impacts",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs

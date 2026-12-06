@@ -19,7 +19,8 @@ pub use events_service::*;
 pub use queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, AnalyticsScope, DashboardProjectsSpec,
     EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec,
-    PropertyBreakdownSpec, PropertyTimelineSpec, SessionEventsSpec, TimeRange, UniqueCountsSpec,
+    PropertyBreakdownSpec, PropertyTimelineSpec, SessionBounceSpec, SessionEventsSpec, TimeRange,
+    UniqueCountsSpec, VisitorBucketsSpec,
 };
 pub use traits::AnalyticsEvents;
 pub use user_agent::*;

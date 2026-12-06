@@ -1777,6 +1777,14 @@ export type AlertSeriesSource = {
      * `log_saved_searches.id`, in the rule's own project.
      */
     saved_search_id: number;
+} | {
+    /**
+     * `analytics_goals.id` in the rule's own project; required for
+     * `conversions`, refused for `visitors`.
+     */
+    goal_id?: number | null;
+    kind: 'analytics';
+    series: AnalyticsSeriesKind;
 };
 
 /**
@@ -2183,6 +2191,11 @@ export type AnalyticsRetentionSettings = {
      */
     visitor_days?: number | null;
 };
+
+/**
+ * Which analytics series a rule watches.
+ */
+export type AnalyticsSeriesKind = 'visitors' | 'conversions';
 
 export type AnalyticsSessionEventsResponse = {
     events: Array<SessionEvent>;
@@ -5372,6 +5385,50 @@ export type ChallengeValidationStatus = {
      */
     validated?: string | null;
 };
+
+/**
+ * The change a comparison is about.
+ */
+export type ChangeEvent = {
+    /**
+     * API path of the change itself, when there is one.
+     */
+    api_path?: string | null;
+    /**
+     * When the change happened (ISO 8601).
+     */
+    at: string;
+    /**
+     * When it ended, for an alarm that resolved.
+     */
+    ended_at?: string | null;
+    /**
+     * Deployment, audit log or alarm id; `None` for an instant.
+     */
+    id?: number | null;
+    kind: ChangeKind;
+    /**
+     * Human label: the commit message, the flag key, the alarm title.
+     */
+    label: string;
+};
+
+/**
+ * A 95% interval on `after - before`.
+ */
+export type ChangeInterval = {
+    lower: number;
+    /**
+     * `normal_approximation`, `poisson` or `compound_poisson`.
+     */
+    method: string;
+    upper: number;
+};
+
+/**
+ * What kind of change a comparison is centred on.
+ */
+export type ChangeKind = 'deployment' | 'flag_change' | 'alarm' | 'instant';
 
 export type ChangePasswordRequest = {
     current_password: string;
@@ -9866,7 +9923,10 @@ export type CreateMetricAlertRequest = {
     /**
      * What the rule watches: the metric above (the default), or the number
      * of log lines matching a saved search per window (ADR 108 D1):
-     * `{"kind":"logs","saved_search_id":3}`.
+     * `{"kind":"logs","saved_search_id":3}`, or an analytics series per
+     * window (ADR-126 D5): `{"kind":"analytics","series":"visitors"}` or
+     * `{"kind":"analytics","series":"conversions","goal_id":4}`, with a
+     * static or anomaly detector and a window of 300 to 86400 seconds.
      */
     source?: AlertSeriesSource;
     window_secs: number;
@@ -12440,6 +12500,28 @@ export type DeploymentFailureInfo = {
  * The pipeline stage a deployment failed in.
  */
 export type DeploymentFailureStage = 'source' | 'configuration' | 'dependency_install' | 'build' | 'image' | 'deploy' | 'runtime' | 'health_check' | 'resource' | 'platform' | 'unknown';
+
+export type DeploymentImpactListResponse = {
+    deployments: Array<DeploymentImpactSummary>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+/**
+ * One deployment with its impact on one metric.
+ */
+export type DeploymentImpactSummary = {
+    api_path: string;
+    commit_message?: string | null;
+    commit_sha?: string | null;
+    comparison?: ImpactComparison | null;
+    deployment_id: number;
+    environment_id: number;
+    ready_at: string;
+    unavailable_reason?: string | null;
+};
 
 export type DeploymentJobResponse = {
     created_at: string;
@@ -20877,6 +20959,77 @@ export type ImageRuntimeConfig = {
     imageRef: string;
 };
 
+export type ImpactComparison = {
+    absolute_change?: number | null;
+    after: ImpactWindow;
+    /**
+     * Set when the value is an approximation (p95 from bucket percentiles).
+     */
+    approximation?: string | null;
+    before: ImpactWindow;
+    /**
+     * ISO 4217 code of a `revenue` comparison.
+     */
+    currency?: string | null;
+    /**
+     * The goal of a `conversion` comparison.
+     */
+    goal_id?: number | null;
+    interval?: ChangeInterval | null;
+    metric: ImpactMetric;
+    /**
+     * `absolute_change / before`, when `before` is not zero.
+     */
+    relative_change?: number | null;
+    /**
+     * What `value` is in: `visitors_per_hour`, `ratio`, `milliseconds`,
+     * `minor_units_per_hour`.
+     */
+    unit: string;
+    verdict: ImpactVerdict;
+    /**
+     * Why the verdict is what it is, in one sentence.
+     */
+    verdict_reason: string;
+};
+
+/**
+ * What an impact comparison measures.
+ */
+export type ImpactMetric = 'visitors' | 'conversion' | 'bounce_rate' | 'error_rate' | 'p95_latency' | 'revenue';
+
+export type ImpactResponse = {
+    change: ChangeEvent;
+    comparisons: Array<ImpactComparison>;
+    project_id: number;
+    unavailable: Array<UnavailableMetric>;
+    /**
+     * Length of each window, in hours.
+     */
+    window_hours: number;
+};
+
+/**
+ * The plain answer to "did this change move the metric?".
+ */
+export type ImpactVerdict = 'not_enough_data' | 'no_significant_change' | 'improved' | 'regressed';
+
+/**
+ * One side of a comparison.
+ */
+export type ImpactWindow = {
+    end: string;
+    /**
+     * Visitors, sessions, requests or payments behind the value.
+     */
+    sample_size: number;
+    start: string;
+    /**
+     * The metric over the window; `None` when there was nothing to measure.
+     */
+    value?: number | null;
+};
+
 export type ImportApplicationWorkspaceGitRequest = {
     depth?: number | null;
     /**
@@ -21846,7 +21999,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts';
 
 export type InsightsResponse = {
     count: number;
@@ -27176,8 +27329,8 @@ export type OtelMetricAlertRuleResponse = {
     };
     severity: string;
     /**
-     * What the rule watches: the named metric, or a saved log search
-     * (ADR 108 D1).
+     * What the rule watches: the named metric, a saved log search
+     * (ADR 108 D1), or an analytics series (ADR-126 D5).
      */
     source: AlertSeriesSource;
     updated_at: string;
@@ -41812,6 +41965,15 @@ export type TtlResponse = {
 export type TxtRecord = {
     name: string;
     value: string;
+};
+
+/**
+ * A metric that could not be compared, and why.
+ */
+export type UnavailableMetric = {
+    metric: ImpactMetric;
+    reason: string;
+    setup_path?: string | null;
 };
 
 /**
@@ -98338,6 +98500,193 @@ export type GetInsightsCapabilitiesResponses = {
 };
 
 export type GetInsightsCapabilitiesResponse = GetInsightsCapabilitiesResponses[keyof GetInsightsCapabilitiesResponses];
+
+export type ListDeploymentImpactsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The one metric to compare for each deployment. Default `error_rate`.
+         */
+        metric?: ImpactMetric;
+        goal_id?: number;
+        /**
+         * Only this environment's deployments.
+         */
+        environment_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/deployments';
+};
+
+export type ListDeploymentImpactsErrors = {
+    /**
+     * Invalid metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListDeploymentImpactsResponses = {
+    /**
+     * Deployments with their impact
+     */
+    200: DeploymentImpactListResponse;
+};
+
+export type ListDeploymentImpactsResponse = ListDeploymentImpactsResponses[keyof ListDeploymentImpactsResponses];
+
+export type GetDeploymentImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Deployment ID
+         */
+        deployment_id: number;
+    };
+    query?: {
+        /**
+         * Comma-separated metrics. Default: every metric the project can answer.
+         */
+        metrics?: string;
+        goal_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+    };
+    url: '/projects/{project_id}/insights/deployments/{deployment_id}/impact';
+};
+
+export type GetDeploymentImpactErrors = {
+    /**
+     * Invalid metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Deployment not found in the project
+     */
+    404: unknown;
+    /**
+     * Every metric failed to load
+     */
+    500: unknown;
+};
+
+export type GetDeploymentImpactResponses = {
+    /**
+     * Before and after the deployment, per metric
+     */
+    200: ImpactResponse;
+};
+
+export type GetDeploymentImpactResponse = GetDeploymentImpactResponses[keyof GetDeploymentImpactResponses];
+
+export type GetChangeImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * `deployment`, `flag_change`, `alarm` or `instant`.
+         */
+        change_kind: ChangeKind;
+        /**
+         * Deployment id, audit log id of the flag change, or alarm id.
+         */
+        change_id?: number;
+        /**
+         * The instant to compare around, for `instant` (ISO 8601).
+         */
+        at?: string;
+        /**
+         * Comma-separated metrics. Default: every metric the project can answer.
+         * Example: `error_rate,p95_latency`.
+         */
+        metrics?: string;
+        /**
+         * Goal for the `conversion` metric. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+    };
+    url: '/projects/{project_id}/insights/impact';
+};
+
+export type GetChangeImpactErrors = {
+    /**
+     * Invalid change, metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Deployment, flag change or alarm not found in the project
+     */
+    404: unknown;
+    /**
+     * Every metric failed to load
+     */
+    500: unknown;
+};
+
+export type GetChangeImpactResponses = {
+    /**
+     * Before and after, per metric
+     */
+    200: ImpactResponse;
+};
+
+export type GetChangeImpactResponse = GetChangeImpactResponses[keyof GetChangeImpactResponses];
 
 export type ListInternalAccessGrantsData = {
     body?: never;

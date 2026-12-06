@@ -251,3 +251,23 @@ pub struct AggregatedBucketsSpec {
     /// observe page always specifies one.
     pub bucket_size: String,
 }
+
+/// Sessions with page views in a window, and how many viewed exactly one
+/// page (ADR-126 D4). The window is half-open, `[start, end)`; crawlers are
+/// left out, and a `v2|<id>|...` session id counts as its `<id>`.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionBounceSpec {
+    pub range: TimeRange,
+    pub scope: AnalyticsScope,
+}
+
+/// Distinct visitors with a page view per `bucket_secs` bucket over
+/// `[start, end)`, buckets aligned to the Unix epoch, crawlers left out: the
+/// same definition as the `visitors` unique count, so an alert baseline and
+/// the window it scores measure the same thing (ADR-126 D5).
+#[derive(Debug, Clone, Copy)]
+pub struct VisitorBucketsSpec {
+    pub range: TimeRange,
+    pub scope: AnalyticsScope,
+    pub bucket_secs: i64,
+}

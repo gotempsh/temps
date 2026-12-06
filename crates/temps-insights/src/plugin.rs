@@ -4,14 +4,20 @@
 //! Insights plugin registration.
 //!
 //! One background task: the person deletion worker, which leases one job at
-//! a time and polls every ten seconds.
+//! a time and polls every ten seconds. Also registers the analytics series
+//! that metric alert rules count (ADR-126 D5).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
+use temps_analytics::api_traffic::ApiTrafficService;
+use temps_analytics_events::services::{
+    AnalyticsEvents, AnalyticsEventsService, ClickHouseEventsBackend,
+};
 use temps_analytics_funnels::goals::AnalyticsGoalService;
+use temps_core::analytics_series::AnalyticsSeriesSource;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
@@ -22,6 +28,7 @@ use utoipa::openapi::OpenApi;
 use crate::capabilities::CapabilityService;
 use crate::common::StorageProfile;
 use crate::handlers::{configure_routes, InsightsAppState};
+use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
 
 pub struct InsightsPlugin;
@@ -74,6 +81,27 @@ impl TempsPlugin for InsightsPlugin {
             let db = context.require_service::<DatabaseConnection>();
             let goals = context.require_service::<AnalyticsGoalService>();
             let (profile, clickhouse) = storage(context);
+            // Event aggregates read from ClickHouse when it replicates them,
+            // like the events plugin's own reads (ADR-126 D2).
+            let events: Arc<dyn AnalyticsEvents> = match &clickhouse {
+                Some(client) => Arc::new(ClickHouseEventsBackend::new(Arc::new(client.clone()))),
+                None => context.require_service::<AnalyticsEventsService>(),
+            };
+            let traffic: Arc<dyn RequestTraffic> = context.require_service::<ApiTrafficService>();
+            context.register_service(Arc::new(ImpactService::new(
+                db.clone(),
+                goals.clone(),
+                events.clone(),
+                traffic,
+            )));
+            // Visitors and conversions per window for metric alert rules
+            // (ADR-126 D5); the OTel plugin picks it up once every plugin
+            // has registered.
+            context.register_service(Arc::new(AnalyticsSeriesProvider::new(
+                db.clone(),
+                goals.clone(),
+                events,
+            )) as Arc<dyn AnalyticsSeriesSource>);
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -97,6 +125,7 @@ impl TempsPlugin for InsightsPlugin {
             persons: context.require_service::<PersonService>(),
             deletions: context.require_service::<PersonDeletionService>(),
             capabilities: context.require_service::<CapabilityService>(),
+            impact: context.require_service::<ImpactService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

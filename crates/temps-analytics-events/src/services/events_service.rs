@@ -2665,6 +2665,115 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
         .await
     }
 
+    async fn query_visitor_buckets(
+        &self,
+        q: crate::services::queries::VisitorBucketsSpec,
+    ) -> Result<Vec<crate::types::VisitorBucket>, EventsError> {
+        if q.bucket_secs <= 0 {
+            return Err(EventsError::Validation(format!(
+                "bucket_secs must be positive (got {})",
+                q.bucket_secs
+            )));
+        }
+        #[derive(FromQueryResult)]
+        struct Row {
+            bucket: i64,
+            visitors: i64,
+        }
+        // The bucket is computed in a subquery and only multiplied back
+        // outside it, so nothing is cast at the GROUP BY level.
+        let sql = r#"
+            SELECT b * $4 AS bucket, visitors FROM (
+                SELECT floor(extract(epoch FROM timestamp) / $4)::bigint AS b,
+                       COUNT(DISTINCT visitor_id)::bigint AS visitors
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND visitor_id IS NOT NULL
+                  AND ($5::int IS NULL OR environment_id = $5)
+                GROUP BY 1
+            ) s
+            ORDER BY 1
+        "#;
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.bucket_secs.into(),
+                q.scope.environment_id.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::types::VisitorBucket {
+                bucket_start_secs: r.bucket,
+                visitors: r.visitors,
+            })
+            .collect())
+    }
+
+    async fn query_session_bounce(
+        &self,
+        q: crate::services::queries::SessionBounceSpec,
+    ) -> Result<crate::types::SessionBounceCounts, EventsError> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            sessions: i64,
+            bounced_sessions: i64,
+        }
+        let sql = r#"
+            SELECT COUNT(*)::bigint AS sessions,
+                   COUNT(*) FILTER (WHERE page_views = 1)::bigint AS bounced_sessions
+            FROM (
+                SELECT CASE WHEN session_id LIKE 'v2|%' THEN split_part(session_id, '|', 2)
+                            ELSE session_id END AS session_key,
+                       COUNT(*) AS page_views
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND session_id IS NOT NULL
+                  AND session_id <> ''
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND ($5::int IS NULL OR deployment_id = $5)
+                GROUP BY 1
+            ) s
+        "#;
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.scope.environment_id.into(),
+                q.scope.deployment_id.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(
+            crate::types::SessionBounceCounts {
+                sessions: 0,
+                bounced_sessions: 0,
+            },
+            |r| crate::types::SessionBounceCounts {
+                sessions: r.sessions,
+                bounced_sessions: r.bounced_sessions,
+            },
+        ))
+    }
+
     async fn query_aggregated_buckets(
         &self,
         q: crate::services::queries::AggregatedBucketsSpec,
@@ -7264,5 +7373,130 @@ mod tests {
         );
 
         println!("✅ property breakdown crawler-exclusion test passed!");
+    }
+
+    /// Same seed and expectations as `ch_session_bounce_matches_the_timescale_definition`
+    /// in the ClickHouse backend: the two implementations must agree.
+    #[tokio::test]
+    async fn session_bounce_counts_one_page_sessions_and_skips_crawlers() {
+        use crate::services::queries::{AnalyticsScope, SessionBounceSpec, TimeRange};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("bounce".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("bounce".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        // (session, event type, minutes ago, crawler)
+        let seed = [
+            ("v2|s1|a", "page_view", 50, false),
+            ("v2|s1|b", "page_view", 40, false),
+            ("s2", "page_view", 30, false),
+            ("s3", "page_view", 20, false),
+            ("s3", "click", 19, false),
+            ("s4", "page_view", 10, true),
+            ("s5", "page_view", 300, false),
+        ];
+        for (session, event_type, minutes_ago, crawler) in seed {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(event_type.to_string()),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(now - chrono::Duration::minutes(minutes_ago)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let counts = service
+            .query_session_bounce(SessionBounceSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+            })
+            .await
+            .expect("bounce");
+        assert_eq!(
+            counts,
+            crate::types::SessionBounceCounts {
+                sessions: 3,
+                bounced_sessions: 2
+            }
+        );
+        // Same assertions as the ClickHouse test. The seed above has no
+        // visitors, so give the three human sessions one each.
+        for (index, pattern) in ["v2|s1|%", "s2", "s3"].iter().enumerate() {
+            let visitor = temps_entities::visitor::ActiveModel {
+                visitor_id: Set(format!("bounce-visitor-{index}")),
+                project_id: Set(project.id),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(false),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            sea_orm::ConnectionTrait::execute(
+                service.db.as_ref(),
+                Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE events SET visitor_id = $1 WHERE project_id = $2 AND session_id LIKE $3",
+                    [visitor.id.into(), project.id.into(), pattern.to_string().into()],
+                ))
+                .await
+                .expect("set visitor");
+        }
+        let buckets = |bucket_secs| {
+            service.query_visitor_buckets(crate::services::queries::VisitorBucketsSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+                bucket_secs,
+            })
+        };
+        // One ten-year bucket holds the whole range.
+        let whole = buckets(315_360_000).await.expect("buckets");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].visitors, 3);
+        let hours = buckets(3_600).await.expect("hour buckets");
+        assert!(hours
+            .iter()
+            .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
     }
 }

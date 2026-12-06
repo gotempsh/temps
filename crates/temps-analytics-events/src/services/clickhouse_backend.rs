@@ -43,7 +43,8 @@ use crate::services::events_service::{calculate_trend_percentage, EventsError};
 use crate::services::queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
     EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, SessionEventsSpec, UniqueCountsSpec,
+    PropertyTimelineSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
+    VisitorBucketsSpec,
 };
 use crate::services::traits::AnalyticsEvents;
 use crate::types::{
@@ -51,7 +52,7 @@ use crate::types::{
     AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse, EventCount, EventTimeline,
     EventTypeBreakdown, ProjectDashboardAnalytics, PropertyBreakdownItem,
     PropertyBreakdownResponse, PropertyColumn, PropertyTimelineItem, PropertyTimelineResponse,
-    SessionEvent, UniqueCountsResponse,
+    SessionBounceCounts, SessionEvent, UniqueCountsResponse, VisitorBucket,
 };
 
 /// ClickHouse-backed analytics read implementation.
@@ -466,6 +467,18 @@ struct BucketRow {
 #[derive(Row, Deserialize)]
 struct ScalarU64 {
     value: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct VisitorBucketRow {
+    b: i64,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct BounceRow {
+    sessions: u64,
+    bounced_sessions: u64,
 }
 
 #[derive(Row, Deserialize)]
@@ -995,6 +1008,101 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                 count: r.count as i64,
             })
             .collect())
+    }
+
+    async fn query_visitor_buckets(
+        &self,
+        q: VisitorBucketsSpec,
+    ) -> Result<Vec<VisitorBucket>, EventsError> {
+        if q.bucket_secs <= 0 {
+            return Err(EventsError::Validation(format!(
+                "bucket_secs must be positive (got {})",
+                q.bucket_secs
+            )));
+        }
+        let env_filter_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_filter_value: i32 = q.scope.environment_id.unwrap_or(0);
+        // `uniqExact`, not `uniq`: the counts must match Timescale's.
+        let sql = r#"
+            SELECT intDiv(toInt64(toUnixTimestamp(timestamp)), ?) AS b,
+                   uniqExact(visitor_id) AS visitors
+            FROM events FINAL
+            WHERE project_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp < fromUnixTimestamp64Milli(?)
+              AND event_type = 'page_view'
+              AND is_crawler = 0
+              AND visitor_id IS NOT NULL
+              AND (? = 0 OR environment_id = ?)
+            GROUP BY b
+            ORDER BY b
+        "#;
+        let rows = self
+            .client
+            .query(sql)
+            .bind(q.bucket_secs)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.range.start))
+            .bind(to_unix_milli(q.range.end))
+            .bind(env_filter_flag)
+            .bind(env_filter_value)
+            .fetch_all::<VisitorBucketRow>()
+            .await
+            .map_err(|e| ch_err("query_visitor_buckets", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| VisitorBucket {
+                bucket_start_secs: r.b.saturating_mul(q.bucket_secs),
+                visitors: r.visitors as i64,
+            })
+            .collect())
+    }
+
+    async fn query_session_bounce(
+        &self,
+        q: SessionBounceSpec,
+    ) -> Result<SessionBounceCounts, EventsError> {
+        let env_filter_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_filter_value: i32 = q.scope.environment_id.unwrap_or(0);
+        let dep_filter_flag: i32 = q.scope.deployment_id.map(|_| 1).unwrap_or(0);
+        let dep_filter_value: i32 = q.scope.deployment_id.unwrap_or(0);
+        // Exact counts (not `uniq`), so the numbers match the Timescale
+        // implementation row for row.
+        let sql = r#"
+            SELECT count() AS sessions, countIf(page_views = 1) AS bounced_sessions
+            FROM (
+                SELECT if(startsWith(session_id, 'v2|'), splitByChar('|', session_id)[2], session_id)
+                           AS session_key,
+                       count() AS page_views
+                FROM events FINAL
+                WHERE project_id = ?
+                  AND timestamp >= fromUnixTimestamp64Milli(?)
+                  AND timestamp < fromUnixTimestamp64Milli(?)
+                  AND event_type = 'page_view'
+                  AND is_crawler = 0
+                  AND notEmpty(session_id)
+                  AND (? = 0 OR environment_id = ?)
+                  AND (? = 0 OR deployment_id = ?)
+                GROUP BY session_key
+            )
+        "#;
+        let row = self
+            .client
+            .query(sql)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.range.start))
+            .bind(to_unix_milli(q.range.end))
+            .bind(env_filter_flag)
+            .bind(env_filter_value)
+            .bind(dep_filter_flag)
+            .bind(dep_filter_value)
+            .fetch_one::<BounceRow>()
+            .await
+            .map_err(|e| ch_err("query_session_bounce", e))?;
+        Ok(SessionBounceCounts {
+            sessions: row.sessions as i64,
+            bounced_sessions: row.bounced_sessions as i64,
+        })
     }
 
     async fn query_unique_counts(
@@ -2644,5 +2752,66 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode} mode: second pass failed: {e}"));
             assert!(again.applied.is_empty(), "{mode} mode");
         }
+    }
+
+    /// Same seed and expectations as
+    /// `session_bounce_counts_one_page_sessions_and_skips_crawlers` on
+    /// Timescale: the two implementations must agree.
+    #[tokio::test]
+    async fn ch_session_bounce_matches_the_timescale_definition() {
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let t = |mins_ago: i64| (now - Duration::minutes(mins_ago)).timestamp_millis();
+        let mut bot = make_row(6, 30, "s4", Some(4), "page_view", "page_view", t(10));
+        bot.is_crawler = 1;
+        let rows = [
+            make_row(1, 30, "v2|s1|a", Some(1), "page_view", "page_view", t(50)),
+            make_row(2, 30, "v2|s1|b", Some(1), "page_view", "page_view", t(40)),
+            make_row(3, 30, "s2", Some(2), "page_view", "page_view", t(30)),
+            make_row(4, 30, "s3", Some(3), "page_view", "page_view", t(20)),
+            make_row(5, 30, "s3", Some(3), "click", "click", t(19)),
+            bot,
+            make_row(7, 30, "s5", Some(5), "page_view", "page_view", t(300)),
+        ];
+        insert_rows(&client, &rows).await;
+        let counts = backend
+            .query_session_bounce(crate::services::queries::SessionBounceSpec {
+                range: TimeRange {
+                    start: now - Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(30),
+            })
+            .await
+            .expect("bounce");
+        assert_eq!(
+            counts,
+            SessionBounceCounts {
+                sessions: 3,
+                bounced_sessions: 2
+            }
+        );
+        let buckets = |bucket_secs| {
+            backend.query_visitor_buckets(crate::services::queries::VisitorBucketsSpec {
+                range: TimeRange {
+                    start: now - Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(30),
+                bucket_secs,
+            })
+        };
+        // One ten-year bucket holds the whole range: visitors 1, 2 and 3;
+        // the crawler and the 5-hour-old visit are out.
+        let whole = buckets(315_360_000).await.expect("buckets");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].visitors, 3);
+        let hours = buckets(3_600).await.expect("hour buckets");
+        assert!(hours
+            .iter()
+            .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
     }
 }
