@@ -36,6 +36,7 @@ mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;
+mod stale_member_links;
 mod stats_poll;
 mod wal_health;
 
