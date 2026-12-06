@@ -34321,10 +34321,13 @@ export type SandboxAccessPolicy = {
  */
 export type SandboxAccessResponse = {
     /**
-     * What the caller may do: `read` (see it, read files, logs and preview
-     * links), `write` (write files, pause, resume, restart, extend, snapshot),
+     * What the caller may do with this credential: `read` (see it, read
+     * files and logs, open its preview), `write` (write files, pause,
+     * resume, restart, extend, snapshot, mint an expiring preview link),
      * `exec` (run commands, open a terminal) and `manage` (destroy it).
-     * The creator holds all four.
+     * Both what the sandbox allows the caller (the creator: all four; a
+     * project member: what their project role allows) and what the
+     * credential's scopes allow, so a read-only API key reports `read` only.
      */
     actions: Array<SandboxAction>;
     /**

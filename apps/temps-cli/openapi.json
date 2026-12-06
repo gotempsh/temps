@@ -72996,7 +72996,7 @@
         "description": "How the caller reaches a sandbox.",
         "properties": {
           "actions": {
-            "description": "What the caller may do: `read` (see it, read files, logs and preview\nlinks), `write` (write files, pause, resume, restart, extend, snapshot),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nThe creator holds all four.",
+            "description": "What the caller may do with this credential: `read` (see it, read\nfiles and logs, open its preview), `write` (write files, pause,\nresume, restart, extend, snapshot, mint an expiring preview link),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nBoth what the sandbox allows the caller (the creator: all four; a\nproject member: what their project role allows) and what the\ncredential's scopes allow, so a read-only API key reports `read` only.",
             "items": {
               "$ref": "#/components/schemas/SandboxAction"
             },
@@ -205070,7 +205070,7 @@
     },
     "/v1/sandboxes/{id}/cmd": {
       "post": {
-        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.",
+        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.\nWhen the command's state can no longer be read before it finishes (the\ncaller's access to a shared workspace ended, the command is gone), the\nsecond line is `{\"error\": {\"code\", \"message\"}}` instead; the command may\nstill be running.",
         "operationId": "cmd",
         "parameters": [
           {
@@ -205200,7 +205200,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`.",
+        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`. A project member's stream on a\nworkspace shared with them ends with an `access_ended` error line once\ntheir access ends.",
         "tags": [
           "Sandboxes"
         ],
@@ -206434,7 +206434,7 @@
     },
     "/v1/sandboxes/{id}/jobs/{job_id}/logs": {
       "get": {
-        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading.",
+        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading. A project member's stream on a workspace\nshared with them ends instead with an `error` event (`{code, message}`)\nonce their access ends; the job may still be running.",
         "operationId": "job_logs",
         "parameters": [
           {

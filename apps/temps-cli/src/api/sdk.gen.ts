@@ -16695,6 +16695,10 @@ export const getSandbox = <ThrowOnError extends boolean = false>(options: Option
  *
  * `wait=true` streams `application/x-ndjson`: the first line is the
  * running envelope, the second is the finished envelope with `exitCode`.
+ * When the command's state can no longer be read before it finishes (the
+ * caller's access to a shared workspace ended, the command is gone), the
+ * second line is `{"error": {"code", "message"}}` instead; the command may
+ * still be running.
  */
 export const cmd = <ThrowOnError extends boolean = false>(options: Options<CmdData, ThrowOnError>): RequestResult<CmdResponses, CmdErrors, ThrowOnError> => (options.client ?? client).post<CmdResponses, CmdErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -16716,7 +16720,9 @@ export const getCmd = <ThrowOnError extends boolean = false>(options: Options<Ge
  * Stream a command's stdout/stderr as `application/x-ndjson`
  * (`@vercel/sandbox`-compatible). Each line is either
  * `{stream:"stdout"|"stderr", data:"..."}` or
- * `{stream:"error", data:{code, message}}`.
+ * `{stream:"error", data:{code, message}}`. A project member's stream on a
+ * workspace shared with them ends with an `access_ended` error line once
+ * their access ends.
  */
 export const cmdLogs = <ThrowOnError extends boolean = false>(options: Options<CmdLogsData, ThrowOnError>): RequestResult<CmdLogsResponses, CmdLogsErrors, ThrowOnError> => (options.client ?? client).get<CmdLogsResponses, CmdLogsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -16977,7 +16983,9 @@ export const killJob = <ThrowOnError extends boolean = false>(options: Options<K
  *
  * A "done" sentinel event fires when the broadcast channel closes
  * (the exec task has exited and dropped the sender), signalling
- * callers they can stop reading.
+ * callers they can stop reading. A project member's stream on a workspace
+ * shared with them ends instead with an `error` event (`{code, message}`)
+ * once their access ends; the job may still be running.
  */
 export const jobLogs = <ThrowOnError extends boolean = false>(options: Options<JobLogsData, ThrowOnError>): RequestResult<JobLogsResponses, JobLogsErrors, ThrowOnError> => (options.client ?? client).get<JobLogsResponses, JobLogsErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
