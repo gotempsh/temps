@@ -86133,7 +86133,7 @@ export type SearchAnalyticsPersonsErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**
@@ -86172,7 +86172,7 @@ export type ListAnalyticsPersonDeletionsErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**
@@ -86256,7 +86256,7 @@ export type GetAnalyticsPersonDeletionErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**
@@ -86309,7 +86309,7 @@ export type GetAnalyticsPersonErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**
@@ -86378,7 +86378,7 @@ export type GetAnalyticsPersonTimelineErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**

@@ -165896,7 +165896,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "500": {
             "description": "Internal server error"
@@ -165964,7 +165964,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "500": {
             "description": "Internal server error"
@@ -166084,7 +166084,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "404": {
             "description": "Deletion not found"
@@ -166157,7 +166157,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "404": {
             "description": "No visitor carries this user_id, or the visitor does not exist"
@@ -166270,7 +166270,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "404": {
             "description": "Person not found"
