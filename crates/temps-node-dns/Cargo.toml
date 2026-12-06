@@ -34,6 +34,12 @@ hickory-resolver = { workspace = true }
 # Async runtime
 tokio = { workspace = true }
 async-trait = { workspace = true }
+# Line framing (bounded) for the agent <-> standby resolver channel.
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+# SO_REUSEPORT on the resolver's UDP socket, so the standby and the agent
+# can both hold the DNS address during a handover.
+socket2 = { workspace = true }
 
 # Serialization (zone snapshot, sync wire format)
 serde = { workspace = true }

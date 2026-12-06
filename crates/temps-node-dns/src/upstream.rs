@@ -71,8 +71,12 @@ impl UpstreamResolver {
             // `NameServerConfig::udp_and_tcp` bundles both a UDP and a TCP
             // connection for one server — TCP is the fallback for responses
             // too large for UDP (some TXT / DNSSEC answers). The standard
-            // DNS port (53) is used.
-            config.add_name_server(NameServerConfig::udp_and_tcp(addr.ip()));
+            // DNS port (53) is used unless the address names another.
+            let mut server = NameServerConfig::udp_and_tcp(addr.ip());
+            for connection in &mut server.connections {
+                connection.port = addr.port();
+            }
+            config.add_name_server(server);
         }
 
         let mut opts = ResolverOpts::default();

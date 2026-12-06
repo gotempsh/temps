@@ -76,6 +76,17 @@ pub struct ResolverConfig {
     pub control_plane_ca_pem: Option<Vec<u8>>,
     /// Optional independently provisioned exact legacy control-plane leaf pin.
     pub control_plane_legacy_cert_pem: Option<Vec<u8>>,
+    /// A node's standby resolver, answering on the agent's address: its
+    /// readiness marker says so ([`crate::STANDBY_MARKER_VALUE`]), so the
+    /// agent's probe of that address never takes it for its own resolver.
+    pub standby: bool,
+    /// Bind the listen addresses so another resolver of this user can bind
+    /// them too (`SO_REUSEPORT`). Only a node agent's resolver and its
+    /// standby need it, to hand the address over without a gap. Off for the
+    /// control plane's resolver, so a second one (another Temps process, a
+    /// restart racing the old one) fails to bind instead of splitting the
+    /// address's queries with it.
+    pub share_address: bool,
 }
 
 impl ResolverConfig {
@@ -103,6 +114,8 @@ impl ResolverConfig {
             disable_sync: false,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
+            standby: false,
+            share_address: true,
         }
     }
 
@@ -126,6 +139,8 @@ impl ResolverConfig {
             disable_sync: true,
             control_plane_ca_pem: None,
             control_plane_legacy_cert_pem: None,
+            standby: false,
+            share_address: false,
         }
     }
 

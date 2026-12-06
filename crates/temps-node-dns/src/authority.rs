@@ -48,6 +48,10 @@ use crate::zone_store::ZoneStore;
 const TEMPS_ZONE_SUFFIX: &str = "temps.local";
 pub const RESOLVER_MARKER_NAME: &str = "_temps-resolver.temps.local";
 pub const RESOLVER_MARKER_VALUE: &str = "temps-dns-resolver-v1";
+/// The marker a node's standby resolver answers instead of
+/// [`RESOLVER_MARKER_VALUE`]: it shares the agent's address, so a probe of
+/// that address must tell which of the two answered.
+pub const STANDBY_MARKER_VALUE: &str = "temps-dns-standby-v1";
 
 pub struct ZoneAuthority {
     zone: Arc<ZoneStore>,
@@ -57,6 +61,8 @@ pub struct ZoneAuthority {
     policy: Option<Arc<ArcSwap<DnsPolicy>>>,
     /// Counts every answered query and logs the internal ones (ADR-095).
     observer: Option<Arc<DnsObserver>>,
+    /// What the readiness marker answers.
+    marker_value: &'static str,
 }
 
 /// What one answered query was, for the observer.
@@ -80,7 +86,15 @@ impl ZoneAuthority {
             upstream: None,
             policy: None,
             observer: None,
+            marker_value: RESOLVER_MARKER_VALUE,
         }
+    }
+
+    /// Answer the readiness marker as a node's standby resolver
+    /// ([`STANDBY_MARKER_VALUE`]).
+    pub fn as_standby(mut self) -> Self {
+        self.marker_value = STANDBY_MARKER_VALUE;
+        self
     }
 
     /// Record every answered query into `observer` (ADR-095 §1).
@@ -183,7 +197,7 @@ impl ZoneAuthority {
             .trim_end_matches('.')
             .eq_ignore_ascii_case(RESOLVER_MARKER_NAME);
         if is_marker && matches!(qtype, RecordType::TXT | RecordType::ANY) {
-            let marker = match RDataTXT::try_from(RESOLVER_MARKER_VALUE.to_string()) {
+            let marker = match RDataTXT::try_from(self.marker_value.to_string()) {
                 Ok(marker) => marker,
                 Err(error) => {
                     warn!(
