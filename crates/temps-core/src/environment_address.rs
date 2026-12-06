@@ -211,7 +211,9 @@ pub struct ReachSummary {
     /// What reachability said about one address: the first that is not
     /// reachable when there is one, otherwise the first Temps is still
     /// checking or cannot tell about, and for `local_only` the first address
-    /// of the environment. `None` when every address is reachable.
+    /// of the environment. `None` when every address is reachable. A
+    /// certificate is part of it: for an address this server serves over
+    /// HTTPS itself, one that is missing or expired is the reason.
     #[schema(example = "No DNS record for myapp.example.com exists yet.")]
     pub reason: Option<String>,
 }

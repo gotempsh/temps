@@ -4,10 +4,11 @@
 //! "Can visitors get to it?" as a status of its own.
 //!
 //! The uptime monitor of an environment asks this server's own proxy whether
-//! the app answers, so a broken route (DNS, a tunnel) no longer shows as the
-//! app being down. It is said here instead, as far as reachability (ADR 064)
-//! judges the route: it does not yet check the certificate of an address
-//! this machine serves itself.
+//! the app answers, so a broken route (DNS, a tunnel, a certificate) no
+//! longer shows as the app being down. It is said here instead, as
+//! reachability (ADR 064) judges the route, the certificate of an address
+//! this machine serves over HTTPS included
+//! ([`super::certificate_check`]).
 //!
 //! - [`summarize`] turns the addresses of an environment into the one line
 //!   lists show beside Up and Down.

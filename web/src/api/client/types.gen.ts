@@ -17696,7 +17696,7 @@ export type Finding = {
 /**
  * What a finding on an address is about (ADR 070 D4).
  */
-export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed';
+export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed' | 'certificate_expiring';
 
 /**
  * How much a finding matters.
@@ -32512,7 +32512,9 @@ export type ReachSummary = {
      * What reachability said about one address: the first that is not
      * reachable when there is one, otherwise the first Temps is still
      * checking or cannot tell about, and for `local_only` the first address
-     * of the environment. `None` when every address is reachable.
+     * of the environment. `None` when every address is reachable. A
+     * certificate is part of it: for an address this server serves over
+     * HTTPS itself, one that is missing or expired is the reason.
      */
     reason?: string | null;
     state: ReachSummaryState;

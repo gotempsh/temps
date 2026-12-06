@@ -374,6 +374,16 @@ function AddressRowSkeleton() {
   )
 }
 
+/**
+ * What needs fixing on an address visitors can still open, such as a
+ * certificate that expires within days and whose renewal failed.
+ */
+function addressWarnings(address: AddressReachability) {
+  return (address.findings ?? []).filter(
+    (finding) => finding.level === 'warning'
+  )
+}
+
 function AddressRow({
   address,
   domain,
@@ -407,6 +417,18 @@ function AddressRow({
             makeReachableHref={makeReachableHref}
           />
         )}
+        {address.state === 'reachable' &&
+          addressWarnings(address).map((warning) => (
+            <div key={warning.kind} className="space-y-1">
+              <p className="text-muted-foreground">{warning.message}</p>
+              {warning.action && (
+                <AddressAction
+                  action={warning.action}
+                  makeReachableHref={makeReachableHref}
+                />
+              )}
+            </div>
+          ))}
         {domain && <CustomDomainNotes domain={domain} />}
       </div>
       {domain && domainMenu?.(domain)}

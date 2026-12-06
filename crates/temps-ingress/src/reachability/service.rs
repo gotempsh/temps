@@ -56,6 +56,7 @@ use tracing::{info, warn};
 
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
+use super::certificate_check;
 use super::compute::{
     address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
     summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
@@ -1080,7 +1081,7 @@ impl ReachabilityService {
         // another's DNS before its gate or plain-HTTP check.
         let gates = self.signed_in_gates(&hosts).await;
         let policies = self.http_policies(&hosts).await;
-        join_all(addresses.iter().map(|input| {
+        let judged = join_all(addresses.iter().map(|input| {
             let tunnel = tunnels.get(&input.address).cloned();
             let temps_managed_dns = managed.contains(&input.address);
             let private = privates.get(&input.address).cloned();
@@ -1154,10 +1155,75 @@ impl ReachabilityService {
                     };
                     verdict = super::http_check::judged(verdict, policy, probe);
                 }
-                verdict
+                (verdict, facts.resolution)
             }
         }))
-        .await
+        .await;
+        self.judge_certificates(judged).await
+    }
+
+    /// The last word on the addresses Temps serves over HTTPS itself:
+    /// whether the certificate it answers with lets a visitor in
+    /// ([`super::certificate_check`]). Read from what is stored, in one
+    /// query, and only when some address is served that way. When it cannot
+    /// be read the verdicts stand as they are: a database blip must not
+    /// turn every address not reachable.
+    async fn judge_certificates(
+        &self,
+        judged: Vec<(AddressReachability, Resolution)>,
+    ) -> Vec<AddressReachability> {
+        let unjudged = |judged: Vec<(AddressReachability, Resolution)>| {
+            judged.into_iter().map(|(verdict, _)| verdict).collect()
+        };
+        if !certificate_check::served_by_temps(&judged) {
+            return unjudged(judged);
+        }
+        let install = match self.certificate_install().await {
+            Ok(install) => install,
+            Err(error) => {
+                warn!(%error, "could not tell who ends TLS; certificates were not judged");
+                return unjudged(judged);
+            }
+        };
+        let hosts: Vec<String> = judged
+            .iter()
+            .map(|(verdict, _)| verdict.address.clone())
+            .collect();
+        let db = self.deps.db.as_ref();
+        let customs = certificate_check::custom_domains_judged(&judged, &install);
+        let read = async {
+            Ok::<_, sea_orm::DbErr>((
+                certificate_check::stored_certificates(db, &hosts).await?,
+                certificate_check::custom_domains_added(db, &customs).await?,
+            ))
+        };
+        match read.await {
+            Ok((rows, added)) => {
+                certificate_check::judge_all(judged, &install, &rows, &added, Utc::now())
+            }
+            Err(error) => {
+                warn!(%error, "could not read the stored certificates; they were not judged");
+                unjudged(judged)
+            }
+        }
+    }
+
+    /// Who ends TLS on this install, and how generated hosts are served.
+    async fn certificate_install(&self) -> Result<certificate_check::Install, ReachabilityError> {
+        let settings = self.settings().await?;
+        let external_tls = self
+            .deps
+            .config
+            .external_tls_enabled()
+            .await
+            .map_err(|e| ReachabilityError::Settings(e.to_string()))?;
+        Ok(certificate_check::Install {
+            external_tls,
+            on_demand: settings.on_demand_tls.enabled,
+            generated_https: certificate_check::generated_hosts_use_https(
+                settings.external_url.as_deref(),
+            ),
+        })
     }
 
     /// The recorded HTTPS-only choice of each of `hosts` that has one
@@ -3803,9 +3869,7 @@ impl RunOps for LiveOps {
 
     async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
         let mut names = vec![host.to_string()];
-        if let Some((_, parent)) = host.split_once('.') {
-            names.push(format!("*.{parent}"));
-        }
+        names.extend(domains::wildcard_covering(host));
         Ok(domains::Entity::find()
             .filter(domains::Column::Domain.is_in(names))
             .filter(domains::Column::Status.starts_with("active"))

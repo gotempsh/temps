@@ -624,8 +624,10 @@ pub struct ProjectMonitorHealth {
     /// manages asks this server's own proxy whether the app answers (an app
     /// on a worker that has a public address is asked at that address), and
     /// a monitor created by hand asks the address it was given. An app can
-    /// be up and not reachable (DNS, a tunnel). `None` when reachability has
-    /// not judged the environment recently.
+    /// be up and not reachable (DNS, a tunnel, a certificate). For an
+    /// address whose TLS ends at this server, a missing or expired
+    /// certificate is not reachable. `None` when reachability has not
+    /// judged the environment recently.
     #[serde(default)]
     pub reachable: Option<temps_core::environment_address::ReachSummary>,
 }

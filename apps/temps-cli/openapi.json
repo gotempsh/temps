@@ -37092,7 +37092,8 @@
         "enum": [
           "plain_http_served",
           "plain_http_not_chosen",
-          "plain_http_allowed"
+          "plain_http_allowed",
+          "certificate_expiring"
         ],
         "type": "string"
       },
@@ -63419,7 +63420,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ReachSummary",
-                "description": "Whether visitors can get to the environment, which `status` does not\nsay. `status` rolls up the project's uptime monitors: a monitor Temps\nmanages asks this server's own proxy whether the app answers (an app\non a worker that has a public address is asked at that address), and\na monitor created by hand asks the address it was given. An app can\nbe up and not reachable (DNS, a tunnel). `None` when reachability has\nnot judged the environment recently."
+                "description": "Whether visitors can get to the environment, which `status` does not\nsay. `status` rolls up the project's uptime monitors: a monitor Temps\nmanages asks this server's own proxy whether the app answers (an app\non a worker that has a public address is asked at that address), and\na monitor created by hand asks the address it was given. An app can\nbe up and not reachable (DNS, a tunnel, a certificate). For an\naddress whose TLS ends at this server, a missing or expired\ncertificate is not reachable. `None` when reachability has not\njudged the environment recently."
               },
               {
                 "type": "null"
@@ -67432,7 +67433,7 @@
             "type": "integer"
           },
           "reason": {
-            "description": "What reachability said about one address: the first that is not\nreachable when there is one, otherwise the first Temps is still\nchecking or cannot tell about, and for `local_only` the first address\nof the environment. `None` when every address is reachable.",
+            "description": "What reachability said about one address: the first that is not\nreachable when there is one, otherwise the first Temps is still\nchecking or cannot tell about, and for `local_only` the first address\nof the environment. `None` when every address is reachable. A\ncertificate is part of it: for an address this server serves over\nHTTPS itself, one that is missing or expired is the reason.",
             "example": "No DNS record for myapp.example.com exists yet.",
             "type": [
               "string",

@@ -172,10 +172,17 @@ into one colour.
     already on a page at upgrade and for new ones, off when the operator
     turns it off. It changes the component's current status only, not its
     uptime history.
-- Reachability does not check the certificate of an address this machine
-  serves itself. Until it does, a certificate that expired there shows
-  neither as Down nor as not reachable; the certificate's own expiry
-  notification is what announces it.
+- Reachability judges the certificate of an address whose TLS ends at this
+  Temps (the control plane's proxy or a worker's direct ingress), from what
+  is stored and with no network: the certificate the proxy would serve for
+  the name, exact or the one-label wildcard. None, or an expired one, is
+  not reachable; one being issued, or a custom domain added in the last 15
+  minutes that has none yet, is checking; one that expires within 7 days
+  after a failed renewal stays reachable with a warning. A certificate
+  Temps does not serve is not judged: a tunnel host, an address behind a CDN
+  or a reverse proxy in front, a private address. Where reachability
+  already asks an address over HTTPS, a certificate the handshake refuses
+  is not reachable.
 - An address that only opens on this computer is not an outage. Lists say
   "This computer only", and the Domains row is shown before any domain is
   added.

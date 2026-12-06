@@ -22,8 +22,10 @@ test('says once what Down means now, and where a route problem shows', () => {
   expect(note.textContent).toContain(
     'raises an alarm when an address that was reachable stops being so'
   )
-  // Certificates are not judged by reachability: not promised here.
-  expect(note.textContent).not.toContain('certificate')
+  // A missing or expired certificate is a route problem too.
+  expect(note.textContent).toContain(
+    'A route problem (DNS, a tunnel, a certificate)'
+  )
   // The one case still checked at its public address.
   expect(note.textContent).toContain(
     'An app on a worker with a public address is still checked at that address'

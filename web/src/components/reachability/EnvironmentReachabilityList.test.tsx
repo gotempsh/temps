@@ -147,6 +147,66 @@ test('an address that needs attention shows its reason', async () => {
   expect(view.getByText('Anyone · This server')).toBeTruthy()
 })
 
+test('a certificate that broke an address shows why, and where to fix it', async () => {
+  const view = renderList([
+    {
+      ...address('app.example.test', 'not_reachable', 'direct:control-plane'),
+      reason:
+        'The certificate for app.example.test expired on 30 November 2026.',
+      action: {
+        kind: 'open_ingress',
+        label: 'Open certificates',
+        href: '/domains',
+        command: null,
+      } as never,
+    },
+  ])
+
+  await view.findByText(
+    'The certificate for app.example.test expired on 30 November 2026.'
+  )
+  expect(
+    view.getByRole('link', { name: 'Open certificates' }).getAttribute('href')
+  ).toBe('/domains')
+})
+
+test('a reachable address whose certificate is about to expire says so', async () => {
+  const message =
+    'The certificate for app.example.test expires on 9 December 2026 and its last renewal failed.'
+  const view = renderList([
+    {
+      ...address('app.example.test', 'reachable', 'direct:control-plane'),
+      findings: [
+        {
+          kind: 'certificate_expiring',
+          level: 'warning',
+          message,
+          action: {
+            kind: 'open_ingress',
+            label: 'Open certificates',
+            href: '/domains',
+            command: null,
+          },
+        },
+        // A note is not a problem and is not shown here.
+        {
+          kind: 'plain_http_allowed',
+          level: 'info',
+          message: 'Plain HTTP is served, as you chose.',
+          action: null,
+        },
+      ] as never,
+    },
+  ])
+
+  await view.findByText(message)
+  expect(view.getByText('Reachable')).toBeTruthy()
+  expect(
+    view.getByRole('link', { name: 'Open certificates' }).getAttribute('href')
+  ).toBe('/domains')
+  expect(view.queryByText('Plain HTTP is served, as you chose.')).toBeNull()
+})
+
 test('only a setup that did not end well is mentioned', async () => {
   const failed = renderList(
     [address('app.example.test', 'reachable', 'direct:control-plane')],

@@ -1159,6 +1159,79 @@ async fn a_database_failure_names_the_environment_and_is_tried_again() {
     assert_eq!(inserts(&log_of_after(transitions, db)), 1);
 }
 
+/// A custom domain served by this machine whose certificate is valid, and
+/// then expires. DNS still points here all along. The address turns not
+/// reachable once (after it is seen twice) and one alarm is raised; the
+/// same judgment afterwards writes and raises nothing more.
+#[tokio::test]
+async fn a_certificate_that_expires_breaks_the_address_once_and_raises_one_alarm() {
+    use crate::reachability::certificate_check::{
+        judge_all, served_by_temps, Install, StoredCertificate,
+    };
+    use crate::reachability::compute::Resolution;
+
+    let install = Install {
+        external_tls: false,
+        on_demand: false,
+        generated_https: true,
+    };
+    let now = chrono::Utc::now();
+    let served = |expires: chrono::DateTime<chrono::Utc>| {
+        let mut verdict = reachable("a.example.com");
+        verdict.way_in = Some("direct:control-plane".to_string());
+        let judged = vec![(
+            verdict,
+            Resolution::Ips(vec!["203.0.113.7".parse().expect("an address")]),
+        )];
+        assert!(served_by_temps(&judged));
+        let stored = vec![(
+            "a.example.com".to_string(),
+            StoredCertificate {
+                status: "active".to_string(),
+                served: true,
+                expires: Some(expires),
+                updated_at: now - chrono::Duration::days(60),
+                failure: None,
+            },
+        )];
+        judge_all(
+            judged,
+            &install,
+            &stored,
+            &std::collections::HashMap::new(),
+            now,
+        )
+    };
+    let valid = served(now + chrono::Duration::days(30));
+    let expired = served(now - chrono::Duration::hours(1));
+    assert_eq!(valid[0].state, ReachState::Reachable);
+    assert_eq!(expired[0].state, ReachState::NotReachable);
+    assert!(expired[0]
+        .reason
+        .starts_with("The certificate for a.example.com expired on "));
+
+    let db = database(vec![
+        nothing_recorded(),
+        latest_row(None, REACHABLE),
+        latest_row(None, REACHABLE),
+    ]);
+    let alarms = Arc::new(StoredAlarms::default());
+    let transitions =
+        ReachabilityTransitions::new(db.clone(), alarms.clone()).with_confirm_after(Duration::ZERO);
+
+    transitions.record(&scope(), &valid).await.expect("valid");
+    transitions.record(&scope(), &expired).await.expect("seen");
+    assert_eq!(alarms.raised(), 0, "a break is confirmed by a second look");
+    transitions.record(&scope(), &expired).await.expect("again");
+    assert_eq!(alarms.raised(), 1);
+    transitions.record(&scope(), &expired).await.expect("still");
+    transitions.record(&scope(), &expired).await.expect("still");
+    assert_eq!(alarms.raised(), 1, "one alarm for the outage");
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(inserts(&log), 2, "reachable, then not reachable: {log}");
+}
+
 /// A real database with every migration applied. `None`, to skip, only
 /// when there is no container runtime to start one; a migration or a
 /// schema that fails is a failure of the test.
