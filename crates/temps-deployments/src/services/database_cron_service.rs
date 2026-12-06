@@ -1627,6 +1627,55 @@ mod tests {
             "http://10.30.0.7:41001"
         );
 
+        // A newer deployment is called while none is marked current, and
+        // the environment's current one once it is, even when it is older.
+        let newer = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("cron-worker-deployment-newer".to_string()),
+            state: Set("deployed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(Utc::now() + chrono::Duration::seconds(5)),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("newer deployment insert");
+        deployment_containers::ActiveModel {
+            deployment_id: Set(newer.id),
+            node_id: Set(Some(up.id)),
+            container_id: Set("replica-newer".to_string()),
+            container_name: Set("shop-web-newer".to_string()),
+            container_port: Set(Some(3000)),
+            host_port: Set(Some(41003)),
+            deployed_at: Set(Utc::now()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("container insert");
+        assert_eq!(
+            service.get_deployment_url(&cron).await.expect("resolves"),
+            "http://10.30.0.7:41003",
+            "the newest deployment while none is current"
+        );
+        environments::Entity::update_many()
+            .col_expr(
+                environments::Column::CurrentDeploymentId,
+                Expr::value(Some(deployment.id)),
+            )
+            .filter(environments::Column::Id.eq(environment.id))
+            .exec(db.as_ref())
+            .await
+            .expect("mark current");
+        assert_eq!(
+            service.get_deployment_url(&cron).await.expect("resolves"),
+            "http://10.30.0.7:41001",
+            "the environment's current deployment"
+        );
+
         // No replica publishes a port any more: the run is recorded as
         // failed, with the reason, instead of returning before it.
         deployment_containers::Entity::update_many()

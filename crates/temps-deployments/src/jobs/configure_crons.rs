@@ -394,10 +394,21 @@ impl ConfigureCronsJob {
             }) => {
                 self.log(format!("Found .temps.yaml at {:?}", path)).await?;
                 // Reported here only, the one job that reads the file on
-                // every deployment with a source tree. Never fails the job.
+                // every deployment with a source tree. Never fails the job,
+                // not even when the warning cannot be written: the parsed
+                // configuration is still applied.
                 for unknown in &unknown_keys {
-                    self.log_at(LogLevel::Warning, unknown_key_warning(unknown))
-                        .await?;
+                    if let Err(error) = self
+                        .log_at(LogLevel::Warning, unknown_key_warning(unknown))
+                        .await
+                    {
+                        tracing::warn!(
+                            key = %unknown.key,
+                            %error,
+                            "could not write the .temps.yaml unknown-key warning to the \
+                             deployment log"
+                        );
+                    }
                 }
                 Ok(Some(*config))
             }
