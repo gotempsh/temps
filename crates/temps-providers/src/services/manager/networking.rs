@@ -135,6 +135,16 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<(String, String, String), ExternalServiceError> {
         let service = self.get_service(service_id).await?;
+        self.effective_address_of(service)
+    }
+
+    /// [`Self::get_service_effective_address`] of a service row already
+    /// read: no database access.
+    pub(crate) fn effective_address_of(
+        &self,
+        service: external_services::Model,
+    ) -> Result<(String, String, String), ExternalServiceError> {
+        let service_id = service.id;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service_id,
@@ -142,7 +152,7 @@ impl ExternalServiceManager {
             }
         })?;
 
-        let parameters = self.get_service_parameters(service_id).await?;
+        let parameters = self.parameters_of(&service)?;
 
         if service.node_id.is_some() {
             return Self::worker_service_address(&service, service_type, &parameters);

@@ -3140,6 +3140,7 @@ async fn mongo_restore(
                     pool: &pool,
                     gate: &NoopRestoreGate,
                     restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+                    container_network: None,
                 })
                 .await
                 .map_err(|e| e.to_string())
