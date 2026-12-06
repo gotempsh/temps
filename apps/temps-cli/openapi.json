@@ -139323,6 +139323,18 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "description": "Whether the worker listens on every endpoint it was given. A worker\nthat does not say so is not counted as serving them.",
+            "in": "query",
+            "name": "all_listening",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {

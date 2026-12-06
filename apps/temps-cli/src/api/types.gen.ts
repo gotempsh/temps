@@ -71071,7 +71071,13 @@ export type ListPrimaryEndpointsData = {
          */
         node_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Whether the worker listens on every endpoint it was given. A worker
+         * that does not say so is not counted as serving them.
+         */
+        all_listening?: boolean | null;
+    };
     url: '/internal/nodes/{node_id}/postgres/primary-endpoints';
 };
 
