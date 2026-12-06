@@ -783,6 +783,7 @@ impl ExternalServiceManager {
                         network: Some(temps_core::NETWORK_NAME.to_string()),
                         command: member_params.command,
                         resource_limits: limits_for_remote,
+                        overlay: None,
                     };
 
                     let response = client.create_service(remote_params).await.map_err(|e| {

@@ -313,15 +313,22 @@ impl ExternalServiceManager {
             None => self.attach_container_to_overlay(&container_name).await,
             // Worker node: the agent attached the container when it created
             // it and reported the overlay IP back; we persisted it as an
-            // inferred parameter. We cannot inspect a remote daemon here.
-            Some(_) => self
-                .get_service_parameters(service_id)
-                .await?
-                .get("compute_ip")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|ip| !ip.is_empty())
-                .map(str::to_string),
+            // inferred parameter. A recreate on the node (WAL archiving, a
+            // restore) can move it, so the agent is asked which address the
+            // container holds now; the stored one is used when it does not
+            // answer.
+            Some(node_id) => {
+                let stored = self
+                    .get_service_parameters(service_id)
+                    .await?
+                    .get("compute_ip")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|ip| !ip.is_empty())
+                    .map(str::to_string);
+                self.live_remote_compute_ip(service_id, node_id, &container_name, stored)
+                    .await
+            }
         };
 
         let Some(ip) = overlay_ip else {

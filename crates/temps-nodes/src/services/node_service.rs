@@ -638,6 +638,19 @@ pub enum NodeError {
     DnsRegistry(#[from] temps_dns::DnsRegistryError),
 }
 
+/// The `(container name, address)` pairs of a heartbeat's overlay report
+/// that are addresses, at most [`MAX_REPORTED_OVERLAY_ADDRESSES`] of them.
+pub fn parse_observed_addresses(observed: &[(String, String)]) -> Vec<(String, std::net::IpAddr)> {
+    observed
+        .iter()
+        .take(MAX_REPORTED_OVERLAY_ADDRESSES)
+        .filter_map(|(name, ip)| {
+            let ip = ip.trim().parse().ok()?;
+            (!name.is_empty()).then(|| (name.clone(), ip))
+        })
+        .collect()
+}
+
 /// A managed service that blocks a node's removal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeServiceReference {
@@ -2566,14 +2579,7 @@ impl NodeService {
         node_id: i32,
         observed: Vec<(String, String)>,
     ) -> Result<temps_dns::MemberFollow, NodeError> {
-        let observed: Vec<(String, std::net::IpAddr)> = observed
-            .into_iter()
-            .take(MAX_REPORTED_OVERLAY_ADDRESSES)
-            .filter_map(|(name, ip)| {
-                let ip = ip.trim().parse().ok()?;
-                (!name.is_empty()).then_some((name, ip))
-            })
-            .collect();
+        let observed = parse_observed_addresses(&observed);
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
             .follow_member_addresses(Some(node_id), &observed)

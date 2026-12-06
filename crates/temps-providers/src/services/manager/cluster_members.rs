@@ -1071,6 +1071,7 @@ impl ExternalServiceManager {
                     network: Some(temps_core::NETWORK_NAME.to_string()),
                     command: plan.member_params.command.clone(),
                     resource_limits: limits_for_remote,
+                    overlay: None,
                 };
                 client
                     .create_service(remote_params)

@@ -140,6 +140,73 @@ impl NetworkOccupancy {
     }
 }
 
+/// What a new attachment must respect beyond what the network reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddressConstraints {
+    /// Kept when usable: the address the container's records name now.
+    pub preferred: Option<Ipv4Addr>,
+    /// Never picked, even when no container holds them: a DNS record still
+    /// names them, so a container given one would receive that record's
+    /// traffic.
+    pub reserved: HashSet<Ipv4Addr>,
+}
+
+impl NetworkOccupancy {
+    /// The fixed address `container` takes over from the stopped container
+    /// it replaces: one whose name `is_predecessor` accepts (a recreate's
+    /// set-aside original), when no running container holds it. Docker does
+    /// not reserve a stopped container's fixed address, so the replacement
+    /// can be attached on it while the original still exists.
+    pub fn inheritable_address(
+        &self,
+        container: &str,
+        is_predecessor: &dyn Fn(&str) -> bool,
+    ) -> Option<Ipv4Addr> {
+        self.attachments
+            .iter()
+            .filter(|a| !a.running && !a.is(container) && is_predecessor(&a.container_name))
+            .filter_map(|a| a.pinned)
+            .find(|address| self.holder_of(*address, container).is_none())
+    }
+
+    /// The addresses an attach of `container` must not pick, and the one it
+    /// tries first: the inherited address when there is one, otherwise the
+    /// preferred one. Reserved addresses count as taken, except an inherited
+    /// address, which is this container's own.
+    pub fn attach_plan(
+        &self,
+        container: &str,
+        constraints: &AddressConstraints,
+        inherited: Option<Ipv4Addr>,
+    ) -> (HashSet<Ipv4Addr>, Option<Ipv4Addr>) {
+        let mut taken = self.taken_by_others(container);
+        taken.extend(constraints.reserved.iter().copied());
+        if let Some(inherited) = inherited {
+            taken.remove(&inherited);
+        }
+        (taken, inherited.or(constraints.preferred))
+    }
+
+    /// The address a first attach of `container` would be given, from this
+    /// read of the network. `None` when none is free.
+    pub fn planned_address(
+        &self,
+        container: &str,
+        constraints: &AddressConstraints,
+        is_predecessor: &dyn Fn(&str) -> bool,
+    ) -> Option<Ipv4Addr> {
+        let inherited = self.inheritable_address(container, is_predecessor);
+        let (taken, preferred) = self.attach_plan(container, constraints, inherited);
+        choose_stable_address(
+            self.subnet,
+            self.gateway,
+            self.dynamic_range,
+            &taken,
+            preferred,
+        )
+    }
+}
+
 /// Pick a fixed address on `subnet`: `preferred` when it is usable,
 /// otherwise the highest usable one. Usable means inside the subnet, not
 /// its network or broadcast address, not the gateway, not in `taken`, and
@@ -300,23 +367,67 @@ pub async fn connect_with_stable_address(
     container: &str,
     preferred: Option<Ipv4Addr>,
 ) -> Result<Option<Ipv4Addr>, NetworkError> {
+    let constraints = AddressConstraints {
+        preferred,
+        reserved: HashSet::new(),
+    };
+    connect_with_constraints(docker, network, container, &constraints, &|_| false).await
+}
+
+/// [`connect_with_stable_address`] that also takes over the fixed address of
+/// the stopped container `container` replaces (one `is_predecessor`
+/// accepts; see [`NetworkOccupancy::inheritable_address`]), and never picks
+/// an address in `constraints.reserved`.
+///
+/// A recreate sets the original aside and creates the replacement while the
+/// original still exists and still pins its address. Without this the
+/// replacement got another address, the original's was freed when it was
+/// removed, and the service's record kept naming it: the next container
+/// given that address received the service's traffic.
+pub async fn connect_with_constraints(
+    docker: &Docker,
+    network: &str,
+    container: &str,
+    constraints: &AddressConstraints,
+    is_predecessor: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Option<Ipv4Addr>, NetworkError> {
     let occupancy = inspect_occupancy(docker, network).await?;
     if let Some(existing) = occupancy.attachment(container) {
         return Ok(existing.pinned.or(existing.address));
     }
-    connect_pinned(docker, &occupancy, container, preferred)
-        .await
-        .map(Some)
+    let inherited = occupancy.inheritable_address(container, is_predecessor);
+    let (taken, preferred) = occupancy.attach_plan(container, constraints, inherited);
+    let address = connect_pinned(docker, &occupancy, container, taken, preferred).await?;
+    if let Some(inherited) = inherited {
+        if address == inherited {
+            info!(
+                container,
+                network,
+                %address,
+                "replacement container took over the overlay address of the container it replaces"
+            );
+        } else {
+            warn!(
+                container,
+                network,
+                %inherited,
+                %address,
+                "replacement container could not take over the overlay address of the container \
+                 it replaces; its records must follow the new one"
+            );
+        }
+    }
+    Ok(Some(address))
 }
 
 async fn connect_pinned(
     docker: &Docker,
     occupancy: &NetworkOccupancy,
     container: &str,
+    mut taken: HashSet<Ipv4Addr>,
     preferred: Option<Ipv4Addr>,
 ) -> Result<Ipv4Addr, NetworkError> {
     let network = occupancy.network.as_str();
-    let mut taken = occupancy.taken_by_others(container);
     let mut last_error = None;
     for _ in 0..MAX_CONNECT_ATTEMPTS {
         let Some(address) = choose_stable_address(
@@ -466,7 +577,7 @@ async fn repin_in(
         )
         .await
         .map_err(docker_error("disconnect_network", network))?;
-    let address = match connect_pinned(docker, occupancy, container, None).await {
+    let address = match connect_pinned(docker, occupancy, container, taken, None).await {
         Ok(address) => address,
         Err(error) => {
             restore_pin(docker, network, container, &container_name, previous).await;
@@ -568,6 +679,145 @@ mod tests {
             dynamic_range: None,
             attachments,
         }
+    }
+
+    /// An attachment whose id, like Docker's, shares no prefix with any
+    /// container name.
+    fn hex_attachment(
+        name: &str,
+        running: bool,
+        address: Option<&str>,
+        pinned: Option<&str>,
+    ) -> Attachment {
+        let mut attachment = attachment(name, running, address, pinned);
+        attachment.container_id =
+            format!("{:064x}", name.len() * 7919 + name.as_bytes()[0] as usize);
+        attachment
+    }
+
+    fn set_aside(name: &str) -> impl Fn(&str) -> bool + '_ {
+        move |other: &str| other.starts_with(&format!("{name}-pre-recreate-"))
+    }
+
+    /// The reported failure: enabling WAL archiving recreated a database's
+    /// container. The original was set aside (stopped, still pinning its
+    /// address) while the replacement was attached, so the replacement got
+    /// another address, and the original's was handed to the next service
+    /// while the database's record still named it.
+    #[test]
+    fn a_replacement_takes_over_the_address_of_the_container_it_replaces() {
+        let network = occupancy(vec![
+            hex_attachment(
+                "postgres-appdb-pre-recreate-20261206101010000000000",
+                false,
+                None,
+                Some("10.20.30.254"),
+            ),
+            hex_attachment(
+                "redis-cache",
+                true,
+                Some("10.20.30.253"),
+                Some("10.20.30.253"),
+            ),
+        ]);
+        let none = AddressConstraints::default();
+        assert_eq!(
+            network.planned_address("postgres-appdb", &none, &set_aside("postgres-appdb")),
+            Some(ip("10.20.30.254")),
+            "the replacement keeps the address its records name"
+        );
+        // Without the inheritance the set-aside original's pin counts as
+        // taken and the replacement moves: the failure.
+        assert_eq!(
+            network.planned_address("postgres-appdb", &none, &|_| false),
+            Some(ip("10.20.30.252"))
+        );
+        // Another service's set-aside original is not this one's.
+        assert_eq!(
+            network.planned_address("postgres-other", &none, &set_aside("postgres-other")),
+            Some(ip("10.20.30.252"))
+        );
+    }
+
+    #[test]
+    fn an_inherited_address_a_running_container_holds_is_not_taken_over() {
+        let network = occupancy(vec![
+            hex_attachment(
+                "postgres-appdb-pre-recreate-20261206101010000000000",
+                false,
+                None,
+                Some("10.20.30.254"),
+            ),
+            hex_attachment("intruder", true, Some("10.20.30.254"), None),
+        ]);
+        assert_eq!(
+            network.inheritable_address("postgres-appdb", &set_aside("postgres-appdb")),
+            None
+        );
+        assert_eq!(
+            network.planned_address(
+                "postgres-appdb",
+                &AddressConstraints::default(),
+                &set_aside("postgres-appdb")
+            ),
+            Some(ip("10.20.30.253"))
+        );
+    }
+
+    /// The second half of the failure: an address no container holds any
+    /// more but a DNS record still names is never handed to a new service.
+    #[test]
+    fn an_address_a_record_still_names_is_never_handed_out() {
+        let network = occupancy(vec![hex_attachment(
+            "redis-cache",
+            true,
+            Some("10.20.30.253"),
+            Some("10.20.30.253"),
+        )]);
+        let constraints = AddressConstraints {
+            preferred: None,
+            reserved: HashSet::from([ip("10.20.30.254"), ip("10.20.30.252")]),
+        };
+        assert_eq!(
+            network.planned_address("postgres-new", &constraints, &|_| false),
+            Some(ip("10.20.30.251"))
+        );
+        // A reserved address is not given out even when asked for.
+        let constraints = AddressConstraints {
+            preferred: Some(ip("10.20.30.254")),
+            reserved: HashSet::from([ip("10.20.30.254")]),
+        };
+        assert_eq!(
+            network.planned_address("postgres-new", &constraints, &|_| false),
+            Some(ip("10.20.30.252"))
+        );
+    }
+
+    #[test]
+    fn a_recreated_service_keeps_the_address_its_records_name_when_free() {
+        let network = occupancy(vec![hex_attachment(
+            "redis-cache",
+            true,
+            Some("10.20.30.254"),
+            Some("10.20.30.254"),
+        )]);
+        let constraints = AddressConstraints {
+            preferred: Some(ip("10.20.30.200")),
+            reserved: HashSet::new(),
+        };
+        assert_eq!(
+            network.planned_address("postgres-appdb", &constraints, &|_| false),
+            Some(ip("10.20.30.200"))
+        );
+        // Held by another container: the highest free one instead.
+        let constraints = AddressConstraints {
+            preferred: Some(ip("10.20.30.254")),
+            reserved: HashSet::new(),
+        };
+        assert_eq!(
+            network.planned_address("postgres-appdb", &constraints, &|_| false),
+            Some(ip("10.20.30.253"))
+        );
     }
 
     #[test]
@@ -737,6 +987,31 @@ mod tests {
             return;
         };
         let result = fixture.run(&docker).await;
+        fixture.cleanup(&docker).await;
+        result.unwrap();
+    }
+
+    /// The recreate of the reported failure against a real daemon: the
+    /// original is stopped and renamed aside, still pinning its address,
+    /// and the replacement must come up on that address; a later attach
+    /// never takes an address a record still names.
+    #[tokio::test]
+    async fn docker_replacement_inherits_the_set_aside_originals_address() {
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(docker) => docker,
+            Err(error) => {
+                eprintln!("Docker not available, skipping: {error}");
+                return;
+            }
+        };
+        if docker.ping().await.is_err() {
+            eprintln!("Docker daemon not responding, skipping");
+            return;
+        }
+        let Some(mut fixture) = DockerFixture::create(&docker).await else {
+            return;
+        };
+        let result = fixture.run_recreate(&docker).await;
         fixture.cleanup(&docker).await;
         result.unwrap();
     }
@@ -1031,6 +1306,126 @@ mod tests {
                 running.is_none(),
                 format!("a running container is never re-pinned: {running:?}"),
             )?;
+            Ok(())
+        }
+
+        async fn run_recreate(&mut self, docker: &Docker) -> Result<(), String> {
+            use bollard::query_parameters::{
+                RenameContainerOptions, StartContainerOptions, StopContainerOptionsBuilder,
+            };
+            self.pull_alpine(docker).await?;
+            let network = self.network.clone();
+            let original = self
+                .container(docker, "db")
+                .await
+                .map_err(|e| e.to_string())?;
+            let address = connect_with_stable_address(docker, &network, &original, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure(
+                address == Some(self.addr(6)),
+                format!("original {address:?}"),
+            )?;
+            docker
+                .start_container(&original, None::<StartContainerOptions>)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // The recreate guard: stop the original and set it aside.
+            docker
+                .stop_container(
+                    &original,
+                    Some(StopContainerOptionsBuilder::new().t(0).build()),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let aside = format!("{original}-pre-recreate-{}", "1".repeat(23));
+            docker
+                .rename_container(
+                    &original,
+                    RenameContainerOptions {
+                        name: aside.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // The replacement under the original's name.
+            let replacement = self
+                .container(docker, "db")
+                .await
+                .map_err(|e| e.to_string())?;
+            let is_original = |name: &str| name == aside;
+            let inherited = connect_with_constraints(
+                docker,
+                &network,
+                &replacement,
+                &AddressConstraints::default(),
+                &is_original,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            ensure(
+                inherited == Some(self.addr(6)),
+                format!("the replacement keeps the original's address: {inherited:?}"),
+            )?;
+            docker
+                .start_container(&replacement, None::<StartContainerOptions>)
+                .await
+                .map_err(|e| format!("the replacement starts on the inherited address: {e}"))?;
+            let occupancy = inspect_occupancy(docker, &network)
+                .await
+                .map_err(|e| e.to_string())?;
+            let held = occupancy.attachment(&replacement).and_then(|a| a.address);
+            ensure(held == Some(self.addr(6)), format!("held {held:?}"))?;
+
+            // The original is removed once the replacement is verified. A
+            // record that still names an address nothing holds keeps it
+            // from the next service.
+            docker
+                .remove_container(
+                    &aside,
+                    Some(
+                        bollard::query_parameters::RemoveContainerOptionsBuilder::new()
+                            .force(true)
+                            .build(),
+                    ),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let next = self
+                .container(docker, "next")
+                .await
+                .map_err(|e| e.to_string())?;
+            let constraints = AddressConstraints {
+                preferred: None,
+                reserved: HashSet::from([self.addr(5)]),
+            };
+            let given = connect_with_constraints(docker, &network, &next, &constraints, &|_| false)
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure(
+                given == Some(self.addr(4)),
+                format!("a reserved address is skipped: {given:?}"),
+            )
+        }
+
+        async fn pull_alpine(&self, docker: &Docker) -> Result<(), String> {
+            use bollard::query_parameters::CreateImageOptionsBuilder;
+            use futures::StreamExt;
+            let mut pull = docker.create_image(
+                Some(
+                    CreateImageOptionsBuilder::new()
+                        .from_image("alpine")
+                        .tag("3")
+                        .build(),
+                ),
+                None,
+                None,
+            );
+            while let Some(step) = pull.next().await {
+                step.map_err(|e| format!("pulling alpine: {e}"))?;
+            }
             Ok(())
         }
 

@@ -554,7 +554,9 @@ async fn run_service_create(
             // a routable cross-node IP and can be reached by name from any
             // worker. Skipped silently if the overlay isn't bootstrapped on
             // this host yet (single-host mode).
-            if let Err(e) = attach_to_overlay_if_present(docker, &response.id).await {
+            if let Err(e) =
+                attach_to_overlay_if_present(docker, &response.id, request.overlay.as_ref()).await
+            {
                 tracing::warn!(
                     container = %container_name,
                     error = %e,
@@ -1022,9 +1024,10 @@ pub async fn create_service_workload(
     }
 
     let node = node_attachment(&state, request.network.clone());
-    let attach_overlay: temps_service_protocol::AfterCreate<'_> = Box::new(|id: String| {
+    let overlay_hint = request.overlay.clone();
+    let attach_overlay: temps_service_protocol::AfterCreate<'_> = Box::new(move |id: String| {
         Box::pin(async move {
-            if let Err(e) = attach_to_overlay_if_present(docker, &id).await {
+            if let Err(e) = attach_to_overlay_if_present(docker, &id, overlay_hint.as_ref()).await {
                 tracing::warn!(
                     container = %id,
                     error = %e,
@@ -1446,12 +1449,18 @@ pub async fn service_status(
                 .filter(|s| *s != bollard::models::ContainerStateStatusEnum::EMPTY)
                 .map(|s| s.to_string());
 
+            let compute_ip = if running {
+                extract_overlay_ip(&info)
+            } else {
+                None
+            };
             ok_response(ServiceStatus {
                 container_name: name,
                 container_id,
                 running,
                 health,
                 state: lifecycle,
+                compute_ip,
             })
             .into_response()
         }
@@ -1464,6 +1473,7 @@ pub async fn service_status(
                     running: false,
                     health: None,
                     state: None,
+                    compute_ip: None,
                 })
                 .into_response()
             } else {
@@ -2208,6 +2218,7 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         running,
                         health: c.status.clone(),
                         state: c.state.as_ref().map(|s| s.to_string()),
+                        compute_ip: None,
                     }
                 })
                 .collect();
@@ -2900,9 +2911,17 @@ fn build_s3_restore_env(request: &ServiceRestoreRequest) -> HashMap<String, Stri
 /// The overlay address is fixed (`IPAMConfig.IPv4Address`), so a restart or
 /// a reboot gives the container its own address back rather than whichever
 /// one Docker hands out first, which another container may have had.
+///
+/// A recreate's replacement takes over the address of the original it
+/// replaces (set aside, stopped, under `<name>-pre-recreate-<stamp>`), so
+/// the service's records keep naming it. `hint` comes from the control
+/// plane with a create: the address the service's records name now, kept
+/// when free, and the addresses other records on this node still name,
+/// which are never handed out.
 pub(crate) async fn attach_to_overlay_if_present(
     docker: &bollard::Docker,
     container_id: &str,
+    hint: Option<&temps_service_protocol::OverlayAddressHint>,
 ) -> std::result::Result<(), temps_network::NetworkError> {
     let overlay_name = temps_network::overlay_name::current().docker_network;
 
@@ -2927,20 +2946,52 @@ pub(crate) async fn attach_to_overlay_if_present(
         return Ok(());
     }
 
-    let address = temps_network::static_address::connect_with_stable_address(
+    // The name decides which set-aside original this container replaces.
+    let name = docker
+        .inspect_container(container_id, None::<InspectContainerOptions>)
+        .await
+        .map_err(|error| temps_network::NetworkError::Docker {
+            op: "inspect_container",
+            network: overlay_name.clone(),
+            reason: format!("container {container_id}: {error}"),
+        })?
+        .name
+        .map(|name| name.trim_start_matches('/').to_string())
+        .unwrap_or_default();
+    let constraints = overlay_constraints(hint);
+    let replaces = |other: &str| {
+        !name.is_empty() && temps_service_protocol::overlay_address::is_set_aside_name(&name, other)
+    };
+    let address = temps_network::static_address::connect_with_constraints(
         docker,
         &overlay_name,
         container_id,
-        None,
+        &constraints,
+        &replaces,
     )
     .await?;
     tracing::info!(
         container = %container_id,
+        name = %name,
         overlay = %overlay_name,
         address = ?address,
+        reserved = constraints.reserved.len(),
         "service container is on the overlay"
     );
     Ok(())
+}
+
+/// The control plane's hint as the address planner's constraints.
+fn overlay_constraints(
+    hint: Option<&temps_service_protocol::OverlayAddressHint>,
+) -> temps_network::static_address::AddressConstraints {
+    let Some(hint) = hint else {
+        return Default::default();
+    };
+    temps_network::static_address::AddressConstraints {
+        preferred: hint.preferred,
+        reserved: hint.reserved.iter().copied().collect(),
+    }
 }
 
 /// Start a service container. Docker does not reserve a stopped
@@ -3439,6 +3490,7 @@ mod injected_engine_tests {
             secrets: Default::default(),
             network: None,
             replace_existing: false,
+            overlay: None,
         }
     }
 
@@ -4124,6 +4176,7 @@ mod failed_create_cleanup_tests {
             network: None,
             command: None,
             resource_limits: None,
+            overlay: None,
         }
     }
 

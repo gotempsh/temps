@@ -77,6 +77,11 @@ pub struct NodeAppState {
     /// control plane. `None` when metrics collection is not wired up; the
     /// heartbeat itself is unaffected.
     pub metrics_store: Option<Arc<dyn temps_metrics::MetricsStore>>,
+    /// Moves the record and stored address of a standalone managed service
+    /// whose container a heartbeat reports on another overlay address, and
+    /// alarms. `None` when the providers plugin is not loaded in this
+    /// process; cluster members are still followed.
+    pub service_address_follower: Option<Arc<dyn temps_dns::ServiceAddressFollower>>,
 }
 
 /// Fixed-window rate limiter for the public node-registration endpoint
@@ -2677,10 +2682,22 @@ async fn node_heartbeat(
     // addresses; move the records that still name the old ones. A failure is
     // logged, not returned: the agent resends the addresses periodically.
     if let Some(addresses) = request.overlay_addresses {
-        let observed = addresses
+        let observed: Vec<(String, String)> = addresses
             .into_iter()
             .map(|a| (a.container_name, a.ip))
             .collect();
+        // Standalone services keep their address in their parameters, not
+        // in a member row: the providers plugin follows those.
+        if let Some(follower) = app_state.service_address_follower.as_ref() {
+            let parsed = crate::services::node_service::parse_observed_addresses(&observed);
+            if let Err(error) = follower.follow_service_addresses(node_id, &parsed).await {
+                warn!(
+                    node_id,
+                    %error,
+                    "could not follow the node's standalone service overlay addresses"
+                );
+            }
+        }
         if let Err(error) = app_state
             .node_service
             .follow_member_addresses(node_id, observed)
@@ -5736,6 +5753,7 @@ mod tests {
             alarm_service: None,
             audit_service,
             metrics_store: None,
+            service_address_follower: None,
         });
         // The production router is served with connect info; tests use `oneshot`
         // (no peer address), so inject a mock so the `ConnectInfo` extractor

@@ -553,6 +553,7 @@ impl ExternalServiceManager {
             network: Some(temps_core::NETWORK_NAME.to_string()),
             command,
             resource_limits,
+            overlay: None,
         })
     }
 

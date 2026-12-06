@@ -443,6 +443,7 @@ async fn every_engine_on_a_worker_is_created_probed_provisioned_and_controlled_b
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -913,6 +914,7 @@ impl WalgFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -2248,6 +2250,7 @@ async fn a_worker_s3_restore_in_place_leaves_exactly_the_backed_up_objects() {
                 network: params.network.clone(),
                 command: params.command.clone(),
                 resource_limits: None,
+                overlay: None,
             }),
         )
         .await
@@ -2632,6 +2635,7 @@ impl MongoFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -3599,6 +3603,7 @@ async fn a_worker_redis_is_backed_up_and_restored_by_the_control_plane_engine_th
                 network: params.network.clone(),
                 command: params.command.clone(),
                 resource_limits: None,
+                overlay: None,
             }),
         )
         .await
@@ -4713,6 +4718,7 @@ impl MariadbFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await

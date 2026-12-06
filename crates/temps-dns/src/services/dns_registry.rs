@@ -750,6 +750,54 @@ impl DnsRegistry {
             .map_err(DnsRegistryError::Database)
     }
 
+    /// Most addresses [`Self::addresses_named_on_host`] returns.
+    pub const MAX_NAMED_ADDRESSES: u64 = 4096;
+
+    /// Every IPv4 address an A record or a cluster member on host `node_id`
+    /// (`None`: the control plane) still names, except the records of
+    /// `except` (an owner kind and id). A container given one of these would
+    /// receive the traffic of a record that names it, so a new service
+    /// container on that host is never attached on one. Bounded by
+    /// [`Self::MAX_NAMED_ADDRESSES`].
+    pub async fn addresses_named_on_host(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT ip FROM ( \
+                     SELECT se.target_ip AS ip FROM service_endpoints se \
+                     WHERE se.node_id IS NOT DISTINCT FROM $1::int \
+                       AND se.record_type = 'A' AND se.target_ip IS NOT NULL \
+                       AND NOT (se.owner_kind = $2 AND se.owner_id = $3) \
+                     UNION \
+                     SELECT sm.compute_ip AS ip FROM service_members sm \
+                     WHERE sm.node_id IS NOT DISTINCT FROM $1::int \
+                       AND sm.compute_ip IS NOT NULL \
+                       AND NOT ($2 = 'service_member' AND sm.id::bigint = $3) \
+                       AND NOT ($2 = 'service_role' AND sm.service_id::bigint = $3) \
+                 ) named ORDER BY ip LIMIT $4",
+                vec![
+                    node_id.into(),
+                    except.0.as_str().into(),
+                    except.1.into(),
+                    (Self::MAX_NAMED_ADDRESSES as i64).into(),
+                ],
+            ))
+            .await?;
+        let mut addresses = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ip: String = row.try_get("", "ip")?;
+            if let Ok(address) = ip.trim().parse::<std::net::Ipv4Addr>() {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
+    }
+
     /// Hourly janitor: delete `service_endpoints` rows whose owner has
     /// vanished from `service_members` (Tier 2 GC), `external_services`
     /// (Tier 3 GC) or `environments`, and the claims and conflicts of
