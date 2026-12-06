@@ -18,6 +18,12 @@ import {
   getAlertRule,
   getAutofixCapability,
   getAutofixIncident,
+  getDsnForwarding,
+  getErrorAutoResolve,
+  getErrorEventBySdkId,
+  getErrorIngestStatus,
+  getErrorIssueTemplate,
+  getPerformanceThresholds,
   getProjectFeedback,
   getRun,
   hasErrorGroups,
@@ -37,6 +43,10 @@ import {
   stopAutofixIncident,
   updateAlertRule,
   updateAutofixSettings,
+  updateDsnForwarding,
+  updateErrorAutoResolve,
+  updateErrorIssueTemplate,
+  updatePerformanceThresholds,
   updateErrorSavedSearch,
   updateProjectFeedback,
 } from '../../api/sdk.gen.js'
@@ -220,8 +230,11 @@ export function registerErrorsEndpoints(program: Command): void {
       enabled: 'bool',
       environment_filter: { kind: 'int', help: "Optional environment ID to filter alerts" },
       error_level_filter: { kind: 'string', help: "Optional error type/level filter" },
+      min_event_count: { kind: 'int', help: "Fire only for a group with at least this many events (1 to 1000000)" },
+      min_level: { kind: 'string', help: "Fire only for an event at this level or more severe: fatal, error, warning, info, debug" },
       name: 'string!',
       notification_priority: { kind: 'string', help: "Notification priority: Low, Normal, High, Critical" },
+      open_issue: { kind: 'bool', help: "Also open an issue in the project's repository when the rule fires, once per group" },
       trigger_config: { kind: 'json', help: "Trigger-specific configuration (e.g., {\"count\": 100, \"window_minutes\": 60} for frequency)" },
       trigger_type: { kind: 'string!', help: "Trigger type: new_issue, regression, frequency, new_user, user_count, status_change" },
     },
@@ -249,8 +262,11 @@ export function registerErrorsEndpoints(program: Command): void {
       enabled: 'bool',
       environment_filter: 'int',
       error_level_filter: 'string',
+      min_event_count: 'int',
+      min_level: 'string',
       name: 'string',
       notification_priority: 'string',
+      open_issue: 'bool',
       trigger_config: 'json',
       trigger_type: 'string',
     },
@@ -324,6 +340,83 @@ export function registerErrorsEndpoints(program: Command): void {
       days: { kind: 'int', help: "Retained observation window, 1–31 days; default 7" },
       page: 'int',
       page_size: 'int',
+    },
+  })
+
+  endpoint(group, getErrorIngestStatus, {
+    name: "ingest-status",
+    description: "Show the durable error ingest spool: queued events, bytes and the last digest",
+  })
+
+  endpoint(group, getErrorEventBySdkId, {
+    name: "event-by-sdk-id",
+    description: "Find an error event by the 32-character ID the SDK returned",
+    path: { project_id: 'project', event_id: 'string' },
+  })
+
+  endpoint(group, getErrorAutoResolve, {
+    name: "auto-resolve get",
+    description: "Show whether issues are resolved after a period without events",
+    path: { project_id: 'project' },
+    query: {
+      preview_hours: { kind: 'int', help: "Also count the open issues this many hours would resolve now" },
+    },
+  })
+
+  endpoint(group, updateErrorAutoResolve, {
+    name: "auto-resolve set",
+    description: "Resolve issues after this many hours without events; omit --after-hours to turn it off",
+    path: { project_id: 'project' },
+    body: {
+      after_hours: { kind: 'int', help: "Hours without an event before an issue is resolved" },
+    },
+  })
+
+  endpoint(group, getPerformanceThresholds, {
+    name: "performance-thresholds get",
+    description: "Show the project's N+1 query detector thresholds",
+    path: { project_id: 'project' },
+  })
+
+  endpoint(group, updatePerformanceThresholds, {
+    name: "performance-thresholds set",
+    description: "Change the project's N+1 query detector thresholds",
+    path: { project_id: 'project' },
+    body: {
+      n_plus_one_min_repeats: { kind: 'int!', help: "Queries in a row that make an N+1 (2 to 100)" },
+      n_plus_one_min_total_ms: { kind: 'int!', help: "Milliseconds the loop must add up to (0 to 60000)" },
+    },
+  })
+
+  endpoint(group, getErrorIssueTemplate, {
+    name: "issue-template get",
+    description: "Show the template issues opened from the project's errors follow",
+    path: { project_id: 'project' },
+  })
+
+  endpoint(group, updateErrorIssueTemplate, {
+    name: "issue-template set",
+    description: "Set the title prefix, labels and footer of issues opened from errors; omitted fields are cleared",
+    path: { project_id: 'project' },
+    body: {
+      title_prefix: { kind: 'string', help: "Put before every issue title, e.g. [prod]" },
+      labels: { kind: 'strings', help: "Labels every issue is opened with (at most 10, no commas)" },
+      body_footer: { kind: 'string', help: "Markdown added at the end of every issue body" },
+    },
+  })
+
+  endpoint(group, getDsnForwarding, {
+    name: "dsn-forwarding get",
+    description: "Show where a DSN's events are also forwarded, and how forwarding is doing",
+    path: { project_id: 'project', dsn_id: 'int' },
+  })
+
+  endpoint(group, updateDsnForwarding, {
+    name: "dsn-forwarding set",
+    description: "Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop",
+    path: { project_id: 'project', dsn_id: 'int' },
+    body: {
+      forward_dsn: { kind: 'secret', help: "The Sentry DSN to forward to" },
     },
   })
 }

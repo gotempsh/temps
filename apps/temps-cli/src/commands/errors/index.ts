@@ -110,6 +110,10 @@ interface ShowOptions {
 export interface IgnoreFlags {
   /** With resolve: stay resolved until an event from a newer release. */
   inNextRelease?: boolean
+  /** With resolve: resolved in the release out now. */
+  inCurrentRelease?: boolean
+  /** With resolve: resolved in this release. */
+  inRelease?: string
   ignoreFor?: string
   ignoreUntil?: string
   ignoreCount?: string
@@ -322,12 +326,46 @@ function withIgnoreFlags(command: Command): Command {
       '--in-next-release',
       'With resolve: stay resolved until an event arrives from a release newer than the current one'
     )
+    .option(
+      '--in-current-release',
+      'With resolve: resolved in the release out now; an event from a newer release reopens it'
+    )
+    .option(
+      '--in-release <version>',
+      'With resolve: resolved in this release; an event from a newer release reopens it'
+    )
 }
 
 /** Refuse `--in-next-release` with anything but a resolve. */
 export function checkInNextRelease(inNextRelease: boolean | undefined, resolving: boolean): void {
   if (inNextRelease && !resolving) {
     throw new Error('--in-next-release goes with resolving (--status resolved or --action resolve)')
+  }
+}
+
+/**
+ * The release a resolve applies to, as request fields. At most one of
+ * `--in-next-release`, `--in-current-release` and `--in-release`, and only
+ * with a resolve.
+ */
+export function releaseResolution(
+  flags: Pick<IgnoreFlags, 'inNextRelease' | 'inCurrentRelease' | 'inRelease'>,
+  resolving: boolean
+): { in_next_release: boolean; in_current_release: boolean; in_release?: string } {
+  const inRelease = flags.inRelease?.trim() || undefined
+  const chosen = [flags.inNextRelease, flags.inCurrentRelease, inRelease !== undefined].filter(Boolean)
+  if (chosen.length > 1) {
+    throw new Error('Use only one of --in-next-release, --in-current-release and --in-release')
+  }
+  if (chosen.length === 1 && !resolving) {
+    throw new Error(
+      'The --in-*-release flags go with resolving (--status resolved or --action resolve)'
+    )
+  }
+  return {
+    in_next_release: flags.inNextRelease ?? false,
+    in_current_release: flags.inCurrentRelease ?? false,
+    in_release: inRelease,
   }
 }
 
@@ -910,8 +948,9 @@ async function updateErrorGroupAction(options: UpdateOptions): Promise<void> {
     warning('The --ignore-* flags go with --status ignored')
     return
   }
+  let release: ReturnType<typeof releaseResolution>
   try {
-    checkInNextRelease(options.inNextRelease, options.status === 'resolved')
+    release = releaseResolution(options, options.status === 'resolved')
   } catch (e) {
     warning(e instanceof Error ? e.message : String(e))
     return
@@ -925,7 +964,7 @@ async function updateErrorGroupAction(options: UpdateOptions): Promise<void> {
         status: options.status,
         assigned_to: options.assignedTo ?? undefined,
         ignore,
-        in_next_release: options.inNextRelease ?? false,
+        ...release,
       },
     })
     if (error) {
@@ -983,8 +1022,9 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
     warning('The --ignore-* flags go with --action ignore')
     return
   }
+  let release: ReturnType<typeof releaseResolution>
   try {
-    checkInNextRelease(options.inNextRelease, options.action === 'resolve')
+    release = releaseResolution(options, options.action === 'resolve')
   } catch (e) {
     warning(e instanceof Error ? e.message : String(e))
     return
@@ -1009,12 +1049,12 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
             action: options.action as (typeof BULK_ERROR_ACTIONS)[number],
             group_ids: groupIds,
             ignore,
-            in_next_release: options.inNextRelease ?? false,
+            ...release,
           }
         : {
             action: options.action as (typeof BULK_ERROR_ACTIONS)[number],
             ignore,
-            in_next_release: options.inNextRelease ?? false,
+            ...release,
             filter: {
               status: options.status,
               environment_id: options.environmentId

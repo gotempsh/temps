@@ -399,6 +399,11 @@ export type ActivityDetails = {
      */
     bulk?: boolean;
     /**
+     * `resolved_by_commit`: the SHA of the commit whose message resolved
+     * the group; also the release it was resolved in.
+     */
+    commit?: string | null;
+    /**
      * `merged`, `unmerged`, `split`: how many fingerprints moved.
      */
     fingerprints?: number | null;
@@ -411,6 +416,10 @@ export type ActivityDetails = {
      * `status_changed`: resolved in the next release.
      */
     in_next_release?: boolean;
+    /**
+     * `auto_resolved`: the window, in hours without an event.
+     */
+    inactive_hours?: number | null;
     /**
      * `issue_linked`, `issue_unlinked`: its title when linked.
      */
@@ -425,8 +434,13 @@ export type ActivityDetails = {
     ownership_rule?: string | null;
     /**
      * `regressed`: the release of the event that reopened the group.
+     * `status_changed`: the release the group was resolved in.
      */
     release?: string | null;
+    /**
+     * `resolved_by_commit`: the short ID the message named (`SLUG-12`).
+     */
+    short_id?: string | null;
     /**
      * `status_changed`: the new status. `regressed`: the status the group
      * had before the event reopened it (`resolved` or `ignored`).
@@ -624,7 +638,7 @@ export type ActivityInProgress = {
 /**
  * What happened to the group.
  */
-export type ActivityKind = 'comment' | 'status_changed' | 'regressed' | 'assigned' | 'merged' | 'unmerged' | 'split' | 'issue_linked' | 'issue_unlinked';
+export type ActivityKind = 'comment' | 'status_changed' | 'regressed' | 'assigned' | 'merged' | 'unmerged' | 'split' | 'issue_linked' | 'issue_unlinked' | 'resolved_by_commit' | 'auto_resolved';
 
 /**
  * An AI-assisted activity action. Each one is limited to one at a time per
@@ -1832,8 +1846,22 @@ export type AlertRuleResponse = {
     environment_filter?: number | null;
     error_level_filter?: string | null;
     id: number;
+    /**
+     * The rule fires only for a group with at least this many events.
+     */
+    min_event_count?: number | null;
+    /**
+     * The rule fires only for an event at this level or a more severe one:
+     * `fatal`, `error`, `warning`, `info` or `debug`.
+     */
+    min_level?: string | null;
     name: string;
     notification_priority: string;
+    /**
+     * When the rule fires, it also opens an issue for the group in the
+     * project's repository, once per group.
+     */
+    open_issue: boolean;
     project_id: number;
     trigger_config: unknown;
     trigger_type: string;
@@ -2784,6 +2812,11 @@ export type AppSettings = {
      */
     environment_hostname_template?: string | null;
     /**
+     * Caps of the durable error-event spool: disk, in-flight memory and the
+     * digester's batching. Applied at the next restart.
+     */
+    error_ingest?: ErrorIngestSettings;
+    /**
      * Opt in to platform identity in proxy responses. Missing values preserve the stored choice.
      */
     expose_platform_identity?: boolean | null;
@@ -3067,6 +3100,10 @@ export type AppSettingsResponse = {
      * connection is configured; they do not use the monitoring store toggle.
      */
     effective_observability_store: MetricsStoreKind;
+    /**
+     * Caps of the durable error-event spool. No sensitive content.
+     */
+    error_ingest: ErrorIngestSettings;
     /**
      * Opt in to proxy-added platform branding in public application responses.
      */
@@ -3992,6 +4029,34 @@ export type AuthorizedEmailDomainProjectResponse = {
     id: number;
     name: string;
     slug: string;
+};
+
+/**
+ * A project's auto-resolve setting.
+ */
+export type AutoResolveResponse = {
+    /**
+     * Resolve unresolved issues without an event for this many hours;
+     * `null` when auto-resolve is off.
+     */
+    after_hours?: number | null;
+    /**
+     * Longest allowed window, in hours (30 days).
+     */
+    max_hours: number;
+    /**
+     * Shortest allowed window, in hours.
+     */
+    min_hours: number;
+    /**
+     * The window `would_resolve` was counted for: the one asked for, else
+     * `after_hours`; `null` when off and none was asked for.
+     */
+    preview_hours?: number | null;
+    /**
+     * Unresolved issues a pass would resolve now with `preview_hours`.
+     */
+    would_resolve: number;
 };
 
 /**
@@ -5266,12 +5331,27 @@ export type BulkErrorGroupRequest = {
     group_ids?: Array<number> | null;
     ignore?: IgnoreConditionsRequest | null;
     /**
+     * With `status: resolved` (or `action: resolve`): resolved in the
+     * project's newest release. An event from it or a newer release reopens
+     * it; one from an older release, or with no release, does not. Fails
+     * when the project has no release yet.
+     */
+    in_current_release?: boolean;
+    /**
      * With `status: resolved` (or `action: resolve`): resolved in the next
      * release. Events from the project's newest release at this moment, or
      * an older one, or with no release, keep it resolved; an event from a
      * newer release reopens it. Fails when the project has no release yet.
      */
     in_next_release?: boolean;
+    /**
+     * With `status: resolved` (or `action: resolve`): resolved in this
+     * release (a version or commit SHA, 1 to 250 characters), seen yet or
+     * not. An event from it or a newer release reopens it; one from an
+     * older release, or with no release, does not. At most one of
+     * `in_next_release`, `in_current_release` and `in_release` is set.
+     */
+    in_release?: string | null;
 };
 
 /**
@@ -5284,6 +5364,11 @@ export type BulkErrorGroupResponse = {
      * per-request limit. Always 0 when `group_ids` was used.
      */
     remaining: number;
+    /**
+     * The release the groups were resolved in, with `in_current_release`
+     * or `in_release`.
+     */
+    resolved_in_release?: string | null;
     /**
      * Selected groups already in the target status.
      */
@@ -8970,6 +9055,17 @@ export type CreateAlertRuleRequest = {
      */
     error_level_filter?: string | null;
     /**
+     * Fire only for a group with at least this many events (1 to
+     * 1,000,000). Omit or `null` for any count.
+     */
+    min_event_count?: number | null;
+    /**
+     * Fire only for an event at this level or a more severe one: `fatal`,
+     * `error`, `warning`, `info` or `debug`. An event that names no level
+     * is an `error`. Omit or `null` for every level.
+     */
+    min_level?: string | null;
+    /**
      * Unique within the project (case-insensitive), trimmed, 1-255 characters.
      */
     name: string;
@@ -8977,6 +9073,12 @@ export type CreateAlertRuleRequest = {
      * Notification priority: Low, Normal, High, Critical
      */
     notification_priority?: string;
+    /**
+     * Also open an issue for the group in the project's repository when
+     * the rule fires, once per group. Issues follow the project's issue
+     * template.
+     */
+    open_issue?: boolean;
     /**
      * Trigger-specific configuration. `frequency`: `{"count": 100,
      * "window_minutes": 60}`; `user_count`: `{"count": 10}` (the user
@@ -12906,6 +13008,50 @@ export type DeviceCount = {
 };
 
 /**
+ * One file of a `difs/assemble` request, keyed by its SHA1.
+ */
+export type DifAssembleFile = {
+    chunks: Array<string>;
+    /**
+     * The ProGuard UUID; derived from the content when omitted.
+     */
+    debug_id?: string | null;
+    name: string;
+};
+
+/**
+ * The state of one file of a `difs/assemble` request.
+ */
+export type DifAssembly = {
+    detail?: string | null;
+    dif?: DifInfo | null;
+    missingChunks: Array<string>;
+    /**
+     * `ok`, `not_found` (upload `missingChunks`, then ask again) or `error`.
+     */
+    state: string;
+};
+
+export type DifFeatures = {
+    features: Array<string>;
+};
+
+/**
+ * A stored mapping, in the shape `sentry-cli` reads a debug file.
+ */
+export type DifInfo = {
+    cpuName: string;
+    data: DifFeatures;
+    debugId: string;
+    id: string;
+    objectName: string;
+    sha1: string;
+    size: number;
+    symbolType: string;
+    uuid: string;
+};
+
+/**
  * Sections that can be included in the weekly digest
  * Note: `#[serde(default)]` allows backward compatibility when deserializing
  * old data that may have `security` and `resources` fields instead of `projects`
@@ -14576,6 +14722,38 @@ export type DropSkippedPath = {
 };
 
 /**
+ * A DSN's forwarding to another Sentry-compatible tracker, so the team can
+ * keep it running while they try Temps.
+ */
+export type DsnForwardingResponse = {
+    /**
+     * Envelopes not forwarded because the forwarding queue was full.
+     */
+    dropped: number;
+    dsn_id: number;
+    /**
+     * Whether this DSN's envelopes are also sent to another DSN.
+     */
+    enabled: boolean;
+    /**
+     * Sends that failed or that the target refused.
+     */
+    failed: number;
+    /**
+     * Envelopes the target accepted since the server started.
+     */
+    forwarded: number;
+    last_error?: string | null;
+    last_error_at?: string | null;
+    last_success_at?: string | null;
+    /**
+     * The target with its key masked: `https:/***@host/<project id>`.
+     */
+    target?: string | null;
+    target_host?: string | null;
+};
+
+/**
  * What a matching rule does.
  */
 export type EdgeRuleAction = {
@@ -16192,6 +16370,12 @@ export type ErrorGroupResponse = {
     message_template?: string | null;
     project_id: number;
     resolution?: GroupResolutionState | null;
+    /**
+     * Short, human ID of the issue (`SLUG-12`): the project slug and a
+     * per-project number. Paste it in a commit as "Fixes SLUG-12" to resolve
+     * the issue when the commit is pushed.
+     */
+    short_id?: string | null;
     status: string;
     title: string;
     total_count: number;
@@ -16204,6 +16388,69 @@ export type ErrorGroupStatsResponse = {
     resolved_groups: number;
     total_groups: number;
     unresolved_groups: number;
+};
+
+/**
+ * Caps of the durable error-event spool. Every field has a default, so an
+ * existing settings row needs no migration.
+ */
+export type ErrorIngestSettings = {
+    /**
+     * Events the digester writes per batch.
+     */
+    batch_events?: number;
+    /**
+     * Longest an acknowledged event waits before the digester reads it, in
+     * milliseconds.
+     */
+    batch_max_age_ms?: number;
+    /**
+     * Events the digester writes at the same time.
+     */
+    concurrency?: number;
+    /**
+     * Attempts before an event that keeps failing moves to the dead-letter
+     * area. A database outage never counts as an attempt.
+     */
+    max_attempts?: number;
+    /**
+     * Disk the spool may hold, in bytes. Ingest answers 503 with
+     * `Retry-After` past it.
+     */
+    spool_max_bytes?: number;
+    /**
+     * Bytes of appends waiting for their fsync, held in memory. Ingest
+     * answers 503 past it.
+     */
+    spool_max_inflight_bytes?: number;
+    /**
+     * Free disk the spool leaves for the rest of the host, in bytes.
+     */
+    spool_min_free_disk_bytes?: number;
+};
+
+/**
+ * The template every issue opened from the project's errors follows, and
+ * its limits.
+ */
+export type ErrorIssueTemplateResponse = {
+    /**
+     * Markdown added at the end of every issue body.
+     */
+    body_footer?: string | null;
+    /**
+     * Labels every issue is opened with. A label the repository does not
+     * have is created by GitHub and GitLab.
+     */
+    labels: Array<string>;
+    max_body_footer_chars: number;
+    max_label_chars: number;
+    max_labels: number;
+    max_title_prefix_chars: number;
+    /**
+     * Put before every issue title, e.g. `[prod]`.
+     */
+    title_prefix?: string | null;
 };
 
 export type ErrorResponse = {
@@ -19629,7 +19876,8 @@ export type GroupRepositoryResponse = {
 };
 
 /**
- * A group resolved in the next release (ADR 111, D1.5).
+ * A group resolved in the next release (ADR 111, D1.5) or in a given
+ * release (by a commit message that names it).
  */
 export type GroupResolutionState = {
     /**
@@ -19642,9 +19890,14 @@ export type GroupResolutionState = {
      */
     after_release_id?: number | null;
     /**
-     * Always true; the field exists so clients can test one value.
+     * Resolved in the next release.
      */
     in_next_release: boolean;
+    /**
+     * Resolved in this release (a commit SHA for a git deployment); events
+     * from this release or a newer one reopen it.
+     */
+    in_release?: string | null;
 };
 
 /**
@@ -28308,6 +28561,10 @@ export type PerformanceIssueStatusResponse = {
     last_error?: string | null;
     last_run_at?: string | null;
     /**
+     * Of `traces_per_check`, how many are picked at random.
+     */
+    random_traces_per_check: number;
+    /**
      * Why nothing is detected yet, when `configured` is false.
      */
     reason?: string | null;
@@ -28321,7 +28578,8 @@ export type PerformanceIssueStatusResponse = {
      */
     setup_path?: string | null;
     /**
-     * Traces checked per project per check, the slowest first.
+     * Traces checked per project per check: the slowest, plus
+     * `random_traces_per_check` picked at random.
      */
     traces_per_check: number;
     traces_scanned: number;
@@ -28375,6 +28633,29 @@ export type PerformanceMetricsResponse = {
     ttfb_p90?: number | null;
     ttfb_p95?: number | null;
     ttfb_p99?: number | null;
+};
+
+/**
+ * A project's N+1 query detector thresholds and their allowed ranges.
+ */
+export type PerformanceThresholdsResponse = {
+    /**
+     * The values a project that never changed them uses.
+     */
+    default_min_repeats: number;
+    default_min_total_ms: number;
+    max_repeats: number;
+    max_total_ms: number;
+    min_repeats: number;
+    /**
+     * Iterations in a row that make a loop of queries an N+1.
+     */
+    n_plus_one_min_repeats: number;
+    /**
+     * Milliseconds the loop's queries must add up to; faster loops are
+     * not reported.
+     */
+    n_plus_one_min_total_ms: number;
 };
 
 export type PermissionCheck = {
@@ -36004,6 +36285,14 @@ export type ScreenshotSettings = {
     url?: string;
 };
 
+/**
+ * The event an SDK reported with an event ID, and its issue.
+ */
+export type SdkEventLookupResponse = {
+    event: ErrorEventResponse;
+    group: ErrorGroupResponse;
+};
+
 export type SearchLogsRequest = {
     /**
      * Filter to specific containers (Docker container IDs). Empty = all
@@ -39440,6 +39729,49 @@ export type SplitErrorGroupResponse = {
     new_group_id: number;
 };
 
+/**
+ * A snapshot of the spool for the status endpoint.
+ */
+export type SpoolStatus = {
+    accepted_events: number;
+    accepted_records: number;
+    /**
+     * Whether the digester can reach the database. Ingest answers 503 while
+     * it cannot.
+     */
+    database_available: boolean;
+    dead_letter_dropped: number;
+    dead_lettered: number;
+    digested_segments: number;
+    /**
+     * Whether free disk is below the configured floor. Ingest answers 503
+     * while it is.
+     */
+    disk_low: boolean;
+    duplicate_events: number;
+    /**
+     * Bytes of appends waiting for their fsync.
+     */
+    inflight_bytes: number;
+    rejected_database: number;
+    rejected_disk_low: number;
+    rejected_saturated: number;
+    rejected_spool_full: number;
+    rejected_write_failed: number;
+    replayed_segments: number;
+    retried_events: number;
+    /**
+     * Bytes of acknowledged events waiting on disk for the digester.
+     */
+    spool_bytes: number;
+    /**
+     * Disk cap of the spool, in bytes.
+     */
+    spool_max_bytes: number;
+    torn_bytes: number;
+    written_events: number;
+};
+
 export type StaleSlot = {
     active: boolean;
     retained_bytes: number;
@@ -42570,10 +42902,20 @@ export type UpdateAlertRuleRequest = {
      */
     error_level_filter?: string | null;
     /**
+     * 1 to 1,000,000, or `null` to fire for any count. Omit to keep it.
+     */
+    min_event_count?: number | null;
+    /**
+     * `fatal`, `error`, `warning`, `info` or `debug`, or `null` for every
+     * level. Omit to keep it.
+     */
+    min_level?: string | null;
+    /**
      * Unique within the project (case-insensitive), trimmed, 1-255 characters.
      */
     name?: string | null;
     notification_priority?: string | null;
+    open_issue?: boolean | null;
     /**
      * See `CreateAlertRuleRequest.trigger_config`; unknown keys are refused.
      */
@@ -42649,6 +42991,14 @@ export type UpdateApplicationWorkspaceRequest = {
     memory_limit_mb?: number | null;
     pids_limit?: number | null;
     runtime?: string | null;
+};
+
+export type UpdateAutoResolveRequest = {
+    /**
+     * Hours without an event before an issue is resolved, 1 to 720;
+     * `null` turns auto-resolve off.
+     */
+    after_hours?: number | null;
 };
 
 export type UpdateAutofixSettingsRequest = {
@@ -43085,6 +43435,14 @@ export type UpdateDnsProviderRequest = {
     name?: string | null;
 };
 
+export type UpdateDsnForwardingRequest = {
+    /**
+     * The other tracker's DSN (`https://<key>@<host>/<project id>`), on a
+     * public host; `null` or empty stops forwarding.
+     */
+    forward_dsn?: string | null;
+};
+
 /**
  * Body for changing a rule. Absent fields keep their value.
  */
@@ -43351,13 +43709,46 @@ export type UpdateErrorGroupRequest = {
     assigned_to?: string | null;
     ignore?: IgnoreConditionsRequest | null;
     /**
+     * With `status: resolved` (or `action: resolve`): resolved in the
+     * project's newest release. An event from it or a newer release reopens
+     * it; one from an older release, or with no release, does not. Fails
+     * when the project has no release yet.
+     */
+    in_current_release?: boolean;
+    /**
      * With `status: resolved` (or `action: resolve`): resolved in the next
      * release. Events from the project's newest release at this moment, or
      * an older one, or with no release, keep it resolved; an event from a
      * newer release reopens it. Fails when the project has no release yet.
      */
     in_next_release?: boolean;
+    /**
+     * With `status: resolved` (or `action: resolve`): resolved in this
+     * release (a version or commit SHA, 1 to 250 characters), seen yet or
+     * not. An event from it or a newer release reopens it; one from an
+     * older release, or with no release, does not. At most one of
+     * `in_next_release`, `in_current_release` and `in_release` is set.
+     */
+    in_release?: string | null;
     status: string;
+};
+
+/**
+ * The whole template: an omitted or `null` field is cleared.
+ */
+export type UpdateErrorIssueTemplateRequest = {
+    /**
+     * At most 2,000 characters of Markdown.
+     */
+    body_footer?: string | null;
+    /**
+     * At most 10 labels of at most 50 characters, without commas.
+     */
+    labels?: Array<string>;
+    /**
+     * At most 50 characters, on one line.
+     */
+    title_prefix?: string | null;
 };
 
 export type UpdateErrorSavedSearchRequest = {
@@ -43746,6 +44137,17 @@ export type UpdateOidcProviderRequest = {
     scopes?: string | null;
     template?: string | null;
     trust_idp_email?: boolean | null;
+};
+
+export type UpdatePerformanceThresholdsRequest = {
+    /**
+     * 2 to 100.
+     */
+    n_plus_one_min_repeats: number;
+    /**
+     * 0 to 60,000.
+     */
+    n_plus_one_min_total_ms: number;
 };
 
 export type UpdatePermissionModeRequest = {
@@ -46981,6 +47383,11 @@ export type AppSettingsWritable = {
      */
     environment_hostname_template?: string | null;
     /**
+     * Caps of the durable error-event spool: disk, in-flight memory and the
+     * digester's batching. Applied at the next restart.
+     */
+    error_ingest?: ErrorIngestSettings;
+    /**
      * Opt in to platform identity in proxy responses. Missing values preserve the stored choice.
      */
     expose_platform_identity?: boolean | null;
@@ -47488,6 +47895,90 @@ export type CreateReleaseResponses = {
 };
 
 export type CreateReleaseResponse = CreateReleaseResponses[keyof CreateReleaseResponses];
+
+export type AssembleDebugFilesData = {
+    body: {
+        [key: string]: DifAssembleFile;
+    };
+    path: {
+        org_slug: string;
+        project_slug: string;
+    };
+    query?: never;
+    url: '/0/projects/{org_slug}/{project_slug}/files/difs/assemble/';
+};
+
+export type AssembleDebugFilesErrors = {
+    /**
+     * Too many files, or a malformed checksum or chunk list
+     */
+    400: unknown;
+    /**
+     * No deployment token
+     */
+    401: unknown;
+    /**
+     * Not a deployment token, or another project's
+     */
+    403: unknown;
+    /**
+     * Another upload is being assembled; retry shortly
+     */
+    429: unknown;
+};
+
+export type AssembleDebugFilesResponses = {
+    /**
+     * The state of each file
+     */
+    200: {
+        [key: string]: DifAssembly;
+    };
+};
+
+export type AssembleDebugFilesResponse = AssembleDebugFilesResponses[keyof AssembleDebugFilesResponses];
+
+export type UploadDebugFileArchiveData = {
+    body?: never;
+    path: {
+        org_slug: string;
+        project_slug: string;
+    };
+    query?: never;
+    url: '/0/projects/{org_slug}/{project_slug}/files/dsyms/';
+};
+
+export type UploadDebugFileArchiveErrors = {
+    /**
+     * Not a zip of ProGuard mappings, or one is not a mapping
+     */
+    400: unknown;
+    /**
+     * No deployment token
+     */
+    401: unknown;
+    /**
+     * Not a deployment token, or another project's
+     */
+    403: unknown;
+    /**
+     * Larger than 50 MiB
+     */
+    413: unknown;
+    /**
+     * Another upload is being stored; retry shortly
+     */
+    429: unknown;
+};
+
+export type UploadDebugFileArchiveResponses = {
+    /**
+     * The stored mappings
+     */
+    200: Array<DifInfo>;
+};
+
+export type UploadDebugFileArchiveResponse = UploadDebugFileArchiveResponses[keyof UploadDebugFileArchiveResponses];
 
 export type CreateProjectReleaseData = {
     body: SentryCreateReleaseRequest;
@@ -63225,6 +63716,33 @@ export type ListGlobalErrorGroupsResponses = {
 };
 
 export type ListGlobalErrorGroupsResponse = ListGlobalErrorGroupsResponses[keyof ListGlobalErrorGroupsResponses];
+
+export type GetErrorIngestStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/error-tracking/ingest-status';
+};
+
+export type GetErrorIngestStatusErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * System read permission required
+     */
+    403: unknown;
+};
+
+export type GetErrorIngestStatusResponses = {
+    /**
+     * Spool state and counters
+     */
+    200: SpoolStatus;
+};
+
+export type GetErrorIngestStatusResponse = GetErrorIngestStatusResponses[keyof GetErrorIngestStatusResponses];
 
 export type ListServicesData = {
     body?: never;
@@ -88688,6 +89206,98 @@ export type GetOrCreateDsnResponses = {
 
 export type GetOrCreateDsnResponse = GetOrCreateDsnResponses[keyof GetOrCreateDsnResponses];
 
+export type GetDsnForwardingData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * DSN ID
+         */
+        dsn_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/dsns/{dsn_id}/forwarding';
+};
+
+export type GetDsnForwardingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * DSN not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetDsnForwardingResponses = {
+    /**
+     * The forwarding, with its target masked
+     */
+    200: DsnForwardingResponse;
+};
+
+export type GetDsnForwardingResponse = GetDsnForwardingResponses[keyof GetDsnForwardingResponses];
+
+export type UpdateDsnForwardingData = {
+    body: UpdateDsnForwardingRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * DSN ID
+         */
+        dsn_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/dsns/{dsn_id}/forwarding';
+};
+
+export type UpdateDsnForwardingErrors = {
+    /**
+     * The forward DSN is malformed, private, unresolvable or this DSN itself
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * DSN not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateDsnForwardingResponses = {
+    /**
+     * The saved forwarding, with its target masked
+     */
+    200: DsnForwardingResponse;
+};
+
+export type UpdateDsnForwardingResponse = UpdateDsnForwardingResponses[keyof UpdateDsnForwardingResponses];
+
 export type RegenerateDsnData = {
     body: RegenerateDsnRequest;
     path: {
@@ -94034,6 +94644,99 @@ export type GetErrorAttachmentContentResponses = {
 
 export type GetErrorAttachmentContentResponse = GetErrorAttachmentContentResponses[keyof GetErrorAttachmentContentResponses];
 
+export type GetErrorAutoResolveData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Count the issues this window would resolve instead of the saved one.
+         */
+        preview_hours?: number | null;
+    };
+    url: '/projects/{project_id}/error-auto-resolve';
+};
+
+export type GetErrorAutoResolveErrors = {
+    /**
+     * preview_hours is outside 1 to 720
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetErrorAutoResolveResponses = {
+    /**
+     * The setting and its effect now
+     */
+    200: AutoResolveResponse;
+};
+
+export type GetErrorAutoResolveResponse = GetErrorAutoResolveResponses[keyof GetErrorAutoResolveResponses];
+
+export type UpdateErrorAutoResolveData = {
+    body: UpdateAutoResolveRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/error-auto-resolve';
+};
+
+export type UpdateErrorAutoResolveErrors = {
+    /**
+     * after_hours is outside 1 to 720
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateErrorAutoResolveResponses = {
+    /**
+     * The saved setting
+     */
+    200: AutoResolveResponse;
+};
+
+export type UpdateErrorAutoResolveResponse = UpdateErrorAutoResolveResponses[keyof UpdateErrorAutoResolveResponses];
+
 export type GetErrorDashboardStatsData = {
     body?: never;
     path: {
@@ -95370,6 +96073,90 @@ export type UpdateErrorInboundFilterResponses = {
 
 export type UpdateErrorInboundFilterResponse = UpdateErrorInboundFilterResponses[keyof UpdateErrorInboundFilterResponses];
 
+export type GetErrorIssueTemplateData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/error-issue-template';
+};
+
+export type GetErrorIssueTemplateErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetErrorIssueTemplateResponses = {
+    /**
+     * The project's issue template
+     */
+    200: ErrorIssueTemplateResponse;
+};
+
+export type GetErrorIssueTemplateResponse = GetErrorIssueTemplateResponses[keyof GetErrorIssueTemplateResponses];
+
+export type UpdateErrorIssueTemplateData = {
+    body: UpdateErrorIssueTemplateRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/error-issue-template';
+};
+
+export type UpdateErrorIssueTemplateErrors = {
+    /**
+     * A value is too long, a label is blank, repeated or has a comma, or there are too many labels
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateErrorIssueTemplateResponses = {
+    /**
+     * The saved template
+     */
+    200: ErrorIssueTemplateResponse;
+};
+
+export type UpdateErrorIssueTemplateResponse = UpdateErrorIssueTemplateResponses[keyof UpdateErrorIssueTemplateResponses];
+
 export type ListErrorOwnershipRulesData = {
     body?: never;
     path: {
@@ -95783,6 +96570,54 @@ export type GetErrorSourceControlResponses = {
 };
 
 export type GetErrorSourceControlResponse = GetErrorSourceControlResponses[keyof GetErrorSourceControlResponses];
+
+export type GetErrorEventBySdkIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Event ID the SDK returned: 32 hexadecimal digits, with or without dashes
+         */
+        event_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/errors/events/by-sentry-id/{event_id}';
+};
+
+export type GetErrorEventBySdkIdErrors = {
+    /**
+     * Not an event ID
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No stored event of this project has the ID; the Problem carries `event_id`
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetErrorEventBySdkIdResponses = {
+    /**
+     * The newest stored event with this ID, and its issue
+     */
+    200: SdkEventLookupResponse;
+};
+
+export type GetErrorEventBySdkIdResponse = GetErrorEventBySdkIdResponses[keyof GetErrorEventBySdkIdResponses];
 
 export type GetEventsCountData = {
     body?: never;
@@ -100048,6 +100883,90 @@ export type GetPerformanceIssueStatusResponses = {
 };
 
 export type GetPerformanceIssueStatusResponse = GetPerformanceIssueStatusResponses[keyof GetPerformanceIssueStatusResponses];
+
+export type GetPerformanceThresholdsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/performance-issues/thresholds';
+};
+
+export type GetPerformanceThresholdsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetPerformanceThresholdsResponses = {
+    /**
+     * The thresholds in use
+     */
+    200: PerformanceThresholdsResponse;
+};
+
+export type GetPerformanceThresholdsResponse = GetPerformanceThresholdsResponses[keyof GetPerformanceThresholdsResponses];
+
+export type UpdatePerformanceThresholdsData = {
+    body: UpdatePerformanceThresholdsRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/performance-issues/thresholds';
+};
+
+export type UpdatePerformanceThresholdsErrors = {
+    /**
+     * A threshold is out of range
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdatePerformanceThresholdsResponses = {
+    /**
+     * The saved thresholds
+     */
+    200: PerformanceThresholdsResponse;
+};
+
+export type UpdatePerformanceThresholdsResponse = UpdatePerformanceThresholdsResponses[keyof UpdatePerformanceThresholdsResponses];
 
 export type ListReleaseHealthData = {
     body?: never;

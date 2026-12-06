@@ -8,6 +8,7 @@ import {
   buildIgnoreConditions,
   checkAssigneeFilter,
   checkInNextRelease,
+  releaseResolution,
   formatBytes,
   matchesSourceFileFilter,
   parseGroupIds,
@@ -176,5 +177,26 @@ describe('checkAssigneeFilter', () => {
     for (const bad of ['', 'you', 'user:', 'team:x']) {
       expect(() => checkAssigneeFilter(bad)).toThrow('--assignee')
     }
+  })
+})
+
+describe('releaseResolution', () => {
+  test('sends the chosen release with a resolve', () => {
+    expect(releaseResolution({ inRelease: ' 2.4.0 ' }, true)).toEqual({
+      in_next_release: false,
+      in_current_release: false,
+      in_release: '2.4.0',
+    })
+    expect(releaseResolution({ inCurrentRelease: true }, true).in_current_release).toBe(true)
+    expect(releaseResolution({}, false)).toEqual({
+      in_next_release: false,
+      in_current_release: false,
+      in_release: undefined,
+    })
+  })
+
+  test('refuses two release options, or one without a resolve', () => {
+    expect(() => releaseResolution({ inNextRelease: true, inRelease: '1.0' }, true)).toThrow('only one')
+    expect(() => releaseResolution({ inCurrentRelease: true }, false)).toThrow('go with resolving')
   })
 })

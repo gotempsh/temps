@@ -9773,6 +9773,12 @@ Manage error tracking and error groups
 - `update-saved-search` - Rename, share or change the filters of your saved search
 - `feedback` - Feedback commands
 - `has-groups` - Check if project has any error groups
+- `ingest-status` - Show the durable error ingest spool: queued events, bytes and the last digest
+- `event-by-sdk-id` - Find an error event by the 32-character ID the SDK returned
+- `auto-resolve` - Auto resolve commands
+- `performance-thresholds` - Performance thresholds commands
+- `issue-template` - Issue template commands
+- `dsn-forwarding` - Dsn forwarding commands
 
 ### `errors list` (alias: `ls`)
 
@@ -9847,6 +9853,8 @@ Update error group status
 | `--ignore-users <n>` | With ignore: come back once this many new users are affected | - | No |
 | `--ignore-forever` | With ignore: never come back on its own | - | No |
 | `--in-next-release` | With resolve: stay resolved until an event arrives from a release newer than the current one | - | No |
+| `--in-current-release` | With resolve: resolved in the release out now; an event from a newer release reopens it | - | No |
+| `--in-release <version>` | With resolve: resolved in this release; an event from a newer release reopens it | - | No |
 
 ### `errors bulk`
 
@@ -9871,6 +9879,8 @@ Resolve, reopen or ignore many error groups in one request
 | `--ignore-users <n>` | With ignore: come back once this many new users are affected | - | No |
 | `--ignore-forever` | With ignore: never come back on its own | - | No |
 | `--in-next-release` | With resolve: stay resolved until an event arrives from a release newer than the current one | - | No |
+| `--in-current-release` | With resolve: resolved in the release out now; an event from a newer release reopens it | - | No |
+| `--in-release <version>` | With resolve: resolved in this release; an event from a newer release reopens it | - | No |
 
 ### `errors merge`
 
@@ -10869,8 +10879,12 @@ Create a new alert rule
 | `--no-enabled` | Set enabled to false | - | No |
 | `--environment-filter <n>` | Optional environment ID to filter alerts | - | No |
 | `--error-level-filter <value>` | Optional error type/level filter | - | No |
+| `--min-event-count <n>` | Fire only for a group with at least this many events (1 to 1000000) | - | No |
+| `--min-level <value>` | Fire only for an event at this level or more severe: fatal, error, warning, info, debug | - | No |
 | `--name <value>` | Body field name [required] | - | No |
 | `--notification-priority <value>` | Notification priority: Low, Normal, High, Critical | - | No |
+| `--open-issue` | Also open an issue in the project's repository when the rule fires, once per group | - | No |
+| `--no-open-issue` | Set open_issue to false | - | No |
 | `--trigger-config <json>` | Trigger-specific configuration (e.g., {"count": 100, "window_minutes": 60} for frequency) (JSON) | - | No |
 | `--trigger-type <value>` | Trigger type: new_issue, regression, frequency, new_user, user_count, status_change [required] | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -10922,8 +10936,12 @@ Update an existing alert rule
 | `--no-enabled` | Set enabled to false | - | No |
 | `--environment-filter <n>` | Body field environment_filter | - | No |
 | `--error-level-filter <value>` | Body field error_level_filter | - | No |
+| `--min-event-count <n>` | Body field min_event_count | - | No |
+| `--min-level <value>` | Body field min_level | - | No |
 | `--name <value>` | Body field name | - | No |
 | `--notification-priority <value>` | Body field notification_priority | - | No |
+| `--open-issue` | Body field open_issue | - | No |
+| `--no-open-issue` | Set open_issue to false | - | No |
 | `--trigger-config <json>` | Body field trigger_config (JSON) | - | No |
 | `--trigger-type <value>` | Body field trigger_type | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -11044,6 +11062,174 @@ Check if project has any error groups
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors ingest-status`
+
+Show the durable error ingest spool: queued events, bytes and the last digest
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `errors event-by-sdk-id`
+
+Find an error event by the 32-character ID the SDK returned
+
+**Usage:** `errors event-by-sdk-id <event-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors auto-resolve`
+
+Auto resolve commands
+
+**Subcommands:**
+
+- `get` - Show whether issues are resolved after a period without events
+- `set` - Resolve issues after this many hours without events; omit --after-hours to turn it off
+
+#### `errors auto-resolve get`
+
+Show whether issues are resolved after a period without events
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--preview-hours <n>` | Also count the open issues this many hours would resolve now | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors auto-resolve set`
+
+Resolve issues after this many hours without events; omit --after-hours to turn it off
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--after-hours <n>` | Hours without an event before an issue is resolved | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors performance-thresholds`
+
+Performance thresholds commands
+
+**Subcommands:**
+
+- `get` - Show the project's N+1 query detector thresholds
+- `set` - Change the project's N+1 query detector thresholds
+
+#### `errors performance-thresholds get`
+
+Show the project's N+1 query detector thresholds
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors performance-thresholds set`
+
+Change the project's N+1 query detector thresholds
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--n-plus-one-min-repeats <n>` | Queries in a row that make an N+1 (2 to 100) [required] | - | No |
+| `--n-plus-one-min-total-ms <n>` | Milliseconds the loop must add up to (0 to 60000) [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors issue-template`
+
+Issue template commands
+
+**Subcommands:**
+
+- `get` - Show the template issues opened from the project's errors follow
+- `set` - Set the title prefix, labels and footer of issues opened from errors; omitted fields are cleared
+
+#### `errors issue-template get`
+
+Show the template issues opened from the project's errors follow
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors issue-template set`
+
+Set the title prefix, labels and footer of issues opened from errors; omitted fields are cleared
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--title-prefix <value>` | Put before every issue title, e.g. [prod] | - | No |
+| `--labels <value>` | Labels every issue is opened with (at most 10, no commas) (repeatable) | - | No |
+| `--body-footer <value>` | Markdown added at the end of every issue body | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors dsn-forwarding`
+
+Dsn forwarding commands
+
+**Subcommands:**
+
+- `get` - Show where a DSN's events are also forwarded, and how forwarding is doing
+- `set` - Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop
+
+#### `errors dsn-forwarding get`
+
+Show where a DSN's events are also forwarded, and how forwarding is doing
+
+**Usage:** `errors dsn-forwarding get <dsn-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors dsn-forwarding set`
+
+Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop
+
+**Usage:** `errors dsn-forwarding set <dsn-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--forward-dsn-stdin` | The Sentry DSN to forward to (read from stdin) | - | No |
+| `--forward-dsn-file <path>` | The Sentry DSN to forward to (read from a file) | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `metrics` (alias: `metric`)
