@@ -290,13 +290,19 @@ async fn cleanup_all() {
         .await;
     // Devices a test set up beside Temps' own: a foreign VXLAN and the
     // dummy parent standing in for a previous underlay.
-    for netns in [PEER_NETNS, FOREIGN_NETNS] {
+    for netns in [PEER_NETNS, FOREIGN_NETNS, GATEWAY_NETNS] {
         let _ = Command::new("ip")
             .args(["netns", "del", netns])
             .output()
             .await;
     }
-    for device in ["temps-it-vx0", "temps-it-d0", PEER_VETH, FOREIGN_VETH] {
+    for device in [
+        "temps-it-vx0",
+        "temps-it-d0",
+        PEER_VETH,
+        FOREIGN_VETH,
+        GATEWAY_VETH,
+    ] {
         let _ = Command::new("ip")
             .args(["link", "del", device])
             .output()
@@ -324,6 +330,12 @@ const PEER_VETH: &str = "temps-it-u0";
 /// one), and the host's end of the veth that reaches it.
 const FOREIGN_NETNS: &str = "temps-it-far";
 const FOREIGN_VETH: &str = "temps-it-h0";
+
+/// Network namespace standing in for a peer's bridge on the local bridge:
+/// it answers ARP for the peer's gateway address, and the host's end of the
+/// veth that reaches it.
+const GATEWAY_NETNS: &str = "temps-it-gw";
+const GATEWAY_VETH: &str = "temps-it-g0";
 
 struct Cleanup;
 impl Drop for Cleanup {
@@ -430,16 +442,17 @@ async fn bootstrap_creates_all_kernel_state() {
         fdb.contains(&format!("{peer_mac} dst {}", env.peer_underlay)),
         "the peer's bridge MAC is pinned to its underlay:\n{fdb}"
     );
-    let route = Command::new("ip")
-        .args(["-4", "route", "show", &env.peer_cidr.to_string()])
-        .output()
-        .await
-        .expect("ip route show");
-    let route = String::from_utf8_lossy(&route.stdout);
-    let peer_gateway = temps_network::overlay_unicast::gateway(env.peer_cidr);
+    // The peer's gateway never answers here, so nothing shows it runs the
+    // routed layout: it keeps the route straight onto the bridge an earlier
+    // version expects, and unknown unicast still floods to it.
+    let route = peer_route(env.peer_cidr).await;
     assert!(
-        route.contains(&format!("via {peer_gateway} dev br-temps0")),
-        "the peer's subnet is routed through its gateway: {route}"
+        route.contains("dev br-temps0") && !route.contains("via"),
+        "a peer not seen routed keeps the bridged route: {route}"
+    );
+    assert!(
+        vxlan_floods_unknown_unicast().await,
+        "unknown unicast floods while a peer is bridged"
     );
     let bridge_address = tokio::fs::read_to_string("/sys/class/net/br-temps0/address")
         .await
@@ -492,6 +505,178 @@ async fn bootstrap_creates_all_kernel_state() {
         )
         .await,
         "VXLAN must be admitted only from known peers"
+    );
+}
+
+/// The kernel's route to `cidr`.
+async fn peer_route(cidr: Ipv4Net) -> String {
+    let route = Command::new("ip")
+        .args(["-4", "route", "show", &cidr.to_string()])
+        .output()
+        .await
+        .expect("ip route show");
+    String::from_utf8_lossy(&route.stdout).into_owned()
+}
+
+/// Whether the VXLAN port floods unknown unicast: its `flood` flag, not
+/// `mcast_flood` or `bcast_flood`, which are printed beside it.
+async fn vxlan_floods_unknown_unicast() -> bool {
+    let shown = Command::new("bridge")
+        .args(["-d", "link", "show", "dev", "vxlan-temps0"])
+        .output()
+        .await
+        .expect("bridge link show");
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    let fields: Vec<&str> = shown.split_whitespace().collect();
+    match fields
+        .windows(2)
+        .find(|pair| pair[0] == "flood")
+        .map(|pair| pair[1])
+    {
+        Some("on") => true,
+        Some("off") => false,
+        other => panic!("no flood flag on vxlan-temps0 ({other:?}): {shown}"),
+    }
+}
+
+/// Reconcile the unchanged `peers` until the peer's route satisfies `done`,
+/// as the agent's tick does: each pass reads the ARP table and nudges an
+/// unresolved gateway. Returns the last route.
+async fn reconcile_until(
+    mgr: &NetworkManager,
+    peers: &[Peer],
+    cidr: Ipv4Net,
+    done: impl Fn(&str) -> bool,
+) -> String {
+    let mut route = String::new();
+    for _ in 0..50 {
+        mgr.reconcile_peers(peers.to_vec())
+            .await
+            .expect("reconcile unchanged peers");
+        route = peer_route(cidr).await;
+        if done(&route) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    route
+}
+
+#[tokio::test]
+async fn a_peer_is_routed_once_its_gateway_answers_with_the_derived_mac() {
+    let (env, mgr, _cleanup) = fixture().await;
+    let peer = env.peer();
+    let peers = vec![peer.clone()];
+    mgr.bootstrap(env.alloc(), peers.clone())
+        .await
+        .expect("bootstrap");
+
+    // The peer's gateway, reachable on the local bridge, first answering
+    // with a MAC of an earlier version.
+    let gateway = temps_network::overlay_unicast::gateway(env.peer_cidr);
+    let gateway_address = format!("{gateway}/{}", env.peer_cidr.prefix_len());
+    let local_cidr = env.local_cidr.to_string();
+    for args in [
+        vec!["netns", "add", GATEWAY_NETNS],
+        vec![
+            "link",
+            "add",
+            GATEWAY_VETH,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "eth0",
+            "netns",
+            GATEWAY_NETNS,
+        ],
+        vec!["link", "set", GATEWAY_VETH, "master", "br-temps0", "up"],
+        vec![
+            "-n",
+            GATEWAY_NETNS,
+            "link",
+            "set",
+            "eth0",
+            "address",
+            "02:00:00:00:00:42",
+        ],
+        vec![
+            "-n",
+            GATEWAY_NETNS,
+            "addr",
+            "add",
+            &gateway_address,
+            "dev",
+            "eth0",
+        ],
+        vec!["-n", GATEWAY_NETNS, "link", "set", "eth0", "up"],
+        vec![
+            "-n",
+            GATEWAY_NETNS,
+            "route",
+            "add",
+            &local_cidr,
+            "dev",
+            "eth0",
+        ],
+    ] {
+        ip(&args).await;
+    }
+
+    // Each reconcile nudges the unresolved gateway; wait until it resolves,
+    // then reconcile once more with the answer in the table.
+    let mut table = String::new();
+    for _ in 0..50 {
+        mgr.reconcile_peers(peers.clone())
+            .await
+            .expect("reconcile unchanged peers");
+        table = tokio::fs::read_to_string("/proc/net/arp")
+            .await
+            .expect("read arp table");
+        if table.contains("02:00:00:00:00:42") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        table.contains("02:00:00:00:00:42"),
+        "the gateway resolved to its earlier MAC:\n{table}"
+    );
+    mgr.reconcile_peers(peers.clone())
+        .await
+        .expect("reconcile unchanged peers");
+    let route = peer_route(env.peer_cidr).await;
+    assert!(
+        !route.contains("via"),
+        "a gateway answering with another MAC keeps the peer bridged: {route}"
+    );
+    assert!(vxlan_floods_unknown_unicast().await);
+
+    // The peer upgrades: its gateway now answers with the derived MAC.
+    let derived = temps_network::overlay_unicast::bridge_mac(env.peer_cidr).to_string();
+    ip(&[
+        "-n",
+        GATEWAY_NETNS,
+        "link",
+        "set",
+        "eth0",
+        "address",
+        &derived,
+    ])
+    .await;
+    let _ = Command::new("ip")
+        .args(["neigh", "del", &gateway.to_string(), "dev", "br-temps0"])
+        .output()
+        .await;
+    let via = format!("via {gateway} dev br-temps0");
+    let route = reconcile_until(&mgr, &peers, env.peer_cidr, |route| route.contains(&via)).await;
+    assert!(
+        route.contains(&via),
+        "a gateway answering with the derived MAC moves the peer to the routed layout: {route}"
+    );
+    assert!(
+        !vxlan_floods_unknown_unicast().await,
+        "unknown unicast stops flooding once every peer is routed"
     );
 }
 
@@ -1288,6 +1473,34 @@ async fn bootstrap_keeps_existing_vxlan_when_the_requested_underlay_is_missing()
     assert!(
         detail.contains(&format!("dev {OLD_UNDERLAY} ")),
         "the existing vxlan must stay on {OLD_UNDERLAY}: {detail}"
+    );
+
+    // Bootstrap stopped at the transport, after pinning the bridge MAC that
+    // tells peers to route to this node. The rule admitting routed overlay
+    // traffic must already be there, or a peer that switches drops new
+    // connections until a bootstrap succeeds.
+    let bridge_address = tokio::fs::read_to_string("/sys/class/net/br-temps0/address")
+        .await
+        .expect("read bridge MAC");
+    assert_eq!(
+        bridge_address.trim(),
+        temps_network::overlay_unicast::bridge_mac(env.local_cidr).to_string()
+    );
+    assert!(
+        iptables_chain_contains(
+            "TEMPS_OVERLAY_FORWARD",
+            &[
+                "-m physdev --physdev-in vxlan-temps0",
+                &env.peer_cidr.to_string(),
+                &env.local_cidr.to_string(),
+            ]
+        )
+        .await,
+        "routed overlay ingress is admitted before the bridge MAC advertises it"
+    );
+    assert!(
+        !iptables_chain_contains("TEMPS_OVERLAY_FORWARD", &["--physdev-is-bridged"]).await,
+        "the admitted ingress is not limited to bridged frames"
     );
 }
 

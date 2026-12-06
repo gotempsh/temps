@@ -40,6 +40,12 @@ pub async fn bootstrap(
     let (handle, _conn) = open_handle().await?;
 
     bridge::ensure(&handle, &config.bridge_name, alloc, config).await?;
+    // The firewall first: its forwarding rule admits routed overlay traffic,
+    // and the MAC pinned next is what tells peers this node takes it. Pinned
+    // first, a peer could switch to routing while the rule of an earlier
+    // version (bridged frames only) still drops new connections, for as long
+    // as the rest of bootstrap takes, or until the next one if it fails.
+    firewall::install_baseline(config, alloc, peers).await?;
     // A fixed MAC, on every transport: left to the kernel, the bridge's MAC
     // follows its lowest-numbered port and changes when that container goes,
     // cutting every container on the node off from its gateway.
@@ -82,8 +88,6 @@ pub async fn bootstrap(
             HashSet::new()
         }
     };
-
-    firewall::install_baseline(config, alloc, peers).await?;
 
     info!(
         bridge = %config.bridge_name,
