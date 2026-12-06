@@ -478,6 +478,76 @@ fn the_daemon_is_matched_to_the_live_listening_socket() {
 }
 
 #[test]
+fn a_path_bound_twice_is_not_trusted() {
+    let socket = Path::new("/run/docker.sock");
+    assert_eq!(holds_the_listener(socket, &[], [1, 2]), Ok(false));
+    assert_eq!(holds_the_listener(socket, &[7], [3, 7]), Ok(true));
+    assert_eq!(holds_the_listener(socket, &[7], [3, 8]), Ok(false));
+    // A listener unlinked and its path bound again: both stay in the table.
+    // Even the daemon holding one of them is not taken for the one there now.
+    let error = holds_the_listener(socket, &[7, 9], [7]).unwrap_err();
+    assert!(error.contains("2 listening sockets"), "{error}");
+    assert!(holds_the_listener(socket, &[7, 9], [5]).is_err());
+}
+
+/// The case above, on a real kernel: unlinking a listening socket and
+/// binding its path again leaves two listeners recorded at that path.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unlinked_and_rebound_socket_shows_two_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docker.sock");
+    let first = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let second = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+    let table = std::fs::read_to_string("/proc/net/unix").unwrap();
+    let wanted = path.to_string_lossy();
+    let listeners = listening_inodes(&table, |recorded| recorded == wanted);
+
+    assert_eq!(listeners.len(), 2, "{listeners:?}");
+    assert!(holds_the_listener(&path, &listeners, listeners.clone()).is_err());
+    drop((first, second));
+}
+
+#[test]
+fn a_relative_config_file_is_dockerds_not_temps() {
+    let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let dockerd_cwd = || Ok(PathBuf::from("/srv/docker"));
+    // Relative: against dockerd's working directory, whatever Temps' is.
+    assert_eq!(
+        daemon_config(
+            &args(&["dockerd", "--config-file", "conf/daemon.json"]),
+            dockerd_cwd
+        ),
+        Ok(PathBuf::from("/srv/docker/conf/daemon.json"))
+    );
+    assert_eq!(
+        daemon_config(
+            &args(&["/usr/bin/dockerd", "--config-file=d.json"]),
+            dockerd_cwd
+        ),
+        Ok(PathBuf::from("/srv/docker/d.json"))
+    );
+    // Absolute or absent: the working directory is never read.
+    let unread = || -> Result<PathBuf, String> { panic!("cwd read without need") };
+    assert_eq!(
+        daemon_config(&args(&["dockerd", "--config-file", "/etc/d.json"]), unread),
+        Ok(PathBuf::from("/etc/d.json"))
+    );
+    assert_eq!(
+        daemon_config(&args(&["dockerd", "-H", "fd://"]), unread),
+        Ok(PathBuf::from(DEFAULT_DAEMON_JSON))
+    );
+    // An unreadable working directory is an error, not a guess.
+    let error = daemon_config(&args(&["dockerd", "--config-file", "d.json"]), || {
+        Err("permission denied".to_string())
+    })
+    .unwrap_err();
+    assert!(error.contains("relative --config-file d.json"), "{error}");
+}
+
+#[test]
 fn validation_uses_the_services_own_flags() {
     let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
     let daemon = args(&[
@@ -648,4 +718,136 @@ fn a_planted_symlink_is_never_written_through() {
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
     assert!(planted.symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+/// Every file in `dir`, by name.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn dockerd_checks_the_new_file_before_it_replaces_the_live_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    let original = "{\n  \"log-driver\": \"json-file\"\n}\n";
+    std::fs::write(&file, original).unwrap();
+
+    let mut checked = None;
+    let outcome = stage_pool(&file, async |candidate: &Path| {
+        // The live file is untouched while dockerd reads the candidate.
+        assert_ne!(candidate, file.as_path());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        checked = Some(std::fs::read_to_string(candidate).unwrap());
+        Validation::Accepted
+    })
+    .await
+    .unwrap();
+
+    let WriteOutcome::Written { contents, .. } = outcome else {
+        panic!("expected a write, got {outcome:?}");
+    };
+    assert_eq!(checked.as_deref(), Some(contents.as_str()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+}
+
+#[tokio::test]
+async fn a_rejected_candidate_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    let original = "{\"debug\": true}";
+    std::fs::write(&file, original).unwrap();
+
+    let error = stage_pool(&file, async |_: &Path| {
+        Validation::Rejected("unknown key".to_string())
+    })
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(error, DockerPoolsError::Rejected { pending: false, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("file was not changed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    // No backup, no candidate left behind.
+    assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
+
+    // Nor is a missing file created.
+    let missing = dir.path().join("new").join("daemon.json");
+    assert!(stage_pool(&missing, async |_: &Path| Validation::Rejected(
+        "no".to_string()
+    ))
+    .await
+    .is_err());
+    assert!(!missing.exists());
+}
+
+#[tokio::test]
+async fn a_rejected_pending_pool_is_left_alone_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    // Written earlier, never applied, and since broken by a flag clash.
+    let pending = "{\"default-address-pools\": [{\"base\": \"10.204.0.0/14\", \"size\": 24}]}";
+    std::fs::write(&file, pending).unwrap();
+
+    let mut checked = None;
+    let error = stage_pool(&file, async |live: &Path| {
+        checked = Some(live.to_path_buf());
+        Validation::Rejected("conflicting flag".to_string())
+    })
+    .await
+    .unwrap_err();
+
+    // The live file itself was checked, and the error stops `ensure` before
+    // any restart.
+    assert_eq!(checked.as_deref(), Some(file.as_path()));
+    assert!(
+        matches!(error, DockerPoolsError::Rejected { pending: true, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("Docker was not restarted"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), pending);
+    assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
+
+    // Accepted, it is reported as already set and still not rewritten.
+    let outcome = stage_pool(&file, async |_: &Path| Validation::Accepted)
+        .await
+        .unwrap();
+    assert_eq!(outcome, WriteOutcome::AlreadySet);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), pending);
+}
+
+#[test]
+fn a_candidate_is_dropped_when_the_file_changes_before_it_is_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"debug\": true}").unwrap();
+    let Prepared::Candidate(candidate) = prepare_pool(&file).unwrap() else {
+        panic!("expected a candidate");
+    };
+    std::fs::write(&file, "{\"debug\": false}").unwrap();
+
+    let error = candidate.commit().unwrap_err();
+
+    assert!(
+        matches!(error, DockerPoolsError::Conflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "{\"debug\": false}"
+    );
+    // Neither the candidate nor a backup is left behind.
+    assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
 }
