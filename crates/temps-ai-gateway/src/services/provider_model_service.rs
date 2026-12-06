@@ -562,6 +562,40 @@ mod tests {
         }
     }
 
+    /// A failed read is an error, never an empty or an unrestricted catalog.
+    #[tokio::test]
+    async fn a_failed_read_is_an_error_not_a_catalog() {
+        let failure = || sea_orm::DbErr::Custom("connection reset".to_string());
+        // The policy read fails.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([failure()])
+                .into_connection(),
+        );
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+        );
+        let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption.clone()));
+        let gateway = Arc::new(GatewayService::new(keys.clone()));
+        let service = ProviderModelService::new(db, keys, gateway);
+        assert!(service.list_catalog_for_project(Some(7)).await.is_err());
+
+        // The policy is read, then the catalog read fails.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config(
+                    "project:7",
+                    Some(serde_json::json!(["model-a"])),
+                )]])
+                .append_query_errors([failure()])
+                .into_connection(),
+        );
+        let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption));
+        let gateway = Arc::new(GatewayService::new(keys.clone()));
+        let service = ProviderModelService::new(db, keys, gateway);
+        assert!(service.list_catalog_for_project(Some(7)).await.is_err());
+    }
+
     fn provider_key(id: i32) -> ai_provider_keys::Model {
         let now = chrono::Utc::now();
         ai_provider_keys::Model {
