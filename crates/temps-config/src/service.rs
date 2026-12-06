@@ -1001,12 +1001,18 @@ pub async fn stateless_telemetry_anonymous_id(
 
 #[derive(Default)]
 struct SettingsCacheState {
-    snapshot: Option<(AppSettings, std::time::Instant)>,
     /// Monotonic generation protecting publication from stale in-flight
-    /// database reads. Kept under the same lock as the snapshot and global TLS
-    /// publication so invalidation cannot split the generation check from its
+    /// database reads. The snapshot ([`ConfigService::settings_snapshot`]) and
+    /// the global TLS publication are only changed while this lock is held for
+    /// writing, so invalidation cannot split the generation check from its
     /// side effects.
     generation: u64,
+}
+
+/// A cached settings row and when it was read.
+struct CachedSettings {
+    settings: Arc<AppSettings>,
+    fetched_at: std::time::Instant,
 }
 
 /// What the analytics retention sweep needs from the settings row; see
@@ -1029,6 +1035,14 @@ pub struct ConfigService {
     /// write-through by `update_settings`; otherwise refreshed after
     /// `SETTINGS_CACHE_TTL`.
     settings_cache: tokio::sync::RwLock<SettingsCacheState>,
+    /// The cached settings, read without a lock: the proxy reads settings
+    /// several times per request on every data-plane thread, and a lock (even
+    /// a read lock) plus a deep copy per read showed up in its profile. Only
+    /// replaced or cleared while `settings_cache` is held for writing.
+    settings_snapshot: arc_swap::ArcSwapOption<CachedSettings>,
+    /// Lets one caller reload a stale or invalidated snapshot while the others
+    /// wait for its result, instead of each querying the database.
+    settings_refresh: tokio::sync::Mutex<()>,
     expose_platform_identity: std::sync::atomic::AtomicBool,
     /// Background task that LISTENs on the Postgres `settings_change` channel and
     /// invalidates `settings_cache` the instant another process writes settings.
@@ -1110,6 +1124,8 @@ impl ConfigService {
             config,
             db,
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
+            settings_snapshot: arc_swap::ArcSwapOption::empty(),
+            settings_refresh: tokio::sync::Mutex::new(()),
             expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
@@ -1714,26 +1730,40 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// stored document, which a cached snapshot up to
     /// [`SETTINGS_CACHE_TTL`] old would revert.
     pub async fn get_settings_uncached(&self) -> Result<AppSettings, ConfigServiceError> {
-        self.load_settings().await
+        Ok(Arc::unwrap_or_clone(self.load_settings().await?))
     }
 
     /// Get the application settings.
     pub async fn get_settings(&self) -> Result<AppSettings, ConfigServiceError> {
-        // Serve from the in-memory cache while it is fresh — this is what keeps
-        // the proxy's per-request callers off the database (see field docs).
-        {
-            let cached = self.settings_cache.read().await;
-            if let Some((settings, fetched_at)) = cached.snapshot.as_ref() {
-                if fetched_at.elapsed() < SETTINGS_CACHE_TTL {
-                    return Ok(settings.clone());
-                }
-            }
+        Ok(AppSettings::clone(&*self.settings().await?))
+    }
+
+    /// The application settings, shared rather than copied: what per-request
+    /// callers (the proxy) should use. A fresh snapshot costs a reference
+    /// count, with no lock and no copy; a stale or invalidated one is reloaded
+    /// once, by the first caller, while the others wait for that read.
+    pub async fn settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        if let Some(settings) = self.fresh_settings() {
+            return Ok(settings);
+        }
+        let _refresh = self.settings_refresh.lock().await;
+        if let Some(settings) = self.fresh_settings() {
+            return Ok(settings);
         }
         self.load_settings().await
     }
 
+    /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
+    fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
+        self.settings_snapshot
+            .load()
+            .as_ref()
+            .filter(|cached| cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL)
+            .map(|cached| Arc::clone(&cached.settings))
+    }
+
     /// Load the settings row and cache it.
-    async fn load_settings(&self) -> Result<AppSettings, ConfigServiceError> {
+    async fn load_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
         let generation = self.settings_cache.read().await.generation;
 
         // Cache miss or stale: load from the DB and repopulate.
@@ -1755,7 +1785,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             },
             None => (AppSettings::default(), true),
         };
-        self.cache_settings(generation, settings.clone(), decoded)
+        let settings = Arc::new(settings);
+        self.cache_settings(generation, Arc::clone(&settings), decoded)
             .await;
         Ok(settings)
     }
@@ -1854,7 +1885,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     #[cfg(test)]
     async fn cache_settings_if_current(&self, generation: u64, settings: AppSettings) -> bool {
-        self.cache_settings(generation, settings, true).await
+        self.cache_settings(generation, Arc::new(settings), true)
+            .await
     }
 
     /// `publish_limits` is false for a snapshot that is a fallback to the
@@ -1862,10 +1894,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn cache_settings(
         &self,
         generation: u64,
-        settings: AppSettings,
+        settings: Arc<AppSettings>,
         publish_limits: bool,
     ) -> bool {
-        let mut cache = self.settings_cache.write().await;
+        let cache = self.settings_cache.write().await;
         if cache.generation != generation {
             return false;
         }
@@ -1881,7 +1913,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         if publish_limits {
             self.publish_subscribed_settings(&settings);
         }
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.store_settings_snapshot(&cache, settings);
         true
     }
 
@@ -1901,8 +1933,22 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         );
         publish_process_wide_settings(&settings);
         self.publish_subscribed_settings(&settings);
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.store_settings_snapshot(&cache, Arc::new(settings));
         true
+    }
+
+    /// Replace the cached snapshot. Takes the write guard of `settings_cache`
+    /// as proof that the caller holds it, so the snapshot only ever changes
+    /// together with the generation check that decided it may.
+    fn store_settings_snapshot(
+        &self,
+        _cache: &tokio::sync::RwLockWriteGuard<'_, SettingsCacheState>,
+        settings: Arc<AppSettings>,
+    ) {
+        self.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings,
+            fetched_at: std::time::Instant::now(),
+        })));
     }
 
     /// Update the application settings.
@@ -2370,7 +2416,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         {
             let mut cache = self.settings_cache.write().await;
             cache.generation = cache.generation.wrapping_add(1);
-            cache.snapshot = None;
+            self.settings_snapshot.store(None);
             // Fail closed until the authoritative row has been reloaded. This
             // is important when the invalidated value had insecure TLS enabled
             // or trusted private networks the operator has since removed.
@@ -6673,6 +6719,81 @@ mod tests {
         );
     }
 
+    // The proxy reads settings on every request: a fresh snapshot must be
+    // handed out as the same Arc, with no database query and no deep clone.
+    #[tokio::test]
+    async fn fresh_settings_snapshot_is_shared_without_a_db_query() {
+        // One queued result: a second database read would fail the call.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("shared")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+
+        let first = svc.settings().await.expect("first read loads the row");
+        let second = svc
+            .settings()
+            .await
+            .expect("second read must be served from the snapshot");
+
+        assert_eq!(first.preview_domain, "shared");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a fresh snapshot must be shared, not re-read or cloned"
+        );
+    }
+
+    // When the snapshot expires every proxy thread misses at once. Only one
+    // of them may query the database; the rest must wait and reuse its result.
+    #[tokio::test]
+    async fn concurrent_misses_after_the_snapshot_expires_load_settings_once() {
+        // Exactly two queued results: the initial load and ONE reload. A
+        // second reload would find no result and fail its caller.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+        let initial = svc.settings().await.expect("initial load");
+        assert_eq!(initial.preview_domain, "v1");
+
+        // Age the snapshot past the TTL, as the clock would.
+        let expired_at = std::time::Instant::now()
+            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .expect("the test clock is past the settings TTL");
+        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings: initial,
+            fetched_at: expired_at,
+        })));
+
+        // Hold the refresh lock so every caller misses the snapshot and
+        // queues behind it, as concurrent requests would during a reload.
+        let refresh = svc.settings_refresh.lock().await;
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move { svc.settings().await })
+            })
+            .collect();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(refresh);
+
+        let mut loaded = Vec::new();
+        for caller in callers {
+            loaded.push(
+                caller
+                    .await
+                    .expect("caller task must not panic")
+                    .expect("only one caller may query; the rest reuse its snapshot"),
+            );
+        }
+        assert!(loaded.iter().all(|s| s.preview_domain == "v2"));
+        assert!(
+            loaded.iter().all(|s| Arc::ptr_eq(s, &loaded[0])),
+            "every waiting caller must receive the single reloaded snapshot"
+        );
+    }
+
     #[tokio::test]
     async fn settings_snapshot_refresh_recovers_without_an_http_request() {
         let mut row = settings_row("privacy");
@@ -6730,13 +6851,16 @@ mod tests {
                     .into_connection(),
             );
             let svc = ConfigService::new(test_config(), db.clone());
-            svc.settings_cache.write().await.snapshot = Some((
-                AppSettings {
-                    trusted_private_networks: vec!["10.0.0.0/8".to_string()],
-                    ..AppSettings::default()
-                },
-                std::time::Instant::now(),
-            ));
+            {
+                let cache = svc.settings_cache.write().await;
+                svc.store_settings_snapshot(
+                    &cache,
+                    Arc::new(AppSettings {
+                        trusted_private_networks: vec!["10.0.0.0/8".to_string()],
+                        ..AppSettings::default()
+                    }),
+                );
+            }
 
             svc.update_setting_field(|settings| {
                 settings.console_version = Some("new-console".to_string());

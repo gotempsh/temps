@@ -4658,9 +4658,9 @@ impl ProxyHttp for LoadBalancer {
         // detected from request headers in `early_request_filter`.
         let request_timeouts = self
             .config_service
-            .get_settings()
+            .settings()
             .await
-            .map(|settings| settings.request_timeouts)
+            .map(|settings| settings.request_timeouts.clone())
             .unwrap_or_default();
         let project_config = ctx
             .project
