@@ -49,7 +49,7 @@ pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
-pub use lost_node_members::RetiredClusterMember;
+pub use lost_node_members::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,

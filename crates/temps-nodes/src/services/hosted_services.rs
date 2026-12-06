@@ -185,13 +185,19 @@ impl RetiredMember {
     }
 }
 
-/// Retiring the cluster members of a node removed as gone failed before the
-/// node was removed.
+/// Retiring the cluster members of a node removed as gone stopped at one
+/// member, so the node was not removed.
 #[derive(Debug, thiserror::Error)]
 #[error("Could not retire the cluster members on node {node_id} before removing it: {reason}")]
 pub struct MemberRetirementError {
     pub node_id: i32,
     pub reason: String,
+    /// A safety rule kept the member (its node came back, it is the
+    /// confirmed primary, the cluster would lose quorum), rather than
+    /// something failing.
+    pub member_kept: bool,
+    /// Members retired before it stopped. They stay retired.
+    pub retired: Vec<RetiredMember>,
 }
 
 /// Retires the cluster members on a node that is gone for good, so its
@@ -200,10 +206,10 @@ pub struct MemberRetirementError {
 /// that crate.
 #[async_trait::async_trait]
 pub trait LostNodeMembers: Send + Sync {
-    /// Drop every data member on `node_id` from its cluster's monitor and
-    /// delete its row, so the
-    /// node no longer holds it. A monitor that does not confirm the drop does
-    /// not stop the retirement; it is reported in
+    /// Remove every data member on `node_id` from its cluster through the
+    /// member-removal path, each only while the node is still lost by a
+    /// fresh read, so the node no longer holds them. A monitor that does not
+    /// confirm the drop does not stop the retirement; it is reported in
     /// [`RetiredMember::monitor_drop_error`]. A cluster's monitor that ran on
     /// the node is not retired: the cluster cannot run without it, so the
     /// node stays held by that service until it is deleted.

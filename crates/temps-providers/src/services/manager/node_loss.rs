@@ -133,6 +133,10 @@ pub struct ClusterMemberRemoval {
     /// The member's container, when its node was offline and it could not
     /// be removed.
     pub orphaned_container: Option<OrphanedServiceContainer>,
+    /// Why the cluster's monitor did not confirm it dropped the member, if
+    /// it did not: the monitor may still list it, and needs
+    /// `pg_autoctl drop node` by hand.
+    pub monitor_drop_error: Option<String>,
 }
 
 /// `nodes.status` values an operator sets on a node to move work off it.

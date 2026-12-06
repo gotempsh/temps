@@ -645,12 +645,15 @@ pub mod admin_test_support {
     }
 
     /// [`crate::services::hosted_services::LostNodeMembers`] that records the
-    /// nodes it was asked about and answers with `retired`, or fails.
+    /// nodes it was asked about and answers with `retired`, or, with `fail`,
+    /// stops after retiring them: a member kept by a safety rule with
+    /// `kept`, a failure otherwise.
     #[derive(Default)]
     pub struct RecordingLostNodeMembers {
         pub asked: std::sync::Mutex<Vec<i32>>,
         pub retired: Vec<crate::services::hosted_services::RetiredMember>,
         pub fail: bool,
+        pub kept: bool,
     }
 
     #[async_trait::async_trait]
@@ -669,7 +672,14 @@ pub mod admin_test_support {
             if self.fail {
                 return Err(crate::services::hosted_services::MemberRetirementError {
                     node_id,
-                    reason: "monitor lookup failed".to_string(),
+                    reason: if self.kept {
+                        "member 'orders-node-3' (id 9) was kept: node 4 is reachable again"
+                            .to_string()
+                    } else {
+                        "monitor lookup failed".to_string()
+                    },
+                    member_kept: self.kept,
+                    retired: self.retired.clone(),
                 });
             }
             Ok(self.retired.clone())

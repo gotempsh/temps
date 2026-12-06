@@ -1641,6 +1641,22 @@ impl ExternalServiceManager {
         service_id: i32,
         member_id: i32,
     ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        self.remove_cluster_member_scoped(service_id, member_id, None)
+            .await
+    }
+
+    /// [`Self::remove_cluster_member`]. With `only_on_lost_node`, the
+    /// removal of a node gone for good retiring its members (F-node-8): the
+    /// member is removed only while it is on that node and the node is lost
+    /// by a fresh read taken right before the member's monitor drop and row
+    /// deletion. A node that came back keeps its member, which is refused
+    /// with [`ExternalServiceError::DataSafetyRefusal`] and left untouched.
+    pub(super) async fn remove_cluster_member_scoped(
+        &self,
+        service_id: i32,
+        member_id: i32,
+        only_on_lost_node: Option<i32>,
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
         info!(service_id, member_id, "Removing cluster member");
 
         let service = self.get_service(service_id).await?;
@@ -1720,6 +1736,21 @@ impl ExternalServiceManager {
             Some(node_id) => self.lost_node(node_id).await?,
             None => None,
         };
+        if let Some(retiring_node) = only_on_lost_node {
+            if member.node_id != Some(retiring_node) || lost_node.is_none() {
+                return Err(ExternalServiceError::DataSafetyRefusal {
+                    service_id,
+                    name: service.name.clone(),
+                    reason: format!(
+                        "member '{}' (id {member_id}) was kept: node {retiring_node} is \
+                         reachable again, or not yet marked lost, so its members are not \
+                         retired. Remove the node normally once it is drained, or retry the \
+                         forced removal if the host is really gone",
+                        member.container_name
+                    ),
+                });
+            }
+        }
         // Judged by the node now, not by the member's `unreachable` mark,
         // which lags a returning node by up to one health tick. A lost
         // member protects nothing, so it may go with one data member left,
@@ -1770,19 +1801,26 @@ impl ExternalServiceManager {
                 self.drop_node_from_monitor(service_id, &legacy_name).await
             }
         };
-        if let Err(e) = drop_result {
-            warn!(
-                service_id,
-                member_id,
-                primary_name = %primary_name,
-                legacy_name = %legacy_name,
-                error = %e,
-                "Failed to drop node from pg_auto_failover monitor; cluster may need manual `pg_autoctl drop node` after cleanup"
-            );
-        }
+        let monitor_drop_error = match drop_result {
+            Ok(()) => None,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    member_id,
+                    primary_name = %primary_name,
+                    legacy_name = %legacy_name,
+                    error = %e,
+                    "Failed to drop node from pg_auto_failover monitor; cluster may need manual `pg_autoctl drop node` after cleanup"
+                );
+                Some(e.to_string())
+            }
+        };
 
         // 2. Stop and remove the container.
-        let mut removal = ClusterMemberRemoval::default();
+        let mut removal = ClusterMemberRemoval {
+            monitor_drop_error,
+            ..ClusterMemberRemoval::default()
+        };
         if let Some(lost) = lost_node {
             warn!(
                 service_id,

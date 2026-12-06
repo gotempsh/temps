@@ -42,9 +42,11 @@ impl LostNodeMembers for ManagedLostNodeMembers {
             .retire_members_on_lost_node(node_id)
             .await
             .map(|retired| retired.into_iter().map(retired_member).collect())
-            .map_err(|error| MemberRetirementError {
+            .map_err(|stopped| MemberRetirementError {
                 node_id,
-                reason: error.to_string(),
+                reason: stopped.to_string(),
+                member_kept: stopped.member_kept(),
+                retired: stopped.retired.into_iter().map(retired_member).collect(),
             })
     }
 }

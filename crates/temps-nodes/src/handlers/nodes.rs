@@ -4094,14 +4094,16 @@ async fn admin_remove_node(
         .await
         {
             Ok(notes) => notes,
-            Err(problem) => {
-                record_audit(
-                    &app_state,
-                    &audit_removal("member_retirement_failed", confirmed_gone, unremoved_count),
-                    node_id,
-                )
-                .await;
-                return Err(problem);
+            Err(error) => {
+                let outcome = if error.member_kept {
+                    "refused_member_kept"
+                } else {
+                    "member_retirement_failed"
+                };
+                let mut stopped_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
+                stopped_audit.retired_members = describe_retired(&error.retired);
+                record_audit(&app_state, &stopped_audit, node_id).await;
+                return Err(member_retirement_problem(&error));
             }
         };
 
@@ -4207,38 +4209,54 @@ async fn admin_remove_node(
 /// Retire the cluster members on `node_id` when it is being removed as gone
 /// for good (`serving_containers` is [`ServingContainers::RecordLost`]), and
 /// describe each for the response and the audit entry. A reachable node
-/// retires nothing: its members are moved first. A failed retirement is the
-/// problem the removal answers with.
+/// retires nothing: its members are moved first. Each member is retired only
+/// while the node is still lost by a fresh read, so a node that came back
+/// since the removal looked keeps its members.
 async fn retire_lost_node_members(
     lost_node_members: &dyn crate::services::hosted_services::LostNodeMembers,
     node_id: i32,
     serving_containers: ServingContainers,
-) -> Result<Vec<String>, Problem> {
+) -> Result<Vec<String>, crate::services::hosted_services::MemberRetirementError> {
     if serving_containers != ServingContainers::RecordLost {
         return Ok(Vec::new());
     }
     let retired = lost_node_members
         .retire_members_on_lost_node(node_id)
-        .await
-        .map_err(|error| member_retirement_problem(&error))?;
-    Ok(retired
-        .iter()
-        .map(crate::services::hosted_services::RetiredMember::describe)
-        .collect())
+        .await?;
+    Ok(describe_retired(&retired))
 }
 
-/// The problem for a removal that stopped because the node's cluster members
-/// could not be retired (F-node-8). Nothing about the node changed; members
-/// already retired stay retired, and removing it again retries the rest.
+fn describe_retired(retired: &[crate::services::hosted_services::RetiredMember]) -> Vec<String> {
+    retired
+        .iter()
+        .map(crate::services::hosted_services::RetiredMember::describe)
+        .collect()
+}
+
+/// The problem for a removal that stopped because one of the node's cluster
+/// members was not retired (F-node-8): 409 when a safety rule kept it (its
+/// node came back, it is the confirmed primary, the cluster would lose
+/// quorum), 500 when something failed. The node was not removed; members
+/// already retired stay retired and are listed, and removing it again
+/// retries the rest.
 fn member_retirement_problem(
     error: &crate::services::hosted_services::MemberRetirementError,
 ) -> Problem {
-    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .with_title("Cluster Members Not Retired")
+    let (status, title) = if error.member_kept {
+        (StatusCode::CONFLICT, "Cluster Member Kept")
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cluster Members Not Retired",
+        )
+    };
+    problemdetails::new(status)
+        .with_title(title)
         .with_detail(format!(
             "{error}. The node was not removed; remove it again to retry."
         ))
         .with_value("node_id", error.node_id)
+        .with_value("retired_members", describe_retired(&error.retired))
 }
 
 /// The problem for a failed removal. A [`NodeError::StillServing`] refusal
@@ -5284,7 +5302,7 @@ mod tests {
 
     /// F-node-8: removing a gone host retires its cluster members.
     mod lost_node_member_retirement {
-        use super::super::retire_lost_node_members;
+        use super::super::{member_retirement_problem, retire_lost_node_members};
         use crate::handlers::wireguard_mesh::admin_test_support::RecordingLostNodeMembers;
         use crate::services::hosted_services::RetiredMember;
         use crate::services::node_service::ServingContainers;
@@ -5360,9 +5378,10 @@ mod tests {
                 ..Default::default()
             };
 
-            let problem = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
                 .await
                 .expect_err("refused");
+            let problem = member_retirement_problem(&error);
 
             assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
             let body = serde_json::to_string(&problem.body).unwrap();
@@ -5370,6 +5389,32 @@ mod tests {
             assert!(body.contains("monitor lookup failed"), "{body}");
             assert!(body.contains("was not removed"), "{body}");
             assert_eq!(problem.body.get("node_id"), Some(&serde_json::json!(4)));
+        }
+
+        /// A node that heartbeats again partway through keeps the members
+        /// not yet retired: the removal stops with a 409 that names the
+        /// member kept and lists the ones already retired.
+        #[tokio::test]
+        async fn a_node_that_came_back_mid_retirement_keeps_the_rest_with_a_409() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                fail: true,
+                kept: true,
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("kept");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("Cluster Member Kept"), "{body}");
+            assert!(body.contains("reachable again"), "{body}");
+            assert!(body.contains("was not removed"), "{body}");
+            let listed = problem.body.get("retired_members").expect("listed");
+            assert!(listed.to_string().contains("orders-node-2"), "{listed}");
         }
     }
 
