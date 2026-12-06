@@ -486,19 +486,26 @@ impl ComposeExecutor {
         let _ = parsed.apply_merge();
         let mut services_map = Mapping::new();
         for service in &services {
-            if parsed
+            let network_mode = parsed
                 .get("services")
                 .and_then(|services| services.get(service))
-                .and_then(|service| service.get("network_mode"))
-                .is_some()
-            {
-                continue;
-            }
+                .and_then(|service| service.get("network_mode"));
             let mut service_map = Mapping::new();
-            service_map.insert(
-                Value::String("networks".to_string()),
-                Self::service_networks_override(&parsed, service, network_name),
-            );
+            match network_mode {
+                // Another service's or container's namespace (or none):
+                // neither networks nor hosts may be set here.
+                Some(mode) if mode.as_str() != Some("host") => continue,
+                // The host's network: the endpoint's gateway address is a
+                // local one, so the service only needs the name for it.
+                Some(_) if node_hosts.is_empty() => continue,
+                Some(_) => {}
+                None => {
+                    service_map.insert(
+                        Value::String("networks".to_string()),
+                        Self::service_networks_override(&parsed, service, network_name),
+                    );
+                }
+            }
             if !node_hosts.is_empty() {
                 service_map.insert(
                     Value::String("extra_hosts".to_string()),

@@ -239,6 +239,43 @@ fn buildkit_arguments_extend_user_arguments() {
     assert_eq!(docker_build_args(&request, false), request.build_args);
 }
 
+/// A build has no hosts entry for the primary endpoint, so its arguments
+/// name the node's address instead, as the entry would map it.
+#[test]
+fn build_args_name_the_node_endpoint_by_its_address() {
+    let urls = |host: &str| {
+        HashMap::from([
+            (
+                "POSTGRES_PRIMARY_URL".to_string(),
+                format!("postgresql://app:pw@{host}:6040/app"),
+            ),
+            (
+                "POSTGRES_URL".to_string(),
+                format!("postgresql://app:pw@{host}:6040,member-1:5432/app"),
+            ),
+            (
+                "NEXT_PUBLIC_URL".to_string(),
+                "https://example.test".to_string(),
+            ),
+        ])
+    };
+    let mut args = urls("temps-node.internal");
+    point_build_args_at_node_endpoint(&mut args, &["temps-node.internal:172.18.0.1".to_string()]);
+    assert_eq!(args, urls("172.18.0.1"));
+
+    let mut args = urls("temps-node.internal");
+    point_build_args_at_node_endpoint(&mut args, &["temps-node.internal:[fd00::1]".to_string()]);
+    assert_eq!(args, urls("[fd00::1]"));
+
+    let mut args = urls("temps-node.internal");
+    point_build_args_at_node_endpoint(&mut args, &[]);
+    assert_eq!(
+        args,
+        urls("temps-node.internal"),
+        "no endpoint on this node"
+    );
+}
+
 #[test]
 fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
     let mut request = BuildRequest {

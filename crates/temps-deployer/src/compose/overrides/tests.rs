@@ -1148,22 +1148,33 @@ fn services_on_the_temps_network_get_the_nodes_host_entries() {
     let executor = executor_with_checks_disabled(&[PolicyCheck::HostNetwork]);
     let entry = "temps-node.internal:172.18.0.1".to_string();
     let yaml: Value = yaml_serde::from_str(&executor.generate_network_override(
-        "services: {host: {image: nginx, network_mode: host}, web: {image: nginx, extra_hosts: [\"a:10.0.0.9\"]}}",
+        "services: {host: {image: nginx, network_mode: host}, sidecar: {image: nginx, network_mode: \"service:web\"}, web: {image: nginx, extra_hosts: [\"a:10.0.0.9\"]}}",
         std::slice::from_ref(&entry),
     ))
     .unwrap();
     assert_eq!(
         yaml["services"]["web"]["extra_hosts"],
-        Value::Sequence(vec![Value::String(entry)]),
+        Value::Sequence(vec![Value::String(entry.clone())]),
         "Compose appends this to the service's own extra_hosts"
     );
-    assert!(yaml["services"].get("host").is_none());
+    assert_eq!(
+        yaml["services"]["host"]["extra_hosts"],
+        Value::Sequence(vec![Value::String(entry)]),
+        "a host-network service reaches the gateway address and needs the name"
+    );
+    assert!(yaml["services"]["host"].get("networks").is_none());
+    assert!(
+        yaml["services"].get("sidecar").is_none(),
+        "a service in another's namespace takes no hosts of its own"
+    );
 
-    let without: Value = yaml_serde::from_str(
-        &executor.generate_network_override("services: {web: {image: nginx}}", &[]),
-    )
+    let without: Value = yaml_serde::from_str(&executor.generate_network_override(
+        "services: {host: {image: nginx, network_mode: host}, web: {image: nginx}}",
+        &[],
+    ))
     .unwrap();
     assert!(without["services"]["web"].get("extra_hosts").is_none());
+    assert!(without["services"].get("host").is_none());
 }
 
 #[test]

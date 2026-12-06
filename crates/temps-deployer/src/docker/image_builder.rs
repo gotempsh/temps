@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
@@ -126,6 +127,32 @@ pub(super) fn docker_build_args(
     }
     args.retain(|_, value| !value.is_empty());
     args
+}
+
+/// Name this node's PostgreSQL HA primary endpoint by its address in the
+/// build's arguments. A build gets no `/etc/hosts` entry for
+/// [`NODE_ENDPOINT_HOST`] (the build API takes one extra host here, and it
+/// is `host.docker.internal`), but the address the entry would map it to is
+/// the node's own gateway, which a host-network BuildKit build and a legacy
+/// build on the app network both reach. `host_entries` is the node's, as a
+/// new app container gets them; without the endpoint the arguments are
+/// left as they are.
+pub(super) fn point_build_args_at_node_endpoint(
+    args: &mut HashMap<String, String>,
+    host_entries: &[String],
+) {
+    let prefix = format!("{NODE_ENDPOINT_HOST}:");
+    let Some(address) = host_entries
+        .iter()
+        .find_map(|entry| entry.strip_prefix(prefix.as_str()))
+    else {
+        return;
+    };
+    for value in args.values_mut() {
+        if value.contains(NODE_ENDPOINT_HOST) {
+            *value = value.replace(NODE_ENDPOINT_HOST, address);
+        }
+    }
 }
 
 /// Label every image Temps builds carries, whoever asked for the build.
@@ -589,7 +616,8 @@ impl ImageBuilder for DockerRuntime {
             .await?;
 
         // Prepare build options using Bollard
-        let build_args = docker_build_args(&request, self.use_buildkit);
+        let mut build_args = docker_build_args(&request, self.use_buildkit);
+        point_build_args_at_node_endpoint(&mut build_args, &self.node_host_entries().await);
 
         // Resolve effective build caps from settings (or fall back to the
         // legacy 50%-of-host heuristic when no override is set). The memory
@@ -834,7 +862,8 @@ impl ImageBuilder for DockerRuntime {
             .await?;
 
         // Prepare build options using Bollard
-        let build_args = docker_build_args(&request, self.use_buildkit);
+        let mut build_args = docker_build_args(&request, self.use_buildkit);
+        point_build_args_at_node_endpoint(&mut build_args, &self.node_host_entries().await);
 
         let configured_caps = self.build_limits.resource_caps();
         let (memory_bytes, cpu_quota_us, cpu_period_us) =
