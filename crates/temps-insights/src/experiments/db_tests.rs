@@ -343,8 +343,14 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .stop_reason
         .unwrap()
         .starts_with("Automatic stop: error_rate"));
-    assert_eq!(stopped.replaced_rules.len(), 1);
-    assert_eq!(stopped.replaced_rules[0].rules, split);
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default().len(),
+        1
+    );
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default()[0].rules,
+        split
+    );
     let flag = flags.get(project_id, "checkout-button").await.unwrap();
     assert_eq!(flag.flag.exposure_sample_rate, 0.1, "rate restored");
     let environment = &flag.environments[0];
@@ -671,8 +677,15 @@ async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
     stop().await.expect_err("injected failure");
     let midway = service.get(project_id, experiment_id).await.unwrap();
     assert_eq!(midway.status, ExperimentStatus::Stopping);
-    assert_eq!(midway.replaced_rules.len(), 1, "recorded before the change");
-    assert_eq!(midway.replaced_rules[0].rules, split);
+    assert_eq!(
+        midway.replaced_rules.as_deref().unwrap_or_default().len(),
+        1,
+        "recorded before the change"
+    );
+    assert_eq!(
+        midway.replaced_rules.as_deref().unwrap_or_default()[0].rules,
+        split
+    );
     let flag = real.get(project_id, "checkout-button").await.unwrap();
     assert_eq!(parse_rules(&flag.environments[0]), Some(vec![]));
 
@@ -682,8 +695,14 @@ async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let stopped = stop().await.expect("retry");
     assert_eq!(stopped.status, ExperimentStatus::Stopped);
-    assert_eq!(stopped.replaced_rules.len(), 1);
-    assert_eq!(stopped.replaced_rules[0].rules, split);
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default().len(),
+        1
+    );
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default()[0].rules,
+        split
+    );
     let flag = real.get(project_id, "checkout-button").await.unwrap();
     assert_eq!(
         flag.environments[0].value,
@@ -726,12 +745,21 @@ async fn two_concurrent_stops_leave_one_winner_and_the_originals_intact() {
     ));
     let stopped = service.get(project_id, experiment_id).await.unwrap();
     assert_eq!(stopped.status, ExperimentStatus::Stopped);
-    assert_eq!(stopped.replaced_rules.len(), 1);
-    assert_eq!(stopped.replaced_rules[0].rules, split);
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default().len(),
+        1
+    );
+    assert_eq!(
+        stopped.replaced_rules.as_deref().unwrap_or_default()[0].rules,
+        split
+    );
     // A stop after the end is a conflict and changes nothing.
     stop(true).await.expect_err("already stopped");
     let again = service.get(project_id, experiment_id).await.unwrap();
-    assert_eq!(again.replaced_rules[0].rules, split);
+    assert_eq!(
+        again.replaced_rules.as_deref().unwrap_or_default()[0].rules,
+        split
+    );
 }
 
 #[tokio::test]

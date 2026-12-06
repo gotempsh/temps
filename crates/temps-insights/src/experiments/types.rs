@@ -149,12 +149,23 @@ pub struct ExperimentResponse {
     pub ends_at: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
     pub stop_reason: Option<String>,
-    /// Rules a stop replaced to serve the control, per environment.
-    pub replaced_rules: Vec<ReplacedEnvironment>,
+    /// Rules a stop replaced to serve the control, per environment. They
+    /// are the flag's targeting rules, so a read without `flags:read` gets
+    /// `null` here (an empty list means nothing was replaced).
+    pub replaced_rules: Option<Vec<ReplacedEnvironment>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Where the results are.
     pub results_path: String,
+}
+
+impl ExperimentResponse {
+    /// The experiment as a caller who cannot read the project's flags sees
+    /// it: without the flag rules a stop replaced.
+    pub fn without_flag_rules(mut self) -> Self {
+        self.replaced_rules = None;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]

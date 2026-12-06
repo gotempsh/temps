@@ -326,7 +326,9 @@ bounded query per rule per tick, never on ingest.
   notified once per experiment (`breach_notified_at`). A manual stop may
   serve the control too (`serve_control`). Experiment writes need
   `flags:write` (`flags:delete` to delete) because they change the flag;
-  reads need `analytics:read`. The AI cost check is reported unavailable,
+  reads need `analytics:read`, except the flag rules a stop replaced
+  (`replaced_rules`), which are the flag's targeting and come back `null`
+  without `flags:read`. The AI cost check is reported unavailable,
   pointing at the cost per person of D8; comparing it per variant needs its
   own threshold column and is left for later. A funnel as the
   primary metric counts a visitor who completed it in a session that

@@ -213,7 +213,7 @@ pub fn to_response(model: experiments::Model, flag_key: String) -> ExperimentRes
         ends_at: model.ends_at,
         stopped_at: model.stopped_at,
         stop_reason: model.stop_reason,
-        replaced_rules,
+        replaced_rules: Some(replaced_rules),
         created_at: model.created_at,
         updated_at: model.updated_at,
     }

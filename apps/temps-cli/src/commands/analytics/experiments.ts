@@ -135,8 +135,9 @@ function printExperiment(experiment: ExperimentResponse, options: ProjectOptions
   info(describeExperiment(experiment))
   if (experiment.started_at) info(colors.muted(`Started ${experiment.started_at}, ends ${experiment.ends_at ?? 'n/a'}`))
   if (experiment.stop_reason) info(colors.muted(`Stopped: ${experiment.stop_reason}`))
-  if (experiment.replaced_rules.length > 0) {
-    info(colors.muted(`Rules replaced to serve the control in ${experiment.replaced_rules.length} environment(s)`))
+  const replaced = experiment.replaced_rules ?? []
+  if (replaced.length > 0) {
+    info(colors.muted(`Rules replaced to serve the control in ${replaced.length} environment(s)`))
   }
 }
 

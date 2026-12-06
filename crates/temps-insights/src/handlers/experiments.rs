@@ -19,7 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use temps_authz::{
-    deny_deployment_token, project_permission_guard, project_scope_guard, RequireAuth,
+    deny_deployment_token, project_permission_guard, project_scope_guard, AuthContext, RequireAuth,
 };
 use temps_core::problemdetails::Problem;
 use temps_core::RequestMetadata;
@@ -153,7 +153,15 @@ pub async fn list_experiments(
         project_id,
         &state.project_access_checker
     );
-    Ok(Json(state.experiments.list(project_id, &query).await?))
+    let mut page = state.experiments.list(project_id, &query).await?;
+    if !can_read_flags(&auth, project_id, &state).await {
+        page.items = page
+            .items
+            .into_iter()
+            .map(ExperimentResponse::without_flag_rules)
+            .collect();
+    }
+    Ok(Json(page))
 }
 
 /// Define an experiment on a flag's variants.
@@ -207,7 +215,9 @@ pub async fn create_experiment(
 
 /// One experiment, its definition and state.
 ///
-/// Example: `GET /projects/12/experiments/5`.
+/// `replaced_rules` (the flag rules a stop replaced) is `null` unless the
+/// caller can also read the project's flags (`flags:read`). Example:
+/// `GET /projects/12/experiments/5`.
 #[utoipa::path(
     tag = "Experiments",
     get,
@@ -238,9 +248,28 @@ pub async fn get_experiment(
         project_id,
         &state.project_access_checker
     );
-    Ok(Json(
-        state.experiments.get(project_id, experiment_id).await?,
-    ))
+    let experiment = state.experiments.get(project_id, experiment_id).await?;
+    Ok(Json(if can_read_flags(&auth, project_id, &state).await {
+        experiment
+    } else {
+        experiment.without_flag_rules()
+    }))
+}
+
+/// Whether the caller may read the project's flags, checked exactly as a
+/// flags endpoint checks `flags:read`. A refusal, or a failed check, means
+/// no: experiment reads only need `analytics:read`, so the flag rules a
+/// stop replaced are left out rather than the read refused.
+async fn can_read_flags(auth: &AuthContext, project_id: i32, state: &InsightsAppState) -> bool {
+    async fn check(
+        auth: &AuthContext,
+        project_id: i32,
+        state: &InsightsAppState,
+    ) -> Result<(), Problem> {
+        project_permission_guard!(auth, FlagsRead, project_id, &state.project_access_checker);
+        Ok(())
+    }
+    check(auth, project_id, state).await.is_ok()
 }
 
 /// Change a draft experiment.
@@ -445,7 +474,7 @@ pub async fn stop_experiment(
     let detail = Some(format!(
         "{}; served the control in {} environment(s)",
         request.reason,
-        experiment.replaced_rules.len()
+        experiment.replaced_rules.as_ref().map_or(0, Vec::len)
     ));
     audit(
         &state,
@@ -620,6 +649,93 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["title"], "Cross-Project Access Denied");
+    }
+
+    /// A stopped experiment that replaced one environment's rules, with its
+    /// flag, as `get` loads it.
+    fn stopped_experiment() -> MockDatabase {
+        let now = chrono::Utc::now();
+        let experiment = temps_entities::experiments::Model {
+            id: 5,
+            project_id: 1,
+            flag_id: 3,
+            name: "Checkout button".into(),
+            hypothesis: None,
+            status: "stopped".into(),
+            control_variant: "control".into(),
+            variants: vec!["control".into(), "green".into()],
+            primary_goal_id: Some(2),
+            primary_funnel_id: None,
+            secondary_goal_ids: vec![],
+            exposure_sample_rate: 1.0,
+            previous_exposure_sample_rate: None,
+            planned_days: 14,
+            started_at: Some(now),
+            ends_at: None,
+            stopped_at: Some(now),
+            stop_reason: Some("done".into()),
+            replaced_rules: Some(serde_json::json!([
+                {"environment_id": 7, "rules": [], "value_json": "\"green\""}
+            ])),
+            stop_claimed_at: None,
+            breach_notified_at: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let flag = temps_entities::feature_flags::Model {
+            id: 3,
+            project_id: 1,
+            key: "checkout-button".into(),
+            value_type: "string".into(),
+            default_value: serde_json::json!("control"),
+            description: None,
+            salt: "s".into(),
+            client_visible: true,
+            archived_at: None,
+            last_evaluated_at: None,
+            variants: serde_json::json!([]),
+            exposure_sample_rate: 1.0,
+            created_at: now,
+            updated_at: now,
+        };
+        empty_db().append_query_results([vec![(experiment, flag)]])
+    }
+
+    #[tokio::test]
+    async fn the_replaced_flag_rules_need_flag_read_permission() {
+        // An API key that reads analytics but not flags.
+        let analytics_only = temps_authz::AuthContext::new_api_key(
+            test_user(),
+            None,
+            Some(vec![temps_authz::Permission::AnalyticsRead]),
+            "dashboards".into(),
+            4,
+        );
+        let (status, body) = send(
+            state(stopped_experiment()),
+            "GET",
+            "/projects/1/experiments/5",
+            Some(analytics_only),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["flag_key"], "checkout-button");
+        assert!(body["replaced_rules"].is_null(), "{body}");
+
+        let (status, body) = send(
+            state(stopped_experiment()),
+            "GET",
+            "/projects/1/experiments/5",
+            Some(admin()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["replaced_rules"][0]["environment_id"], 7);
     }
 
     #[tokio::test]

@@ -338,6 +338,7 @@ impl SafetyChecker {
                 environments_replaced: stopped
                     .replaced_rules
                     .iter()
+                    .flatten()
                     .map(|r| r.environment_id)
                     .collect(),
             };
