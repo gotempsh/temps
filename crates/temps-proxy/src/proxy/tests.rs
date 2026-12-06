@@ -3672,7 +3672,8 @@ mod client_fingerprint_tests {
 mod upstream_retry_tests {
     use super::{
         connect_failure_retries, connect_retry_allowed, dead_peer_retries, enable_http1_pipelining,
-        upstream_tcp_keepalive, MAX_UPSTREAM_CONNECT_RETRIES,
+        final_response_started, idle_dead_peer_bound, upstream_tcp_keepalive,
+        MAX_UPSTREAM_CONNECT_RETRIES,
     };
     use pingora_proxy::Session;
     use tokio::io::AsyncWriteExt;
@@ -3707,6 +3708,19 @@ mod upstream_retry_tests {
         ));
     }
 
+    /// `103 Early Hints` sent before the replica died is not a response a
+    /// replay would corrupt; a final one, or `101`, is.
+    #[test]
+    fn only_a_final_response_stops_a_replay() {
+        let header = |status: u16| pingora_http::ResponseHeader::build(status, None).unwrap();
+        assert!(!final_response_started(None));
+        assert!(!final_response_started(Some(&header(103))));
+        assert!(!final_response_started(Some(&header(100))));
+        assert!(final_response_started(Some(&header(101))));
+        assert!(final_response_started(Some(&header(200))));
+        assert!(final_response_started(Some(&header(502))));
+    }
+
     /// Replicas A, B and C all on dead hosts: the request is replayed once,
     /// on B, and fails there rather than going on to C.
     #[test]
@@ -3733,9 +3747,15 @@ mod upstream_retry_tests {
     #[test]
     fn upstream_keepalive_finds_a_dead_host_within_seconds() {
         let keepalive = upstream_tcp_keepalive();
-        let idle_failure = keepalive.idle + keepalive.interval * keepalive.count as u32;
+        let idle_failure = idle_dead_peer_bound(&keepalive);
+        // About 11 s from the probes alone; on Linux the user timeout
+        // decides it, so about 30 s.
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(idle_failure, std::time::Duration::from_secs(11));
+        #[cfg(target_os = "linux")]
+        assert_eq!(idle_failure, keepalive.user_timeout);
         assert!(
-            idle_failure <= std::time::Duration::from_secs(15),
+            idle_failure <= std::time::Duration::from_secs(30),
             "{idle_failure:?}"
         );
         // Bounded, and long enough for a live replica that pauses reading

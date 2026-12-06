@@ -118,14 +118,17 @@ fn dead_peer_retries(
 /// TCP keep-alive on connections to replicas, so one whose host died
 /// without a reset fails within seconds instead of when the node is marked
 /// offline: probes start after 5 s idle, every 2 s, and the connection is
-/// closed after 3 unanswered. A live host answers the probes however slow
-/// its application is, so they never cut a slow response or a long-lived
-/// stream.
+/// closed after 3 unanswered (about 11 s). A live host answers the probes
+/// however slow its application is, so they never cut a slow response or a
+/// long-lived stream.
 ///
 /// On Linux, data a dead host never acknowledges fails the connection after
 /// 30 s (`TCP_USER_TIMEOUT`): a request written on a pooled connection to it
 /// errors out instead of hanging for the kernel's ~15 minutes of
-/// retransmissions. The kernel applies the same limit to a live replica
+/// retransmissions. With a user timeout set, Linux also uses it in place of
+/// the probe count to close an idle connection whose probes go unanswered,
+/// so there an idle connection to a dead host is closed about 30 s after it
+/// last heard from it. The kernel applies the same limit to a live replica
 /// that keeps its receive window closed, an application that stops reading
 /// an upload, so it is long enough for such a pause and still bounded. One
 /// small probe per idle pooled connection every few seconds; nothing per
@@ -138,6 +141,29 @@ fn upstream_tcp_keepalive() -> pingora_core::protocols::l4::ext::TcpKeepalive {
         #[cfg(target_os = "linux")]
         user_timeout: std::time::Duration::from_secs(30),
     }
+}
+
+/// How long an idle pooled connection to a host that died stays open before
+/// the kernel closes it, as [`upstream_tcp_keepalive`] states it. On Linux a set `TCP_USER_TIMEOUT` decides when
+/// unanswered keep-alive probes close the connection, not their count.
+#[cfg(test)]
+fn idle_dead_peer_bound(
+    keepalive: &pingora_core::protocols::l4::ext::TcpKeepalive,
+) -> std::time::Duration {
+    let probes = keepalive.idle + keepalive.interval * keepalive.count as u32;
+    #[cfg(target_os = "linux")]
+    if !keepalive.user_timeout.is_zero() {
+        return keepalive.user_timeout.max(keepalive.idle);
+    }
+    probes
+}
+
+/// Whether a response has started downstream that a replay could not
+/// replace. An informational one does not count (`103 Early Hints` is
+/// followed by the final response), except `101 Switching Protocols`,
+/// after which the connection is no longer HTTP.
+fn final_response_started(written: Option<&ResponseHeader>) -> bool {
+    written.is_some_and(|header| !header.status.is_informational() || header.status.as_u16() == 101)
 }
 
 /// Records that `address` refused a connection, and says whether to try again.
@@ -4812,7 +4838,7 @@ impl ProxyHttp for LoadBalancer {
             // A response already started downstream cannot be replaced: the
             // replay's would be appended to it. The replica still leaves
             // rotation.
-            let response_started = session.as_ref().response_written().is_some();
+            let response_started = final_response_started(session.as_ref().response_written());
             let retry = !response_started
                 && dead_peer_retries(
                     &mut ctx.failed_upstreams,
