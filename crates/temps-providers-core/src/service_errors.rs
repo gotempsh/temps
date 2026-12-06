@@ -195,6 +195,16 @@ pub enum ExternalServiceError {
     #[error("Parameter validation failed for service {service_id}: {reason}")]
     ParameterValidationFailed { service_id: i32, reason: String },
 
+    /// Continuous archiving (the standing WAL or binlog stream point-in-time
+    /// recovery replays) cannot be set up for this service: `reason` says
+    /// why and what the operator can do instead.
+    #[error("Continuous archiving is not available for service {service_id} ('{name}'): {reason}")]
+    ContinuousArchiveUnsupported {
+        service_id: i32,
+        name: String,
+        reason: String,
+    },
+
     /// A change was refused because carrying it out would leave the service
     /// running without the data it has: its container would be replaced by
     /// one on other storage, or a rename would start it on a new, empty
@@ -365,6 +375,26 @@ pub enum ExternalServiceError {
         node: String,
         route: String,
         detail: String,
+    },
+
+    /// The node a service (or one of its cluster members) runs on stopped
+    /// sending heartbeats, so its data cannot be reached and nothing is sent
+    /// to its agent. Raised instead of waiting for the agent to time out, so
+    /// a deploy fails at once with the service and node named, and what to
+    /// do about it.
+    #[error(
+        "Service '{service_name}' (id {service_id}) runs on node '{node_name}' (id {node_id}), \
+         which is offline (no heartbeat), so its data cannot be reached. Bring the node back, \
+         or, if it is gone for good, restore the service from a backup onto another node, \
+         delete this one together with its project links (unlink=true; its container on the \
+         lost node is recorded as orphaned), link the project to the restored service, then \
+         deploy again"
+    )]
+    ServiceNodeLost {
+        service_id: i32,
+        service_name: String,
+        node_id: i32,
+        node_name: String,
     },
 
     /// The node's agent never answered `route`: the request timed out, or
@@ -640,12 +670,14 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }
         | E::ClusterPortsUnavailable { .. }
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }

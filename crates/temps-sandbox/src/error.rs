@@ -449,6 +449,15 @@ pub enum SandboxError {
         source: temps_config::ConfigServiceError,
     },
 
+    /// The stopped-sandbox retention setting could not be read, so a
+    /// retention pass destroys nothing rather than acting on a policy it
+    /// invented. Mapped to 500.
+    #[error("Could not read agent_sandbox.stopped_sandbox_retention_days from the platform settings; no stopped sandbox was destroyed: {source}")]
+    RetentionSettings {
+        #[source]
+        source: temps_config::ConfigServiceError,
+    },
+
     /// The platform settings holding the sandbox limits could not be read, so
     /// a create request cannot be checked against them. Fails closed rather
     /// than creating a sandbox no limit was applied to. Mapped to 500.

@@ -41,6 +41,7 @@ use temps_entities::{deployments, environments, nodes, projects};
 use tracing::{debug, error, info, warn};
 
 mod load;
+mod node_liveness;
 mod pinned_upstream;
 mod private_view;
 pub use pinned_upstream::{PinnedUpstream, UpstreamAddresses, REFRESH_INTERVAL};
@@ -1530,6 +1531,17 @@ pub struct CachedPeerTable {
     route_snapshot: ArcSwap<RouteTableSnapshot>,
     probe_started: std::sync::atomic::AtomicBool,
 
+    /// The silent worker nodes the last reload marked (sorted), which the
+    /// liveness watch compares against the database to decide whether a
+    /// reload is due. Written under `route_reload_lock`; never read on the
+    /// request path.
+    silent_nodes: parking_lot::Mutex<Vec<i32>>,
+    /// When this table started watching node heartbeats: silence is counted
+    /// from here, so a restart does not take every worker out of rotation
+    /// until its next heartbeat.
+    watching_since: chrono::DateTime<chrono::Utc>,
+    liveness_watch_started: std::sync::atomic::AtomicBool,
+
     /// Serializes reloads so their three-phase snapshot publication cannot
     /// interleave, even when manual refresh and database notification race.
     route_reload_lock: tokio::sync::Mutex<()>,
@@ -1724,6 +1736,9 @@ impl CachedPeerTable {
         Self {
             route_snapshot: ArcSwap::from_pointee(RouteTableSnapshot::default()),
             probe_started: std::sync::atomic::AtomicBool::new(false),
+            silent_nodes: parking_lot::Mutex::new(Vec::new()),
+            watching_since: temps_core::node_liveness::process_watching_since(),
+            liveness_watch_started: std::sync::atomic::AtomicBool::new(false),
             route_reload_lock: tokio::sync::Mutex::new(()),
             custom_route_pins: parking_lot::Mutex::new(HashMap::new()),
             db,

@@ -318,6 +318,25 @@ impl DeploymentService {
         .await
     }
 
+    /// Queue a failover recovery redeploy of `deployment_id` from a source
+    /// [`Self::plan_redeploys`] resolved.
+    pub(super) async fn dispatch_failover_redeploy(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        source: RedeploySource,
+    ) -> Result<(), DeploymentError> {
+        self.dispatch_redeploy(
+            project_id,
+            environment_id,
+            deployment_id,
+            Some(deployment_id),
+            source,
+        )
+        .await
+    }
+
     async fn dispatch_redeploy(
         &self,
         project_id: i32,

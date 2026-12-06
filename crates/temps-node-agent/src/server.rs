@@ -568,7 +568,8 @@ pub(crate) fn sandbox_router(
 /// are recreated (keeping their volumes) the next time they are used.
 /// Off the critical path: the agent serves while this runs, and a failure
 /// is logged, not fatal — the node still refuses to recover a stale sandbox
-/// when it is next accessed.
+/// when it is next accessed. Then the data networks of sandboxes that no
+/// longer exist are released, as best effort.
 fn spawn_sandbox_quarantine(
     provider: Arc<temps_sandbox_providers::docker::DockerSandboxProvider>,
     node_name: String,
@@ -593,6 +594,8 @@ fn spawn_sandbox_quarantine(
                  stale sandboxes are still refused when they are next recovered"
             ),
         }
+        // Data networks of sandboxes that no longer exist on this node.
+        provider.release_orphaned_data_networks().await;
     });
 }
 

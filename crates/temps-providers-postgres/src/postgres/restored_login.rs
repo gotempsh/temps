@@ -78,13 +78,27 @@ candidates() {
       | grep -v -e '^pg_' -e '^$' | LC_ALL=C awk '!seen[$0]++' | head -n 300
   fi
 }
-# Prints "<in recovery> <superuser>" (`f t`) for a role that signs in.
+# Prints "<in recovery> <superuser>" (`f t`) for a role that signs in. The
+# configured password is offered when the restored authentication settings
+# ask for one on the local socket (PGPASSWORD is only sent when asked).
 probe() {
-  psql -X -w -qAt -F ' ' -U "$1" -d template1 \
+  PGPASSWORD="$TEMPS_LOGIN_PASSWORD" psql -X -w -qAt -F ' ' -U "$1" -d template1 \
     -c 'SELECT pg_is_in_recovery(), rolsuper FROM pg_roles WHERE rolname = current_user' 2>"$err"
+}
+# Whether the last probe was refused for its credentials, not because the
+# server is still starting or the role is missing.
+refused_login() {
+  grep -qiE 'authentication failed|no password supplied|no pg_hba.conf entry' "$err"
+}
+# Whether the restored data is still replaying WAL: until it ends, replay can
+# still change a role's password (or create the role), so a refusal is not
+# final yet. Both files are removed when recovery ends.
+recovering() {
+  [ -n "${PGDATA:-}" ] && { [ -e "$PGDATA/recovery.signal" ] || [ -e "$PGDATA/standby.signal" ]; }
 }
 who=
 state=
+refusals=0
 while :; do
   if [ -n "$who" ]; then
     out=$(probe "$who") || out=
@@ -93,6 +107,7 @@ while :; do
     # A superuser can change any role's password; any other role that signs
     # in is kept as the fallback.
     fallback=
+    refusal=
     names=$(mktemp)
     candidates >"$names"
     while IFS= read -r candidate; do
@@ -101,12 +116,28 @@ while :; do
           *" t") who=$candidate; state=${out%% *}; break ;;
           *) [ -n "$fallback" ] || { fallback=$candidate; fallback_state=${out%% *}; } ;;
         esac
+      elif [ -z "$refusal" ] && refused_login; then
+        refusal=$(tail -c 500 "$err")
       fi
     done <"$names"
     rm -f "$names"
     if [ -z "$who" ] && [ -n "$fallback" ]; then
       who=$fallback
       state=$fallback_state
+    fi
+    # The server answers, has replayed all its WAL, and turns every role
+    # away for its credentials: the backup's authentication settings refuse
+    # this login. Waiting does not change that, so say so now.
+    if [ -z "$who" ] && [ -n "$refusal" ] && ! recovering; then
+      refusals=$((refusals + 1))
+      if [ "$refusals" -ge 3 ]; then
+        rm -f "$err"
+        printf '%s\n' "$refusal"
+        echo "temps-login-outcome local-login-refused"
+        exit 0
+      fi
+    else
+      refusals=0
     fi
   else
     pg_isready -d template1 >"$err" 2>&1
@@ -126,7 +157,7 @@ while :; do
   sleep 1
 done
 rm -f "$err"
-psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$who" -d template1 \
+PGPASSWORD="$TEMPS_LOGIN_PASSWORD" psql -X -w -qAt -v ON_ERROR_STOP=1 -U "$who" -d template1 \
   -v role="$TEMPS_LOGIN_ROLE" -v secret="$TEMPS_LOGIN_SECRET" \
   -v database="$TEMPS_LOGIN_DATABASE" <<'SQL' || exit $?
 SET log_statement = 'none';
@@ -293,8 +324,13 @@ impl PostgresService {
             reason,
         };
         let secret = login_secret(&config.password).map_err(failed)?;
+        // The configured password, offered when the restored settings ask
+        // for one on the local socket. It is already in the container's own
+        // environment (`POSTGRES_PASSWORD`); it never reaches a command line
+        // or a statement.
         let env = vec![
             format!("TEMPS_LOGIN_ROLE={}", config.username),
+            format!("TEMPS_LOGIN_PASSWORD={}", config.password),
             format!("TEMPS_LOGIN_SECRET={secret}"),
             format!("TEMPS_LOGIN_DATABASE={}", config.database),
         ];
@@ -333,6 +369,10 @@ impl PostgresService {
                 "the restored server had not finished recovery after \
                  {RESTORED_LOGIN_WAIT_SECONDS} seconds"
             ))),
+            Some("local-login-refused") => Err(failed(refused_login_reason(
+                &config.username,
+                &outcome_detail(&output),
+            ))),
             Some("no-local-login") => Err(failed(format!(
                 "the restored server did not accept a local connection as '{}', 'postgres' \
                  or any role stored in the backup within {RESTORED_LOGIN_WAIT_SECONDS} seconds: \
@@ -341,12 +381,7 @@ impl PostgresService {
                  password to the ones of the server that made the backup, then retry. \
                  PostgreSQL said: {}",
                 config.username,
-                output
-                    .lines()
-                    .filter(|line| !line.starts_with(OUTCOME_LINE))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
+                outcome_detail(&output)
             ))),
             other => Err(failed(format!(
                 "the login script ended without a result ({}): {}",
@@ -355,6 +390,40 @@ impl PostgresService {
             ))),
         }
     }
+}
+
+/// Why the restored server refused every local login, from PostgreSQL's own
+/// `detail`. Only a refused password points at the service's credentials;
+/// a `pg_hba.conf` rule (peer, reject, no entry) is not about them.
+fn refused_login_reason(username: &str, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let password =
+        lower.contains("password authentication failed") || lower.contains("no password supplied");
+    let fix = if password {
+        "The backup's authentication settings want a password on the container's socket, and \
+         this service's password was refused: set this service's username and password to \
+         the ones of the server that made the backup, then retry."
+    } else {
+        "The backup's authentication settings (pg_hba.conf) do not admit a local login on the \
+         container's socket; allow one for the configured user in the backup's settings, or \
+         restore a backup whose settings do, then retry."
+    };
+    format!(
+        "the restored server finished recovery but refused every local login (as \
+         '{username}', 'postgres' and the roles stored in the backup). {fix} PostgreSQL said: \
+         {detail}"
+    )
+}
+
+/// What the script printed besides its outcome line, on one line.
+fn outcome_detail(output: &str) -> String {
+    output
+        .lines()
+        .filter(|line| !line.starts_with(OUTCOME_LINE))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
 }
 
 /// The script's outcome word, from its last [`OUTCOME_LINE`].
@@ -471,6 +540,65 @@ mod tests {
         assert!(script.contains(":'secret'"));
         assert!(script.contains("\"$TEMPS_LOGIN_SECRET\""));
         assert!(script.contains("\"$TEMPS_LOGIN_DATABASE\""));
+        // The password is only ever read from the environment.
+        assert!(script.contains("PGPASSWORD=\"$TEMPS_LOGIN_PASSWORD\""));
+    }
+
+    #[test]
+    fn a_refused_local_login_is_its_own_outcome() {
+        let script = set_login_script();
+        assert!(script.contains("temps-login-outcome local-login-refused"));
+        assert_eq!(
+            login_outcome("FATAL: password authentication failed for user \"x\"\ntemps-login-outcome local-login-refused\n"),
+            Some("local-login-refused")
+        );
+        assert_eq!(
+            outcome_detail(
+                "FATAL: password authentication failed\ntemps-login-outcome local-login-refused"
+            ),
+            "FATAL: password authentication failed"
+        );
+    }
+
+    /// A refused password is about the service's credentials; a
+    /// `pg_hba.conf` rule is not, and the message does not claim it is.
+    #[test]
+    fn a_refused_login_names_its_cause_from_postgres() {
+        let password = refused_login_reason(
+            "app",
+            "FATAL: password authentication failed for user \"app\"",
+        );
+        assert!(
+            password.contains("set this service's username and password"),
+            "{password}"
+        );
+        assert!(
+            password.contains("password authentication failed"),
+            "{password}"
+        );
+
+        for detail in [
+            "FATAL: Peer authentication failed for user \"app\"",
+            "FATAL: no pg_hba.conf entry for host \"[local]\", user \"app\"",
+        ] {
+            let reason = refused_login_reason("app", detail);
+            assert!(!reason.contains("password was refused"), "{reason}");
+            assert!(reason.contains("pg_hba.conf"), "{reason}");
+            assert!(reason.contains(detail), "{reason}");
+        }
+    }
+
+    /// Replay can still change a password: refusals end the wait early only
+    /// once the data has left recovery.
+    #[test]
+    fn a_refusal_ends_the_wait_only_after_recovery() {
+        let script = set_login_script();
+        assert!(
+            script.contains("[ -n \"$refusal\" ] && ! recovering; then"),
+            "{script}"
+        );
+        assert!(script.contains("$PGDATA/recovery.signal"), "{script}");
+        assert!(script.contains("$PGDATA/standby.signal"), "{script}");
     }
 
     fn hex_string(bytes: &[u8]) -> String {
@@ -670,6 +798,164 @@ mod tests {
                 .set_configured_login(&container, &config)
                 .await
                 .map_err(|error| format!("a second run keeps the database: {error}"))?;
+            Ok::<(), String>(())
+        }
+        .await;
+
+        let _ = docker
+            .remove_container(
+                &container,
+                Some(
+                    RemoveContainerOptionsBuilder::new()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
+            )
+            .await;
+        if let Err(error) = outcome {
+            panic!("{error}");
+        }
+    }
+
+    /// Reported: restoring into an existing service failed on credentials
+    /// and was reported as a 90 s timeout. Restored data whose
+    /// authentication settings want a password on the local socket: the
+    /// configured password is offered, and when it is refused the step
+    /// stops at once with PostgreSQL's own error.
+    #[tokio::test]
+    async fn docker_a_restored_socket_that_wants_a_password() {
+        use bollard::models::ContainerCreateBody;
+        use bollard::query_parameters::{
+            CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
+        };
+
+        let docker = match Docker::connect_with_local_defaults() {
+            Ok(docker) => Arc::new(docker),
+            Err(error) => {
+                println!("Docker not available, skipping: {error}");
+                return;
+            }
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker daemon not responding, skipping");
+            return;
+        }
+        let image = "gotempsh/postgres-walg:18-bookworm";
+        if docker.inspect_image(image).await.is_err() {
+            println!("{image} is not available locally, skipping");
+            return;
+        }
+        let container = format!("temps_restored_login_pw_test_{}", rand::random::<u32>());
+        docker
+            .create_container(
+                Some(
+                    CreateContainerOptionsBuilder::new()
+                        .name(&container)
+                        .build(),
+                ),
+                ContainerCreateBody {
+                    image: Some(image.to_string()),
+                    env: Some(vec![
+                        "POSTGRES_USER=origin-admin".to_string(),
+                        "POSTGRES_PASSWORD=origin-secret".to_string(),
+                        "POSTGRES_DB=appdb".to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create the test container");
+
+        let outcome = async {
+            docker
+                .start_container(&container, None::<StartContainerOptions>)
+                .await
+                .map_err(|error| format!("start: {error}"))?;
+            let mut ready = false;
+            for _ in 0..90 {
+                if sh(
+                    &docker,
+                    &container,
+                    "pg_isready -q -h \"$(hostname -i | cut -d' ' -f1)\" -U origin-admin",
+                )
+                .await
+                .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if !ready {
+                return Err("the test server never accepted TCP connections".to_string());
+            }
+            // The socket and loopback now want a password, as a backup's
+            // own settings may.
+            sh(
+                &docker,
+                &container,
+                "sed -i -E 's/[[:space:]]trust([[:space:]]|$)/ scram-sha-256\\1/' \"$PGDATA/pg_hba.conf\" \
+                 && psql -X -qAt -U origin-admin -d appdb -c 'SELECT pg_reload_conf()'",
+            )
+            .await?;
+
+            let service =
+                PostgresService::new("restored-login-pw-test".to_string(), docker.clone());
+            let mut config: PostgresConfig = serde_json::from_value(serde_json::json!({
+                "host": "localhost",
+                "port": "5432",
+                "database": "appdb",
+                "username": "origin-admin",
+                "password": "not-the-backups-password",
+                "max_connections": 100,
+                "docker_image": image,
+            }))
+            .map_err(|error| format!("config: {error}"))?;
+
+            // Still replaying WAL, which could yet change the password:
+            // refusals do not end the wait.
+            sh(&docker, &container, "touch \"$PGDATA/recovery.signal\"").await?;
+            let error = {
+                let attempt = service.set_configured_login(&container, &config);
+                tokio::pin!(attempt);
+                tokio::select! {
+                    early = &mut attempt => {
+                        return Err(format!("refused while still recovering: {early:?}"));
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+                // Recovery ends: the refusal is now final, and said at once.
+                sh(&docker, &container, "rm -f \"$PGDATA/recovery.signal\"").await?;
+                let started = std::time::Instant::now();
+                let error = tokio::time::timeout(Duration::from_secs(45), attempt)
+                    .await
+                    .map_err(|_| "no refusal within 45s of recovery ending".to_string())?
+                    .err()
+                    .ok_or("a refused login must fail")?
+                    .to_string();
+                let took = started.elapsed();
+                if took >= Duration::from_secs(45) {
+                    return Err(format!("the refusal took {took:?}, not seconds: {error}"));
+                }
+                error
+            };
+            if !error.contains("refused every local login")
+                || !error.contains("password authentication failed")
+            {
+                return Err(format!("the error does not say why: {error}"));
+            }
+
+            // The backup's own password is accepted when it is the
+            // configured one.
+            config.password = "origin-secret".to_string();
+            let roles = service
+                .set_configured_login(&container, &config)
+                .await
+                .map_err(|error| format!("the backup's password was not accepted: {error}"))?;
+            if !roles.contains(&"origin-admin".to_string()) {
+                return Err(format!("{roles:?}"));
+            }
             Ok::<(), String>(())
         }
         .await;

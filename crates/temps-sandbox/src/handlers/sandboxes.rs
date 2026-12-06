@@ -331,6 +331,11 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Limit Settings Unavailable")
                     .with_detail(error.to_string())
             }
+            SandboxError::RetentionSettings { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Sandbox Retention Settings Unavailable")
+                    .with_detail(error.to_string())
+            }
             SandboxError::UserSandboxLimitReached { .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
                     .with_type("https://temps.sh/probs/sandbox-limit-reached")
@@ -904,6 +909,18 @@ pub struct SandboxInner {
     /// log record of the sandbox's project. See
     /// `GET /v1/sandboxes/{id}/egress-recording` for whether it can be.
     pub egress_recording: bool,
+    /// When this sandbox becomes eligible to be destroyed, with its files,
+    /// because it has stayed stopped for the stopped-sandbox retention
+    /// period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+    /// resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+    /// after that time: passes run every 15 minutes and take at most 25
+    /// sandboxes each, and a worker that does not answer delays it further.
+    /// `null` when the retention will not destroy it (it is running, a
+    /// workspace, an agent run's or an AI application workspace, or the
+    /// retention is set to 0), and also when the date could not be worked
+    /// out because the retention setting or its start could not be read; in
+    /// that case `null` does not mean the sandbox is kept.
+    pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `@vercel/sandbox` wraps every single-sandbox response as
@@ -974,6 +991,7 @@ impl SandboxResponse {
                 node_name: s.node_name,
                 egress_policy: s.egress_policy,
                 egress_recording: s.egress_recording,
+                retention_destroys_at: s.retention_destroys_at,
             },
             routes,
         }
@@ -1503,7 +1521,9 @@ pub struct SandboxEvent {
     /// Machine-readable operation (`created`, `stopped`, `resumed`,
     /// `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
     /// `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-    /// `destroyed`).
+    /// `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+    /// stopped-sandbox retention pass, not a user; its detail carries
+    /// `stopped_at` and `idle_deadline`.
     pub event_type: String,
     /// Optional structured context (shape depends on `event_type`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1524,7 +1544,9 @@ pub struct EventsQuery {
 }
 
 /// The operations timeline for a sandbox (lifecycle events only — never
-/// shell/exec activity), newest first.
+/// shell/exec activity), newest first. Still readable by its owner after the
+/// sandbox is destroyed, so the last event (`destroyed` or
+/// `destroyed_by_retention`) says why it is gone.
 #[utoipa::path(
     tag = "Sandboxes",
     get,
@@ -3649,6 +3671,8 @@ mod tests {
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
             egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3686,6 +3710,8 @@ mod tests {
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
             egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3960,6 +3986,93 @@ mod tests {
         assert_eq!(body["max_memory_mb"], 512);
         assert_eq!(body["max_pids"], 100);
         assert_eq!(body["timeout_secs"], 3600);
+        Ok(())
+    }
+
+    /// A destroyed sandbox's events, as its owner gets them over HTTP: the
+    /// route, the permission guard and the ownership check, not only the
+    /// service. Another user gets a 404, as for any sandbox not theirs.
+    #[tokio::test]
+    async fn the_owner_reads_a_destroyed_sandboxes_events_over_http(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000a1";
+        let now = Utc::now();
+        let destroyed = temps_entities::sandboxes::Model {
+            id: 41,
+            node_id: None,
+            public_id: ID.to_string(),
+            user_id: Some(test_user().id),
+            agent_run_id: None,
+            name: "retained".to_string(),
+            status: "destroyed".to_string(),
+            image: None,
+            work_dir: "/workspace".to_string(),
+            timeout_secs: 3000,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: None,
+            preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "ephemeral".to_string(),
+            project_id: None,
+            source_repo_url: None,
+        };
+        let event = temps_entities::sandbox_events::Model {
+            id: 9,
+            sandbox_id: 41,
+            event_type: "destroyed_by_retention".to_string(),
+            detail: Some(serde_json::json!({ "stopped_at": now, "idle_deadline": now })),
+            created_at: now,
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .uri(format!("/v1/sandboxes/{ID}/events"))
+                .body(axum::body::Body::empty())
+        };
+        let empty =
+            || sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+
+        let response = sandbox_router(empty()).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let no_scope =
+            AuthContext::new_api_key(test_user(), None, Some(vec![]), "sandbox-test".into(), 7);
+        let response = sandbox_router(empty())
+            .layer(axum::Extension(no_scope))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed.clone()]])
+            .append_query_results([vec![event]])
+            .into_connection();
+        let response = create_app(db).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["events"][0]["event_type"], "destroyed_by_retention");
+        assert!(body["events"][0]["detail"]["stopped_at"].is_string());
+
+        let mut someone_else = test_user();
+        someone_else.id += 1;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed]])
+            .into_connection();
+        let response = sandbox_router(db)
+            .layer(axum::Extension(AuthContext::new_session(
+                someone_else,
+                Role::User,
+            )))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 

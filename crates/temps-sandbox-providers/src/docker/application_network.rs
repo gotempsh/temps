@@ -378,12 +378,13 @@ async fn fake_daemon(dotted: Dotted) -> (Docker, Arc<std::sync::Mutex<Vec<String
                 );
                 let (status, answer) = if line.contains("/containers/json") {
                     ("200 OK", "[]".to_string())
+                } else if line.starts_with("GET") && line.contains("/containers/sandbox-id/json") {
+                    // The sandbox itself, checked before its network changes.
+                    ("200 OK", "{}".to_string())
                 } else if line.starts_with("GET") && line.contains("/containers/") {
-                    let inspected = recorder
-                        .lock()
-                        .expect("requests")
-                        .iter()
-                        .any(|request| request.contains("-id/json"));
+                    let inspected = recorder.lock().expect("requests").iter().any(|request| {
+                        request.contains("-id/json") && !request.contains("/containers/sandbox-id/")
+                    });
                     match dotted {
                         Dotted::Replaced | Dotted::Absent => no_container.clone(),
                         Dotted::OnlyFirstInspectable if !inspected => ("200 OK", "{}".to_string()),
