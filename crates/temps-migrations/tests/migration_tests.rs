@@ -12205,20 +12205,23 @@ async fn test_sandbox_retention_clock_starts_at_the_upgrade_and_reverses() -> an
     Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
     assert!(!table_exists(&db, "sandbox_retention_clock").await?);
 
+    let before = database_clock(&db).await?;
     Migrator::up(&db, None).await?;
+    let after = database_clock(&db).await?;
     let row = db
-        .query_one(sea_orm::Statement::from_string(
+        .query_one(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT count(*) AS rows, \
-             bool_and(started_at > now() - interval '1 minute') AS started_now \
+             bool_and(started_at BETWEEN $1::timestamptz AND $2::timestamptz) AS during_up \
              FROM sandbox_retention_clock",
+            [before.clone().into(), after.clone().into()],
         ))
         .await?
         .expect("the clock");
     assert_eq!(row.try_get::<i64>("", "rows")?, 1, "one row");
     assert!(
-        row.try_get::<bool>("", "started_now")?,
-        "the clock starts when the migration runs"
+        row.try_get::<bool>("", "during_up")?,
+        "the clock starts while the migration runs, between {before} and {after}"
     );
     assert!(
         db.execute_unprepared("INSERT INTO sandbox_retention_clock (id) VALUES (2)")
@@ -12230,4 +12233,16 @@ async fn test_sandbox_retention_clock_starts_at_the_upgrade_and_reverses() -> an
     Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
     assert!(!table_exists(&db, "sandbox_retention_clock").await?);
     Ok(())
+}
+
+/// The database's wall clock, as text Postgres reads back exactly.
+async fn database_clock(db: &DatabaseConnection) -> anyhow::Result<String> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT clock_timestamp()::text AS at",
+        ))
+        .await?
+        .expect("clock_timestamp returns one row");
+    Ok(row.try_get::<String>("", "at")?)
 }

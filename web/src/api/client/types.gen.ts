@@ -35336,13 +35336,17 @@ export type SandboxInner = {
      */
     requestedAt: number;
     /**
-     * When Temps will destroy this sandbox, with its files, because it has
-     * stayed stopped for the stopped-sandbox retention period
-     * (`agent_sandbox.stopped_sandbox_retention_days`) and was not resumed
-     * (temps-native, ISO 8601). The destroy happens within a quarter of an
-     * hour after it. `null` when the retention will not destroy it: it is
-     * running, a workspace, an agent run's or an AI application
-     * workspace, or the retention is set to 0.
+     * When this sandbox becomes eligible to be destroyed, with its files,
+     * because it has stayed stopped for the stopped-sandbox retention
+     * period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+     * resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+     * after that time: passes run every 15 minutes and take at most 25
+     * sandboxes each, and a worker that does not answer delays it further.
+     * `null` when the retention will not destroy it (it is running, a
+     * workspace, an agent run's or an AI application workspace, or the
+     * retention is set to 0), and also when the date could not be worked
+     * out because the retention setting or its start could not be read; in
+     * that case `null` does not mean the sandbox is kept.
      */
     retention_destroys_at?: string | null;
     runtime: string;

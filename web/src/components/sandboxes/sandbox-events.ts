@@ -83,3 +83,29 @@ export function eventPresentation(e: SandboxEvent): {
       return { icon: Terminal, label: e.event_type }
   }
 }
+
+/**
+ * What the page says about a sandbox that is gone, from its timeline: the
+ * newest `destroyed` or `destroyed_by_retention` event (events are newest
+ * first). `null` when the timeline has neither, so the page falls back to
+ * "not found".
+ */
+export function destroyedState(
+  events: SandboxEvent[]
+): { title: string; description: string } | null {
+  const destroy = events.find(
+    (e) =>
+      e.event_type === 'destroyed' || e.event_type === 'destroyed_by_retention'
+  )
+  if (!destroy) return null
+  if (destroy.event_type === 'destroyed_by_retention') {
+    return {
+      title: 'Destroyed by retention',
+      description: `Destroyed ${fmtDateTime(destroy.at)} because it stayed stopped longer than the retention period.`,
+    }
+  }
+  return {
+    title: 'Sandbox destroyed',
+    description: `Destroyed ${fmtDateTime(destroy.at)}.`,
+  }
+}

@@ -10,7 +10,8 @@ export const STOPPED_SANDBOX_RETENTION_HREF =
   '/sandboxes/settings#setting-stopped-sandbox-retention'
 
 /**
- * When retention will destroy this stopped sandbox. `destroysAt` comes from
+ * When retention may destroy this stopped sandbox: from that time on, a
+ * retention pass deletes it (passes are batched, so it can be later). `destroysAt` comes from
  * the API (`retention_destroys_at`) and is absent for anything retention
  * never destroys (running sandboxes, workspaces, agent-run sandboxes, or
  * retention turned off), in which case nothing renders.
@@ -29,8 +30,8 @@ export function SandboxRetentionNotice({
       <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       <span>
         {due
-          ? 'Deleted on the next retention pass unless resumed'
-          : `Deleted ${fmtDateTime(destroysAt)} unless resumed`}
+          ? 'Due for deletion unless resumed'
+          : `Deleted after ${fmtDateTime(destroysAt)} unless resumed`}
       </span>
       <span aria-hidden="true">·</span>
       <Link

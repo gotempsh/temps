@@ -13,6 +13,10 @@
 //! sandbox existing at the upgrade gets the whole period from it. On a fresh
 //! install the row is the install time, which changes nothing.
 //!
+//! `clock_timestamp()`, not `now()`: an upgrade runs its pending migrations
+//! in one transaction, and `now()` is when that transaction began, which a
+//! long earlier migration would move before this one.
+//!
 //! A single-row table rather than a column on `sandboxes`: the starting point
 //! is one instant for the whole instance, not per sandbox. `down` drops the
 //! table; the only thing lost is that instant.
@@ -30,7 +34,7 @@ impl MigrationTrait for Migration {
             .execute_unprepared(
                 "CREATE TABLE IF NOT EXISTS sandbox_retention_clock (
                     id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-                    started_at timestamptz NOT NULL DEFAULT now()
+                    started_at timestamptz NOT NULL DEFAULT clock_timestamp()
                 );
                 INSERT INTO sandbox_retention_clock (id) VALUES (1)
                 ON CONFLICT (id) DO NOTHING",

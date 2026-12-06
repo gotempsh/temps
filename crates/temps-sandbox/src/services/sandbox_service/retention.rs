@@ -844,6 +844,22 @@ mod tests {
         let detail = event.detail.expect("the event says from when it counted");
         assert!(detail.get("stopped_at").is_some(), "{detail}");
         assert!(detail.get("idle_deadline").is_some(), "{detail}");
+
+        // Its owner can still read why it is gone; nobody else can, and
+        // nothing that acts on a sandbox finds it.
+        let events = service
+            .list_events(&old_ephemeral, OWNER, 10)
+            .await
+            .expect("the owner reads a destroyed sandbox's timeline");
+        assert_eq!(events[0].event_type, RETENTION_DESTROY_EVENT);
+        assert!(matches!(
+            service.list_events(&old_ephemeral, OWNER + 1, 10).await,
+            Err(SandboxError::NotFound { .. })
+        ));
+        assert!(matches!(
+            service.find_by_public_id(&old_ephemeral, OWNER).await,
+            Err(SandboxError::NotFound { .. })
+        ));
     }
 
     /// Responses say when the retention will destroy a stopped ephemeral

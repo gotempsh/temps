@@ -27,15 +27,15 @@ describe('SandboxRetentionNotice', () => {
 
   test('says when a stopped sandbox is deleted and links to the setting', () => {
     const html = render('2026-06-15T12:00:00Z')
-    expect(html).toContain('Deleted ')
+    expect(html).toContain('Deleted after ')
     expect(html).toContain('unless resumed')
-    expect(html).not.toContain('next retention pass')
+    expect(html).not.toContain('Due for deletion')
     expect(html).toContain(`href="${STOPPED_SANDBOX_RETENTION_HREF}"`)
     expect(html).toContain('Retention period')
   })
 
-  test('a date already passed reads as the next retention pass', () => {
+  test('a date already passed says it is due, not when it goes', () => {
     const html = render('2026-06-01T12:00:00Z')
-    expect(html).toContain('Deleted on the next retention pass unless resumed')
+    expect(html).toContain('Due for deletion unless resumed')
   })
 })

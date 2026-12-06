@@ -112,7 +112,10 @@ import { SandboxTerminalCard } from '@/components/sandboxes/SandboxTerminalCard'
 import { terminalUnavailableReason } from '@/components/sandboxes/sandbox-terminal'
 import { SandboxNodeValue } from '@/components/sandboxes/SandboxNode'
 import { SandboxRetentionNotice } from '@/components/sandboxes/SandboxRetentionNotice'
-import { eventPresentation } from '@/components/sandboxes/sandbox-events'
+import {
+  destroyedState,
+  eventPresentation,
+} from '@/components/sandboxes/sandbox-events'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { execFailureResult } from '@/lib/sandbox-exec'
@@ -445,13 +448,16 @@ export default function SandboxDetail() {
 
   // Only a verified 404 proves the sandbox is gone -- even when an earlier
   // poll left a cached copy, the server has now said it no longer exists.
+  // A destroyed sandbox's timeline stays readable to its owner, so the page
+  // can say it was destroyed, and whether by its owner or by retention.
   if (isError && isVerifiedNotFound(error)) {
+    const gone = destroyedState(events)
     return (
       <PageState
         variant="failed"
         icon={Box}
-        title="Sandbox not found"
-        description="This sandbox may have been deleted."
+        title={gone?.title ?? 'Sandbox not found'}
+        description={gone?.description ?? 'This sandbox may have been deleted.'}
         action={backAction}
       />
     )

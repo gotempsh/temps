@@ -73475,7 +73475,7 @@
             "type": "integer"
           },
           "retention_destroys_at": {
-            "description": "When Temps will destroy this sandbox, with its files, because it has\nstayed stopped for the stopped-sandbox retention period\n(`agent_sandbox.stopped_sandbox_retention_days`) and was not resumed\n(temps-native, ISO 8601). The destroy happens within a quarter of an\nhour after it. `null` when the retention will not destroy it: it is\nrunning, a workspace, an agent run's or an AI application\nworkspace, or the retention is set to 0.",
+            "description": "When this sandbox becomes eligible to be destroyed, with its files,\nbecause it has stayed stopped for the stopped-sandbox retention\nperiod (`agent_sandbox.stopped_sandbox_retention_days`) and was not\nresumed (temps-native, ISO 8601). It is destroyed on a retention pass\nafter that time: passes run every 15 minutes and take at most 25\nsandboxes each, and a worker that does not answer delays it further.\n`null` when the retention will not destroy it (it is running, a\nworkspace, an agent run's or an AI application workspace, or the\nretention is set to 0), and also when the date could not be worked\nout because the retention setting or its start could not be read; in\nthat case `null` does not mean the sandbox is kept.",
             "format": "date-time",
             "type": [
               "string",
@@ -205770,7 +205770,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first.",
+        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first. Still readable by its owner after the\nsandbox is destroyed, so the last event (`destroyed` or\n`destroyed_by_retention`) says why it is gone.",
         "tags": [
           "Sandboxes"
         ],

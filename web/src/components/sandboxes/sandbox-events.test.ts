@@ -3,13 +3,14 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { SandboxEvent } from '@/api/client/types.gen'
-import { eventPresentation } from './sandbox-events'
+import { destroyedState, eventPresentation } from './sandbox-events'
 
 function event(
   event_type: string,
-  detail?: Record<string, unknown>
+  detail?: Record<string, unknown>,
+  at = 0
 ): SandboxEvent {
-  return { event_type, detail, at: 0 } as unknown as SandboxEvent
+  return { event_type, detail, at } as SandboxEvent
 }
 
 describe('eventPresentation', () => {
@@ -33,5 +34,27 @@ describe('eventPresentation', () => {
 
   test('an unknown event shows its type', () => {
     expect(eventPresentation(event('future_event')).label).toBe('future_event')
+  })
+})
+
+describe('destroyedState', () => {
+  test('says retention destroyed it, from the newest destroy event', () => {
+    const state = destroyedState([
+      event('destroyed_by_retention', undefined, 2_000),
+      event('stopped', undefined, 1_000),
+    ])
+    expect(state?.title).toBe('Destroyed by retention')
+    expect(state?.description).toContain('retention period')
+  })
+
+  test('a user destroy reads as a plain destroy', () => {
+    const state = destroyedState([event('destroyed'), event('stopped')])
+    expect(state?.title).toBe('Sandbox destroyed')
+    expect(state?.description).not.toContain('retention')
+  })
+
+  test('no destroy event, no destroyed state', () => {
+    expect(destroyedState([event('stopped')])).toBeNull()
+    expect(destroyedState([])).toBeNull()
   })
 })
