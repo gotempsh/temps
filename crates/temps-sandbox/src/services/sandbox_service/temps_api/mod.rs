@@ -8,12 +8,15 @@
 //!
 //! - The token is the workspace's own deployment token, scoped to the
 //!   project and the environment its runtime variables come from, with the
-//!   permissions of a deployed container's token. It is revoked when the
-//!   workspace's row is marked destroyed (a database trigger), and its
-//!   AI-gateway usage is attributed to the project and to its token id.
+//!   permissions of a deployed container's token when the workspace's
+//!   creator could grant them, else the part of them the creator could. It
+//!   is revoked when the workspace's row is marked destroyed (a database
+//!   trigger; none is minted once it is), and its AI-gateway usage is
+//!   attributed to the project and to its token id.
 //! - The URL is the one a deployed container gets, except where the sandbox
 //!   backend gives its sandboxes a route of their own: a Docker sandbox's
-//!   only way out is its egress proxy, which relays the API.
+//!   only way out is its egress proxy, which relays the API. The backend is
+//!   the one the provider places the sandbox on, not only the one asked for.
 //! - Both are part of the container's environment, fixed when it is created,
 //!   so every process in it (an `exec`, a terminal, the app's dev server)
 //!   sees them. A workspace created before this existed has neither; one
@@ -38,10 +41,12 @@ pub(super) struct TempsApiRequest<'a> {
     pub row: &'a sandboxes::Model,
     pub user_id: i32,
     pub lifecycle: SandboxLifecycle,
-    /// The caller may create deployment tokens (the HTTP handler decides).
-    pub caller_may_mint: bool,
-    pub node_id: Option<i32>,
-    pub backend: Option<temps_sandbox_providers::SandboxBackend>,
+    /// The token's permissions; empty mints none (the HTTP handler decides
+    /// from what the caller could grant).
+    pub token_permissions: &'a [String],
+    /// What the sandbox is created with: its node, and the backend the
+    /// provider will place it on, decide the route to the API.
+    pub config: &'a SandboxCreateConfig,
 }
 
 impl SandboxService {
@@ -88,11 +93,7 @@ impl SandboxService {
             return variables;
         }
 
-        let api_url = match self
-            .registry
-            .provider()
-            .temps_api_url(request.node_id, request.backend)
-        {
+        let api_url = match self.registry.provider().temps_api_url(request.config) {
             Some(url) => url,
             None => match self.platform_config.workload_api_base_url().await {
                 Ok(base_url) => format!("{base_url}/api"),
@@ -109,7 +110,7 @@ impl SandboxService {
         };
         variables.insert(TEMPS_API_URL_VAR.to_string(), api_url.clone());
 
-        if !request.caller_may_mint {
+        if request.token_permissions.is_empty() {
             self.temps_api_unavailable(
                 row,
                 project_id,
@@ -147,6 +148,7 @@ impl SandboxService {
             project_id,
             environment_id,
             created_by: Some(request.user_id),
+            permissions: request.token_permissions.to_vec(),
         };
         match issuer.issue_for_sandbox(&scope).await {
             Ok(issued) => {

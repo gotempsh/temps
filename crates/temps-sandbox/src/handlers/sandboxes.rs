@@ -38,6 +38,7 @@ use utoipa::ToSchema;
 use temps_auth::{permissions::Permission, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
+use temps_entities::deployment_tokens::DeploymentTokenPermission;
 use temps_entities::ingress_mode::SandboxPreviewAccess;
 
 use crate::error::SandboxError;
@@ -762,7 +763,7 @@ impl From<CreateSandboxBody> for CreateSandboxRequest {
             // once it knows which node the sandbox lands on.
             enforce_operator_limits: true,
             // Decided by the handler from the caller's permissions.
-            issue_temps_api_token: false,
+            temps_api_token_permissions: Vec::new(),
             from_snapshot_artifact: None,
             host_work_dir_override: None,
             node: b.node,
@@ -1424,8 +1425,9 @@ pub async fn create_sandbox(
     let mut req: crate::services::sandbox_service::CreateSandboxRequest = body.into();
     validate_resource_limits(&req)?;
     // A project-attached workspace gets a deployment token of its own only
-    // when its creator could have created one directly.
-    req.issue_temps_api_token = auth.has_permission(&Permission::DeploymentTokensCreate);
+    // when its creator could have created one directly, and never with more
+    // than its creator could grant one.
+    req.temps_api_token_permissions = workspace_token_permissions(&auth);
     // Held through provider restore so a concurrent delete cannot remove the
     // verified artifact after resolution but before it is consumed.
     let mut artifact_lifecycle_guard = None;
@@ -3347,6 +3349,30 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
         .route("/v1/sandboxes/{id}/preview-link", post(create_preview_link))
 }
 
+/// The permissions of the `TEMPS_API_TOKEN` a workspace created by `auth`
+/// gets: none when `auth` may not create deployment tokens; full access,
+/// as a deployed container's token has, when `auth` could grant it
+/// directly; else each permission `auth` could grant (the same ceiling a
+/// token created through the API is held to), so code running in the
+/// workspace never acts with more than its creator holds.
+pub(crate) fn workspace_token_permissions(auth: &temps_auth::AuthContext) -> Vec<String> {
+    if !auth.has_permission(&Permission::DeploymentTokensCreate) {
+        return Vec::new();
+    }
+    if auth
+        .missing_permission_to_grant(&DeploymentTokenPermission::FullAccess)
+        .is_none()
+    {
+        return vec![DeploymentTokenPermission::FullAccess.as_str().to_string()];
+    }
+    DeploymentTokenPermission::all()
+        .into_iter()
+        .filter(|permission| *permission != DeploymentTokenPermission::FullAccess)
+        .filter(|permission| auth.missing_permission_to_grant(permission).is_none())
+        .map(|permission| permission.as_str().to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3354,6 +3380,37 @@ mod tests {
     use temps_auth::context::AuthContext;
     use temps_auth::permissions::Role;
     use temps_entities::users;
+
+    /// A workspace's token never holds more than its creator could grant
+    /// one directly: an admin's is a deployed container's full access, a
+    /// user's is the part a user could grant (the AI gateway included), and
+    /// a reader, who may not create deployment tokens, gets none.
+    #[test]
+    fn a_workspace_token_is_held_to_its_creators_ceiling() {
+        let admin = AuthContext::new_session(test_user(), Role::Admin);
+        assert_eq!(workspace_token_permissions(&admin), ["*"]);
+
+        let user = AuthContext::new_session(test_user(), Role::User);
+        let granted = workspace_token_permissions(&user);
+        assert!(!granted.is_empty());
+        assert!(!granted.iter().any(|permission| permission == "*"));
+        assert!(granted
+            .iter()
+            .any(|permission| permission == "ai_gateway:execute"));
+        for permission in &granted {
+            let permission =
+                DeploymentTokenPermission::from_str(permission).expect("a known permission");
+            assert_eq!(user.missing_permission_to_grant(&permission), None);
+        }
+        assert!(
+            user.missing_permission_to_grant(&DeploymentTokenPermission::FullAccess)
+                .is_some(),
+            "the test needs a role that cannot grant full access"
+        );
+
+        let reader = AuthContext::new_session(test_user(), Role::Reader);
+        assert!(workspace_token_permissions(&reader).is_empty());
+    }
 
     fn test_user() -> users::Model {
         let now = Utc::now();

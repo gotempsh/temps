@@ -28,6 +28,11 @@ pub struct SandboxApiTokenScope {
     pub environment_id: Option<i32>,
     /// The user creating the sandbox, recorded as the token's creator.
     pub created_by: Option<i32>,
+    /// The deployment-token permissions to grant, as stored (`"*"`,
+    /// `"ai_gateway:execute"`, ...): a deployed container's full access
+    /// when the creator could grant it, else the part the creator could.
+    /// Never more than the creator holds.
+    pub permissions: Vec<String>,
 }
 
 /// A minted token. `token` is a secret: never log, persist or return it
@@ -72,9 +77,9 @@ pub enum SandboxApiTokenError {
 /// Mints the Temps API token of a project-attached workspace sandbox.
 #[async_trait]
 pub trait SandboxApiTokenIssuer: Send + Sync {
-    /// A new token for the sandbox in `scope`, with the permissions a
-    /// deployed container of the project gets. It never expires on its own;
-    /// it is revoked when the sandbox's row is marked destroyed.
+    /// A new token for the sandbox in `scope`, with `scope.permissions`. It
+    /// never expires on its own; it is revoked when the sandbox's row is
+    /// marked destroyed, and none is minted for a sandbox already destroyed.
     async fn issue_for_sandbox(
         &self,
         scope: &SandboxApiTokenScope,

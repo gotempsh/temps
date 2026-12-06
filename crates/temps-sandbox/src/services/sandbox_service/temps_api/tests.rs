@@ -25,11 +25,7 @@ struct CapturingProvider {
 
 #[async_trait::async_trait]
 impl SandboxProvider for CapturingProvider {
-    fn temps_api_url(
-        &self,
-        _node_id: Option<i32>,
-        _backend: Option<SandboxBackend>,
-    ) -> Option<String> {
+    fn temps_api_url(&self, _config: &SandboxCreateConfig) -> Option<String> {
         self.api_url.clone()
     }
 
@@ -292,7 +288,7 @@ fn workspace(project_id: Option<i32>) -> CreateSandboxRequest {
     CreateSandboxRequest {
         lifecycle: Some("workspace".to_string()),
         project_id,
-        issue_temps_api_token: true,
+        temps_api_token_permissions: vec!["*".to_string()],
         ..Default::default()
     }
 }
@@ -362,6 +358,7 @@ async fn a_project_attached_workspace_gets_the_api_url_and_its_own_token() {
             project_id: h.project_id,
             environment_id: Some(h.production_id),
             created_by: Some(h.user_id),
+            permissions: vec!["*".to_string()],
         }]
     );
 
@@ -423,7 +420,7 @@ async fn a_creator_without_token_permission_gets_no_token() {
         return;
     };
     let mut request = workspace(Some(h.project_id));
-    request.issue_temps_api_token = false;
+    request.temps_api_token_permissions = Vec::new();
     let row = h
         .service
         .create_sandbox(h.user_id, request)
@@ -444,6 +441,24 @@ async fn a_creator_without_token_permission_gets_no_token() {
         "{}",
         reasons[0]
     );
+}
+
+/// The token gets the permissions the handler decided, and nothing more.
+#[tokio::test]
+async fn the_token_carries_the_permissions_the_creator_could_grant() {
+    let Some(h) = harness(relay_provider(), false).await else {
+        return;
+    };
+    let mut request = workspace(Some(h.project_id));
+    request.temps_api_token_permissions =
+        vec!["ai_gateway:execute".to_string(), "kv:read".to_string()];
+    h.service
+        .create_sandbox(h.user_id, request)
+        .await
+        .expect("create");
+    let scopes = h.scopes.lock().expect("scopes").clone();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].permissions, ["ai_gateway:execute", "kv:read"]);
 }
 
 /// A backend without a route of its own gives the address a deployed

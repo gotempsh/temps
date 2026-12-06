@@ -1276,11 +1276,7 @@ impl SandboxProvider for DockerSandboxProvider {
     /// Through the sandbox's egress proxy, its only route out: the control
     /// plane's internal address is private, which the proxy refuses to
     /// tunnel to. Not for a sandbox with no network at all.
-    fn temps_api_url(
-        &self,
-        _node_id: Option<i32>,
-        _backend: Option<super::SandboxBackend>,
-    ) -> Option<String> {
+    fn temps_api_url(&self, _config: &super::SandboxCreateConfig) -> Option<String> {
         (self.config.network_mode != "none").then(|| SANDBOX_TEMPS_API_BASE_URL.to_string())
     }
 

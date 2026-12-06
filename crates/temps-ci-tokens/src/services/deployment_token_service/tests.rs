@@ -1758,6 +1758,7 @@ fn sandbox_scope(
         project_id,
         environment_id,
         created_by: None,
+        permissions: vec!["*".to_string()],
     }
 }
 
@@ -1962,4 +1963,67 @@ async fn a_workspace_token_for_another_projects_environment_is_refused() {
     let (project_id, environment_id, _) =
         service.validate_token(&project_wide.token).await.unwrap();
     assert_eq!((project_id, environment_id), (project.id, None));
+}
+
+/// A destroyed sandbox gets no token: the trigger that revokes its tokens
+/// has already run, so one minted now would outlive it.
+#[tokio::test]
+async fn a_destroyed_workspace_gets_no_token() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    mark_destroyed(&db, &sandbox).await;
+
+    let error = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            temps_core::SandboxApiTokenError::InvalidScope { .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("destroyed"), "{error}");
+    assert!(error.to_string().contains(&sandbox.public_id), "{error}");
+    assert_eq!(token_count(&db).await, 0);
+}
+
+/// A workspace whose creator could not grant full access gets the part it
+/// could: the gateway works, what the creator lacks does not.
+#[tokio::test]
+async fn a_workspace_token_holds_only_the_permissions_it_was_given() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    let mut scope = sandbox_scope(&sandbox, project.id, None);
+    scope.permissions = vec!["ai_gateway:execute".to_string(), "kv:read".to_string()];
+
+    let issued = service.issue_for_sandbox(&scope).await.unwrap();
+    let row = DeploymentTokenEntity::find_by_id(issued.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.permissions,
+        Some(serde_json::json!(["ai_gateway:execute", "kv:read"]))
+    );
+
+    // Nothing, or a permission that does not exist, mints nothing.
+    for permissions in [vec![], vec!["kv:everything".to_string()]] {
+        scope.permissions = permissions.clone();
+        let error = service.issue_for_sandbox(&scope).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&sandbox.public_id)
+                || matches!(error, temps_core::SandboxApiTokenError::InvalidScope { .. }),
+            "{permissions:?}: {error}"
+        );
+    }
+    assert_eq!(token_count(&db).await, 1);
 }

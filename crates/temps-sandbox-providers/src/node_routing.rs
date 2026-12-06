@@ -506,13 +506,9 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
     /// from inside a sandbox are not verified from worker nodes yet
     /// (ADR-048 §6), so a worker's sandbox reaches the API as a deployed
     /// container on that worker does.
-    fn temps_api_url(
-        &self,
-        node_id: Option<i32>,
-        backend: Option<SandboxBackend>,
-    ) -> Option<String> {
-        match node_id {
-            None => self.local.temps_api_url(None, backend),
+    fn temps_api_url(&self, config: &SandboxCreateConfig) -> Option<String> {
+        match config.node_id {
+            None => self.local.temps_api_url(config),
             Some(_) => None,
         }
     }

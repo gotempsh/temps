@@ -233,11 +233,12 @@ pub struct CreateSandboxRequest {
     /// Project to derive the repo from when `source` is absent, and to
     /// attribute the sandbox to. `None` → unattached sandbox.
     pub project_id: Option<i32>,
-    /// The caller may create deployment tokens, so a workspace attached to
-    /// `project_id` gets a `TEMPS_API_TOKEN` of its own. Set by the HTTP
-    /// create handler from the caller's permissions; internal callers leave
-    /// it `false` and their sandboxes get no token.
-    pub issue_temps_api_token: bool,
+    /// The deployment-token permissions (as stored: `"*"`,
+    /// `"ai_gateway:execute"`, ...) of the `TEMPS_API_TOKEN` a workspace
+    /// attached to `project_id` gets. Set by the HTTP create handler to what
+    /// the caller could grant a token directly; empty (internal callers, or
+    /// a caller that may not create deployment tokens) mints none.
+    pub temps_api_token_permissions: Vec<String>,
     /// Pre-resolved snapshot artifact (ADR-037). When `Some`, the sandbox
     /// is created via `provider.create_from_snapshot` instead of
     /// `provider.create`. Mutually exclusive with `image`; validated in the

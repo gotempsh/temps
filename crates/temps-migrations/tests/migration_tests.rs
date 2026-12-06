@@ -12563,8 +12563,24 @@ async fn test_deployment_tokens_follow_their_sandbox_and_reverse() -> anyhow::Re
         .expect("count row");
     assert_eq!(remaining.try_get::<i64>("", "count")?, 0);
 
+    // A workspace still running when the migration is rolled back.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9604,'sbx_token_four','four',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9604,9601,'Workspace four','h4','dt_four','[\"*\"]',true,9604,now(),now());",
+    )
+    .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603, 9604]);
+
     Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
     assert!(!column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9603],
+        "a live workspace's token is revoked before it loses its owner; a deployment's is kept"
+    );
     db.execute_unprepared(
         "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
          VALUES (9603,'sbx_token_three','three',9601,'running');

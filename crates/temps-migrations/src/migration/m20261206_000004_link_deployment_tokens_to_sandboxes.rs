@@ -15,6 +15,10 @@
 //!   tokens (inactive, expired now) in the transaction that marks it, on
 //!   every path that destroys one: a request, the retention, a node
 //!   eviction, a failed create. A hard delete removes them with it.
+//! - `down` revokes every sandbox's token before it drops the column:
+//!   without it, a live workspace's token could no longer be told apart
+//!   from a deployment's (and reused by a deploy), nor revoked with its
+//!   workspace. Workspaces then get a new token when created again.
 //! - Rolling back to a binary without this column: it ignores the column
 //!   and the trigger keeps revoking. Its deploy path does not exclude
 //!   sandbox tokens when it looks for one to reuse, so a deploy made by
@@ -57,6 +61,14 @@ CREATE TRIGGER deployment_tokens_sandbox_destroyed
 "#;
 
 const DOWN: &str = r#"
+-- Once the column is gone a workspace's token cannot be told apart from a
+-- deployment's, nor revoked with its sandbox: revoke every one first.
+UPDATE deployment_tokens
+   SET is_active = FALSE,
+       expires_at = NOW(),
+       updated_at = NOW()
+ WHERE sandbox_id IS NOT NULL
+   AND is_active;
 DROP TRIGGER IF EXISTS deployment_tokens_sandbox_destroyed ON sandboxes;
 DROP FUNCTION IF EXISTS deployment_tokens_revoke_for_destroyed_sandbox();
 DROP INDEX IF EXISTS idx_deployment_tokens_sandbox_id;
