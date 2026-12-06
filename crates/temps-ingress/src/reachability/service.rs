@@ -1233,7 +1233,7 @@ impl ReachabilityService {
         };
         Ok(certificate_check::Install {
             external_tls,
-            on_demand: settings.on_demand_tls.enabled,
+            on_demand: settings.on_demand_zone().ok(),
             generated: certificate_check::generated_hosts(external_url, force_https),
         })
     }

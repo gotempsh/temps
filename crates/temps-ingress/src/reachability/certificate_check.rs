@@ -154,13 +154,15 @@ pub enum GeneratedHosts {
 }
 
 /// What the install and the environment say about who ends TLS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Install {
     /// A reverse proxy in front of Temps ends TLS for every address.
     pub external_tls: bool,
-    /// Certificates for generated hosts are issued when they are first
-    /// needed (on-demand TLS).
-    pub on_demand: bool,
+    /// The zone on-demand TLS issues certificates in, when it issues any
+    /// (`AppSettings::on_demand_zone`, which the proxy is built from): a
+    /// generated host under it gets its certificate when it is first
+    /// needed.
+    pub on_demand: Option<String>,
     /// How the environment's generated hosts are opened
     /// ([`generated_hosts`]).
     pub generated: GeneratedHosts,
@@ -216,8 +218,9 @@ pub fn applies(verdict: &AddressReachability, resolution: &Resolution, install: 
     judged && direct && !install.external_tls && !behind_cdn
 }
 
-/// Read the certificate of an address from what is stored.
+/// Read the certificate of the address `host` from what is stored.
 pub fn certificate(
+    host: &str,
     facts: &CertificateFacts,
     source: AddressSource,
     install: &Install,
@@ -272,8 +275,17 @@ pub fn certificate(
         },
         // Nothing was asked for it yet, and it was only just added.
         None if facts.added.is_some_and(within_window) => Certificate::JustAdded,
-        // On-demand TLS issues it when the name is first needed.
-        None if generated && install.on_demand => Certificate::Issuing,
+        // On-demand TLS issues it when the name is first needed, and only
+        // for a name its zone admits: the proxy starts no order for any
+        // other, so that one has no certificate and none is coming.
+        None if generated
+            && install
+                .on_demand
+                .as_deref()
+                .is_some_and(|zone| temps_config::zone_admits(zone, host)) =>
+        {
+            Certificate::Issuing
+        }
         None => Certificate::Missing { failure: None },
     }
 }
@@ -282,7 +294,7 @@ pub fn certificate(
 /// before the install has been read.
 const OWN_LISTENER: Install = Install {
     external_tls: false,
-    on_demand: false,
+    on_demand: None,
     generated: GeneratedHosts::Https,
 };
 
@@ -315,7 +327,7 @@ pub fn judge_all(
                     .custom_domain_id
                     .and_then(|id| added.get(&id).copied()),
             );
-            let certificate = certificate(&facts, verdict.source, install, now);
+            let certificate = certificate(&verdict.address, &facts, verdict.source, install, now);
             self::judged(verdict, certificate)
         })
         .collect()
@@ -592,7 +604,7 @@ mod tests {
 
     const OWN_TLS: Install = Install {
         external_tls: false,
-        on_demand: false,
+        on_demand: None,
         generated: GeneratedHosts::Https,
     };
 
@@ -621,7 +633,7 @@ mod tests {
         let facts = CertificateFacts::for_host(HOST, &rows(stored));
         judged(
             verdict,
-            certificate(&facts, AddressSource::CustomDomain, &OWN_TLS, now()),
+            certificate(HOST, &facts, AddressSource::CustomDomain, &OWN_TLS, now()),
         )
     }
 
@@ -682,7 +694,7 @@ mod tests {
         let facts = CertificateFacts::for_host(deep, &rows(&[("*.example.com", wildcard)]));
         assert_eq!(facts, CertificateFacts::default());
         assert_eq!(
-            certificate(&facts, AddressSource::CustomDomain, &OWN_TLS, now()),
+            certificate(HOST, &facts, AddressSource::CustomDomain, &OWN_TLS, now()),
             Certificate::Missing { failure: None }
         );
     }
@@ -801,15 +813,33 @@ mod tests {
     #[test]
     fn a_generated_host_follows_how_the_install_serves_it() {
         let nothing = CertificateFacts::default();
-        let generated =
-            |install: &Install| certificate(&nothing, AddressSource::Generated, install, now());
+        let generated = |install: &Install| {
+            certificate(HOST, &nothing, AddressSource::Generated, install, now())
+        };
         // On-demand TLS issues it when the name is first needed.
+        let on_demand = |zone: &str| Install {
+            on_demand: Some(zone.to_string()),
+            ..OWN_TLS
+        };
+        assert_eq!(generated(&on_demand("example.com")), Certificate::Issuing);
+        // Only for a name its zone admits. A zone kept from an earlier
+        // preview domain admits none of the hosts generated since: no
+        // order ever starts for them, so the certificate is missing, not
+        // on its way.
         assert_eq!(
-            generated(&Install {
-                on_demand: true,
-                ..OWN_TLS
-            }),
-            Certificate::Issuing
+            generated(&on_demand("apps.example.org")),
+            Certificate::Missing { failure: None }
+        );
+        assert_eq!(
+            certificate(
+                "deep.shop.example.com",
+                &nothing,
+                AddressSource::Generated,
+                &on_demand("example.com"),
+                now()
+            ),
+            Certificate::Missing { failure: None },
+            "the zone admits its direct subdomains only"
         );
         // Linked over HTTPS with nothing to issue it: no certificate.
         assert_eq!(generated(&OWN_TLS), Certificate::Missing { failure: None });
@@ -829,18 +859,18 @@ mod tests {
         ] {
             let facts = CertificateFacts::for_host(HOST, &rows(&[(HOST, stored.clone())]));
             assert_eq!(
-                certificate(&facts, AddressSource::Generated, &plain, now()),
+                certificate(HOST, &facts, AddressSource::Generated, &plain, now()),
                 Certificate::PlainHttp,
                 "{stored:?}"
             );
             // The same certificate on an HTTPS address, or on a custom
             // domain of that install, is judged.
             assert_ne!(
-                certificate(&facts, AddressSource::Generated, &OWN_TLS, now()),
+                certificate(HOST, &facts, AddressSource::Generated, &OWN_TLS, now()),
                 Certificate::PlainHttp
             );
             assert_ne!(
-                certificate(&facts, AddressSource::CustomDomain, &plain, now()),
+                certificate(HOST, &facts, AddressSource::CustomDomain, &plain, now()),
                 Certificate::PlainHttp
             );
         }
@@ -855,7 +885,7 @@ mod tests {
         assert_eq!(generated(&by_default), Certificate::PlainHttp);
         let with = |stored: StoredCertificate, name: &str| {
             let facts = CertificateFacts::for_host(HOST, &rows(&[(name, stored)]));
-            certificate(&facts, AddressSource::Generated, &by_default, now())
+            certificate(HOST, &facts, AddressSource::Generated, &by_default, now())
         };
         assert_eq!(
             with(stored("failed", false, None), HOST),
@@ -882,16 +912,56 @@ mod tests {
         };
         assert_eq!(
             certificate(
+                HOST,
                 &failed,
                 AddressSource::Generated,
-                &Install {
-                    on_demand: true,
-                    ..OWN_TLS
-                },
+                &on_demand("example.com"),
                 now()
             ),
             Certificate::Missing { failure: None }
         );
+    }
+
+    /// The settings an install is read with, through to the verdict: a
+    /// generated host with nothing stored is being issued only where the
+    /// proxy would start an order for it.
+    #[test]
+    fn a_generated_host_is_being_issued_only_where_on_demand_tls_issues_it() {
+        let nothing = CertificateFacts::default();
+        let verdict = |settings: &temps_config::AppSettings, host: &str| {
+            let install = Install {
+                on_demand: settings.on_demand_zone().ok(),
+                ..OWN_TLS
+            };
+            certificate(host, &nothing, AddressSource::Generated, &install, now())
+        };
+        let missing = Certificate::Missing { failure: None };
+        let mut settings = temps_config::AppSettings {
+            preview_domain: "example.com".to_string(),
+            external_url: Some("https://console.example.org".to_string()),
+            ..temps_config::AppSettings::default()
+        };
+        settings.on_demand_tls.enabled = true;
+        settings.on_demand_tls.zone = None;
+        // The zone is the preview domain: its direct subdomains are issued.
+        assert_eq!(verdict(&settings, HOST), Certificate::Issuing);
+        assert_eq!(verdict(&settings, "deep.shop.example.com"), missing);
+        // A zone that was set and kept while the preview domain changed
+        // admits none of the hosts generated since.
+        settings.on_demand_tls.zone = Some("apps.example.org".to_string());
+        assert_eq!(verdict(&settings, HOST), missing);
+        assert_eq!(
+            verdict(&settings, "shop.apps.example.org"),
+            Certificate::Issuing
+        );
+        // A console URL on this machine: nothing is issued at all.
+        settings.on_demand_tls.zone = None;
+        settings.external_url = Some("http://localhost:8080".to_string());
+        assert_eq!(verdict(&settings, HOST), missing);
+        // Switched off.
+        settings.external_url = Some("https://console.example.org".to_string());
+        settings.on_demand_tls.enabled = false;
+        assert_eq!(verdict(&settings, HOST), missing);
     }
 
     #[test]
@@ -1292,7 +1362,7 @@ mod tests {
         // The certificate that is served is the exact one, and it expired.
         let facts = CertificateFacts::for_host("shop.example.com", &rows);
         assert_eq!(
-            certificate(&facts, AddressSource::CustomDomain, &OWN_TLS, now()),
+            certificate(HOST, &facts, AddressSource::CustomDomain, &OWN_TLS, now()),
             Certificate::Expired { on: expires }
         );
     }

@@ -186,7 +186,10 @@ into one colour.
   may answer with either, so an address is called broken only when neither
   is valid). None, or an expired one, is
   not reachable; one being issued, or a custom domain added in the last 15
-  minutes that has none yet, is checking; one that expires within 7 days
+  minutes that has none yet, is checking (a generated host with none counts
+  as being issued only when on-demand TLS admits its name, a direct
+  subdomain of its zone, by the function the proxy's gate asks); one that
+  expires within 7 days
   after a failed renewal stays reachable with a warning. A certificate
   Temps does not serve is not judged: a tunnel host, an address behind a CDN
   or a reverse proxy in front, a private address. Nor is a generated host
