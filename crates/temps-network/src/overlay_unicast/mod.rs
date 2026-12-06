@@ -604,6 +604,31 @@ pub fn observe_routed(
         .collect()
 }
 
+/// The routed confirmations of `routed` (made against the peers in
+/// `previous`) that still hold for `peers`: those of peers whose subnet, and
+/// so whose gateway, is unchanged. A peer that comes back with another
+/// subnet is a gateway this node has not seen answer yet, possibly from a
+/// node on an earlier version, so it starts bridged (with unknown unicast
+/// flooding to it) until its new gateway answers with the derived MAC.
+/// A peer whose underlay address alone changed keeps its confirmation: the
+/// layout is the node's version, which a move does not change.
+pub fn confirmations_to_carry(
+    previous: &[Peer],
+    routed: &HashSet<Uuid>,
+    peers: &[Peer],
+) -> HashSet<Uuid> {
+    let previous_subnets: HashMap<Uuid, Ipv4Net> = previous
+        .iter()
+        .map(|peer| (peer.node_id, peer.compute_cidr))
+        .collect();
+    peers
+        .iter()
+        .filter(|peer| routed.contains(&peer.node_id))
+        .filter(|peer| previous_subnets.get(&peer.node_id) == Some(&peer.compute_cidr))
+        .map(|peer| peer.node_id)
+        .collect()
+}
+
 /// Gateways of peers not routed yet whose address this node has not
 /// resolved: sending them a packet makes the kernel resolve it, so the next
 /// [`observe_routed`] can tell whether they run the routed layout.
@@ -888,6 +913,45 @@ mod tests {
                 Ipv4Addr::new(10, 244, 5, 1),
                 Ipv4Addr::new(10, 244, 6, 1)
             ]
+        );
+    }
+
+    #[test]
+    fn a_confirmation_is_carried_only_for_an_unchanged_gateway() {
+        let kept = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let moved = peer(3, "10.244.3.0/24", "192.0.2.13");
+        let resubnetted = peer(4, "10.244.4.0/24", "192.0.2.14");
+        let bridged = peer(5, "10.244.5.0/24", "192.0.2.15");
+        let previous = [
+            kept.clone(),
+            moved.clone(),
+            resubnetted.clone(),
+            bridged.clone(),
+        ];
+        let routed = everyone(&[kept.clone(), moved.clone(), resubnetted.clone()]);
+
+        let moved_now = peer(3, "10.244.3.0/24", "192.0.2.33");
+        let resubnetted_now = peer(4, "10.244.9.0/24", "192.0.2.14");
+        let newcomer = peer(6, "10.244.6.0/24", "192.0.2.16");
+        let peers = [
+            kept.clone(),
+            moved_now.clone(),
+            resubnetted_now.clone(),
+            bridged.clone(),
+            newcomer.clone(),
+        ];
+        let carried = confirmations_to_carry(&previous, &routed, &peers);
+        assert_eq!(carried, everyone(&[kept.clone(), moved_now.clone()]));
+
+        // With no ARP entry for the new gateway yet, the re-subnetted peer is
+        // bridged, so unknown unicast keeps flooding to it, and its new
+        // gateway is probed.
+        let routed = observe_routed(ARP_HEADER, "br-temps0", &peers, &carried);
+        assert_eq!(routed, everyone(&[kept, moved_now]));
+        assert!(!all_routed(&routed, &peers));
+        assert!(
+            gateways_to_resolve(ARP_HEADER, "br-temps0", &peers, &routed)
+                .contains(&Ipv4Addr::new(10, 244, 9, 1))
         );
     }
 

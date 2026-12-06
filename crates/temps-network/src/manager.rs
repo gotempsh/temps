@@ -115,6 +115,42 @@ fn record_failure(state: &mut State, attempted: &[Peer]) {
     state.unsettled = union(&seen, attempted);
 }
 
+/// Commit the outcome of a bootstrap towards `peers`. A failure may come
+/// after kernel work (a replaced VXLAN device without its peer entries), so
+/// it is recorded like a failed reconcile: the next reconcile repairs in
+/// full even for a peer list equal to the recorded one. Validation errors
+/// never reach this, as they come before any kernel work.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn commit_bootstrap(
+    state: &mut State,
+    alloc: NodeAlloc,
+    peers: Vec<Peer>,
+    applied: crate::Result<HashSet<Uuid>>,
+) -> crate::Result<()> {
+    match applied {
+        Ok(routed) => {
+            state.alloc = Some(alloc);
+            state.peers = peers;
+            state.routed = routed;
+            state.unsettled.clear();
+            state.last_firewall_check = Some(Instant::now());
+            Ok(())
+        }
+        Err(error) => {
+            record_failure(state, &peers);
+            Err(error)
+        }
+    }
+}
+
+/// The routed confirmations recorded in `state` that still hold for
+/// `peers`: only for a peer whose gateway is unchanged
+/// ([`crate::overlay_unicast::confirmations_to_carry`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn carried_confirmations(state: &State, peers: &[Peer]) -> HashSet<Uuid> {
+    crate::overlay_unicast::confirmations_to_carry(&state.peers, &state.routed, peers)
+}
+
 /// `a` followed by the peers of `b` not already in it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn union(a: &[Peer], b: &[Peer]) -> Vec<Peer> {
@@ -167,14 +203,11 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            let previously = self.inner.state.lock().await.routed.clone();
-            let routed =
-                crate::linux::bootstrap(&self.inner.config, &alloc, &peers, &previously).await?;
+            let carried = carried_confirmations(&*self.inner.state.lock().await, &peers);
+            let applied =
+                crate::linux::bootstrap(&self.inner.config, &alloc, &peers, &carried).await;
             let mut state = self.inner.state.lock().await;
-            state.alloc = Some(alloc);
-            state.peers = peers;
-            state.routed = routed;
-            state.last_firewall_check = Some(Instant::now());
+            commit_bootstrap(&mut state, alloc, peers, applied)?;
             info!("network manager bootstrapped");
             Ok(())
         }
@@ -204,8 +237,11 @@ impl NetworkManager {
         #[cfg(target_os = "linux")]
         {
             let config = &self.inner.config;
-            let routed_before = self.inner.state.lock().await.routed.clone();
-            let routed = crate::linux::observe_layout(config, &peers, &routed_before).await;
+            let (routed_before, carried) = {
+                let state = self.inner.state.lock().await;
+                (state.routed.clone(), carried_confirmations(&state, &peers))
+            };
+            let routed = crate::linux::observe_layout(config, &peers, &carried).await;
             let (current, step) = {
                 let state = self.inner.state.lock().await;
                 let due = state
@@ -345,6 +381,83 @@ mod tests {
         let other = peer(4, "10.244.4.0/24", "192.0.2.14");
         record_failure(&mut state, std::slice::from_ref(&other));
         assert_eq!(state.unsettled, vec![kept.clone(), added, other]);
+    }
+
+    fn node_alloc() -> NodeAlloc {
+        NodeAlloc {
+            node_id: uuid::Uuid::from_u128(1),
+            compute_cidr: "10.244.1.0/24".parse().unwrap(),
+            bridge_address: "10.244.1.1".parse().unwrap(),
+            underlay_address: "192.0.2.11".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_failed_repeat_bootstrap_makes_the_next_equal_reconcile_repair() {
+        let p = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let routed: HashSet<Uuid> = [p.node_id].into_iter().collect();
+        let mut state = State::default();
+        commit_bootstrap(
+            &mut state,
+            node_alloc(),
+            vec![p.clone()],
+            Ok(routed.clone()),
+        )
+        .expect("first bootstrap");
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&p), &routed, false),
+            Step::Skip
+        );
+
+        // The repeat bootstrap replaced the VXLAN device and then failed:
+        // the error is returned as it was, and the next reconcile with the
+        // same peers rewrites them in full instead of skipping.
+        let error = commit_bootstrap(
+            &mut state,
+            node_alloc(),
+            vec![p.clone()],
+            Err(NetworkError::InvalidConfig {
+                reason: "injected".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&p), &routed, false),
+            Step::Repair {
+                seen: vec![p.clone()]
+            }
+        );
+
+        // A later successful bootstrap settles it.
+        commit_bootstrap(
+            &mut state,
+            node_alloc(),
+            vec![p.clone()],
+            Ok(routed.clone()),
+        )
+        .expect("bootstrap again");
+        assert!(state.unsettled.is_empty());
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&p), &routed, false),
+            Step::Skip
+        );
+    }
+
+    #[test]
+    fn a_peer_on_a_new_subnet_loses_its_routed_confirmation() {
+        let p = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let state = State {
+            peers: vec![p.clone()],
+            routed: [p.node_id].into_iter().collect(),
+            ..State::default()
+        };
+        assert_eq!(
+            carried_confirmations(&state, std::slice::from_ref(&p)),
+            state.routed
+        );
+        let resubnetted = peer(2, "10.244.9.0/24", "192.0.2.12");
+        assert!(carried_confirmations(&state, &[resubnetted]).is_empty());
     }
 
     #[test]
