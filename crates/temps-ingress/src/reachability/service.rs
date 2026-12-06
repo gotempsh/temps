@@ -138,6 +138,8 @@ pub enum ReachabilityError {
     Database(#[from] sea_orm::DbErr),
     #[error("Could not read the settings: {0}")]
     Settings(String),
+    #[error("Could not read the settings: {0}")]
+    Config(#[from] temps_config::ConfigServiceError),
     #[error("Could not read this Temps install's id, which marks what it owns: {0}")]
     InstallId(String),
     /// The plan no longer matches the cluster: nothing was created, and
@@ -175,6 +177,7 @@ impl From<ReachabilityError> for temps_core::problemdetails::Problem {
             | ReachabilityError::Stale { .. }
             | ReachabilityError::Database(_)
             | ReachabilityError::Settings(_)
+            | ReachabilityError::Config(_)
             | ReachabilityError::InstallId(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Reachability Error")
             }
@@ -541,11 +544,7 @@ impl ReachabilityService {
     }
 
     pub(super) async fn settings(&self) -> Result<temps_config::AppSettings, ReachabilityError> {
-        self.deps
-            .config
-            .get_settings()
-            .await
-            .map_err(|e| ReachabilityError::Settings(e.to_string()))
+        Ok(self.deps.config.get_settings().await?)
     }
 
     /// Every address attached to the environment: the generated hostname,
@@ -1217,12 +1216,7 @@ impl ReachabilityService {
         environment_id: i32,
     ) -> Result<certificate_check::Install, ReachabilityError> {
         let settings = self.settings().await?;
-        let external_tls = self
-            .deps
-            .config
-            .external_tls_enabled()
-            .await
-            .map_err(|e| ReachabilityError::Settings(e.to_string()))?;
+        let external_tls = self.deps.config.external_tls_enabled().await?;
         let external_url = settings.external_url.as_deref();
         // Only an install that links its apps over plain HTTP has to ask
         // the environment whether it redirects to HTTPS all the same.
