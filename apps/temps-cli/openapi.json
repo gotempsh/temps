@@ -2954,6 +2954,18 @@
               "string",
               "null"
             ]
+          },
+          "stopped_sandbox_retention_days": {
+            "default": null,
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry, or a pause through\n`POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`\ndestroys a sandbox at once). A sandbox paused before its idle deadline\nis also kept until that deadline is this many days old, so it can stay\nstopped longer than the period. An ephemeral sandbox cannot be used\nwhile stopped, only resumed, so one left stopped keeps its container,\nvolumes and work directory for nothing. Workspace sandboxes, AI\napplication workspaces and agent-run sandboxes are never destroyed by\nthis. Omitted from a settings save, the stored value is kept; `null`\nmeans the default of 7 days; `0` keeps stopped sandboxes forever.",
+            "example": 7,
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -3038,6 +3050,16 @@
           },
           "sandbox_backend": {
             "type": "string"
+          },
+          "stopped_sandbox_retention_days": {
+            "description": "Days a stopped ephemeral sandbox is kept before it is destroyed;\n`null` = the default (7), `0` = keep stopped sandboxes forever.\nWorkspace sandboxes are never destroyed by this.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5614,7 +5636,8 @@
               "network_mode": "full",
               "providers": {},
               "runtime": "node",
-              "sandbox_backend": null
+              "sandbox_backend": null,
+              "stopped_sandbox_retention_days": null
             }
           },
           "ai_chat_limits": {
@@ -73214,7 +73237,7 @@
             "description": "Optional structured context (shape depends on `event_type`)."
           },
           "event_type": {
-            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`).",
+            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the\nstopped-sandbox retention pass, not a user; its detail carries\n`stopped_at` and `idle_deadline`.",
             "type": "string"
           }
         },
@@ -73450,6 +73473,14 @@
             "description": "Creation time as Unix epoch milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "retention_destroys_at": {
+            "description": "When this sandbox becomes eligible to be destroyed, with its files,\nbecause it has stayed stopped for the stopped-sandbox retention\nperiod (`agent_sandbox.stopped_sandbox_retention_days`) and was not\nresumed (temps-native, ISO 8601). It is destroyed on a retention pass\nafter that time: passes run every 15 minutes and take at most 25\nsandboxes each, and a worker that does not answer delays it further.\n`null` when the retention will not destroy it (it is running, a\nworkspace, an agent run's or an AI application workspace, or the\nretention is set to 0), and also when the date could not be worked\nout because the retention setting or its start could not be read; in\nthat case `null` does not mean the sandbox is kept.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "runtime": {
             "type": "string"
@@ -205739,7 +205770,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first.",
+        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first. Still readable by its owner after the\nsandbox is destroyed, so the last event (`destroyed` or\n`destroyed_by_retention`) says why it is gone.",
         "tags": [
           "Sandboxes"
         ],

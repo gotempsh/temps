@@ -6,7 +6,7 @@ import { defaultHint } from '@/components/sandboxes/sandbox-create'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { SettingsLoadFailure } from '@/components/settings/SettingsLoadFailure'
 import { isForbiddenRead } from '@/lib/read-failure'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import {
@@ -40,6 +40,7 @@ import {
   parseConfigRepoAllowlist,
 } from './config-repo-allowlist'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
+import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
 import {
   CPU_LIMIT_RANGE,
   MEMORY_LIMIT_RANGE,
@@ -94,6 +95,7 @@ const NO_API_LIMITS: SandboxApiLimitsDraft = {
   max_memory_limit_mb: undefined,
   max_pids_limit: undefined,
   max_sandboxes_per_user: undefined,
+  stopped_sandbox_retention_days: undefined,
 }
 
 function getResourcePresetLabel(cpu: number, memory: number): string {
@@ -103,9 +105,10 @@ function getResourcePresetLabel(cpu: number, memory: number): string {
   return match ? match.label : 'Custom'
 }
 
+/** Where ⌘K's "stopped sandbox retention" entry lands. */
+const STOPPED_SANDBOX_RETENTION_ANCHOR = 'setting-stopped-sandbox-retention'
 export function SandboxRuntimeSettings() {
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
-  const updateSettings = useUpdateSettings()
 
   const [runtime, setRuntime] = useState('node')
   const [customImage, setCustomImage] = useState('')
@@ -147,6 +150,35 @@ export function SandboxRuntimeSettings() {
   const [apiLimits, setApiLimits] =
     useState<SandboxApiLimitsDraft>(NO_API_LIMITS)
   const [isDirty, setIsDirty] = useState(false)
+  // Unsaved edits ignore refetches (below), so the save must still name the
+  // revision they started from: another admin's save in the meantime is then
+  // refused instead of silently reverted by this page's older values.
+  const { baseRevision, adopt: adoptRevision } = useFormBaseRevision(
+    isDirty,
+    settings?.revision
+  )
+  // Counts edits, so a save can tell whether the form changed while it was
+  // in flight: those edits are not in the request and must stay unsaved.
+  const edits = useRef(0)
+  const markDirty = () => {
+    edits.current += 1
+    setIsDirty(true)
+  }
+  // "Load latest" after a refused save takes the other admin's values, as
+  // the refusal says, so the change is applied again on top of them. An edit
+  // typed while that read was out is kept instead, still based on the old
+  // revision: the next save is refused again rather than applied over the
+  // values the form never showed.
+  const editsAtLoadLatest = useRef(0)
+  const updateSettings = useUpdateSettings({
+    baseRevision,
+    onLoadLatestStarted: () => {
+      editsAtLoadLatest.current = edits.current
+    },
+    onLatestLoaded: () => {
+      if (edits.current === editsAtLoadLatest.current) setIsDirty(false)
+    },
+  })
 
   const [rebuilding, setRebuilding] = useState(false)
   const [buildLog, setBuildLog] = useState<string[]>([])
@@ -172,7 +204,10 @@ export function SandboxRuntimeSettings() {
     retry: false,
   })
 
-  if (settings !== loadedSettings) {
+  // Unsaved edits win over a refetch: settings saved elsewhere, or a
+  // background refetch, must not silently reset what the user typed. Once
+  // the draft is saved the form takes the stored values again.
+  if (settings !== loadedSettings && !isDirty) {
     setLoadedSettings(settings)
     if (settings?.agent_sandbox) {
       const s = settings.agent_sandbox
@@ -188,6 +223,8 @@ export function SandboxRuntimeSettings() {
         max_memory_limit_mb: s.max_memory_limit_mb ?? undefined,
         max_pids_limit: s.max_pids_limit ?? undefined,
         max_sandboxes_per_user: s.max_sandboxes_per_user ?? undefined,
+        stopped_sandbox_retention_days:
+          s.stopped_sandbox_retention_days ?? undefined,
       })
     }
     if (settings?.ai_config) {
@@ -263,7 +300,7 @@ export function SandboxRuntimeSettings() {
       setCpuLimit(p.cpu)
       setMemoryLimitMb(p.memory)
     }
-    setIsDirty(true)
+    markDirty()
   }
 
   const handleSave = async () => {
@@ -308,7 +345,8 @@ export function SandboxRuntimeSettings() {
       // sandbox knobs. We pass
       // through default_provider so we don't accidentally clobber it on
       // save (it's also editable from the providers list).
-      await updateSettings.mutateAsync({
+      const sentEdits = edits.current
+      const saved = await updateSettings.mutateAsync({
         agent_sandbox: {
           // Carry forward fields we don't edit on this page (providers map,
           // legacy auth_type / api_key_encrypted) so a save here doesn't wipe
@@ -335,7 +373,13 @@ export function SandboxRuntimeSettings() {
         },
         ai_workspace_file_limits: limits.workspaceFileLimits,
       })
-      setIsDirty(false)
+      if (edits.current === sentEdits) {
+        setIsDirty(false)
+      } else {
+        // Edited while saving: keep those edits as the unsaved draft, based
+        // on the revision just saved so their own save is not refused.
+        adoptRevision(saved.revision)
+      }
       toast.success('Sandbox settings saved')
     } catch {
       // useUpdateSettings already toasts this failure, with the server's reason.
@@ -501,7 +545,7 @@ export function SandboxRuntimeSettings() {
                       ...current,
                       [key]: value,
                     }))
-                    setIsDirty(true)
+                    markDirty()
                   }}
                   value={workspaceFileLimits[key]}
                 />
@@ -528,7 +572,15 @@ export function SandboxRuntimeSettings() {
           </CardHeader>
           <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {SANDBOX_API_LIMIT_FIELDS.map((field) => (
-              <div className="space-y-2" key={field.key}>
+              <div
+                className="space-y-2"
+                key={field.key}
+                id={
+                  field.key === 'stopped_sandbox_retention_days'
+                    ? STOPPED_SANDBOX_RETENTION_ANCHOR
+                    : undefined
+                }
+              >
                 <Label htmlFor={`api-limit-${field.key}`}>{field.label}</Label>
                 <NumberInput
                   id={`api-limit-${field.key}`}
@@ -541,7 +593,7 @@ export function SandboxRuntimeSettings() {
                       ...current,
                       [field.key]: value,
                     }))
-                    setIsDirty(true)
+                    markDirty()
                   }}
                   value={apiLimits[field.key]}
                 />
@@ -552,6 +604,14 @@ export function SandboxRuntimeSettings() {
               than the host has. Sandboxes already created are not changed, and
               the per-user cap counts a user&apos;s sandboxes that are not
               destroyed; workspace-owned sandboxes and autofix runs are exempt.
+              Ephemeral sandboxes stopped for longer than the retention are
+              destroyed with their files; 0 keeps them. One paused before its
+              idle deadline also waits until that deadline is as old as the
+              retention, so it can stay longer. Workspace sandboxes, AI
+              application workspaces and sandboxes of agent runs are never
+              destroyed by it. Sandboxes already stopped when retention was
+              introduced get one full period from then, and each sandbox page
+              shows the date it will be destroyed.
             </p>
           </CardContent>
         </Card>
@@ -571,7 +631,7 @@ export function SandboxRuntimeSettings() {
               <button
                 onClick={() => {
                   setSandboxBackend('docker')
-                  setIsDirty(true)
+                  markDirty()
                 }}
                 className={`rounded-lg border p-3 text-left transition-colors ${
                   sandboxBackend === 'docker'
@@ -596,7 +656,7 @@ export function SandboxRuntimeSettings() {
                   onClick={() => {
                     if (!sandboxStatus || sandboxStatus.firecracker_available) {
                       setSandboxBackend('firecracker')
-                      setIsDirty(true)
+                      markDirty()
                     }
                   }}
                   disabled={
@@ -629,7 +689,7 @@ export function SandboxRuntimeSettings() {
                 selected={sandboxBackend === 'microsandbox'}
                 onSelect={() => {
                   setSandboxBackend('microsandbox')
-                  setIsDirty(true)
+                  markDirty()
                 }}
               />
             </div>
@@ -654,7 +714,7 @@ export function SandboxRuntimeSettings() {
                   key={preset.value}
                   onClick={() => {
                     setRuntime(preset.value)
-                    setIsDirty(true)
+                    markDirty()
                   }}
                   className={`rounded-lg border p-3 text-left transition-colors ${
                     runtime === preset.value
@@ -679,7 +739,7 @@ export function SandboxRuntimeSettings() {
                   value={customImage}
                   onChange={(e) => {
                     setCustomImage(e.target.value)
-                    setIsDirty(true)
+                    markDirty()
                   }}
                 />
                 <p className="text-xs text-muted-foreground">
@@ -781,7 +841,7 @@ export function SandboxRuntimeSettings() {
                     value={cpuLimit}
                     onValueChange={(value) => {
                       setCpuLimit(value)
-                      setIsDirty(true)
+                      markDirty()
                     }}
                   />
                 </div>
@@ -796,7 +856,7 @@ export function SandboxRuntimeSettings() {
                     value={memoryLimitMb}
                     onValueChange={(value) => {
                       setMemoryLimitMb(value)
-                      setIsDirty(true)
+                      markDirty()
                     }}
                   />
                 </div>
@@ -825,7 +885,7 @@ export function SandboxRuntimeSettings() {
                 value={globalConfigRepo}
                 onChange={(e) => {
                   setGlobalConfigRepo(e.target.value)
-                  setIsDirty(true)
+                  markDirty()
                 }}
               />
               <p className="text-xs text-muted-foreground">
@@ -844,7 +904,7 @@ export function SandboxRuntimeSettings() {
                 value={configRepoAllowlist}
                 onChange={(e) => {
                   setConfigRepoAllowlist(e.target.value)
-                  setIsDirty(true)
+                  markDirty()
                 }}
               />
               <p className="text-xs text-muted-foreground">
@@ -876,7 +936,7 @@ export function SandboxRuntimeSettings() {
                 value={globalConfigRepoBranch}
                 onChange={(e) => {
                   setGlobalConfigRepoBranch(e.target.value)
-                  setIsDirty(true)
+                  markDirty()
                 }}
               />
             </div>

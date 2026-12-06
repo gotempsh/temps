@@ -398,6 +398,15 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         self.local.release_orphaned_resources(container_name).await
     }
 
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        self.local
+            .release_orphaned_resources_keeping_data(container_name)
+            .await
+    }
+
     async fn release_orphaned_resources_on(
         &self,
         node_id: Option<i32>,

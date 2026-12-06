@@ -39,6 +39,11 @@ export type SandboxView = {
   node_id: number | null
   /** Hosting node name; `control-plane` for control-plane sandboxes. */
   node_name: string
+  /**
+   * When retention destroys this stopped sandbox; `null` when it never will
+   * (running, a workspace, an agent run's sandbox, or retention turned off).
+   */
+  retention_destroys_at?: string | null
 }
 
 /** Name the API uses for the control plane. */
@@ -91,6 +96,7 @@ export function toSandboxView(inner: SandboxInner): SandboxView {
     source_repo_url: inner.source_repo_url ?? null,
     node_id: inner.node_id ?? null,
     node_name: inner.node_name ?? CONTROL_PLANE_NODE_NAME,
+    retention_destroys_at: inner.retention_destroys_at ?? null,
   }
 }
 
