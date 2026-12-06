@@ -119,9 +119,11 @@ pub struct NodeAlloc {
     /// CIDR this node uses for container IPs. Other nodes route this CIDR
     /// to us via the transport.
     pub compute_cidr: Ipv4Net,
-    /// Address the node should assign to its bridge — typically the first
-    /// usable host in `compute_cidr`. Provided explicitly rather than derived so
-    /// that the allocator stays the single source of truth.
+    /// Address the node should assign to its bridge: the first host of
+    /// `compute_cidr`, which is what the allocator assigns and what
+    /// [`NetworkConfig::validate_with`] requires over VXLAN. There peers
+    /// route this node's subnet through that address without being told it
+    /// (`crate::overlay_unicast`), and `Peer` does not carry it.
     pub bridge_address: IpAddr,
     /// Address other nodes use to reach this one over the underlay. For
     /// Hetzner private networks this is the private IP; for public-internet
@@ -293,6 +295,33 @@ impl NetworkConfig {
                     alloc.bridge_address, alloc.compute_cidr
                 ),
             });
+        }
+        // Over VXLAN every peer routes this subnet through its first host,
+        // the address the allocator always assigns
+        // (`allocator::bridge_address_for`); a bridge on any other address
+        // would leave this node unreachable. Native transport routes the
+        // subnet to the underlay address, so the bridge may sit anywhere.
+        let first_host = crate::overlay_unicast::gateway(alloc.compute_cidr);
+        if matches!(self.transport, Transport::Vxlan { .. }) && bridge_v4 != first_host {
+            return Err(NetworkError::InvalidConfig {
+                reason: format!(
+                    "bridge_address {} must be the first host of compute_cidr {} ({}): \
+                     peers route the subnet through that address",
+                    alloc.bridge_address, alloc.compute_cidr, first_host
+                ),
+            });
+        }
+
+        // A node appears once: its entries are keyed by node ID, so a second
+        // entry would make one of them unreachable or remove the other.
+        let mut node_ids = std::collections::HashSet::with_capacity(peers.len());
+        for peer in peers {
+            if !node_ids.insert(peer.node_id) {
+                return Err(NetworkError::InvalidPeer {
+                    node_id: peer.node_id,
+                    reason: "peer list contains this node more than once".into(),
+                });
+            }
         }
 
         // No peer may overlap our own CIDR.
@@ -490,6 +519,48 @@ mod tests {
         };
         c.validate().unwrap();
         assert_eq!(c.transport.bridge_mtu(c.underlay_mtu), 1280);
+    }
+
+    #[test]
+    fn validate_with_rejects_a_bridge_off_the_first_host() {
+        let cfg = NetworkConfig::default();
+        let a = alloc("172.20.5.0/24", "172.20.5.254");
+        let err = cfg.validate_with(&a, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must be the first host of compute_cidr 172.20.5.0/24 (172.20.5.1)"),
+            "{err}"
+        );
+        cfg.validate_with(&alloc("172.20.5.0/24", "172.20.5.1"), &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_with_accepts_any_bridge_host_for_native_transport() {
+        let cfg = NetworkConfig {
+            transport: Transport::Native,
+            ..NetworkConfig::default()
+        };
+        cfg.validate_with(&alloc("172.20.5.0/24", "172.20.5.254"), &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_with_rejects_a_peer_listed_twice() {
+        let cfg = NetworkConfig::default();
+        let a = alloc("172.20.5.0/24", "172.20.5.1");
+        let first = peer(2, "172.20.6.0/24", "10.0.0.2");
+        let again = Peer {
+            compute_cidr: "172.20.7.0/24".parse().unwrap(),
+            underlay_address: "10.0.0.3".parse().unwrap(),
+            ..first.clone()
+        };
+        let err = cfg.validate_with(&a, &[first, again]).unwrap_err();
+        assert!(
+            matches!(&err, NetworkError::InvalidPeer { node_id, .. } if *node_id == uuid::Uuid::from_u128(2)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("more than once"), "{err}");
     }
 
     #[test]
