@@ -51,6 +51,7 @@ pub use manager::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
@@ -60,6 +61,11 @@ pub use manager::{
     BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
 };
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub use manager::{
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,

@@ -1485,6 +1485,7 @@ mod tests {
             monitor_id: fx.selected_monitor,
             display_name: "API".to_string(),
             group_name: None,
+            counts_unreachable: None,
         }]
     }
 
@@ -1972,6 +1973,7 @@ mod tests {
             monitor_id: fx.unselected_monitor,
             display_name: "Workers".to_string(),
             group_name: None,
+            counts_unreachable: None,
         });
         let page = create_page(&fx, selection).await;
         publish(&fx, page.id).await;
@@ -2127,6 +2129,7 @@ mod tests {
                 monitor_id: i32::MAX,
                 display_name: "Ghost".to_string(),
                 group_name: None,
+                counts_unreachable: None,
             }]),
         )
         .await
@@ -2146,6 +2149,7 @@ mod tests {
                         monitor_id: i32::MAX - i,
                         display_name: format!("Ghost {i}"),
                         group_name: None,
+                        counts_unreachable: None,
                     })
                     .collect(),
             ),
@@ -2236,11 +2240,13 @@ mod tests {
                 monitor_id: fx.selected_monitor,
                 display_name: "API".to_string(),
                 group_name: Some("Cloud".to_string()),
+                counts_unreachable: None,
             },
             StatusPageMonitorInput {
                 monitor_id: fx.other_project_monitor,
                 display_name: "Billing".to_string(),
                 group_name: Some("Cloud".to_string()),
+                counts_unreachable: None,
             },
         ]
     }

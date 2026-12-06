@@ -133,6 +133,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             UpdateIncidentUpdateVisibilityRequest,
             IncidentBucketedResponse,
             ProjectMonitorHealth,
+            temps_core::environment_address::ReachSummary,
+            temps_core::environment_address::ReachSummaryState,
             ProjectsMonitorHealthResponse,
             CreateStatusPageRequest,
             UpdateStatusPageRequest,
@@ -2866,6 +2868,155 @@ mod tests {
         .map(|p| p.status_code);
 
         assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_answers_401_without_credentials() {
+        use tower::ServiceExt;
+        let fx = build_fixture(|_| None).await;
+        let response = create_router::<TestAppState>()
+            .with_state(fx.app_state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/monitors-health/projects?project_ids={}",
+                        fx.project_id
+                    ))
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router is infallible");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_answers_403_without_access_to_the_project() {
+        let fx = build_fixture(denies_everything).await;
+        let rejection = get_projects_monitor_health(
+            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
+            State(fx.app_state.clone()),
+            Query(ProjectsHealthQuery {
+                project_ids: fx.project_id.to_string(),
+                environment_id: Some(fx.environment_id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a user outside the project's team is refused");
+        assert_eq!(rejection.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection
+                .body
+                .get("detail")
+                .and_then(|value| value.as_str()),
+            Some("You do not have access to all requested projects")
+        );
+    }
+
+    /// What reachability last said about one environment, and nothing about
+    /// any other: the list never asks it to judge.
+    struct JudgedOnce {
+        environment_id: i32,
+        reach: temps_core::environment_address::ReachSummary,
+    }
+
+    #[async_trait]
+    impl temps_core::environment_address::EnvironmentAddresses for JudgedOnce {
+        async fn address(
+            &self,
+            _project_id: i32,
+            _environment_id: i32,
+        ) -> Result<
+            temps_core::environment_address::EnvironmentAddress,
+            temps_core::environment_address::EnvironmentAddressError,
+        > {
+            panic!("a list must not judge an address per row")
+        }
+        fn cached(
+            &self,
+            environment_id: i32,
+        ) -> Option<temps_core::environment_address::EnvironmentAddress> {
+            (environment_id == self.environment_id).then(|| {
+                temps_core::environment_address::EnvironmentAddress {
+                    environment_id,
+                    primary: None,
+                    no_address_reason: None,
+                    warning: None,
+                    reach: Some(self.reach.clone()),
+                }
+            })
+        }
+        async fn deployment_completed(
+            &self,
+            _project_id: i32,
+            _environment_id: i32,
+        ) -> Option<temps_core::environment_address::ReachabilityWarning> {
+            None
+        }
+    }
+
+    async fn monitor_health_json(fx: &Fixture, environment_id: i32) -> serde_json::Value {
+        let response = get_projects_monitor_health(
+            RequireAuth(AuthContext::new_session(test_user(), Role::Admin)),
+            State(fx.app_state.clone()),
+            Query(ProjectsHealthQuery {
+                project_ids: fx.project_id.to_string(),
+                environment_id: Some(environment_id),
+            }),
+        )
+        .await
+        .map_err(|problem| problem.status_code)
+        .expect("an admin reads project health")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        json["projects"][fx.project_id.to_string()].clone()
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_says_whether_visitors_can_get_in_once_that_was_judged() {
+        use temps_core::environment_address::{
+            EnvironmentAddressSlot, ReachSummary, ReachSummaryState,
+        };
+        let fx = build_fixture(|_| None).await;
+
+        // Nothing judged the environment (and in a binary without the
+        // ingress plugin nothing ever does): the field is there, and null.
+        let before = monitor_health_json(&fx, fx.environment_id).await;
+        assert!(before["status"].is_string(), "{before}");
+        assert!(before["reachable"].is_null(), "{before}");
+
+        let slot = Arc::new(EnvironmentAddressSlot::new());
+        slot.set(Arc::new(JudgedOnce {
+            environment_id: fx.environment_id,
+            reach: ReachSummary {
+                state: ReachSummaryState::PartlyReachable,
+                reachable: 1,
+                total: 2,
+                reason: Some("shop.example.com has no DNS record.".to_string()),
+            },
+        }));
+        fx.app_state
+            .status_page_service
+            .monitor_service()
+            .attach_environment_addresses(slot);
+
+        let after = monitor_health_json(&fx, fx.environment_id).await;
+        // The monitor's own answer is untouched by it.
+        assert_eq!(after["status"], before["status"]);
+        assert_eq!(
+            after["reachable"],
+            serde_json::json!({
+                "state": "partly_reachable",
+                "reachable": 1,
+                "total": 2,
+                "reason": "shop.example.com has no DNS record.",
+            })
+        );
     }
 
     #[tokio::test]

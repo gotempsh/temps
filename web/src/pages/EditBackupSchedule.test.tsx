@@ -215,3 +215,15 @@ test('coverage cannot be changed before the attached databases have loaded', asy
   ).toBe(false)
   api.restore()
 })
+
+test('a custom schedule describes its cron field with the seconds-first format', async () => {
+  const { api } = mockSchedule({ schedule_expression: '0 15 3 * * MON' })
+  const { view } = await openEdit()
+
+  const cron = view.container.querySelector('#edit-custom-cron')!
+  const hint = view.getByText(/Six fields, seconds first/)
+  expect(hint.id).toBeTruthy()
+  expect(cron.getAttribute('aria-describedby')).toBe(hint.id)
+  expect(view.queryAllByText(/Use names such as SUN/)).toHaveLength(1)
+  api.restore()
+})

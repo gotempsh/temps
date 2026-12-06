@@ -312,12 +312,7 @@ const ON_DEMAND_STREAK_GAP_HOURS: i64 = 48;
 /// `*.example.com`). Mirrors the proxy certificate loader's `wildcard_for` so
 /// coverage decisions here match what a handshake would be served.
 fn wildcard_parent(host: &str) -> Option<String> {
-    let (_, parent) = host.split_once('.')?;
-    if parent.is_empty() {
-        None
-    } else {
-        Some(format!("*.{parent}"))
-    }
+    domains::wildcard_covering(host)
 }
 
 pub struct DomainService {

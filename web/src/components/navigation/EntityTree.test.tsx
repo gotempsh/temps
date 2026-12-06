@@ -204,11 +204,73 @@ describe('the tree', () => {
     const api = await view.findByRole('link', { name: /api/ })
     await waitFor(() => expect(api.textContent).toContain('Down'))
     const web = view.getByRole('link', { name: /web/ })
-    // Healthy is a dot, with its word for assistive technology only.
-    expect(within(web).getByText('Healthy').className).toBe('sr-only')
-    // A service nothing checks is not called healthy.
+    // Up is a dot, with its word for assistive technology only.
+    expect(within(web).getByText('Up').className).toBe('sr-only')
+    // A service nothing checks is not called up.
     const blog = view.getByRole('link', { name: /blog/ })
-    expect(blog.textContent).not.toMatch(/Healthy|Down/)
+    expect(blog.textContent).not.toMatch(/Up|Healthy|Down/)
+  })
+
+  test('a row says two things when visitors cannot get in: "Up · not reachable"', async () => {
+    const notReachable = { state: 'not_reachable', reachable: 0, total: 1 }
+    const { view } = renderAt('/projects', {
+      ...projects,
+      'GET /monitors-health/projects': () =>
+        jsonResponse({
+          projects: {
+            '4': {
+              project_id: 4,
+              status: 'operational',
+              reachable: notReachable,
+            },
+            '5': { project_id: 5, status: 'down', reachable: notReachable },
+            '9': {
+              project_id: 9,
+              status: 'operational',
+              reachable: { state: 'reachable', reachable: 1, total: 1 },
+            },
+          },
+        }),
+    })
+    const web = await view.findByRole('link', { name: /web/ })
+    await waitFor(() => expect(web.textContent).toContain('Up · not reachable'))
+    // Each status keeps its own colour: the app answers, the route is broken.
+    expect(within(web).getByText('Up').className).toContain('text-emerald')
+    expect(within(web).getByText('not reachable').className).toContain(
+      'text-red'
+    )
+    const api = view.getByRole('link', { name: /api/ })
+    expect(api.textContent).toContain('Down · not reachable')
+    expect(within(api).getByText('Down').className).toContain('text-red')
+    // Up and reachable: the quiet dot, nothing added.
+    const blog = view.getByRole('link', { name: /blog/ })
+    expect(within(blog).getByText('Up').className).toBe('sr-only')
+    expect(blog.textContent).not.toContain('reachable')
+  })
+
+  test('a folded project still says a route broke under services that are up', async () => {
+    window.localStorage.setItem(
+      TREE_FOLD_KEY,
+      JSON.stringify({ 'tree:project:3': false })
+    )
+    const { view } = renderAt('/projects', {
+      ...projects,
+      'GET /monitors-health/projects': () =>
+        jsonResponse({
+          projects: {
+            '4': {
+              project_id: 4,
+              status: 'operational',
+              reachable: { state: 'not_reachable', reachable: 0, total: 1 },
+            },
+            '5': { project_id: 5, status: 'operational' },
+          },
+        }),
+    })
+    const shop = await view.findByRole('link', { name: /Shop/ })
+    await waitFor(() =>
+      expect(shop.textContent).toContain('Up · not reachable')
+    )
   })
 
   test('a folded project says the worst of its services', async () => {
@@ -261,7 +323,8 @@ describe('where the user is', () => {
       'Logs',
       'Errors',
     ])
-    expect(titles[titles.length - 1]).toBe('Settings')
+    // Domains is always there, after Settings.
+    expect(titles.slice(-2)).toEqual(['Settings', 'Domains'])
     const logs = within(views).getByRole('link', { name: 'Logs' })
     expect(logs.getAttribute('aria-current')).toBe('page')
     expect(logs.getAttribute('data-active')).toBe('true')

@@ -78,7 +78,9 @@ test('every problem is reported on the same click', () => {
     const field = byId(view, id)
     expect(field.getAttribute('aria-invalid')).toBe('true')
     const described = field.getAttribute('aria-describedby')
-    expect(document.getElementById(described!)?.textContent).toBe(message)
+    // The error is named first; a field may also name its format hint.
+    const errorId = described!.split(' ')[0]
+    expect(document.getElementById(errorId)?.textContent).toBe(message)
   }
   expect(document.activeElement).toBe(byId(view, 'name'))
   api.restore()
@@ -185,5 +187,21 @@ test('"All databases" stays the default choice', () => {
   expect(
     view.getByLabelText('Control plane only').getAttribute('aria-checked')
   ).toBe('false')
+  api.restore()
+})
+
+test('a custom schedule shows the six-field, seconds-first format it needs', () => {
+  const api = mockSource()
+  const view = renderPage()
+
+  fireEvent.click(view.getByLabelText(/Custom/))
+
+  const cron = byId(view, 'custom-cron')
+  expect(cron.getAttribute('placeholder')?.split(' ')).toHaveLength(6)
+  const hint = view.getByText(/Six fields, seconds first/)
+  expect(cron.getAttribute('aria-describedby')).toContain(hint.id)
+  expect(hint.textContent).toContain('0 0 2 * * *')
+  // Said once, not again by an older paragraph under the field.
+  expect(view.queryAllByText(/Use names such as SUN/)).toHaveLength(1)
   api.restore()
 })

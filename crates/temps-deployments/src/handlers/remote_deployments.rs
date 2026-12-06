@@ -583,9 +583,7 @@ pub async fn deploy_from_uploaded_source(
     {
         rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
             .await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Job Creation Failed")
-            .with_detail(error.to_string()));
+        return Err(job_creation_problem(error.as_ref()));
     }
 
     if let Err(error) = state
@@ -1342,9 +1340,7 @@ pub async fn deploy_from_image(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -1580,9 +1576,7 @@ pub async fn deploy_from_static(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -2014,9 +2008,7 @@ pub async fn deploy_from_image_upload(
                 error!("Failed to update deployment status: {}", e);
             }
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -2891,8 +2883,47 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         )
 }
 
+/// The response for a deployment whose jobs could not be created: 409 when
+/// a linked service's node is lost (the operator has to bring the node back
+/// or replace the service; retrying changes nothing), 500 for anything else.
+fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
+    use crate::services::workflow_planner::WorkflowPlanningError;
+    match error.downcast_ref::<WorkflowPlanningError>() {
+        Some(WorkflowPlanningError::LinkedServiceNodeLost { .. }) => {
+            problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Linked Service Unavailable")
+                .with_detail(error.to_string())
+        }
+        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Job Creation Failed")
+            .with_detail(error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// CodeRabbit on #2287: a deploy refused because a linked service's node
+    /// is lost answers 409 with the planner's message, not 500.
+    #[test]
+    fn a_lost_linked_service_refuses_the_deploy_with_409() {
+        use crate::services::workflow_planner::WorkflowPlanningError;
+        let lost: anyhow::Error = WorkflowPlanningError::LinkedServiceNodeLost {
+            failed: 1,
+            details: "  • Service ID 11: node 'worker-4' is lost".to_string(),
+        }
+        .into();
+        let problem = job_creation_problem(lost.as_ref());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = format!("{problem:?}");
+        assert!(body.contains("worker-4"), "{body}");
+
+        let other = anyhow::anyhow!("database unavailable");
+        assert_eq!(
+            job_creation_problem(other.as_ref()).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     use super::*;
 
     fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {

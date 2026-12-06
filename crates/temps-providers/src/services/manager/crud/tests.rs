@@ -2976,3 +2976,32 @@ async fn validate_create_request_refuses_what_creation_would_without_writing() {
         "{disabled}"
     );
 }
+
+/// CodeRabbit on #2287: when one member's container failed to remove, the
+/// error replaced the deletion outcome, dropping the containers already
+/// recorded as left on offline nodes. The error names them too.
+#[test]
+fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
+    let deletion = ServiceDeletion {
+        orphaned_containers: vec![OrphanedServiceContainer {
+            node_id: 4,
+            node_name: "worker-4".to_string(),
+            container_name: "orders-ha-1".to_string(),
+            legacy_container_name: None,
+        }],
+        unrevoked_credential_project_ids: Vec::new(),
+    };
+    let reason = super::cleanup_failure_reason(
+        &["Failed to remove remote container 'orders-ha-2' on node 5: timeout".to_string()],
+        &deletion,
+    );
+    assert!(reason.contains("orders-ha-2"), "{reason}");
+    assert!(
+        reason.contains("'orders-ha-1' on node 'worker-4' (id 4)"),
+        "{reason}"
+    );
+    assert!(
+        !super::cleanup_failure_reason(&["x".to_string()], &ServiceDeletion::default())
+            .contains("offline")
+    );
+}

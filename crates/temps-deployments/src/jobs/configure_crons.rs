@@ -387,8 +387,29 @@ impl ConfigureCronsJob {
                 .await?;
                 Ok(None)
             }
-            Ok(TempsYamlLookup::Found { path, config }) => {
+            Ok(TempsYamlLookup::Found {
+                path,
+                config,
+                unknown_keys,
+            }) => {
                 self.log(format!("Found .temps.yaml at {:?}", path)).await?;
+                // Reported here only, the one job that reads the file on
+                // every deployment with a source tree. Never fails the job,
+                // not even when the warning cannot be written: the parsed
+                // configuration is still applied.
+                for unknown in &unknown_keys {
+                    if let Err(error) = self
+                        .log_at(LogLevel::Warning, unknown_key_warning(unknown))
+                        .await
+                    {
+                        tracing::warn!(
+                            key = %unknown.key,
+                            %error,
+                            "could not write the .temps.yaml unknown-key warning to the \
+                             deployment log"
+                        );
+                    }
+                }
                 Ok(Some(*config))
             }
             Err(error) => {
@@ -629,6 +650,15 @@ impl Default for ConfigureCronsJobBuilder {
     }
 }
 
+/// The deployment-log warning for a top-level `.temps.yaml` key that no
+/// setting reads.
+fn unknown_key_warning(unknown: &temps_core::UnknownConfigKey) -> String {
+    format!(
+        "⚠ .temps.yaml: {unknown}. Nothing under it was applied; the deployment \
+         continues"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,6 +776,40 @@ mod tests {
             .iter()
             .any(|e| e.message.starts_with("Found .temps.yaml")));
         assert!(entries.iter().all(|e| e.level != LogLevel::Warning));
+    }
+
+    /// The reported failure: `crons:` instead of `cron:` deployed without a
+    /// word and no cron ever ran. The deploy still succeeds, and its log
+    /// says which key was ignored and what it probably meant.
+    #[tokio::test]
+    async fn a_misspelt_cron_key_is_a_warning_naming_the_key_it_meant() {
+        let bundle = tempfile::tempdir().expect("bundle");
+        std::fs::write(
+            bundle.path().join(".temps.yaml"),
+            "crons:\n  - path: /api/tick\n    schedule: \"*/10 * * * *\"\n",
+        )
+        .unwrap();
+        let logs = tempfile::tempdir().expect("logs");
+        let log_service = Arc::new(LogService::new(logs.path().to_path_buf()));
+        let cron_service = Arc::new(MockCronConfigService::new());
+        let job = drop_job(cron_service.clone(), log_service.clone());
+
+        job.configure_crons(&bundle_output(bundle.path()))
+            .await
+            .expect("an unknown key never fails the deploy");
+
+        assert!(cron_service.get_captured_configs().is_empty());
+        let entries = job_log(&log_service).await;
+        let warning = entries
+            .iter()
+            .find(|e| e.level == LogLevel::Warning)
+            .expect("the deployment log carries a warning");
+        assert!(
+            warning.message.contains("`crons`")
+                && warning.message.contains("(did you mean `cron`?)"),
+            "{}",
+            warning.message
+        );
     }
 
     #[tokio::test]

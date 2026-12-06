@@ -258,7 +258,7 @@ impl ConfigureMetricAlertsJob {
                 .await?;
                 Ok(None)
             }
-            Ok(TempsYamlLookup::Found { path, config }) => {
+            Ok(TempsYamlLookup::Found { path, config, .. }) => {
                 self.log(format!("Found .temps.yaml at {:?}", path)).await?;
                 Ok(Some(*config))
             }
