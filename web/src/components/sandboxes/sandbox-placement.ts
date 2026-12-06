@@ -76,22 +76,52 @@ export function sortedIds(ids: readonly number[]): number[] {
 /**
  * What a node holds, by state: "2 running · 13 stopped". Stopped sandboxes
  * keep their files on the node but use no CPU or memory, so they are never
- * counted as running.
+ * counted as running. A server older than this console sends only the
+ * total (`live_sandboxes`), which includes stopped sandboxes: it is shown as
+ * a total, never as running.
  */
 export function sandboxCountLabel(
   node: Pick<
     PlacementNode,
     'running_sandboxes' | 'stopped_sandboxes' | 'hosted_sandboxes'
-  >
+  > &
+    Partial<Pick<PlacementNode, 'live_sandboxes'>>
 ): string {
-  const running = node.running_sandboxes
-  const stopped = node.stopped_sandboxes
+  const running = node.running_sandboxes as number | undefined
+  const stopped = node.stopped_sandboxes as number | undefined
+  if (typeof running !== 'number' || typeof stopped !== 'number')
+    return sandboxTotalLabel(node)
   const starting = Math.max(0, node.hosted_sandboxes - running - stopped)
   if (running + stopped + starting === 0) return 'No sandboxes'
   const parts = [`${running} running`]
   if (stopped > 0) parts.push(`${stopped} stopped`)
   if (starting > 0) parts.push(`${starting} starting`)
   return parts.join(' · ')
+}
+
+/**
+ * How many sandboxes are running on a node, for a node picker: "2 running",
+ * or the total ("3 sandboxes") from a server that does not split them.
+ */
+export function sandboxRunningLabel(
+  node: Pick<PlacementNode, 'running_sandboxes' | 'hosted_sandboxes'> &
+    Partial<Pick<PlacementNode, 'live_sandboxes'>>
+): string {
+  const running = node.running_sandboxes as number | undefined
+  return typeof running === 'number'
+    ? `${running} running`
+    : sandboxTotalLabel(node)
+}
+
+function sandboxTotalLabel(
+  node: Pick<PlacementNode, 'hosted_sandboxes'> &
+    Partial<Pick<PlacementNode, 'live_sandboxes'>>
+): string {
+  const total =
+    (node.hosted_sandboxes as number | undefined) ?? node.live_sandboxes
+  if (typeof total !== 'number') return 'Sandboxes unknown'
+  if (total === 0) return 'No sandboxes'
+  return total === 1 ? '1 sandbox' : `${total} sandboxes`
 }
 
 /**

@@ -25,6 +25,7 @@ import {
   placementFormDirty,
   placementFormValues,
   sandboxCountLabel,
+  sandboxRunningLabel,
 } from './sandbox-placement'
 
 const controlPlane: PlacementNode = {
@@ -455,6 +456,20 @@ describe('sandbox count label', () => {
     expect(count(1, 0, 1)).toBe('1 running')
     expect(count(1, 0, 2)).toBe('1 running · 1 starting')
     expect(count(0, 0, 0)).toBe('No sandboxes')
+  })
+
+  test('a total from an older server is shown as a total, never as running', () => {
+    // Such a response has only live_sandboxes, which counts stopped ones too.
+    const older = (live: number) =>
+      ({ live_sandboxes: live }) as unknown as PlacementNode
+    expect(sandboxCountLabel(older(15))).toBe('15 sandboxes')
+    expect(sandboxCountLabel(older(1))).toBe('1 sandbox')
+    expect(sandboxCountLabel(older(0))).toBe('No sandboxes')
+    expect(sandboxRunningLabel(older(15))).toBe('15 sandboxes')
+    expect(sandboxRunningLabel(older(15))).not.toContain('running')
+    expect(sandboxRunningLabel({ ...worker, running_sandboxes: 2 })).toBe(
+      '2 running'
+    )
   })
 })
 
