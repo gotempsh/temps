@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -1161,7 +1162,14 @@ impl ExternalServiceManager {
     /// containers and volumes, through the node's agent for a service on a
     /// worker. An imported service is only forgotten; its container is the
     /// operator's.
-    pub async fn delete_service(&self, service_id: i32) -> Result<(), ExternalServiceError> {
+    ///
+    /// A container on a node that is offline is not waited for: the service
+    /// is deleted all the same and the container is returned as orphaned
+    /// (it is still on that host if the host exists).
+    pub async fn delete_service(
+        &self,
+        service_id: i32,
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
         self.delete_service_inner(service_id, None).await
     }
 
@@ -1193,7 +1201,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         authorized_project_ids: &[i32],
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
         self.delete_service_inner(service_id, Some(authorized_project_ids.to_vec()))
             .await
     }
@@ -1223,7 +1231,8 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         authorized_project_ids: Option<Vec<i32>>,
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
+        let mut deletion = ServiceDeletion::default();
         // Get service to check if it exists
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
@@ -1259,14 +1268,48 @@ impl ExternalServiceManager {
         // access. Checked again under the row lock below.
         Self::refuse_active_restore(self.db.as_ref(), &service.name, service_id).await?;
 
+        // Every node the deletion touches is resolved first, so a failed
+        // lookup leaves the service intact and the delete retryable.
+        let members = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?;
+        let lost_nodes = self
+            .lost_nodes(
+                service
+                    .node_id
+                    .into_iter()
+                    .chain(members.iter().filter_map(|member| member.node_id)),
+            )
+            .await?;
+        let service_node_lost = service
+            .node_id
+            .and_then(|node_id| lost_nodes.get(&node_id).cloned());
+
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
         // removed. Revocation is not undone when a later step fails, but it
         // is not lost either: a project still linked gets credentials again
         // the next time its environments resolve their runtime variables
         // (its next deployment), and deleting again revokes and finishes.
+        //
+        // On an offline node the agent cannot revoke anything. The
+        // credentials exist only in the service's container there, which is
+        // recorded as orphaned below, so they are left with it.
+        let revocation_skipped = match &service_node_lost {
+            Some(_) if !linked_projects.is_empty() => {
+                self.managed_s3_revocation_needs_agent(&service).await?
+            }
+            _ => false,
+        };
         let mut revoked = Vec::new();
         for link in &linked_projects {
+            if revocation_skipped {
+                deletion
+                    .unrevoked_credential_project_ids
+                    .push(link.project_id);
+                continue;
+            }
             if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
                 return Err(ExternalServiceError::InternalError {
                     reason: partial_revocation_reason(
@@ -1280,11 +1323,21 @@ impl ExternalServiceManager {
             revoked.push(link.project_id);
         }
 
-        // Load cluster members BEFORE deleting DB records (needed for container cleanup)
-        let members = service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .all(self.db.as_ref())
-            .await?;
+        if let Some(lost) = &service_node_lost {
+            if !deletion.unrevoked_credential_project_ids.is_empty() {
+                warn!(
+                    service_id,
+                    node_id = lost.node_id,
+                    node_name = %lost.node_name,
+                    projects = ?deletion.unrevoked_credential_project_ids,
+                    "Node is offline; the linked projects' storage credentials were not revoked \
+                     and stay valid only against the service's orphaned container there"
+                );
+            }
+        }
+
+        // Cluster members were loaded above, before any record is deleted
+        // (needed for container cleanup).
         let is_cluster = !members.is_empty();
 
         // Fetch parameters BEFORE deleting the DB row -- they're needed below to
@@ -1301,6 +1354,26 @@ impl ExternalServiceManager {
             .is_none()
             .then(|| imported_container_name(&parameters))
             .flatten();
+
+        // What a standalone service leaves on its lost node, named before
+        // anything is deleted so a failure here leaves the delete retryable.
+        let lost_container = match &service_node_lost {
+            Some(lost) if !is_cluster && imported_container.is_none() => {
+                let (container_name, legacy_container_name) = expected_remote_container_name(
+                    service_id,
+                    &service.name,
+                    service_type_enum,
+                    &parameters,
+                )?;
+                Some(OrphanedServiceContainer {
+                    node_id: lost.node_id,
+                    node_name: lost.node_name.clone(),
+                    container_name,
+                    legacy_container_name,
+                })
+            }
+            _ => None,
+        };
 
         // Delete from database first
         self.db
@@ -1453,6 +1526,26 @@ impl ExternalServiceManager {
 
             for member in &members {
                 if let Some(node_id) = member.node_id {
+                    // An offline node's agent would only time out: record
+                    // the member's container as left on it instead.
+                    if let Some(lost) = lost_nodes.get(&node_id).cloned() {
+                        warn!(
+                            service_id,
+                            member_id = member.id,
+                            node_id,
+                            node_name = %lost.node_name,
+                            container = %member.container_name,
+                            "Node is offline; not removing the cluster member's container, \
+                             recording it as orphaned"
+                        );
+                        deletion.orphaned_containers.push(OrphanedServiceContainer {
+                            node_id,
+                            node_name: lost.node_name,
+                            container_name: member.container_name.clone(),
+                            legacy_container_name: None,
+                        });
+                        continue;
+                    }
                     match self.get_remote_client(node_id).await {
                         Ok(client) => {
                             if let Err(e) = client.remove_service(&member.container_name).await {
@@ -1522,11 +1615,7 @@ impl ExternalServiceManager {
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,
-                    reason: format!(
-                        "Service deleted from database but {} container(s) failed to remove: {}",
-                        errors.len(),
-                        errors.join("; ")
-                    ),
+                    reason: cleanup_failure_reason(&errors, &deletion),
                 });
             }
         } else {
@@ -1538,6 +1627,18 @@ impl ExternalServiceManager {
                     container,
                     "Deregistered imported service; its container and volumes belong to the operator and were left in place"
                 );
+            } else if let Some(orphan) = lost_container {
+                // The node is offline: its agent would only time out after
+                // the record is already gone. Record what is left there.
+                warn!(
+                    service_id,
+                    node_id = orphan.node_id,
+                    node_name = %orphan.node_name,
+                    container = %orphan,
+                    "Node is offline; deleted the service without removing its container, \
+                     recording it as orphaned"
+                );
+                deletion.orphaned_containers.push(orphan);
             } else if let Some(node_id) = service.node_id {
                 let client = self.get_remote_client(node_id).await?;
                 let container_name = self
@@ -1621,7 +1722,7 @@ impl ExternalServiceManager {
             }
         }
 
-        Ok(())
+        Ok(deletion)
     }
 
     pub(super) async fn get_service_info(
@@ -1806,6 +1907,30 @@ fn partial_revocation_reason(
     format!(
         "Could not revoke the storage credentials of project {failed_project} on service {service_id}, so the service and its links were not deleted. {affected}; revoked credentials come back on a project's next deployment. Make sure the service is running and reachable, then delete again: {error}"
     )
+}
+
+/// Why a deletion whose records are gone failed to remove some
+/// containers. It names what was left on offline nodes as well: the error
+/// replaces the [`ServiceDeletion`] that would have carried them, and a
+/// retry cannot find the deleted service again.
+fn cleanup_failure_reason(errors: &[String], deletion: &ServiceDeletion) -> String {
+    let mut reason = format!(
+        "Service deleted from database but {} container(s) failed to remove: {}",
+        errors.len(),
+        errors.join("; ")
+    );
+    if !deletion.orphaned_containers.is_empty() {
+        let orphaned: Vec<String> = deletion
+            .orphaned_containers
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        reason.push_str(&format!(
+            "; also left on offline nodes (remove them there if those hosts return): {}",
+            orphaned.join("; ")
+        ));
+    }
+    reason
 }
 
 #[cfg(test)]
