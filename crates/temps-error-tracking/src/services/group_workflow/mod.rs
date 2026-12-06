@@ -16,6 +16,8 @@ use super::types::ErrorTrackingError;
 
 pub mod activity;
 pub mod assignee;
+/// Resolving issues without events for a project's window.
+pub mod auto_resolve;
 pub mod count_event;
 pub mod ignore;
 pub mod merge;
@@ -28,6 +30,8 @@ pub mod short_id;
 mod activity_tests;
 #[cfg(test)]
 mod assignee_tests;
+#[cfg(test)]
+mod auto_resolve_tests;
 #[cfg(test)]
 mod ignore_tests;
 #[cfg(test)]
@@ -45,6 +49,9 @@ pub use activity::{ActivityDetails, ActivityEntry, ActivityKind, ActivityPage, M
 pub use assignee::{
     Assignee, AssigneeCandidates, AssigneeFilter, AssignmentOutcome, AssignmentRecipient,
     GroupAssignee, MAX_ASSIGNEE_OPTIONS,
+};
+pub use auto_resolve::{
+    AutoResolveRun, AutoResolveSetting, MAX_AUTO_RESOLVE_HOURS, MIN_AUTO_RESOLVE_HOURS,
 };
 pub use ignore::{IgnoreConditions, MAX_IGNORE_EVENT_COUNT, MAX_IGNORE_USER_COUNT};
 pub use merge::{

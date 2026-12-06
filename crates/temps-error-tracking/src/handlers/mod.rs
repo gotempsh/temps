@@ -7,6 +7,8 @@ pub mod assignee_handler;
 /// Attachments of events and feedback (ADR 111, D4).
 pub mod attachment_handler;
 pub mod audit;
+/// A project's auto-resolve setting.
+pub mod auto_resolve_handler;
 pub mod group_workflow_handler;
 pub mod handler;
 pub mod inbound_filter_handler;

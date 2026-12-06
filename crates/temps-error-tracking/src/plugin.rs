@@ -111,6 +111,34 @@ impl ErrorTrackingPlugin {
         }
     }
 
+    /// Resolve inactive issues of the projects that turned auto-resolve on,
+    /// every [`AUTO_RESOLVE_INTERVAL`]. A failed pass is logged and retried
+    /// on the next tick.
+    ///
+    /// [`AUTO_RESOLVE_INTERVAL`]: crate::services::group_workflow::auto_resolve::AUTO_RESOLVE_INTERVAL
+    async fn auto_resolve_loop(tracking: Arc<ErrorTrackingService>) {
+        let mut interval = tokio::time::interval(
+            crate::services::group_workflow::auto_resolve::AUTO_RESOLVE_INTERVAL,
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick fires at once; let the server finish starting.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match tracking.workflow.run_auto_resolve().await {
+                Ok(run) if !run.resolved.is_empty() => tracing::info!(
+                    projects = run.projects,
+                    resolved = run.resolved.len(),
+                    "auto-resolved inactive error groups"
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!("auto-resolve pass over error groups failed: {error}")
+                }
+            }
+        }
+    }
+
     /// Periodically clean up old alert fire records
     async fn cleanup_loop(
         alert_service: Arc<ErrorAlertService>,
@@ -472,6 +500,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 tokio::spawn(async move {
                     Self::cleanup_loop(alert_service_for_cleanup, tracking_for_cleanup).await;
                 });
+
+                let tracking_for_auto_resolve = error_tracking_service.clone();
+                tokio::spawn(async move {
+                    Self::auto_resolve_loop(tracking_for_auto_resolve).await;
+                });
             }
 
             tracing::debug!(
@@ -735,6 +768,9 @@ impl TempsPlugin for ErrorTrackingPlugin {
             <crate::handlers::inbound_filter_handler::InboundFilterApiDoc as OpenApiTrait>::openapi(
             ),
         );
+        schema.merge(
+            <crate::handlers::auto_resolve_handler::AutoResolveApiDoc as OpenApiTrait>::openapi(),
+        );
         schema
             .merge(<crate::handlers::assignee_handler::AssigneeApiDoc as OpenApiTrait>::openapi());
         schema
@@ -831,6 +867,7 @@ mod tests {
             "/projects/{project_id}/error-groups/bulk",
             "/projects/{project_id}/error-inbound-filters",
             "/projects/{project_id}/error-inbound-filters/{filter_id}",
+            "/projects/{project_id}/error-auto-resolve",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

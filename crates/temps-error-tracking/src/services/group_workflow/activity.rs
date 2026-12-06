@@ -42,6 +42,8 @@ pub enum ActivityKind {
     IssueUnlinked,
     /// A pushed commit's message ("Fixes SLUG-12") resolved the group.
     ResolvedByCommit,
+    /// The group had no event for the project's auto-resolve window.
+    AutoResolved,
 }
 
 impl ActivityKind {
@@ -57,6 +59,7 @@ impl ActivityKind {
             Self::IssueLinked => "issue_linked",
             Self::IssueUnlinked => "issue_unlinked",
             Self::ResolvedByCommit => "resolved_by_commit",
+            Self::AutoResolved => "auto_resolved",
         }
     }
 
@@ -72,6 +75,7 @@ impl ActivityKind {
             "issue_linked" => Self::IssueLinked,
             "issue_unlinked" => Self::IssueUnlinked,
             "resolved_by_commit" => Self::ResolvedByCommit,
+            "auto_resolved" => Self::AutoResolved,
             _ => return None,
         })
     }
@@ -122,6 +126,9 @@ pub struct ActivityDetails {
     /// `resolved_by_commit`: the short ID the message named (`SLUG-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_id: Option<String>,
+    /// `auto_resolved`: the window, in hours without an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_hours: Option<i32>,
 }
 
 /// One entry of a group's activity log.
