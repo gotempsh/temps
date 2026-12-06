@@ -181,7 +181,7 @@ impl LoadBalancer {
         // If project didn't have explicit config, check global settings
         let headers_config = if !project_has_explicit_config && headers_config.is_none() {
             debug!("No explicit project-level security headers, checking global settings");
-            match self.config_service.get_settings().await {
+            match self.config_service.settings().await {
                 Ok(settings) => {
                     let headers = &settings.security_headers;
                     if !headers.enabled {
