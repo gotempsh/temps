@@ -359,6 +359,10 @@ pub struct NodeEndpointSlot {
     /// policy, so while this holds the forwarder serves nothing, whatever
     /// endpoints it was last given.
     policy_enforced: watch::Sender<bool>,
+    /// The value of `policy_enforced` the forwarder has carried out: for
+    /// `true`, its listeners have stopped and every connection through them
+    /// has finished.
+    policy_applied: watch::Sender<bool>,
 }
 
 impl Default for NodeEndpointSlot {
@@ -367,6 +371,7 @@ impl Default for NodeEndpointSlot {
             state: watch::Sender::new(EndpointState::Pending),
             listening: Arc::new(Mutex::new(BTreeSet::new())),
             policy_enforced: watch::Sender::new(false),
+            policy_applied: watch::Sender::new(false),
         }
     }
 }
@@ -403,19 +408,23 @@ impl NodeEndpointSlot {
         *self.policy_enforced.borrow()
     }
 
-    /// Wait up to `max_wait` until the forwarder listens on nothing (its
-    /// listeners, and the connections through them, are closed). True once
-    /// it does; at once where no forwarder runs.
+    /// Wait up to `max_wait` until the forwarder has carried out
+    /// [`Self::set_policy_enforced`]`(true)`: it accepts nothing and every
+    /// connection it forwarded has finished. True once it has, or at once
+    /// where no forwarder serves; false on timeout.
     pub async fn wait_closed(&self, max_wait: Duration) -> bool {
-        let closed = || {
-            self.listening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        };
+        let mut applied = self.policy_applied.subscribe();
+        let mut state = self.state.subscribe();
         tokio::time::timeout(max_wait, async {
-            while !closed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let serving = matches!(*state.borrow_and_update(), EndpointState::Served(_));
+                if !serving || *applied.borrow_and_update() {
+                    return;
+                }
+                tokio::select! {
+                    changed = applied.changed() => if changed.is_err() { return },
+                    changed = state.changed() => if changed.is_err() { return },
+                }
             }
         })
         .await
@@ -684,7 +693,23 @@ impl Drop for AbortOnDrop {
 struct Listener {
     port: u16,
     upstream: watch::Sender<Option<Upstream>>,
-    _accept: AbortOnDrop,
+    /// Tells the accept loop to stop and finish every connection.
+    stop: watch::Sender<bool>,
+    accept: AbortOnDrop,
+}
+
+impl Listener {
+    /// Stop accepting, and return once every connection it forwarded has
+    /// finished.
+    async fn close(mut self) {
+        self.stop.send_replace(true);
+        let handle = &mut self.accept.0;
+        if let Err(error) = handle.await {
+            if !error.is_cancelled() {
+                warn!(port = self.port, error = %error, "Primary endpoint listener ended abnormally");
+            }
+        }
+    }
 }
 
 struct Limits {
@@ -712,11 +737,18 @@ async fn manage(
         let policy_enforced = enforced
             .as_mut()
             .is_some_and(|enforced| *enforced.borrow_and_update());
-        let wanted = if policy_enforced { Vec::new() } else { given };
-        reconcile_listeners(listen, &wanted, &mut listeners, &mut bind_failures, &limits);
+        if policy_enforced {
+            for (_, listener) in listeners.drain() {
+                listener.close().await;
+            }
+            bind_failures.clear();
+        } else {
+            reconcile_listeners(listen, &given, &mut listeners, &mut bind_failures, &limits);
+        }
         let retry = !bind_failures.is_empty();
         if let Some(slot) = &slot {
             slot.set_listening(listeners.values().map(|listener| listener.port));
+            slot.policy_applied.send_replace(policy_enforced);
         }
         tokio::select! {
             changed = endpoints.changed() => {
@@ -781,10 +813,12 @@ fn reconcile_listeners(
         match bind(address) {
             Ok(listener) => {
                 let (upstream, receiver) = watch::channel(endpoint.upstream.clone());
+                let (stop, stopped) = watch::channel(false);
                 let accept = tokio::spawn(accept_loop(
                     listener,
                     endpoint.service_id,
                     receiver,
+                    stopped,
                     limits.clone(),
                 ));
                 listeners.insert(
@@ -792,7 +826,8 @@ fn reconcile_listeners(
                     Listener {
                         port: endpoint.listen_port,
                         upstream,
-                        _accept: AbortOnDrop(accept),
+                        stop,
+                        accept: AbortOnDrop(accept),
                     },
                 );
                 if bind_failures.remove(&endpoint.service_id).is_some() {
@@ -837,11 +872,19 @@ async fn accept_loop(
     listener: TcpListener,
     service_id: i32,
     upstream: watch::Receiver<Option<Upstream>>,
+    mut stop: watch::Receiver<bool>,
     limits: Arc<Limits>,
 ) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            // Only `close` sends, and only `true`; a closed channel (the
+            // listener dropped) aborts this task instead.
+            Ok(()) = stop.changed() => {
+                drop(listener);
+                connections.shutdown().await;
+                return;
+            }
             accepted = listener.accept() => match accepted {
                 Ok((client, peer)) => match limits.permits.clone().try_acquire_owned() {
                     Ok(permit) => {

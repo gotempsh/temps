@@ -317,8 +317,10 @@ async fn enforcing_network_policy_closes_the_endpoints_whatever_the_node_was_giv
         slot.wait_closed(Duration::from_secs(5)).await,
         "the forwarder closes within 5s"
     );
+    // Acknowledged only once the connection has finished: it is already
+    // closed, not about to be.
     assert!(slot.listening_ports().is_empty());
-    assert!(closed_within(&mut open, Duration::from_secs(2)).await);
+    assert!(closed_within(&mut open, Duration::from_millis(50)).await);
     assert!(
         TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
@@ -331,6 +333,22 @@ async fn enforcing_network_policy_closes_the_endpoints_whatever_the_node_was_giv
     assert_eq!(greeting(&mut again).await, "node-1");
     assert!(slot.listens_on(port));
     task.abort();
+}
+
+/// A node that serves the endpoints but whose forwarder does not carry the
+/// change out in time is reported as not closed; one that serves nothing
+/// has nothing to close.
+#[tokio::test]
+async fn waiting_for_the_endpoints_to_close_times_out_or_returns_at_once() {
+    let slot = NodeEndpointSlot::new();
+    slot.publish(EndpointState::Served(loopback()));
+    slot.set_policy_enforced(true);
+    assert!(!slot.wait_closed(Duration::from_millis(50)).await);
+
+    let idle = NodeEndpointSlot::new();
+    idle.publish(EndpointState::NotServed);
+    idle.set_policy_enforced(true);
+    assert!(idle.wait_closed(Duration::from_millis(50)).await);
 }
 
 #[test]

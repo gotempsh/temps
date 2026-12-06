@@ -322,8 +322,9 @@ impl PolicySource for AgentPolicySource {
                 warn!(
                     node = %self.node,
                     wait_secs = ENDPOINT_CLOSE_WAIT.as_secs(),
-                    "PostgreSQL HA primary endpoints did not close in time before enforcing \
-                     network policy; they close as soon as the forwarder runs again"
+                    "PostgreSQL HA primary endpoints did not finish closing before enforcing \
+                     network policy; enforcing anyway, since failing the pass would leave every \
+                     workload on this node unfiltered, and the endpoints stay closed"
                 );
             }
         }
