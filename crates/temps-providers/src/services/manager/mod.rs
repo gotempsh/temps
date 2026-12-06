@@ -32,6 +32,7 @@ mod persistence;
 mod project_links;
 mod readiness;
 mod remote;
+mod restore_network;
 mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
@@ -53,6 +54,7 @@ pub use member_watch::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use restore_network::{routes_via, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,

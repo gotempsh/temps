@@ -1897,3 +1897,203 @@ mod env_override_tests {
             .contains("PG*"));
     }
 }
+
+/// What the restore asked of its network, and the state of the container
+/// each time it did.
+#[derive(Default)]
+struct RecordingRestoreNetwork {
+    calls: tokio::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    docker: Option<Arc<Docker>>,
+    refuse: Option<String>,
+}
+
+impl RecordingRestoreNetwork {
+    async fn record(&self, step: &str, container: &str) -> std::result::Result<(), String> {
+        let state = match &self.docker {
+            Some(docker) => docker
+                .inspect_container(
+                    container,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
+                .await
+                .ok()
+                .and_then(|c| c.state)
+                .and_then(|s| s.status)
+                .map(|s| s.to_string()),
+            None => None,
+        };
+        self.calls
+            .lock()
+            .await
+            .push((step.to_string(), container.to_string(), state));
+        match &self.refuse {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn steps(&self) -> Vec<(String, String, Option<String>)> {
+        self.calls.lock().await.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::externalsvc::RestoreContainerNetwork for RecordingRestoreNetwork {
+    async fn attach(&self, container: &str) -> std::result::Result<(), String> {
+        self.record("attach", container).await
+    }
+
+    async fn await_routes(&self, container: &str) -> std::result::Result<(), String> {
+        self.record("await_routes", container).await
+    }
+}
+
+fn unreachable_docker_service(name: &str) -> PostgresService {
+    PostgresService::new(
+        name.to_string(),
+        Arc::new(
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .unwrap(),
+        ),
+    )
+}
+
+/// Inside a restore with a network every container joins it; outside one,
+/// or once the restore ended, nothing is asked of any network.
+#[tokio::test]
+async fn a_restore_network_is_joined_only_during_its_restore() {
+    let service = unreachable_docker_service("restore-network-scope");
+    let network = Arc::new(RecordingRestoreNetwork::default());
+
+    service
+        .join_restore_network("postgres-before")
+        .await
+        .expect("no network outside a restore");
+    let joined = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.join_restore_network("postgres-during"),
+        )
+        .await;
+    joined.expect("the network accepted the container");
+    service
+        .join_restore_network("postgres-after")
+        .await
+        .expect("the network is forgotten when the restore ends");
+
+    let steps: Vec<_> = network
+        .steps()
+        .await
+        .into_iter()
+        .map(|(step, container, _)| (step, container))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("attach".to_string(), "postgres-during".to_string()),
+            ("await_routes".to_string(), "postgres-during".to_string()),
+        ]
+    );
+}
+
+/// A container that cannot join fails the restore with the container and
+/// the reason, and the network is still forgotten afterwards.
+#[tokio::test]
+async fn a_container_that_cannot_join_fails_the_restore_saying_why() {
+    let service = unreachable_docker_service("restore-network-refused");
+    let network = Arc::new(RecordingRestoreNetwork {
+        refuse: Some("the overlay network 'temps0' is not set up on this host".to_string()),
+        ..Default::default()
+    });
+
+    let error = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.attach_restore_network("postgres-copy"),
+        )
+        .await
+        .expect_err("the attach was refused");
+
+    let message = error.to_string();
+    assert!(message.contains("postgres-copy"), "{message}");
+    assert!(message.contains("overlay network"), "{message}");
+    assert!(message.contains("is not set up on this host"), "{message}");
+    service
+        .attach_restore_network("postgres-copy")
+        .await
+        .expect("forgotten after a failed restore too");
+    assert_eq!(network.steps().await.len(), 1);
+}
+
+/// Reported: the container a new-service restore created on the control
+/// plane was never attached to the overlay, so it could not reach the
+/// backup's store on a worker. It is attached once created and before it
+/// starts (a container rebuilt after the data swap starts straight into
+/// recovery, which fetches WAL from the store), and the restore waits for
+/// its routes once it runs.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_restore_container_joins_its_network_before_it_starts() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-net-{}", &suffix[..8]), docker.clone());
+    let network = Arc::new(RecordingRestoreNetwork {
+        docker: Some(docker.clone()),
+        ..Default::default()
+    });
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let created = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.init(config),
+        )
+        .await;
+    let steps = network.steps().await;
+    let container = service.get_container_name();
+    let _ = service.remove().await;
+    created.expect("the restore's container is created");
+
+    assert_eq!(
+        steps,
+        vec![
+            (
+                "attach".to_string(),
+                container.clone(),
+                Some("created".to_string())
+            ),
+            (
+                "await_routes".to_string(),
+                container,
+                Some("running".to_string())
+            ),
+        ],
+        "attached while created, routes awaited once running"
+    );
+}

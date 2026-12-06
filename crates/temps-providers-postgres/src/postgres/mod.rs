@@ -55,6 +55,11 @@ pub struct PostgresService {
     /// agent's: a recreate rebuilds the running container from its own
     /// inspected specification instead of the provider's control-plane one.
     node: Option<NodeRecreate>,
+    /// The networks the containers of the restore in progress join, besides
+    /// the host's bridge ([`crate::externalsvc::RestoreContainerNetwork`]).
+    /// `None` outside a restore, and for a restore whose store the bridge
+    /// reaches.
+    restore_network: Arc<RwLock<Option<Arc<dyn crate::externalsvc::RestoreContainerNetwork>>>>,
 }
 
 impl PostgresService {
@@ -65,6 +70,7 @@ impl PostgresService {
             resource_limits: Arc::new(RwLock::new(ServiceResourceLimits::default())),
             docker,
             node: None,
+            restore_network: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -73,6 +79,65 @@ impl PostgresService {
     pub fn on_node(mut self, node: NodeRecreate) -> Self {
         self.node = Some(node);
         self
+    }
+
+    /// Run `restore` with every container this service creates meanwhile
+    /// joining `network` ([`Self::join_restore_network`]). The instance is
+    /// shared with the service's other operations, so the network is
+    /// forgotten when the restore ends, whatever its outcome.
+    pub(crate) async fn with_restore_network<T>(
+        &self,
+        network: Option<Arc<dyn crate::externalsvc::RestoreContainerNetwork>>,
+        restore: impl std::future::Future<Output = T>,
+    ) -> T {
+        if network.is_none() {
+            return restore.await;
+        }
+        *self.restore_network.write().await = network;
+        let outcome = restore.await;
+        *self.restore_network.write().await = None;
+        outcome
+    }
+
+    /// Attach `container` to the restore's network before it starts
+    /// ([`crate::externalsvc::RestoreContainerNetwork::attach`]). Nothing to
+    /// do outside a restore that needs one.
+    pub(crate) async fn attach_restore_network(&self, container: &str) -> Result<()> {
+        let Some(network) = self.restore_network.read().await.clone() else {
+            return Ok(());
+        };
+        network
+            .attach(container)
+            .await
+            .map_err(|reason| self.restore_network_error(container, &reason))
+    }
+
+    /// Wait until the running `container` routes over the restore's network
+    /// ([`crate::externalsvc::RestoreContainerNetwork::await_routes`]).
+    pub(crate) async fn await_restore_routes(&self, container: &str) -> Result<()> {
+        let Some(network) = self.restore_network.read().await.clone() else {
+            return Ok(());
+        };
+        network
+            .await_routes(container)
+            .await
+            .map_err(|reason| self.restore_network_error(container, &reason))
+    }
+
+    /// Both steps, for a container that already runs.
+    pub(crate) async fn join_restore_network(&self, container: &str) -> Result<()> {
+        self.attach_restore_network(container).await?;
+        self.await_restore_routes(container).await
+    }
+
+    fn restore_network_error(&self, container: &str, reason: &str) -> EngineError {
+        EngineError::failed(
+            &self.name,
+            format!(
+                "the restore's container '{container}' cannot reach the backup's store over \
+                 the overlay network: {reason}"
+            ),
+        )
     }
 }
 

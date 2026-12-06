@@ -578,6 +578,11 @@ impl PostgresService {
             }
         };
 
+        // A restore whose store is on another node: the container joins the
+        // overlay before it starts, as a container rebuilt after the data
+        // swap starts straight into recovery, which fetches WAL from there.
+        self.attach_restore_network(&container_name).await?;
+
         docker
             .start_container(
                 &container_id,
@@ -590,6 +595,7 @@ impl PostgresService {
                     format!("Failed to start PostgreSQL container: {}", e),
                 )
             })?;
+        self.await_restore_routes(&container_name).await?;
 
         // Wait for container to be healthy
         self.wait_for_container_health(docker, &container_id)

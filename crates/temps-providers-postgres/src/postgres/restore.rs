@@ -778,6 +778,13 @@ impl PostgresService {
         // it always did.
         walg_env.extend(s3_credentials.session_token_env());
 
+        // A store on another node is reached over the overlay: the
+        // container this restore runs in joins it, as a managed container
+        // does, before anything in it reads the store. A no-op when it is
+        // already on it (the container a new-service restore created joined
+        // when it was created) or when the bridge reaches the store.
+        self.join_restore_network(&container_name).await?;
+
         // Resolve S3 endpoint for use inside the Docker container.
         let resolved_endpoint = s3_credentials
             .resolve_endpoint_for_container(&self.docker, &container_name)

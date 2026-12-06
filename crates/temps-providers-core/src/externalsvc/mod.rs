@@ -1046,6 +1046,32 @@ pub struct RestoreContext<'a> {
     /// Whether the restore sets the configured login inside the restored
     /// data. Only physical PostgreSQL restores act on it.
     pub restored_login: RestoredLogin,
+    /// Networks a container the restore creates on this host must join
+    /// before it reads the backup, besides the host's own bridge: set when
+    /// the store is on another node and reached over the overlay, as the
+    /// control plane's managed containers reach it. `None` when the store
+    /// is reachable from the bridge alone.
+    pub container_network: Option<std::sync::Arc<dyn RestoreContainerNetwork>>,
+}
+
+/// Puts a container a restore uses on this host on the networks it needs to
+/// reach the backup's store (ADR 059 overlay), as a managed service's
+/// container is once it is created.
+///
+/// A container on the host's bridge alone resolves the store's overlay name
+/// but has no route to another node's overlay subnet. Engines call
+/// [`Self::attach`] on every container they create for a restore before
+/// starting it, including one rebuilt after the data swap (it starts straight
+/// into recovery, which fetches WAL from the store), then
+/// [`Self::await_routes`] once it runs, before anything in it reads the store.
+#[async_trait]
+pub trait RestoreContainerNetwork: Send + Sync {
+    /// Attach `container`, created or running. A container already attached
+    /// is left as it is.
+    async fn attach(&self, container: &str) -> std::result::Result<(), String>;
+
+    /// Return once the running `container` routes to the overlay's peers.
+    async fn await_routes(&self, container: &str) -> std::result::Result<(), String>;
 }
 
 /// Returned by [`RestoreGate::begin_target_writes`] when a cancellation won

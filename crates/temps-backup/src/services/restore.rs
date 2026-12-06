@@ -3666,20 +3666,26 @@ async fn run_restore_inner(
     // on a worker is reached by its overlay name, as the service's backups
     // reach it, not by the worker's address, which the mesh lockdown drops
     // from containers.
-    let container_endpoint =
+    // That container must then be on the overlay, as a managed container
+    // here is, or it resolves the store's name with no route to it.
+    let (container_endpoint, container_network) =
         if walg_restore_in_container_here(&target_service, &backup_model.s3_location, &mode) {
-            mgr.container_s3_endpoint(&s3_source, None)
+            let reach = mgr
+                .container_s3_endpoint(&s3_source, None)
                 .await
                 .map_err(|error| RestoreError::ExternalService {
                     reason: format!(
-                    "could not work out how service {} ('{}') reaches S3 source {} for restore \
-                     run {run_id}: {error}",
-                    target_service.id, target_service.name, s3_source.id
-                ),
-                })?
-                .endpoint(s3_source.endpoint.as_deref())
+                        "could not work out how service {} ('{}') reaches S3 source {} for \
+                         restore run {run_id}: {error}",
+                        target_service.id, target_service.name, s3_source.id
+                    ),
+                })?;
+            (
+                reach.endpoint(s3_source.endpoint.as_deref()),
+                restore_container_network(&reach, &mgr),
+            )
         } else {
-            s3_source.endpoint.clone()
+            (s3_source.endpoint.clone(), None)
         };
     // The host's own client (`s3_client`) keeps the configured endpoint.
     let container_s3_credentials = S3Credentials {
@@ -3699,6 +3705,7 @@ async fn run_restore_inner(
         pool: db.as_ref(),
         gate: &gate,
         restored_login,
+        container_network,
     };
 
     let new_service_parameters = match mode {
@@ -3758,7 +3765,12 @@ async fn run_restore_inner(
             }
             match provisioned {
                 Ok(result) => Some((name, result)),
-                Err(e) => return Err(engine_error(run_id, e, "new-service restore failed")),
+                Err(e) => {
+                    let error = engine_error(run_id, e, "new-service restore failed");
+                    return Err(
+                        fail_new_service(&db, &mgr, run_id, &name, service_type, error).await,
+                    );
+                }
             }
         }
         RestoreRequestMode::Pitr {
@@ -3789,15 +3801,20 @@ async fn run_restore_inner(
                 if cancel.is_cancelled() {
                     return Err(cancel_new_service(&db, &mgr, run_id, &name, service_type).await);
                 }
-                match recovered {
-                    Ok(Some(result)) => Some((name, result)),
-                    Ok(None) => {
-                        return Err(RestoreError::Internal {
-                            reason: "PITR to_new_service did not return a new service result"
-                                .into(),
-                        })
+                let failure = match recovered {
+                    Ok(Some(result)) => Ok((name.clone(), result)),
+                    Ok(None) => Err(RestoreError::Internal {
+                        reason: "PITR to_new_service did not return a new service result".into(),
+                    }),
+                    Err(e) => Err(engine_error(run_id, e, "PITR failed")),
+                };
+                match failure {
+                    Ok(provisioned) => Some(provisioned),
+                    Err(error) => {
+                        return Err(
+                            fail_new_service(&db, &mgr, run_id, &name, service_type, error).await,
+                        )
                     }
-                    Err(e) => return Err(engine_error(run_id, e, "PITR failed")),
                 }
             } else {
                 if let Err(e) = instance
@@ -3856,8 +3873,39 @@ async fn run_restore_inner(
     // the run. The template is the TARGET service (we're provisioning a
     // sibling of it), not the backup's origin service.
     let target_service_id = if let Some((new_name, result)) = new_service_parameters {
-        let new_id =
-            persist_new_service(&db, &enc, &target_service, run_id, new_name, &result).await?;
+        let new_id = match persist_new_service(
+            &db,
+            &enc,
+            &target_service,
+            run_id,
+            new_name.clone(),
+            &result,
+        )
+        .await
+        {
+            Ok(new_id) => new_id,
+            // The run no longer owns the name: what it provisioned may be
+            // someone else's now, so it is left for inspection.
+            Err(error @ RestoreError::ServiceNameConflict { .. }) => return Err(error),
+            Err(error) => {
+                return Err(
+                    fail_new_service(&db, &mgr, run_id, &new_name, service_type, error).await,
+                )
+            }
+        };
+        // Like any managed service created here: on the overlay, with its
+        // internal name. Best effort, as for a created service; the restored
+        // data is in place either way.
+        if let Err(error) = mgr.register_standalone_service_dns(new_id).await {
+            warn!(
+                run_id,
+                service_id = new_id,
+                %error,
+                "The restored service '{}' has no internal DNS name yet: {}",
+                new_name,
+                error
+            );
+        }
         Some(new_id)
     } else {
         // In-place / PITR-in-place: the restored auth catalog carries the
@@ -3997,6 +4045,26 @@ async fn teardown_new_service(
     new_name: &str,
     service_type: ServiceType,
 ) -> super::restore_cancel::CancelCleanup {
+    fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
+    let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
+    super::restore_cancel::teardown_cancelled_new_service(
+        db,
+        &manager,
+        &manager,
+        new_name,
+        service_type,
+    )
+    .await
+}
+
+/// Stop any restore helper still writing into the half-created new service
+/// before it is removed.
+async fn fence_new_service_helpers(
+    mgr: &Arc<ExternalServiceManager>,
+    run_id: i32,
+    new_name: &str,
+    service_type: ServiceType,
+) {
     use super::restore_reconcile::RestoreHelperFence;
 
     let fence = super::restore_reconcile::ManagerRestoreFence::new(mgr.clone());
@@ -4011,15 +4079,6 @@ async fn teardown_new_service(
             run_id, new_name, e
         );
     }
-    let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
-    super::restore_cancel::teardown_cancelled_new_service(
-        db,
-        &manager,
-        &manager,
-        new_name,
-        service_type,
-    )
-    .await
 }
 
 /// Stop a cancelled new-service restore: fence any helper still writing into
@@ -4040,6 +4099,115 @@ async fn cancel_new_service(
         restore_run_id: run_id,
         message: super::restore_cancel::cancelled_message(&phase, false, &cleanup),
         phase,
+    }
+}
+
+/// The networks a restore's container on this host joins to reach the store
+/// at `reach` ([`temps_providers::externalsvc::RestoreContainerNetwork`]):
+/// the overlay when the store is reached over it, nothing otherwise.
+fn restore_container_network(
+    reach: &temps_providers::services::ContainerS3Endpoint,
+    mgr: &Arc<ExternalServiceManager>,
+) -> Option<Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>> {
+    reach.is_overlay().then(|| {
+        Arc::new(temps_providers::services::OverlayRestoreNetwork::new(
+            mgr.clone(),
+        )) as Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>
+    })
+}
+
+/// A new-service restore failed after it started provisioning: remove
+/// everything it created under the new name (its container, with its network
+/// attachments, and its volume; it has no service record or DNS records yet,
+/// those are written only once it succeeded), then report `error` with what
+/// was removed. Safe because the run checked that it owns every name the
+/// service derives (`ensure_new_service_name_unclaimed`).
+async fn fail_new_service(
+    db: &DatabaseConnection,
+    mgr: &Arc<ExternalServiceManager>,
+    run_id: i32,
+    new_name: &str,
+    service_type: ServiceType,
+    error: RestoreError,
+) -> RestoreError {
+    if keeps_new_service(&error) {
+        return error;
+    }
+    fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
+    let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
+    remove_failed_new_service(
+        db,
+        &manager,
+        &manager,
+        run_id,
+        new_name,
+        service_type,
+        error,
+    )
+    .await
+}
+
+/// Whether a failed new-service restore must keep what it created: a staged
+/// download that could not be confirmed stopped may still write into the
+/// service, and the run keeps holding it until it is.
+fn keeps_new_service(error: &RestoreError) -> bool {
+    matches!(error, RestoreError::StagedRestoreStillRunning { .. })
+}
+
+/// The removal half of [`fail_new_service`], once its helpers are fenced:
+/// remove the new service's container and volume, confirm nothing is left
+/// under its name, log what was removed and report `error` with it.
+async fn remove_failed_new_service<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    teardown: &dyn super::restore_cancel::UnpersistedServiceTeardown,
+    probe: &dyn super::restore_cancel::NewServiceResourceProbe,
+    run_id: i32,
+    new_name: &str,
+    service_type: ServiceType,
+    error: RestoreError,
+) -> RestoreError {
+    let cleanup = super::restore_cancel::teardown_cancelled_new_service(
+        conn,
+        teardown,
+        probe,
+        new_name,
+        service_type,
+    )
+    .await;
+    match &cleanup {
+        super::restore_cancel::CancelCleanup::NewServiceRemoved { .. } => info!(
+            run_id,
+            service = new_name,
+            "Failed restore removed what it created for the new service '{}': its container \
+             (with its network attachments) and its volume",
+            new_name
+        ),
+        super::restore_cancel::CancelCleanup::NewServiceLeftBehind { reason, .. } => warn!(
+            run_id,
+            service = new_name,
+            "Failed restore could not remove what it created for the new service '{}': {}",
+            new_name,
+            reason
+        ),
+        super::restore_cancel::CancelCleanup::TargetUntouched => {}
+    }
+    failed_new_service_error(error, new_name, &cleanup)
+}
+
+/// `error`, with what the failed restore removed for the new service.
+fn failed_new_service_error(
+    error: RestoreError,
+    new_name: &str,
+    cleanup: &super::restore_cancel::CancelCleanup,
+) -> RestoreError {
+    let note = super::restore_cancel::cleanup_note(false, cleanup);
+    let reason = match error {
+        RestoreError::ExternalService { reason } => reason,
+        RestoreError::Internal { reason } => reason,
+        other => other.to_string(),
+    };
+    RestoreError::ExternalService {
+        reason: format!("{reason}. The new service '{new_name}' was not registered. {note}"),
     }
 }
 
@@ -5095,6 +5263,9 @@ fn build_s3_client(creds: &S3Credentials) -> S3Client {
     S3Client::from_conf(builder.build())
 }
 
+/// The topology of a service a restore creates: one container.
+const NEW_SERVICE_TOPOLOGY: &str = "standalone";
+
 /// Insert a new `external_services` row for a restored clone. The
 /// per-engine `restore_to_new_service` / `restore_pitr` impl is responsible
 /// for creating the Docker container + volume; here we only persist the DB
@@ -5128,8 +5299,12 @@ async fn persist_new_service(
         version: Set(source.version.clone()),
         status: Set("running".to_string()),
         config: Set(Some(encrypted)),
-        node_id: Set(source.node_id),
-        topology: Set(source.topology.clone()),
+        // The engine created the new service's container on this host, as
+        // a single container whatever the source's topology (a cluster's
+        // backup included): the record says so, or the control plane would
+        // look for it on the source's node or among cluster members.
+        node_id: Set(None),
+        topology: Set(NEW_SERVICE_TOPOLOGY.to_string()),
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
         error_message: Set(None),
@@ -9234,6 +9409,262 @@ mod tests {
             .statements()
             .iter()
             .all(|s| !s.sql.contains("INSERT")));
+    }
+
+    /// A cluster's backup restored to a new service: the engine created one
+    /// container on the control plane, so the record is a standalone service
+    /// with no node, not a copy of the source's node and cluster topology.
+    #[tokio::test]
+    async fn a_new_service_from_a_cluster_backup_is_recorded_as_standalone_on_this_host() {
+        let source = temps_entities::external_services::Model {
+            id: 3,
+            name: "orders".to_string(),
+            service_type: "postgres".to_string(),
+            node_id: Some(4),
+            topology: "cluster".to_string(),
+            ..crashed_run_service()
+        };
+        let mut run = crashed_run_row();
+        run.mode = "new_service".to_string();
+        run.target_service_name = Some("orders-copy".to_string());
+        let inserted = temps_entities::external_services::Model {
+            id: 21,
+            name: "orders-copy".to_string(),
+            service_type: "postgres".to_string(),
+            ..crashed_run_service()
+        };
+        let mut updated_run = run.clone();
+        updated_run.target_service_id = Some(21);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+            .append_query_results([vec![run]])
+            .append_query_results([vec![inserted]])
+            .append_query_results([vec![updated_run]])
+            .into_connection();
+        let enc = Arc::new(temps_core::EncryptionService::new_from_password(
+            "standalone-registration-fixture",
+        ));
+        let result = temps_providers::externalsvc::NewServiceRestoreResult {
+            parameters: Default::default(),
+            connection_info: "standalone-fixture".to_string(),
+        };
+
+        let id = persist_new_service(&db, &enc, &source, 11, "orders-copy".to_string(), &result)
+            .await
+            .expect("the new service is registered");
+
+        assert_eq!(id, 21);
+        let log = db.into_transaction_log();
+        let insert = log
+            .iter()
+            .flat_map(|txn| txn.statements().iter())
+            .find(|s| s.sql.contains("INSERT INTO \"external_services\""))
+            .unwrap_or_else(|| panic!("no service insert: {log:?}"));
+        let values = &insert.values.as_ref().expect("bound values").0;
+        assert!(
+            values.contains(&sea_orm::Value::from(NEW_SERVICE_TOPOLOGY.to_string())),
+            "{values:?}"
+        );
+        assert!(
+            !values.contains(&sea_orm::Value::from("cluster".to_string())),
+            "{values:?}"
+        );
+        assert!(
+            !values.contains(&sea_orm::Value::Int(Some(4))),
+            "the source's node is not the new service's: {values:?}"
+        );
+    }
+
+    /// Removes a failed restore's service and reports what Docker still
+    /// holds under its name afterwards.
+    struct FakeNewServiceTeardown {
+        removed: std::sync::Mutex<Vec<String>>,
+        removal: Result<(), String>,
+        left_after_removal: Vec<String>,
+    }
+
+    impl FakeNewServiceTeardown {
+        fn new(removal: Result<(), String>, left_after_removal: Vec<String>) -> Self {
+            Self {
+                removed: std::sync::Mutex::new(Vec::new()),
+                removal,
+                left_after_removal,
+            }
+        }
+
+        fn removed(&self) -> Vec<String> {
+            self.removed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::restore_cancel::UnpersistedServiceTeardown for FakeNewServiceTeardown {
+        async fn remove(&self, name: &str, _service_type: ServiceType) -> Result<(), String> {
+            self.removed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(name.to_string());
+            self.removal.clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::restore_cancel::NewServiceResourceProbe for FakeNewServiceTeardown {
+        async fn existing(
+            &self,
+            _name: &str,
+            _service_type: ServiceType,
+        ) -> Result<Vec<String>, String> {
+            Ok(self.left_after_removal.clone())
+        }
+    }
+
+    fn no_registered_service() -> DatabaseConnection {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .into_connection()
+    }
+
+    /// Reported: a new-service restore that failed left its container
+    /// running and its volume behind. It removes them, and says so.
+    #[tokio::test]
+    async fn a_failed_new_service_restore_removes_what_it_created() {
+        let db = no_registered_service();
+        let teardown = FakeNewServiceTeardown::new(Ok(()), Vec::new());
+
+        let error = remove_failed_new_service(
+            &db,
+            &teardown,
+            &teardown,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            RestoreError::ExternalService {
+                reason: "the backup's store is unreachable from the restore's container"
+                    .to_string(),
+            },
+        )
+        .await;
+
+        assert_eq!(teardown.removed(), vec!["orders-copy".to_string()]);
+        let message = error.to_string();
+        assert!(
+            message.contains("the backup's store is unreachable"),
+            "the cause is kept: {message}"
+        );
+        assert!(
+            message.contains("'orders-copy' was not registered"),
+            "{message}"
+        );
+        assert!(
+            message.contains("was removed; nothing was left behind"),
+            "{message}"
+        );
+    }
+
+    /// A removal Docker refuses, or one that leaves something behind, is
+    /// reported with what to remove by hand, never as a clean failure.
+    #[tokio::test]
+    async fn a_failed_new_service_restore_reports_what_it_could_not_remove() {
+        let refused = FakeNewServiceTeardown::new(Err("daemon unreachable".into()), Vec::new());
+        let error = remove_failed_new_service(
+            &no_registered_service(),
+            &refused,
+            &refused,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            RestoreError::Internal {
+                reason: "backup-fetch exited with status 1".to_string(),
+            },
+        )
+        .await;
+        let message = error.to_string();
+        assert!(message.contains("backup-fetch exited"), "{message}");
+        assert!(message.contains("daemon unreachable"), "{message}");
+        assert!(
+            message.contains("Remove its container and volume"),
+            "{message}"
+        );
+
+        let partial = FakeNewServiceTeardown::new(
+            Ok(()),
+            vec!["volume postgres-orders-copy_data".to_string()],
+        );
+        let message = remove_failed_new_service(
+            &no_registered_service(),
+            &partial,
+            &partial,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            RestoreError::Internal {
+                reason: "backup-fetch exited with status 1".to_string(),
+            },
+        )
+        .await
+        .to_string();
+        assert!(
+            message.contains("volume postgres-orders-copy_data"),
+            "{message}"
+        );
+    }
+
+    /// A service registered under the name in the meantime is someone
+    /// else's: nothing is removed.
+    #[tokio::test]
+    async fn a_failed_new_service_restore_never_removes_a_registered_service() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![temps_entities::external_services::Model {
+                id: 42,
+                name: "orders-copy".to_string(),
+                ..crashed_run_service()
+            }]])
+            .into_connection();
+        let teardown = FakeNewServiceTeardown::new(Ok(()), Vec::new());
+
+        let message = remove_failed_new_service(
+            &db,
+            &teardown,
+            &teardown,
+            11,
+            "orders-copy",
+            ServiceType::Postgres,
+            RestoreError::Internal {
+                reason: "backup-fetch exited with status 1".to_string(),
+            },
+        )
+        .await
+        .to_string();
+
+        assert!(teardown.removed().is_empty());
+        assert!(message.contains("service 42"), "{message}");
+    }
+
+    /// Only a staged download that may still be writing keeps the service.
+    #[test]
+    fn only_a_staged_restore_still_running_keeps_the_new_service() {
+        assert!(keeps_new_service(
+            &RestoreError::StagedRestoreStillRunning {
+                restore_run_id: 11,
+                target: "orders-copy".to_string(),
+                reason: "the download helper did not stop".to_string(),
+            }
+        ));
+        assert!(!keeps_new_service(&RestoreError::ExternalService {
+            reason: "unreachable store".to_string(),
+        }));
+        assert!(!keeps_new_service(&RestoreError::Internal {
+            reason: "exec failed".to_string(),
+        }));
     }
 
     fn crashed_run_row() -> temps_entities::restore_runs::Model {
