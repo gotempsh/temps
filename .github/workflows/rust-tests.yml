@@ -1554,11 +1554,15 @@ jobs:
 
       - name: Build an older main commit (fills an empty store)
         if: steps.kache-store.outputs.cache-matched-key == ''
+        # In the workspace itself, not a second worktree: on `main` every run
+        # builds at this path, and a few crates (generated `#[path]`s,
+        # vendored C builds) key on it.
         run: |
-          older=$(git rev-parse HEAD^1~5)
-          git worktree add --detach "$RUNNER_TEMP/older" "$older"
-          bash .github/scripts/kache-measure.sh build "1-older-main" "$RUNNER_TEMP/older"
-          rm -rf "$RUNNER_TEMP/older/target"
+          head=$(git rev-parse HEAD)
+          cp .github/scripts/kache-measure.sh "$RUNNER_TEMP/kache-measure.sh"
+          git checkout --quiet --detach "$(git rev-parse HEAD^1~5)"
+          bash "$RUNNER_TEMP/kache-measure.sh" build "1-older-main" "$GITHUB_WORKSPACE"
+          git checkout --quiet --detach "$head"
 
       - name: Build this commit from the store
         run: bash .github/scripts/kache-measure.sh build "2-this-commit" "$GITHUB_WORKSPACE"
