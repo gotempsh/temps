@@ -778,20 +778,17 @@ impl ErrorCRUDService {
         project_id: i32,
         status: String,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
-    ) -> Result<(), ErrorTrackingError> {
+        resolution: super::group_workflow::ReleaseResolution,
+    ) -> Result<Option<String>, ErrorTrackingError> {
         let status = canonical_group_status(&status)?;
         IgnoreConditions::check_for_status(ignore.as_ref(), status, Utc::now())?;
-        super::group_workflow::check_next_release_for_status(in_next_release, status)?;
+        resolution.check_for_status(status)?;
 
         let tx = self.db.begin().await?;
-        let after_release = if in_next_release {
-            Some(super::group_workflow::next_release::current_release(&tx, project_id).await?)
-        } else {
-            None
-        };
+        let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
         let write = StatusWrite::new(status, ignore.unwrap_or_default())
-            .with_release(after_release.map(|r| r.id));
+            .with_release(after_release.map(|r| r.id))
+            .with_fix_release(fix_release.clone());
         let mut values: Vec<sea_orm::Value> = vec![group_id.into(), project_id.into()];
         let set = write.set_clause(&mut values);
         let updated = tx
@@ -807,7 +804,7 @@ impl ErrorCRUDService {
         }
         clear_ignore_users_many(&tx, &[group_id]).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(fix_release)
     }
 
     /// List error events for a specific group
@@ -1026,7 +1023,13 @@ mod group_status_tests {
         // An empty mock fails on any query, so a pass proves nothing was read.
         let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection();
         let result = ErrorCRUDService::new(Arc::new(db))
-            .update_error_group_status(1, 1, "definitely-not-a-status".to_string(), None, false)
+            .update_error_group_status(
+                1,
+                1,
+                "definitely-not-a-status".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
         assert!(matches!(result, Err(ErrorTrackingError::Validation(_))));
     }
@@ -1194,7 +1197,13 @@ mod tests {
 
         // Update status to resolved
         let result = service
-            .update_error_group_status(group_id, project_id, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1220,7 +1229,13 @@ mod tests {
         let group_id = create_test_error_group(&db, project_id, "resolved").await;
 
         service
-            .update_error_group_status(group_id, project_id, "assigned".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "assigned".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await
             .expect("an old client's 'assigned' is accepted");
 
@@ -1244,7 +1259,13 @@ mod tests {
 
         // Ignore error
         let result = service
-            .update_error_group_status(group_id, project_id, "ignored".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "ignored".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1268,7 +1289,13 @@ mod tests {
 
         // Try to update non-existent group
         let result = service
-            .update_error_group_status(99999, 1, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                99999,
+                1,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1290,7 +1317,13 @@ mod tests {
 
         // Try to update from wrong project
         let result = service
-            .update_error_group_status(group_id, 99999, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                99999,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());

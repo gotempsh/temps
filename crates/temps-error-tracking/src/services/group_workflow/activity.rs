@@ -95,6 +95,7 @@ pub struct ActivityDetails {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bulk: bool,
     /// `regressed`: the release of the event that reopened the group.
+    /// `status_changed`: the release the group was resolved in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
     /// `assigned`: the new assignee; `None` when unassigned.

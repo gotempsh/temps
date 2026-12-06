@@ -39,6 +39,8 @@ mod merge_tests;
 #[cfg(test)]
 mod next_release_tests;
 #[cfg(test)]
+mod release_resolution_tests;
+#[cfg(test)]
 mod saved_search_tests;
 #[cfg(test)]
 mod short_id_tests;
@@ -58,7 +60,7 @@ pub use merge::{
     GroupFingerprint, MergeOutcome, SplitOutcome, UnmergeOutcome, MAX_MERGE_SOURCES,
     MAX_SPLIT_FINGERPRINTS,
 };
-pub use next_release::{CurrentRelease, ReleaseRegistry, MAX_RELEASE_CHARS};
+pub use next_release::{CurrentRelease, ReleaseRegistry, ReleaseResolution, MAX_RELEASE_CHARS};
 pub use saved_search::{
     SavedSearch, SavedSearchChange, SavedSearchFilters, SavedSearchPage,
     MAX_SAVED_SEARCHES_PER_USER, MAX_SAVED_SEARCH_NAME_CHARS,
@@ -129,6 +131,8 @@ pub struct BulkGroupOutcome {
     /// [`BULK_GROUP_LIMIT`]; repeating the request changes them. Always 0
     /// for an explicit id list.
     pub remaining: u64,
+    /// The release the groups were resolved in (current or named release).
+    pub resolved_in_release: Option<String>,
 }
 
 /// Issue workflow operations on error groups.
@@ -160,20 +164,17 @@ impl GroupWorkflowService {
         selector: BulkGroupSelector,
         action: BulkGroupAction,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
+        resolution: ReleaseResolution,
     ) -> Result<BulkGroupOutcome, ErrorTrackingError> {
         let target = action.target_status();
         IgnoreConditions::check_for_status(ignore.as_ref(), target, Utc::now())?;
-        check_next_release_for_status(in_next_release, target)?;
+        resolution.check_for_status(target)?;
         let tx = self.db.begin().await?;
-        let after_release = if in_next_release {
-            Some(next_release::current_release(&tx, project_id).await?)
-        } else {
-            None
-        };
+        let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
         let write = StatusWrite::new(target, ignore.unwrap_or_default())
-            .with_release(after_release.as_ref().map(|r| r.id));
-        let outcome = match selector {
+            .with_release(after_release.as_ref().map(|r| r.id))
+            .with_fix_release(fix_release.clone());
+        let mut outcome = match selector {
             BulkGroupSelector::Ids(ids) => {
                 self.bulk_update_by_ids(&tx, project_id, ids, &write)
                     .await?
@@ -186,6 +187,7 @@ impl GroupWorkflowService {
         // Users counted for an old ignore never carry over to a new state.
         count_event::clear_ignore_users_many(&tx, &outcome.updated_ids).await?;
         tx.commit().await?;
+        outcome.resolved_in_release = fix_release;
         Ok(outcome)
     }
 
@@ -251,6 +253,7 @@ impl GroupWorkflowService {
             skipped: (ids.len() - updated_ids.len()) as u64,
             updated_ids,
             remaining: 0,
+            resolved_in_release: None,
         })
     }
 
@@ -302,6 +305,7 @@ impl GroupWorkflowService {
             updated_ids,
             skipped: 0,
             remaining: remaining.max(0) as u64,
+            resolved_in_release: None,
         })
     }
 }
@@ -315,6 +319,8 @@ pub(crate) struct StatusWrite {
     ignore: IgnoreConditions,
     /// With `resolved`: resolved in the release after this one (D1.5).
     after_release_id: Option<i32>,
+    /// With `resolved`: resolved in this release.
+    fix_release: Option<String>,
 }
 
 impl StatusWrite {
@@ -323,7 +329,14 @@ impl StatusWrite {
             status,
             ignore,
             after_release_id: None,
+            fix_release: None,
         }
+    }
+
+    /// Resolve in `release`; `None` for a plain write.
+    pub(crate) fn with_fix_release(mut self, release: Option<String>) -> Self {
+        self.fix_release = release;
+        self
     }
 
     /// Resolve in the release after `release_id`; `None` for a plain write.
@@ -337,7 +350,8 @@ impl StatusWrite {
     /// and resolving in the next release re-bases a resolved one.
     fn reapplies(&self) -> bool {
         (self.status == "ignored" && !self.ignore.is_empty())
-            || (self.status == "resolved" && self.after_release_id.is_some())
+            || (self.status == "resolved"
+                && (self.after_release_id.is_some() || self.fix_release.is_some()))
     }
 
     /// `SET` assignments, binding their values after those already in
@@ -358,13 +372,16 @@ impl StatusWrite {
         let next_release = values.len();
         values.push(self.after_release_id.into());
         let after_release = values.len();
+        values.push(self.fix_release.clone().into());
+        let fix_release = values.len();
         format!(
             "status = ${status}, updated_at = NOW(), ignore_until = ${until}, \
              ignore_until_event_count = CASE WHEN ${events}::int IS NULL THEN NULL \
                ELSE LEAST(total_count::bigint + ${events}::int, 2147483647)::int END, \
              ignore_until_user_count = ${users}, ignore_user_count = 0, \
              ignore_forever = ${forever}, resolved_in_next_release = ${next_release}, \
-             resolved_in_release_after_id = ${after_release}, resolved_in_release = NULL"
+             resolved_in_release_after_id = ${after_release}, \
+             resolved_in_release = ${fix_release}::text"
         )
     }
 
@@ -380,6 +397,14 @@ impl StatusWrite {
         let status = values.len();
         if !self.reapplies() {
             return format!("{alias}.status <> ${status}");
+        }
+        if self.status == "resolved" && self.fix_release.is_some() {
+            values.push(self.fix_release.clone().into());
+            let fix_release = values.len();
+            return format!(
+                "NOT ({alias}.status = ${status} \
+                 AND {alias}.resolved_in_release IS NOT DISTINCT FROM ${fix_release}::text)"
+            );
         }
         if self.status == "resolved" {
             values.push(self.after_release_id.into());
@@ -407,19 +432,6 @@ impl StatusWrite {
              AND {alias}.ignore_forever = ${forever}::boolean)"
         )
     }
-}
-
-/// "Resolve in the next release" only goes with the `resolved` status.
-pub(crate) fn check_next_release_for_status(
-    in_next_release: bool,
-    status: &str,
-) -> Result<(), ErrorTrackingError> {
-    if in_next_release && status != "resolved" {
-        return Err(ErrorTrackingError::Validation(format!(
-            "in_next_release applies only to status 'resolved', not '{status}'"
-        )));
-    }
-    Ok(())
 }
 
 /// Escape `%`, `_` and `\` so a user's text is matched literally by ILIKE.

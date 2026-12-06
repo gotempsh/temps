@@ -136,13 +136,100 @@ pub(crate) async fn current_release<C: ConnectionTrait>(
         .ok_or_else(|| {
             ErrorTrackingError::Validation(format!(
                 "project {project_id} has no release yet, so an error group cannot be \
-                 resolved in the next release; resolve it instead, or send events with a release"
+                 resolved in the next or current release; resolve it instead, name the \
+                 release, or send events with a release"
             ))
         })?;
     Ok(CurrentRelease {
         id: row.try_get("", "id")?,
         version: row.try_get("", "version")?,
     })
+}
+
+/// How a `resolved` write is tied to releases (ADR 111, D1.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReleaseResolution {
+    /// Resolved; the next event reopens it.
+    #[default]
+    Plain,
+    /// Resolved after the project's newest release: only an event from a
+    /// newer release reopens it.
+    NextRelease,
+    /// Resolved in the project's newest release: an event from it or a newer
+    /// one reopens it.
+    CurrentRelease,
+    /// Resolved in this release, seen yet or not: an event from it or a
+    /// newer one reopens it. The release is registered when it is named.
+    InRelease(String),
+}
+
+impl ReleaseResolution {
+    /// The resolution a request asks for with its three optional fields;
+    /// at most one may be set.
+    pub fn from_request(
+        in_next_release: bool,
+        in_current_release: bool,
+        in_release: Option<String>,
+    ) -> Result<Self, ErrorTrackingError> {
+        let in_release = in_release.map(|v| v.trim().to_string());
+        let asked = [in_next_release, in_current_release, in_release.is_some()]
+            .into_iter()
+            .filter(|set| *set)
+            .count();
+        if asked > 1 {
+            return Err(ErrorTrackingError::Validation(
+                "set at most one of in_next_release, in_current_release and in_release".into(),
+            ));
+        }
+        if let Some(version) = in_release {
+            if !valid_release(&version) {
+                return Err(ErrorTrackingError::Validation(format!(
+                    "in_release must be a release of 1 to {MAX_RELEASE_CHARS} characters"
+                )));
+            }
+            return Ok(Self::InRelease(version));
+        }
+        Ok(if in_next_release {
+            Self::NextRelease
+        } else if in_current_release {
+            Self::CurrentRelease
+        } else {
+            Self::Plain
+        })
+    }
+
+    /// Release options only go with the `resolved` status.
+    pub fn check_for_status(&self, status: &str) -> Result<(), ErrorTrackingError> {
+        if *self != Self::Plain && status != "resolved" {
+            return Err(ErrorTrackingError::Validation(format!(
+                "in_next_release, in_current_release and in_release apply only to status \
+                 'resolved', not '{status}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The release a group is resolved after (next release) and the
+    /// release it is resolved in (current or named), read in `tx`.
+    pub(crate) async fn targets<C: ConnectionTrait>(
+        &self,
+        tx: &C,
+        project_id: i32,
+    ) -> Result<(Option<CurrentRelease>, Option<String>), ErrorTrackingError> {
+        Ok(match self {
+            Self::Plain => (None, None),
+            Self::NextRelease => (Some(current_release(tx, project_id).await?), None),
+            Self::CurrentRelease => (None, Some(current_release(tx, project_id).await?.version)),
+            Self::InRelease(version) => {
+                // Known from now on, so a release newer by version or
+                // deployment reopens the group before the fix release itself
+                // reports; an unseen release that is neither is ordered from
+                // this moment.
+                register_release(tx, project_id, version, None).await?;
+                (None, Some(version.clone()))
+            }
+        })
+    }
 }
 
 /// The release a group is resolved after.

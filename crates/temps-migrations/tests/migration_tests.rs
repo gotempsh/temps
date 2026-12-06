@@ -12307,3 +12307,182 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
     assert!(renumbered.contains(&("shop".to_string(), "after downgrade".to_string(), 5)));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_error_release_order_backfills_semver_and_compares_releases() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error release order migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error release order migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000003_error_release_order";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    // Seen newest version first, so first-seen order and version order disagree.
+    for (version, minutes_ago) in [
+        ("2.0.0", 50),
+        ("1.9.7", 40),
+        ("2.0.0-rc.1", 30),
+        ("web@v1.2.3+build.7", 20),
+        ("not-a-version", 10),
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+             VALUES ({project}, '{version}', now() - interval '{minutes_ago} minutes', now())"
+        ))
+        .await?;
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    let parsed = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT version, package, semver, semver_pre, ordered_by_deployment \
+             FROM error_releases ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "version")?,
+                row.try_get::<Option<String>>("", "package")?,
+                row.try_get::<Option<Vec<i32>>>("", "semver")?,
+                row.try_get::<Option<String>>("", "semver_pre")?,
+                row.try_get::<bool>("", "ordered_by_deployment")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
+    assert_eq!(
+        parsed,
+        vec![
+            ("2.0.0".into(), None, Some(vec![2, 0, 0, 1]), None, false),
+            ("1.9.7".into(), None, Some(vec![1, 9, 7, 1]), None, false),
+            (
+                "2.0.0-rc.1".into(),
+                None,
+                Some(vec![2, 0, 0, 0]),
+                Some("rc.1".into()),
+                false
+            ),
+            (
+                "web@v1.2.3+build.7".into(),
+                Some("web".into()),
+                Some(vec![1, 2, 3, 1]),
+                None,
+                false
+            ),
+            ("not-a-version".into(), None, None, None, false),
+        ],
+        "existing rows are backfilled"
+    );
+
+    let cmp = |a: &str, b: &str| {
+        let sql = format!(
+            "SELECT error_release_cmp(a, b) AS cmp FROM error_releases a, error_releases b \
+             WHERE a.version = '{a}' AND b.version = '{b}'"
+        );
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql,
+            ))
+            .await?
+            .expect("both releases exist")
+            .try_get::<i32>("", "cmp")
+        }
+    };
+    assert_eq!(
+        cmp("1.9.7", "2.0.0").await?,
+        -1,
+        "by version, not first seen"
+    );
+    assert_eq!(cmp("2.0.0", "1.9.7").await?, 1);
+    assert_eq!(
+        cmp("2.0.0-rc.1", "2.0.0").await?,
+        -1,
+        "a pre-release is older"
+    );
+    assert_eq!(cmp("2.0.0", "2.0.0").await?, 0);
+    assert_eq!(
+        cmp("web@v1.2.3+build.7", "2.0.0").await?,
+        1,
+        "another package compares by first seen"
+    );
+    assert_eq!(
+        cmp("not-a-version", "1.9.7").await?,
+        1,
+        "so does a non-version"
+    );
+
+    // A release inserted after the migration is parsed by the trigger.
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, '1.10.0', now(), now())"
+    ))
+    .await?;
+    assert_eq!(cmp("1.10.0", "2.0.0").await?, -1);
+    assert_eq!(cmp("1.10.0", "1.9.7").await?, 1, "numeric, not text, order");
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'error_releases' \
+             AND column_name IN ('ordered_by_deployment', 'package', 'semver', 'semver_pre')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(
+        columns.is_empty(),
+        "the ordering columns are gone after down"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, '3.0.0', now(), now())"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert_eq!(cmp("3.0.0", "2.0.0").await?, 1);
+    Ok(())
+}

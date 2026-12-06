@@ -666,16 +666,11 @@ impl ErrorTrackingService {
         project_id: i32,
         status: String,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
-    ) -> Result<(), ErrorTrackingError> {
-        self.crud
-            .update_error_group_status(
-                group_id,
-                project_id,
-                status.clone(),
-                ignore,
-                in_next_release,
-            )
+        resolution: super::group_workflow::ReleaseResolution,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        let fix_release = self
+            .crud
+            .update_error_group_status(group_id, project_id, status.clone(), ignore, resolution)
             .await?;
 
         // Evaluate status change alert rules
@@ -685,7 +680,7 @@ impl ErrorTrackingService {
             self.send_alert_notifications(enriched).await;
         }
 
-        Ok(())
+        Ok(fix_release)
     }
 
     /// Change the status of many error groups of one project (ADR 111, D1).
@@ -700,11 +695,11 @@ impl ErrorTrackingService {
         selector: BulkGroupSelector,
         action: BulkGroupAction,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
+        resolution: super::group_workflow::ReleaseResolution,
     ) -> Result<BulkGroupOutcome, ErrorTrackingError> {
         let outcome = self
             .workflow
-            .bulk_update_status(project_id, selector, action, ignore, in_next_release)
+            .bulk_update_status(project_id, selector, action, ignore, resolution)
             .await?;
         if outcome.updated_ids.is_empty() {
             return Ok(outcome);

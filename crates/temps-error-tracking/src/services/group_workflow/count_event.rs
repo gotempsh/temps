@@ -41,9 +41,11 @@ pub(crate) fn user_key(event: &CreateErrorEventData) -> Option<String> {
 ///
 /// - `resolved` reopens to `unresolved`, as before, unless it was resolved in
 ///   the next release (D1.5): then only an event from a release newer than
-///   the one it was resolved after reopens it. Resolved in a release (by a
-///   commit message), only an event from that release or a newer one
-///   reopens it; while that release is unknown, nothing does.
+///   the one it was resolved after reopens it. Resolved in a release, only
+///   an event from that release or a newer one reopens it; while that
+///   release is unknown, nothing does. Releases compare with
+///   `error_release_cmp`: deployment time, else semantic version, else
+///   first seen.
 /// - `ignored` with no condition reopens to `unresolved`, as before.
 /// - `ignored` with conditions stays `ignored` until any one is met: the time
 ///   has passed, `total_count` reached the target, or enough new distinct
@@ -92,13 +94,13 @@ pub(crate) async fn count_event_in_group<C: ConnectionTrait>(
                    JOIN error_releases f ON f.project_id = r.project_id \
                      AND f.version = error_groups.resolved_in_release \
                    WHERE r.project_id = error_groups.project_id AND r.version = $4 \
-                     AND (r.released_at, r.id) >= (f.released_at, f.id)) \
+                     AND error_release_cmp(r, f) >= 0) \
                    THEN 'resolved' \
                  WHEN status = 'resolved' AND resolved_in_next_release AND NOT EXISTS ( \
                    SELECT 1 FROM error_releases r \
                    LEFT JOIN error_releases b ON b.id = error_groups.resolved_in_release_after_id \
                    WHERE r.project_id = error_groups.project_id AND r.version = $4 \
-                     AND (b.id IS NULL OR (r.released_at, r.id) > (b.released_at, b.id))) \
+                     AND (b.id IS NULL OR error_release_cmp(r, b) > 0)) \
                    THEN 'resolved' \
                  WHEN status = 'resolved' THEN 'unresolved' \
                  WHEN status = 'ignored' AND ( \

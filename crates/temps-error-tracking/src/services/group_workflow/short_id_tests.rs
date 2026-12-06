@@ -272,7 +272,7 @@ async fn a_short_id_finds_its_group_in_a_bulk_selection() {
             }),
             BulkGroupAction::Resolve,
             None,
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("bulk resolve by short id");

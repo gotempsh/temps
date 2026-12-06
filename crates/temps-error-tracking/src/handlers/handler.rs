@@ -164,6 +164,19 @@ pub struct UpdateErrorGroupRequest {
     /// newer release reopens it. Fails when the project has no release yet.
     #[serde(default)]
     pub in_next_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in the
+    /// project's newest release. An event from it or a newer release reopens
+    /// it; one from an older release, or with no release, does not. Fails
+    /// when the project has no release yet.
+    #[serde(default)]
+    pub in_current_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in this
+    /// release (a version or commit SHA, 1 to 250 characters), seen yet or
+    /// not. An event from it or a newer release reopens it; one from an
+    /// older release, or with no release, does not. At most one of
+    /// `in_next_release`, `in_current_release` and `in_release` is set.
+    #[serde(default)]
+    pub in_release: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema, IntoParams)]
@@ -996,14 +1009,19 @@ pub async fn update_error_group(
         )
         .await?;
     }
-    state
+    let resolution = crate::services::group_workflow::ReleaseResolution::from_request(
+        request.in_next_release,
+        request.in_current_release,
+        request.in_release.clone(),
+    )?;
+    let resolved_in_release = state
         .error_tracking_service
         .update_error_group_status(
             group_id,
             project_id,
             request.status.clone(),
             request.ignore.clone().map(Into::into),
-            request.in_next_release,
+            resolution,
         )
         .await?;
     super::activity_handler::record_activity(
@@ -1017,6 +1035,7 @@ pub async fn update_error_group(
                 .ok()
                 .map(str::to_string),
             in_next_release: request.in_next_release,
+            release: resolved_in_release.clone(),
             ..Default::default()
         },
     )
@@ -1034,6 +1053,8 @@ pub async fn update_error_group(
         assigned_to: request.assigned_to,
         ignore: request.ignore,
         in_next_release: request.in_next_release,
+        in_current_release: request.in_current_release,
+        in_release: resolved_in_release,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         tracing::error!(
@@ -1636,6 +1657,8 @@ mod tests {
             Json(UpdateErrorGroupRequest {
                 ignore: None,
                 in_next_release: false,
+                in_current_release: false,
+                in_release: None,
                 status: "resolved".to_string(),
                 assigned_to: Some(String::new()),
             }),
@@ -1676,6 +1699,8 @@ mod tests {
             Json(UpdateErrorGroupRequest {
                 ignore: None,
                 in_next_release: false,
+                in_current_release: false,
+                in_release: None,
                 status: "unresolved".to_string(),
                 assigned_to: Some("nobody@example.com".to_string()),
             }),
@@ -1697,6 +1722,8 @@ mod tests {
             Json(UpdateErrorGroupRequest {
                 ignore: None,
                 in_next_release: false,
+                in_current_release: false,
+                in_release: None,
                 status: "ignored".to_string(),
                 assigned_to: None,
             }),
@@ -1708,5 +1735,84 @@ mod tests {
             2,
             "a failed update must not emit an audit event"
         );
+    }
+
+    #[tokio::test]
+    async fn resolving_in_a_named_release_is_audited_and_conflicting_options_are_400() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping resolve-in-release handler test: {error}");
+                return;
+            }
+            Err(error) => panic!("resolve-in-release handler test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let (project_id, group_id) = seed_group(db.as_ref()).await;
+        let recorder = Arc::new(RecordingAuditLogger::default());
+        let state = Arc::new(AppState {
+            error_tracking_service: Arc::new(ErrorTrackingService::new(db.clone())),
+            alert_service: Arc::new(ErrorAlertService::new(db.clone())),
+            audit_service: recorder.clone(),
+            project_access_checker: None,
+        });
+        let auth = AuthContext::new_session(test_user(5), Role::Admin);
+        let request = |status: &str, next: bool, named: Option<&str>| UpdateErrorGroupRequest {
+            ignore: None,
+            in_next_release: next,
+            in_current_release: false,
+            in_release: named.map(str::to_string),
+            status: status.to_string(),
+            assigned_to: None,
+        };
+
+        for (body, what) in [
+            (
+                request("resolved", true, Some("2.1.0")),
+                "two release options",
+            ),
+            (
+                request("ignored", false, Some("2.1.0")),
+                "a release with ignored",
+            ),
+        ] {
+            let refused = update_error_group(
+                State(state.clone()),
+                RequireAuth(auth.clone()),
+                Path((project_id, group_id)),
+                Extension(metadata()),
+                Json(body),
+            )
+            .await
+            .expect_err(what);
+            assert_eq!(refused.status_code, StatusCode::BAD_REQUEST, "{what}");
+            assert!(
+                refused.body.contains_key("detail"),
+                "{what}: {:?}",
+                refused.body
+            );
+        }
+        assert!(recorder.entries.lock().expect("lock").is_empty());
+
+        update_error_group(
+            State(state),
+            RequireAuth(auth),
+            Path((project_id, group_id)),
+            Extension(metadata()),
+            Json(request("resolved", false, Some("2.1.0"))),
+        )
+        .await
+        .expect("resolve in 2.1.0");
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load group")
+            .expect("group exists");
+        assert_eq!(group.status, "resolved");
+        assert_eq!(group.resolved_in_release.as_deref(), Some("2.1.0"));
+        let entries = recorder.entries.lock().expect("lock");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "ERROR_GROUP_UPDATED");
+        assert_eq!(entries[0].2["in_release"], "2.1.0");
     }
 }
