@@ -19,6 +19,7 @@
 //!   removed.
 
 use std::sync::Arc;
+use temps_entities::alarms;
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 use temps_providers::{ExternalServiceManager, ServiceOnLostNode};
 
@@ -89,21 +90,43 @@ pub(super) fn lost_service_alarm(
     }
 }
 
+/// Whether `open` (open alarms that name a node) already holds the alarm
+/// [`lost_service_alarm`] raises for `service` on `node_id`, so a retried
+/// failover pass raises each one once.
+pub(super) fn lost_service_alarm_is_open(
+    open: &[alarms::Model],
+    node_id: i32,
+    service: &ServiceOnLostNode,
+) -> bool {
+    open.iter().any(|alarm| {
+        let Some(metadata) = alarm.metadata.as_ref() else {
+            return false;
+        };
+        alarm.service_id == Some(service.service_id)
+            && metadata.get("reason").and_then(|r| r.as_str()) == Some("node_lost")
+            && metadata.get("node_id").and_then(|n| n.as_i64()) == Some(i64::from(node_id))
+            && metadata.get("member").and_then(|m| m.as_str())
+                == service.member_container.as_deref()
+    })
+}
+
 /// Mark the managed services on the failed-over node `node_id` as lost and
-/// alarm for each. Returns `false` when they could not be marked, so the
-/// node stays unstamped and the next health tick retries; marking is
-/// idempotent and only rows that changed raise an alarm.
+/// alarm for each one that has no open lost-node alarm yet. Returns `false`
+/// when they could not be marked or an alarm could not be raised, so the
+/// node stays unstamped and the next health tick retries. Marking returns
+/// the rows already lost as well, so a retry raises exactly the alarms a
+/// failed pass missed, and none twice.
 pub(super) async fn mark_lost_node_services(
     node_id: i32,
     node_name: &str,
     services: &ExternalServiceManager,
     alarm_service: Option<&Arc<AlarmService>>,
 ) -> bool {
-    let affected = match services
+    let lost = match services
         .mark_services_on_lost_node(node_id, node_name)
         .await
     {
-        Ok(affected) => affected,
+        Ok(lost) => lost,
         Err(e) => {
             tracing::error!(
                 node_id,
@@ -114,7 +137,34 @@ pub(super) async fn mark_lost_node_services(
             return false;
         }
     };
-    for service in &affected {
+    let Some(alarm_service) = alarm_service else {
+        return true;
+    };
+    if lost.is_empty() {
+        return true;
+    }
+    let mut open = Vec::new();
+    for alarm_type in [AlarmType::ExternalServiceDown, AlarmType::NodeFailover] {
+        match alarm_service.open_node_alarms(alarm_type).await {
+            Ok(alarms) => open.extend(alarms),
+            Err(e) => {
+                tracing::error!(
+                    node_id,
+                    node_name,
+                    alarm_type = alarm_type.as_str(),
+                    "Failover: failed to read the open alarms of lost services; retrying next \
+                     health check: {}",
+                    e
+                );
+                return false;
+            }
+        }
+    }
+    let mut complete = true;
+    for service in lost
+        .iter()
+        .filter(|service| !lost_service_alarm_is_open(&open, node_id, service))
+    {
         tracing::warn!(
             node_id,
             node_name,
@@ -123,21 +173,21 @@ pub(super) async fn mark_lost_node_services(
             member = ?service.member_container,
             "Failover: managed service on the lost node can no longer be reached"
         );
-        if let Some(alarm_service) = alarm_service {
-            if let Err(e) = alarm_service
-                .fire_alarm(lost_service_alarm(node_id, node_name, service))
-                .await
-            {
-                tracing::error!(
-                    node_id,
-                    service_id = service.service_id,
-                    "Failed to fire the lost-node service alarm: {}",
-                    e
-                );
-            }
+        if let Err(e) = alarm_service
+            .fire_alarm(lost_service_alarm(node_id, node_name, service))
+            .await
+        {
+            tracing::error!(
+                node_id,
+                service_id = service.service_id,
+                member = ?service.member_container,
+                "Failed to fire the lost-node service alarm; retrying next health check: {}",
+                e
+            );
+            complete = false;
         }
     }
-    true
+    complete
 }
 
 /// Put the services and members a failover marked lost back to `running`
@@ -208,5 +258,59 @@ mod tests {
         assert_eq!(metadata["node_id"], 4);
         assert_eq!(metadata["member"], "orders-ha-2");
         assert!(alarm.title.contains("orders-ha-2"), "{}", alarm.title);
+    }
+
+    /// An open alarm, stored as [`lost_service_alarm`] builds it.
+    fn open_alarm(node_id: i32, service: &ServiceOnLostNode) -> alarms::Model {
+        let request = lost_service_alarm(node_id, "worker-4", service);
+        let now = chrono::Utc::now();
+        alarms::Model {
+            id: 1,
+            project_id: request.project_id,
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: request.service_id,
+            alarm_type: request.alarm_type.as_str().to_string(),
+            severity: request.severity.as_str().to_string(),
+            status: "firing".to_string(),
+            title: request.title,
+            message: Some(request.message),
+            metadata: request.metadata,
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// A retried pass skips the services whose alarm a previous pass raised
+    /// and raises the one it missed.
+    #[test]
+    fn only_a_missing_lost_service_alarm_is_raised_again() {
+        let member = ServiceOnLostNode {
+            member_container: Some("orders-ha-2".to_string()),
+            project_id: None,
+            ..standalone()
+        };
+        let other_member = ServiceOnLostNode {
+            member_container: Some("orders-ha-3".to_string()),
+            ..member.clone()
+        };
+        let open = vec![open_alarm(4, &standalone()), open_alarm(4, &member)];
+
+        assert!(lost_service_alarm_is_open(&open, 4, &standalone()));
+        assert!(lost_service_alarm_is_open(&open, 4, &member));
+        assert!(
+            !lost_service_alarm_is_open(&open, 4, &other_member),
+            "another member of the same cluster still needs its alarm"
+        );
+        assert!(
+            !lost_service_alarm_is_open(&open, 5, &standalone()),
+            "an alarm for another node's outage does not count"
+        );
     }
 }

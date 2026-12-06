@@ -171,23 +171,29 @@ impl ExternalServiceManager {
     /// serving standalone services become `unavailable`, its running
     /// cluster members `unreachable`. Called when the node is failed over.
     ///
-    /// Idempotent: only rows still serving change, and only those are
-    /// returned, so a repeated failover pass raises no second alarm.
+    /// Every read runs before the writes, and both writes run in one
+    /// transaction, so a failure leaves nothing half marked. Rows already
+    /// marked lost are returned again (and left unchanged): a pass retried
+    /// after a failed alarm still sees them, and the caller raises an alarm
+    /// only for those without an open one. Returns every service and member
+    /// on the node that is lost after this call.
     pub async fn mark_services_on_lost_node(
         &self,
         node_id: i32,
         node_name: &str,
     ) -> Result<Vec<ServiceOnLostNode>, ExternalServiceError> {
+        let mut standalone_statuses = SERVING_SERVICE_STATUSES.to_vec();
+        standalone_statuses.push(SERVICE_STATUS_UNAVAILABLE);
         let standalone = external_services::Entity::find()
             .filter(external_services::Column::NodeId.eq(node_id))
             .filter(external_services::Column::Topology.ne("cluster"))
-            .filter(external_services::Column::Status.is_in(SERVING_SERVICE_STATUSES))
+            .filter(external_services::Column::Status.is_in(standalone_statuses))
             .order_by_asc(external_services::Column::Id)
             .all(self.db.as_ref())
             .await?;
         let members = service_members::Entity::find()
             .filter(service_members::Column::NodeId.eq(node_id))
-            .filter(service_members::Column::Status.eq("running"))
+            .filter(service_members::Column::Status.is_in(["running", MEMBER_STATUS_UNREACHABLE]))
             .order_by_asc(service_members::Column::Id)
             .all(self.db.as_ref())
             .await?;
@@ -195,51 +201,18 @@ impl ExternalServiceManager {
             return Ok(Vec::new());
         }
 
-        let now = Utc::now();
-        if !standalone.is_empty() {
-            let ids: Vec<i32> = standalone.iter().map(|s| s.id).collect();
-            external_services::Entity::update_many()
-                .col_expr(
-                    external_services::Column::Status,
-                    Expr::value(SERVICE_STATUS_UNAVAILABLE),
-                )
-                .col_expr(
-                    external_services::Column::ErrorMessage,
-                    Expr::value(format!(
-                        "Node '{node_name}' (id {node_id}) is offline and was failed over; \
-                         this service cannot be reached until the node sends heartbeats again"
-                    )),
-                )
-                .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
-                .filter(external_services::Column::Id.is_in(ids))
-                .filter(external_services::Column::Status.is_in(SERVING_SERVICE_STATUSES))
-                .exec(self.db.as_ref())
-                .await?;
-        }
-
-        let mut clusters = HashMap::new();
-        if !members.is_empty() {
-            let ids: Vec<i32> = members.iter().map(|m| m.id).collect();
-            service_members::Entity::update_many()
-                .col_expr(
-                    service_members::Column::Status,
-                    Expr::value(MEMBER_STATUS_UNREACHABLE),
-                )
-                .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
-                .filter(service_members::Column::Id.is_in(ids))
-                .filter(service_members::Column::Status.eq("running"))
-                .exec(self.db.as_ref())
-                .await?;
+        let clusters: HashMap<i32, external_services::Model> = if members.is_empty() {
+            HashMap::new()
+        } else {
             let service_ids: Vec<i32> = members.iter().map(|m| m.service_id).collect();
-            clusters = external_services::Entity::find()
+            external_services::Entity::find()
                 .filter(external_services::Column::Id.is_in(service_ids))
                 .all(self.db.as_ref())
                 .await?
                 .into_iter()
                 .map(|s| (s.id, s))
-                .collect();
-        }
-
+                .collect()
+        };
         let mut affected: Vec<ServiceOnLostNode> = standalone
             .iter()
             .map(|s| ServiceOnLostNode {
@@ -264,11 +237,64 @@ impl ExternalServiceManager {
         }
         self.fill_alarm_projects(&mut affected).await?;
 
+        let serving: Vec<i32> = standalone
+            .iter()
+            .filter(|s| s.status != SERVICE_STATUS_UNAVAILABLE)
+            .map(|s| s.id)
+            .collect();
+        let running: Vec<i32> = members
+            .iter()
+            .filter(|m| m.status == "running")
+            .map(|m| m.id)
+            .collect();
+        if serving.is_empty() && running.is_empty() {
+            return Ok(affected);
+        }
+
+        let now = Utc::now();
+        let txn = self.db.begin().await?;
+        let mut marked_services = 0;
+        if !serving.is_empty() {
+            marked_services = external_services::Entity::update_many()
+                .col_expr(
+                    external_services::Column::Status,
+                    Expr::value(SERVICE_STATUS_UNAVAILABLE),
+                )
+                .col_expr(
+                    external_services::Column::ErrorMessage,
+                    Expr::value(format!(
+                        "Node '{node_name}' (id {node_id}) is offline and was failed over; \
+                         this service cannot be reached until the node sends heartbeats again"
+                    )),
+                )
+                .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
+                .filter(external_services::Column::Id.is_in(serving))
+                .filter(external_services::Column::Status.is_in(SERVING_SERVICE_STATUSES))
+                .exec(&txn)
+                .await?
+                .rows_affected;
+        }
+        let mut marked_members = 0;
+        if !running.is_empty() {
+            marked_members = service_members::Entity::update_many()
+                .col_expr(
+                    service_members::Column::Status,
+                    Expr::value(MEMBER_STATUS_UNREACHABLE),
+                )
+                .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
+                .filter(service_members::Column::Id.is_in(running))
+                .filter(service_members::Column::Status.eq("running"))
+                .exec(&txn)
+                .await?
+                .rows_affected;
+        }
+        txn.commit().await?;
+
         warn!(
             node_id,
             node_name,
-            standalone_services = standalone.len(),
-            cluster_members = members.len(),
+            standalone_services = marked_services,
+            cluster_members = marked_members,
             "Node lost: marked its standalone services unavailable and its cluster members \
              unreachable"
         );
@@ -415,9 +441,27 @@ mod tests {
         );
     }
 
+    /// Mock transaction log as `sql values` strings, one per logged entry
+    /// (a transaction's statements one per line).
+    fn logged_sql(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .expect("manager released the database")
+            .into_transaction_log()
+            .iter()
+            .map(|t| {
+                t.statements()
+                    .iter()
+                    .map(|stmt| format!("{} {:?}", stmt.sql, stmt.values))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect()
+    }
+
     /// F-node-5: a standalone service on a failed-over node is marked
     /// `unavailable` (and named, with its alarm project), a cluster member
-    /// there `unreachable`.
+    /// there `unreachable`. Every read runs first and both writes share one
+    /// transaction, so a failed read leaves nothing marked.
     #[tokio::test]
     async fn failover_marks_standalone_services_unavailable_and_members_unreachable() {
         let standalone = worker_service(11, 4, "running");
@@ -431,9 +475,9 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![standalone]])
                 .append_query_results([vec![member]])
-                .append_exec_results([exec(1), exec(1)])
                 .append_query_results([vec![cluster]])
                 .append_query_results([vec![link(11, 3), link(11, 5)]])
+                .append_exec_results([exec(1), exec(1)])
                 .into_connection(),
         );
         let Some(manager) = mock_manager(db.clone()) else {
@@ -458,38 +502,102 @@ mod tests {
         assert_eq!(affected[1].project_id, None);
 
         drop(manager);
-        let log = Arc::try_unwrap(db)
-            .expect("manager released the database")
-            .into_transaction_log();
-        let sql: Vec<String> = log
-            .iter()
-            .map(|t| {
-                t.statements()
-                    .iter()
-                    .map(|stmt| format!("{} {:?}", stmt.sql, stmt.values))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .collect();
+        let sql = logged_sql(db);
+        assert_eq!(sql.len(), 5, "four reads, then one transaction: {sql:?}");
         assert!(
-            sql[2].contains("UPDATE \"external_services\"")
-                && sql[2].contains(SERVICE_STATUS_UNAVAILABLE)
-                && sql[2].contains("worker-4"),
+            sql[..4].iter().all(|s| s.starts_with("SELECT")),
+            "every read runs before a write: {sql:?}"
+        );
+        let txn: Vec<&str> = sql[4].lines().collect();
+        assert!(
+            txn.len() == 4 && txn[0].starts_with("BEGIN") && txn[3].starts_with("COMMIT"),
+            "both writes in one transaction: {}",
+            sql[4]
+        );
+        let writes = &txn[1..3];
+        assert!(
+            writes[0].contains("UPDATE \"external_services\"")
+                && writes[0].contains(SERVICE_STATUS_UNAVAILABLE)
+                && writes[0].contains("worker-4"),
             "{}",
-            sql[2]
+            writes[0]
         );
         assert!(
-            sql[3].contains("UPDATE \"service_members\"")
-                && sql[3].contains(MEMBER_STATUS_UNREACHABLE),
+            writes[1].contains("UPDATE \"service_members\"")
+                && writes[1].contains(MEMBER_STATUS_UNREACHABLE),
             "{}",
-            sql[3]
+            writes[1]
         );
     }
 
-    /// A repeated failover pass finds nothing still serving: no writes and
-    /// nothing returned, so no second alarm.
+    /// A read failing after the rows were found writes nothing: the next
+    /// pass finds them still serving and marks and alarms them then.
     #[tokio::test]
-    async fn a_repeated_failover_pass_changes_nothing() {
+    async fn a_failed_read_leaves_nothing_marked() {
+        let mut member = cluster_member(2, "replica", "running");
+        member.service_id = 12;
+        member.node_id = Some(4);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![worker_service(11, 4, "running")]])
+                .append_query_results([vec![member]])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .into_connection(),
+        );
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker client configuration unavailable, skipping");
+            return;
+        };
+        manager
+            .mark_services_on_lost_node(4, "worker-4")
+            .await
+            .expect_err("the cluster lookup fails");
+        drop(manager);
+        let sql = logged_sql(db);
+        assert!(
+            sql.iter().all(|s| !s.contains("UPDATE")),
+            "nothing was written: {sql:?}"
+        );
+    }
+
+    /// A repeated failover pass (one retried after a failed alarm) returns
+    /// the rows already marked lost, so their alarms can still be raised,
+    /// and writes nothing.
+    #[tokio::test]
+    async fn a_repeated_failover_pass_returns_the_lost_rows_without_writing() {
+        let mut cluster = worker_service(12, 4, "running");
+        cluster.topology = "cluster".to_string();
+        cluster.node_id = None;
+        let mut member = cluster_member(2, "replica", MEMBER_STATUS_UNREACHABLE);
+        member.service_id = 12;
+        member.node_id = Some(4);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![worker_service(11, 4, SERVICE_STATUS_UNAVAILABLE)]])
+                .append_query_results([vec![member]])
+                .append_query_results([vec![cluster]])
+                .append_query_results([vec![link(11, 3)]])
+                .into_connection(),
+        );
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker client configuration unavailable, skipping");
+            return;
+        };
+        let affected = manager
+            .mark_services_on_lost_node(4, "worker-4")
+            .await
+            .expect("marking succeeds");
+        assert_eq!(affected.len(), 2, "{affected:?}");
+        assert_eq!(affected[0].project_id, Some(3));
+        drop(manager);
+        let sql = logged_sql(db);
+        assert_eq!(sql.len(), 4, "only the reads run: {sql:?}");
+        assert!(sql.iter().all(|s| !s.contains("UPDATE")), "{sql:?}");
+    }
+
+    /// A node with nothing on it costs two lookups.
+    #[tokio::test]
+    async fn a_node_without_services_changes_nothing() {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([Vec::<external_services::Model>::new()])
@@ -506,10 +614,7 @@ mod tests {
             .expect("marking succeeds");
         assert!(affected.is_empty());
         drop(manager);
-        let log = Arc::try_unwrap(db)
-            .expect("manager released the database")
-            .into_transaction_log();
-        assert_eq!(log.len(), 2, "only the two lookups run");
+        assert_eq!(logged_sql(db).len(), 2, "only the two lookups run");
     }
 
     /// Both updates run in one transaction, only for rows on nodes back
@@ -777,13 +882,13 @@ mod tests {
             .expect("query")
             .expect("member");
         assert_eq!(member_row.status, MEMBER_STATUS_UNREACHABLE);
-        assert!(
-            manager
-                .mark_services_on_lost_node(node.id, &node.name)
-                .await
-                .expect("mark again")
-                .is_empty(),
-            "a repeated pass changes nothing"
+        let again = manager
+            .mark_services_on_lost_node(node.id, &node.name)
+            .await
+            .expect("mark again");
+        assert_eq!(
+            again, affected,
+            "a repeated pass returns the same lost rows, so a failed alarm is retried"
         );
 
         let refused = manager
