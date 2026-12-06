@@ -12,7 +12,9 @@
 //! A 404 is a control plane without Shield on workers, and a 403 a node
 //! that takes no public traffic, so the control plane gives it no Shield:
 //! either way nothing is fetched again until the route snapshot names a
-//! revision, which it does once the node serves public traffic.
+//! revision, which it does once the node serves public traffic. A 403 while
+//! the routes already name a revision raced a change of the node's traffic
+//! and is retried with backoff.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -151,6 +153,18 @@ async fn run(config: ShieldSyncConfig, shield: Arc<WorkerShield>, shutdown: Arc<
         // runs starts another.
         let wanted = *changes.borrow_and_update();
         let wait = match fetch_once(&config, &shield, wanted).await {
+            // The routes name a revision, so the node serves public traffic
+            // by their account: the refusal raced a change of its traffic,
+            // and an unchanged revision would not wake this loop again.
+            Ok(Fetched::NotServed) if wanted.is_some() => {
+                debug!(
+                    retry_in = ?backoff,
+                    "refused the Shield snapshot the routes name; asking again"
+                );
+                let wait = backoff;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                Some(wait)
+            }
             Ok(fetched) => {
                 backoff = INITIAL_BACKOFF;
                 match fetched {
@@ -613,6 +627,50 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(shield.has_engine(), "loaded once the routes name it");
+        assert_eq!(shield.revision(), 5);
+        shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the sync stops on shutdown")
+            .unwrap();
+    }
+
+    /// A 403 while the routes already name a revision raced a change of the
+    /// node's public traffic: the same revision would never wake the loop
+    /// again, so it keeps asking until the snapshot is served.
+    #[tokio::test]
+    async fn a_refusal_while_the_routes_name_a_revision_is_retried() {
+        let (private_key, public_key) = keypair();
+        let (plane, url) = control_plane(stored_response(5, &public_key)).await;
+        *plane.answer.lock().unwrap() = Answer::Forbidden;
+        let config = sync_config(&url, Some(private_key));
+        let dir = TempDir::new().unwrap();
+        let shield = Arc::new(WorkerShield::new(
+            dir.path().join(crate::shield::SNAPSHOT_FILE),
+        ));
+        shield.set_routes(Default::default(), Some(ShieldRef { revision: 5 }));
+
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(super::run(
+            config,
+            Arc::clone(&shield),
+            Arc::clone(&shutdown),
+        ));
+        // Refused at startup and again after the first 1 s backoff.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while plane.asked.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(plane.asked.lock().unwrap().len() >= 2, "asked again");
+        assert!(!shield.has_engine());
+
+        // Served now, with no new revision in the routes: it still loads.
+        *plane.answer.lock().unwrap() = Answer::Snapshot;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !shield.has_engine() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(shield.has_engine(), "loaded without a new revision");
         assert_eq!(shield.revision(), 5);
         shutdown.notify_waiters();
         tokio::time::timeout(Duration::from_secs(5), task)
