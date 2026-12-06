@@ -1095,25 +1095,38 @@ mod docker {
         manager.stop_role_reconciler(service_id).await;
     }
 
-    /// CodeRabbit on #2267: a Start that stalled and was taken over kept
-    /// starting members the new holder now decides about. It stops before
-    /// its next member once its refresh finds the claim gone.
-    #[tokio::test]
-    async fn a_taken_over_start_stops_before_its_next_member() {
-        let (manager, _test_db) = setup_test_manager_or_skip!();
-        let mut containers = containers_for(&manager);
-        let name = unique("takenstart");
+    /// Two stopped members of a cluster `name`, each with an exited
+    /// container: the monitor (started first) and the primary.
+    async fn two_stopped_members(
+        manager: &ExternalServiceManager,
+        containers: &mut Containers,
+        name: &str,
+    ) -> (i32, String, String) {
         let service_id = insert_cluster_at_auth_version(
-            &manager,
-            &name,
+            manager,
+            name,
             None,
             &[("monitor", "stopped"), ("primary", "stopped")],
         )
         .await;
         let monitor = format!("postgres-{name}-0");
         let primary = format!("postgres-{name}-1");
-        exited_container(&mut containers, &monitor).await;
-        exited_container(&mut containers, &primary).await;
+        exited_container(containers, &monitor).await;
+        exited_container(containers, &primary).await;
+        (service_id, monitor, primary)
+    }
+
+    /// CodeRabbit on #2267 and #2293: a Start that stalled and was taken
+    /// over kept starting members the new holder now decides about. It
+    /// confirms its claim before every member, the first included, so it
+    /// starts none.
+    #[tokio::test]
+    async fn a_taken_over_start_acts_on_no_further_member() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("takenstart");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
         let (service, claim) = manager
             .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
             .await
@@ -1129,18 +1142,12 @@ mod docker {
             matches!(
                 &error,
                 ExternalServiceError::ClusterClaimTakenOver { service_id: id, done, .. }
-                    if *id == service_id && done == &monitor
+                    if *id == service_id && done == "none"
             ),
             "{error:?}"
         );
-        assert!(
-            is_running(&containers, &monitor).await,
-            "the first member was started"
-        );
-        assert!(
-            !is_running(&containers, &primary).await,
-            "no member is started after the claim is lost"
-        );
+        assert!(!is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
         assert!(!manager
             .release_cluster_claim(&claim, "running", None)
             .await
@@ -1148,6 +1155,128 @@ mod docker {
         let service = manager.get_service(service_id).await.unwrap();
         assert_eq!(service.status, "starting");
         assert_eq!(service.claim_token, Some(new_token));
+    }
+
+    /// CodeRabbit on #2293: a refresh that failed (the database write, not
+    /// a takeover) was only logged, and the Start went on to its next
+    /// member without knowing whether it still held the cluster. It stops.
+    #[tokio::test]
+    async fn a_start_that_cannot_confirm_its_claim_stops() {
+        use sea_orm::ConnectionTrait;
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("unconfirmed");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        // This test's schema refuses every heartbeat from now on.
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_heartbeat() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.claim_heartbeat_at IS DISTINCT FROM OLD.claim_heartbeat_at THEN \
+                 RAISE EXCEPTION 'test: refusing a claim heartbeat'; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_heartbeat BEFORE UPDATE ON external_services \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_heartbeat();",
+            )
+            .await
+            .unwrap();
+
+        let error = manager
+            .drive_cluster_members(&service, &claim)
+            .await
+            .expect_err("the Start cannot confirm its claim");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimUnconfirmed { service_id: id, done, reason, .. }
+                    if *id == service_id && done == "none" && reason.contains("refusing")
+            ),
+            "{error:?}"
+        );
+        assert!(!is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
+    }
+
+    /// CodeRabbit on #2293: a Start taken over after its last member had its
+    /// release match nothing, yet reported success. It reports the
+    /// takeover, and the new holder's claim stays.
+    #[tokio::test]
+    async fn a_start_whose_release_finds_the_claim_gone_reports_the_takeover() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        // No members: the Start reaches its release with nothing to act on.
+        let name = unique("lastmember");
+        let service_id = insert_cluster_at_auth_version(&manager, &name, None, &[]).await;
+        hold_cluster(&manager, service_id, "stopped", chrono::Duration::zero()).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        let new_token = take_claim_over(&manager, service_id).await;
+
+        let error = manager
+            .drive_claimed_cluster(service, claim)
+            .await
+            .expect_err("the Start's release found the claim taken over");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimTakenOver { service_id: id, .. }
+                    if *id == service_id
+            ),
+            "{error:?}"
+        );
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(new_token));
+    }
+
+    /// CodeRabbit on #2293: removing a member was admitted once a claim's
+    /// heartbeat was stale, but its holder may only have stalled, with the
+    /// member in a list it read before. Admitting the removal replaces the
+    /// token, so that holder's next refresh finds the claim gone.
+    #[tokio::test]
+    async fn removing_a_member_fences_a_stale_claim() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("removefence");
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[("monitor", "running"), ("replica", "stopped")],
+        )
+        .await;
+        let (_, stalled) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        let replica = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Role.eq("replica"))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the replica");
+
+        manager
+            .hold_member_for_removal(service_id, &replica)
+            .await
+            .unwrap();
+        assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting", "stale recovery still sees it");
+        assert_ne!(service.claim_token, Some(stalled.token()));
     }
 
     /// Greptile on #2293: a cluster Stop skipped a worker member whose

@@ -1300,10 +1300,17 @@ impl ExternalServiceManager {
         if !claim.is_current(now) {
             return Ok(false);
         }
+        let written_at = Utc::now();
         let refreshed = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::ClaimHeartbeatAt,
-                sea_orm::sea_query::Expr::value(Some(Utc::now())),
+                sea_orm::sea_query::Expr::value(Some(written_at)),
+            )
+            // Also `updated_at`, which a binary older than the heartbeat
+            // column (after a rollback) ages a claim by.
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(written_at),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(MEMBER_RESTART_CLAIM_STATUS))

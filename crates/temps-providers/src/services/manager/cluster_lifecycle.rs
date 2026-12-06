@@ -26,6 +26,14 @@ pub(super) struct ClusterClaim {
     token: uuid::Uuid,
 }
 
+impl ClusterClaim {
+    /// The token this claim wrote.
+    #[cfg(test)]
+    pub(super) fn token(&self) -> uuid::Uuid {
+        self.token
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MemberStopError {
     /// Nothing changed: the container was not touched.
@@ -615,7 +623,7 @@ impl ExternalServiceManager {
 
     /// Act on the members of cluster `service`, held by `claim`, and
     /// release the claim with the result.
-    async fn drive_claimed_cluster(
+    pub(super) async fn drive_claimed_cluster(
         &self,
         service: external_services::Model,
         claim: ClusterClaim,
@@ -677,9 +685,22 @@ impl ExternalServiceManager {
                 _ => {}
             }
         }
-        if handed_off {
-            self.release_cluster_claim(&claim, status, error_message)
-                .await?;
+        if handed_off
+            && !self
+                .release_cluster_claim(&claim, status, error_message)
+                .await?
+        {
+            // Taken over after the last member: this action's result was
+            // not recorded, and the new holder decides the cluster.
+            let done = match &outcome {
+                Ok(report) if !report.done.is_empty() => report.done.join(", "),
+                _ => "none".to_string(),
+            };
+            return Err(ExternalServiceError::ClusterClaimTakenOver {
+                service_id,
+                action: action.verb(),
+                done,
+            });
         }
 
         self.spawn_server_tls_pass_after_start(service_id, action, &outcome);
@@ -834,10 +855,17 @@ impl ExternalServiceManager {
         &self,
         claim: &ClusterClaim,
     ) -> Result<bool, sea_orm::DbErr> {
+        let now = Utc::now();
         external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::ClaimHeartbeatAt,
-                sea_orm::sea_query::Expr::value(Some(Utc::now())),
+                sea_orm::sea_query::Expr::value(Some(now)),
+            )
+            // Also `updated_at`, which a binary older than the heartbeat
+            // column (after a rollback) ages a claim by.
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
             )
             .filter(external_services::Column::Id.eq(claim.service_id))
             .filter(external_services::Column::Status.eq(claim.action.claim_status()))
@@ -979,6 +1007,13 @@ impl ExternalServiceManager {
                 report.not_attempted.push(member.container_name.clone());
                 continue;
             }
+            // Before every member, the first included: a holder that was
+            // taken over, or cannot confirm it still holds the claim, acts
+            // on no further member. One member's operation is bounded
+            // (300 s at most), well under the stale window, so the claim
+            // cannot be taken over between this check and the member's
+            // status write.
+            self.confirm_cluster_claim(claim, &report).await?;
             let result = match (action, recorded_member_status(member, action)) {
                 // Stop records the member stopped before stopping its
                 // container: a container stopped while its row still said
@@ -1032,36 +1067,64 @@ impl ExternalServiceManager {
                     report.failed_member_ids.push(member.id);
                 }
             }
-            match self.refresh_cluster_claim(claim).await {
-                Ok(true) => {}
-                // Taken over after this action stalled past the stale
-                // window: the new holder decides the remaining members.
-                Ok(false) => {
-                    warn!(
-                        service_id,
-                        done = ?report.done,
-                        "Another action took over the cluster during its {}; stopping before \
-                         its next member",
-                        action.verb()
-                    );
-                    return Err(ExternalServiceError::ClusterClaimTakenOver {
-                        service_id,
-                        action: action.verb(),
-                        done: if report.done.is_empty() {
-                            "none".to_string()
-                        } else {
-                            report.done.join(", ")
-                        },
-                    });
-                }
-                Err(e) => warn!(
-                    service_id,
-                    error = %e,
-                    "Could not refresh the cluster's {} claim", action.verb()
-                ),
-            }
         }
         Ok(report)
+    }
+
+    /// Refresh `claim` before acting on another member. `Err` when the
+    /// cluster no longer holds it ([`ExternalServiceError::ClusterClaimTakenOver`])
+    /// or the refresh failed, so ownership is unknown
+    /// ([`ExternalServiceError::ClusterClaimUnconfirmed`]); either names the
+    /// members already acted on.
+    async fn confirm_cluster_claim(
+        &self,
+        claim: &ClusterClaim,
+        report: &ClusterLifecycleReport,
+    ) -> Result<(), ExternalServiceError> {
+        let ClusterClaim {
+            service_id, action, ..
+        } = *claim;
+        let done = || {
+            if report.done.is_empty() {
+                "none".to_string()
+            } else {
+                report.done.join(", ")
+            }
+        };
+        match self.refresh_cluster_claim(claim).await {
+            Ok(true) => Ok(()),
+            // Taken over after this action stalled past the stale window:
+            // the new holder decides the remaining members.
+            Ok(false) => {
+                warn!(
+                    service_id,
+                    done = ?report.done,
+                    "Another action took over the cluster during its {}; stopping before its \
+                     next member",
+                    action.verb()
+                );
+                Err(ExternalServiceError::ClusterClaimTakenOver {
+                    service_id,
+                    action: action.verb(),
+                    done: done(),
+                })
+            }
+            Err(e) => {
+                warn!(
+                    service_id,
+                    done = ?report.done,
+                    error = %e,
+                    "Could not refresh the cluster's {} claim; stopping before its next member",
+                    action.verb()
+                );
+                Err(ExternalServiceError::ClusterClaimUnconfirmed {
+                    service_id,
+                    action: action.verb(),
+                    done: done(),
+                    reason: e.to_string(),
+                })
+            }
+        }
     }
 
     /// Record member `member_id` as `status`.
@@ -1653,7 +1716,13 @@ mod tests {
         assert_eq!(service.status, "starting");
         assert_eq!(service.claim_token, Some(recovery.token));
 
+        let before = manager.get_service(service_id).await.unwrap().updated_at;
         assert!(manager.refresh_cluster_claim(&recovery).await.unwrap());
+        let refreshed = manager.get_service(service_id).await.unwrap();
+        // A binary older than the heartbeat (after a rollback) ages the
+        // claim by `updated_at`: the heartbeat moves it too.
+        assert!(refreshed.updated_at > before);
+        assert_eq!(Some(refreshed.updated_at), refreshed.claim_heartbeat_at);
         assert!(manager
             .release_cluster_claim(&recovery, "running", None)
             .await

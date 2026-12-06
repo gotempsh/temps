@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tracing::{error, info};
 
@@ -53,15 +54,36 @@ struct AgentResponse<T> {
 }
 
 /// The agent path that starts or stops (`verb`) service container
-/// `container_name`, issued at `issued_at`. The agent orders one
-/// container's starts and stops by this time, all read from this clock, so
-/// a start whose wait timed out here and that reaches the node after a
-/// later stop is refused instead of running the container again.
-fn lifecycle_path(container_name: &str, verb: &str, issued_at: DateTime<Utc>) -> String {
-    format!(
-        "/agent/services/{container_name}/{verb}?issued_at_ms={}",
-        issued_at.timestamp_millis()
-    )
+/// `container_name`, issued at `issued_at_ms` (see [`next_issue_time_ms`]).
+/// The agent orders one container's starts and stops by this time, so a
+/// start whose wait timed out here and that reaches the node after a later
+/// stop is refused instead of running the container again.
+fn lifecycle_path(container_name: &str, verb: &str, issued_at_ms: i64) -> String {
+    format!("/agent/services/{container_name}/{verb}?issued_at_ms={issued_at_ms}")
+}
+
+/// The last issue time handed out by [`next_issue_time_ms`] in this process.
+static LAST_ISSUE_TIME_MS: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// The issue time of a start or stop sent now: this clock's time in
+/// milliseconds, but always later than the one before it in this process.
+/// A clock stepped back (an NTP correction) after a stop then cannot make
+/// a newer start look older than that stop to the agent.
+fn next_issue_time_ms(now: DateTime<Utc>) -> i64 {
+    let now_ms = now.timestamp_millis();
+    let mut last = LAST_ISSUE_TIME_MS.load(Ordering::Relaxed);
+    loop {
+        let issued = now_ms.max(last.saturating_add(1));
+        match LAST_ISSUE_TIME_MS.compare_exchange_weak(
+            last,
+            issued,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return issued,
+            Err(current) => last = current,
+        }
+    }
 }
 
 const MAX_AGENT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -371,7 +393,11 @@ impl RemoteServiceClient {
             container_name, self.node_name
         );
         let _: serde_json::Value = self
-            .agent_post_no_body(&lifecycle_path(container_name, "start", Utc::now()))
+            .agent_post_no_body(&lifecycle_path(
+                container_name,
+                "start",
+                next_issue_time_ms(Utc::now()),
+            ))
             .await?;
         Ok(())
     }
@@ -384,7 +410,11 @@ impl RemoteServiceClient {
             container_name, self.node_name
         );
         let _: serde_json::Value = self
-            .agent_post_no_body(&lifecycle_path(container_name, "stop", Utc::now()))
+            .agent_post_no_body(&lifecycle_path(
+                container_name,
+                "stop",
+                next_issue_time_ms(Utc::now()),
+            ))
             .await?;
         Ok(())
     }
@@ -2030,7 +2060,6 @@ mod tests {
         let before = Utc::now().timestamp_millis();
         client.stop_service("postgres-ha-1").await.unwrap();
         client.start_service("postgres-ha-1").await.unwrap();
-        let after = Utc::now().timestamp_millis();
         server.abort();
 
         let seen = seen.lock().unwrap().clone();
@@ -2038,18 +2067,23 @@ mod tests {
         assert_eq!(seen[0].0, "postgres-ha-1/stop");
         assert_eq!(seen[1].0, "postgres-ha-1/start");
         let (stop, start) = (seen[0].1.unwrap(), seen[1].1.unwrap());
-        assert!(
-            before <= stop && stop <= start && start <= after,
-            "{seen:?}"
-        );
+        assert!(before <= stop && stop < start, "{seen:?}");
         assert_eq!(
-            lifecycle_path(
-                "pg",
-                "start",
-                DateTime::from_timestamp_millis(1_000).unwrap()
-            ),
+            lifecycle_path("pg", "start", 1_000),
             "/agent/services/pg/start?issued_at_ms=1000"
         );
+    }
+
+    /// CodeRabbit on #2293: with the raw clock, a clock stepped back after a
+    /// stop gave a newer start an earlier issue time, which the agent then
+    /// refused until the clock caught up. Issue times only go forward.
+    #[test]
+    fn issue_times_keep_increasing_when_the_clock_steps_back() {
+        let now = Utc::now();
+        let stop = next_issue_time_ms(now);
+        let start = next_issue_time_ms(now - chrono::Duration::minutes(5));
+        assert!(start > stop, "{start} > {stop}");
+        assert!(next_issue_time_ms(now) > start);
     }
 
     /// The console's per-environment preview of a worker service reaches the
