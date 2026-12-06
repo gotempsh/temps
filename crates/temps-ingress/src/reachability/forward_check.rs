@@ -70,6 +70,9 @@ pub enum ForwardProbe {
     Temps { edge: Option<Edge> },
     /// Something else, or something in front of Temps that refused the check.
     Other { status: u16, edge: Option<Edge> },
+    /// The HTTPS handshake failed on the certificate offered there, and
+    /// how: a visitor's browser refuses it the same way.
+    TlsFailed(String),
     /// Temps could not ask; why.
     Unchecked(String),
 }
@@ -165,8 +168,56 @@ pub async fn probe(host: &str, key: &str) -> ForwardProbe {
         .await
     {
         Ok(response) => classify(response.status().as_u16(), response.headers()),
-        Err(error) => ForwardProbe::Unchecked(format!("https://{host}/ did not answer: {error}")),
+        Err(error) => match tls_failure(&causes(&error)) {
+            Some(why) => ForwardProbe::TlsFailed(why.to_string()),
+            None => ForwardProbe::Unchecked(format!("https://{host}/ did not answer: {error}")),
+        },
     }
+}
+
+/// Every cause under an error, as one line, without the error's own
+/// message: a failed request names the URL it was for, and a host can be
+/// called anything, `certificate-status.example.com` included.
+fn causes(error: &dyn std::error::Error) -> String {
+    let mut text = String::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// What is wrong with the certificate, when a request failed because the
+/// TLS library refused it; `None` for every other failure (a refused
+/// connection, a timeout), which says nothing about the certificate.
+pub fn tls_failure(error: &str) -> Option<&'static str> {
+    let error = error.to_ascii_lowercase();
+    if !error.contains("certificate") {
+        return None;
+    }
+    Some(if error.contains("expired") {
+        "its certificate has expired"
+    } else if error.contains("notvalidforname")
+        || error.contains("not valid for name")
+        || error.contains("hostname mismatch")
+    {
+        "its certificate is for another name"
+    } else if error.contains("unknownissuer")
+        || error.contains("unknown issuer")
+        || error.contains("self-signed")
+        || error.contains("self signed")
+        || error.contains("unable to get local issuer")
+    {
+        "its certificate is not from an authority browsers trust"
+    } else if error.contains("notvalidyet") || error.contains("not yet valid") {
+        "its certificate is not valid yet"
+    } else {
+        "its certificate could not be verified"
+    })
 }
 
 /// The verdict once the probe has answered. Only Temps' own answer makes the
@@ -200,6 +251,11 @@ pub fn judged(mut verdict: AddressReachability, probe: ForwardProbe) -> AddressR
                  the check."
             );
         }
+        ForwardProbe::TlsFailed(why) => {
+            // A way in that was set up and does not work: an outage.
+            verdict.state = ReachState::NotReachable;
+            verdict.reason = format!("{host} cannot be opened over HTTPS: {why}.");
+        }
         ForwardProbe::Unchecked(why) => {
             verdict.reason = format!(
                 "{} Temps could not check it from here: {why}.",
@@ -230,6 +286,101 @@ mod tests {
             nothing_set_up: false,
             findings: Vec::new(),
         }
+    }
+
+    /// The dial that already asks `https://<host>/` fails on the certificate
+    /// offered there: visitors are refused the same way, so the address is
+    /// not reachable, with what is wrong with the certificate.
+    #[test]
+    fn a_certificate_the_dial_refuses_makes_the_address_not_reachable() {
+        for (error, why) in [
+            (
+                "error sending request: client error (Connect): invalid peer certificate: Expired",
+                "its certificate has expired",
+            ),
+            (
+                "error sending request: invalid peer certificate: NotValidForName",
+                "its certificate is for another name",
+            ),
+            (
+                "error sending request: invalid peer certificate: UnknownIssuer",
+                "its certificate is not from an authority browsers trust",
+            ),
+            (
+                "certificate verify failed: self-signed certificate",
+                "its certificate is not from an authority browsers trust",
+            ),
+            (
+                "invalid peer certificate: NotValidYet",
+                "its certificate is not valid yet",
+            ),
+            (
+                "invalid peer certificate: BadSignature",
+                "its certificate could not be verified",
+            ),
+        ] {
+            assert_eq!(tls_failure(error), Some(why), "{error}");
+            let verdict = judged(elsewhere(), ForwardProbe::TlsFailed(why.to_string()));
+            assert_eq!(verdict.state, ReachState::NotReachable);
+            assert_eq!(
+                verdict.reason,
+                format!("myapp.example.test cannot be opened over HTTPS: {why}.")
+            );
+            assert!(!verdict.nothing_set_up);
+        }
+    }
+
+    #[test]
+    fn a_dial_that_fails_for_another_reason_says_nothing_about_the_certificate() {
+        for error in [
+            "error sending request: client error (Connect): tcp connect error: Connection refused",
+            "error sending request: operation timed out",
+            "received fatal alert: HandshakeFailure",
+        ] {
+            assert_eq!(tls_failure(error), None, "{error}");
+        }
+        // And the address stays unknown, as before.
+        let verdict = judged(
+            elsewhere(),
+            ForwardProbe::Unchecked("https://myapp.example.test/ did not answer".into()),
+        );
+        assert_eq!(verdict.state, ReachState::Unknown);
+    }
+
+    #[test]
+    fn the_causes_under_an_error_are_read_and_not_its_url() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "error sending request for url (https://certificate-status.example.com/)",
+                )
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let refused = Outer(std::io::Error::other("invalid peer certificate: Expired"));
+        assert_eq!(causes(&refused), "invalid peer certificate: Expired");
+        assert_eq!(
+            tls_failure(&causes(&refused)),
+            Some("its certificate has expired")
+        );
+        // A timeout on a host whose name has the word in it says nothing
+        // about the certificate.
+        let timed_out = Outer(std::io::Error::other("operation timed out"));
+        assert_eq!(tls_failure(&causes(&timed_out)), None);
+        assert_eq!(
+            judged(
+                elsewhere(),
+                ForwardProbe::Unchecked("it did not answer in time".into())
+            )
+            .state,
+            ReachState::Unknown
+        );
     }
 
     #[tokio::test]

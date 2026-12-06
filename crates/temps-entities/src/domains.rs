@@ -21,6 +21,22 @@ pub const STATUS_ACTIVE_RENEWAL_FAILED: &str = "active_renewal_failed";
 /// whose renewal failed would silently stop serving HTTPS.
 pub const CERT_SERVING_STATUSES: [&str; 2] = [STATUS_ACTIVE, STATUS_ACTIVE_RENEWAL_FAILED];
 
+/// The one-label wildcard row that covers `host` when no row is named
+/// exactly `host`: `app.example.com` is covered by `*.example.com`, and by
+/// no wildcard further up. `None` for a single label.
+///
+/// The one rule for "which stored certificate is served for this name",
+/// shared by the proxy's certificate loader, its HTTPS-redirect cache, the
+/// certificate service and reachability, so they cannot disagree.
+pub fn wildcard_covering(host: &str) -> Option<String> {
+    let (_, parent) = host.split_once('.')?;
+    if parent.is_empty() {
+        None
+    } else {
+        Some(format!("*.{parent}"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "domains")]
 pub struct Model {
@@ -128,6 +144,21 @@ impl ActiveModelBehavior for ActiveModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_covers_exactly_one_label() {
+        assert_eq!(
+            wildcard_covering("app.example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(
+            wildcard_covering("api.app.example.com").as_deref(),
+            Some("*.app.example.com")
+        );
+        assert_eq!(wildcard_covering("example.com").as_deref(), Some("*.com"));
+        assert_eq!(wildcard_covering("localhost"), None);
+        assert_eq!(wildcard_covering("trailing."), None);
+    }
 
     #[test]
     fn serializing_a_domain_leaves_out_its_private_key() {

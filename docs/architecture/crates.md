@@ -134,7 +134,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
-| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **5**: backup, git, monitoring, otel, providers |  |
+| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **6**: backup, git, ingress, monitoring, otel, providers |  |
 | [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **1**: cli |  |
 | [`temps-backup`](../../crates/temps-backup) | Backups and restores: per-engine backup engines (Postgres, MariaDB, MongoDB, Redis, S3), schedules, S3 storage and HTTP handlers | **1**: cli |  |
 | [`temps-blob`](../../crates/temps-blob) | Project-isolated S3-compatible blob storage service and HTTP API backed by RustFS | **2**: cli, deployments |  |
