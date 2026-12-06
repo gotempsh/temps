@@ -163,10 +163,14 @@ into one colour.
     broken when first observed raises none. An address that was recorded as
     reachable had a way in: a generated host whose DNS record goes away is
     a break, not an address to forget. The alarm follows the recorded
-    state, so one that failed to open, was held back by the alarm cooldown
-    or was lost to a restart is set right by the next judgment. Judgments
-    of an environment are taken one at a time, and one made from an older
-    reading of its addresses than the last one taken is dropped;
+    state, so one that failed to open or was lost to a restart is set
+    right by the next judgment, and one held back by the alarm cooldown by
+    the first judgment the cooldown allows. Judgments of an environment
+    are taken one at a time, and one made from an older reading of its
+    addresses than the last one taken is dropped. A recorded address is
+    forgotten only by a judgment that read the addresses after the last
+    one was written, and the address kept for the lists is never replaced
+    by one judged from an older reading;
   - a public status page counts it when the component says so:
     `status_page_monitors.counts_unreachable`, on for managed monitors
     already on a page at upgrade and for new ones, off when the operator

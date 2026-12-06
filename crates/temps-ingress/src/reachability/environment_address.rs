@@ -30,7 +30,7 @@ use temps_entities::{
     deployment_containers, deployments, ingress_connector_nodes, ingress_connectors,
     node_public_ingress,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use utoipa::ToSchema;
 
 use super::addresses::{
@@ -82,13 +82,76 @@ pub fn episode_key(environment_id: i32) -> String {
     format!("reachability:{environment_id}")
 }
 
+/// An environment's address as it was last judged.
+struct CachedAddress {
+    /// When it was stored: what its freshness is counted from.
+    at: Instant,
+    /// When the addresses it was judged from were read. A judgment made
+    /// from an older reading never replaces it.
+    gathered_at: Instant,
+    address: EnvironmentAddress,
+}
+
+/// The addresses last judged, by environment.
+#[derive(Default)]
+struct AddressCache(Mutex<HashMap<i32, CachedAddress>>);
+
+impl AddressCache {
+    /// Keep the address for the lists and the next minute. Two judgments
+    /// of an environment can overlap (a deployment going live during a
+    /// monitor check) and the older one can finish last: what it says is
+    /// returned to its caller, and never replaces the newer answer here.
+    fn remember(&self, address: &EnvironmentAddress, gathered_at: Instant) {
+        let Ok(mut cache) = self.0.lock() else {
+            return;
+        };
+        cache.retain(|_, cached| cached.at.elapsed() < LISTED_TTL);
+        if cache
+            .get(&address.environment_id)
+            .is_some_and(|cached| cached.gathered_at > gathered_at)
+        {
+            debug!(
+                environment_id = address.environment_id,
+                "an address judged from an older reading than the one kept is not kept"
+            );
+            return;
+        }
+        if cache.len() >= MAX_CACHED {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.at)
+                .map(|(id, _)| *id)
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            address.environment_id,
+            CachedAddress {
+                at: Instant::now(),
+                gathered_at,
+                address: address.clone(),
+            },
+        );
+    }
+
+    /// The address when it was judged within `ttl`.
+    fn within(&self, environment_id: i32, ttl: Duration) -> Option<EnvironmentAddress> {
+        let cache = self.0.lock().ok()?;
+        cache
+            .get(&environment_id)
+            .filter(|cached| cached.at.elapsed() < ttl)
+            .map(|cached| cached.address.clone())
+    }
+}
+
 pub struct EnvironmentAddressService {
     reachability: Arc<ReachabilityService>,
     notifications: Arc<dyn NotificationService>,
     /// Records when an address stops or starts being reachable, and raises
     /// the alarm for a route that broke.
     transitions: Arc<ReachabilityTransitions>,
-    cache: Mutex<HashMap<i32, (Instant, EnvironmentAddress)>>,
+    cache: AddressCache,
     preview: tokio::sync::Mutex<Option<PreviewCache>>,
 }
 
@@ -102,7 +165,7 @@ impl EnvironmentAddressService {
             reachability,
             notifications,
             transitions,
-            cache: Mutex::new(HashMap::new()),
+            cache: AddressCache::default(),
             preview: tokio::sync::Mutex::new(None),
         }
     }
@@ -329,7 +392,7 @@ impl EnvironmentAddressService {
             warning,
             reach: summary,
         };
-        self.remember(&address);
+        self.cache.remember(&address, gathered_at);
         Ok(address)
     }
 
@@ -353,31 +416,6 @@ impl EnvironmentAddressService {
             .all(db)
             .await?;
         Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
-    }
-
-    fn remember(&self, address: &EnvironmentAddress) {
-        let Ok(mut cache) = self.cache.lock() else {
-            return;
-        };
-        cache.retain(|_, (at, _)| at.elapsed() < LISTED_TTL);
-        if cache.len() >= MAX_CACHED {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(id, _)| *id)
-            {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(address.environment_id, (Instant::now(), address.clone()));
-    }
-
-    fn fresh(&self, environment_id: i32) -> Option<EnvironmentAddress> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&environment_id)
-            .filter(|(at, _)| at.elapsed() < ADDRESS_TTL)
-            .map(|(_, address)| address.clone())
     }
 
     /// Open or close the environment's notification episode (D5.4).
@@ -450,7 +488,7 @@ impl EnvironmentAddresses for EnvironmentAddressService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<EnvironmentAddress, EnvironmentAddressError> {
-        if let Some(address) = self.fresh(environment_id) {
+        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
             return Ok(address);
         }
         self.compute(project_id, environment_id)
@@ -459,11 +497,7 @@ impl EnvironmentAddresses for EnvironmentAddressService {
     }
 
     fn cached(&self, environment_id: i32) -> Option<EnvironmentAddress> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&environment_id)
-            .filter(|(at, _)| at.elapsed() < LISTED_TTL)
-            .map(|(_, address)| address.clone())
+        self.cache.within(environment_id, LISTED_TTL)
     }
 
     async fn deployment_completed(
@@ -541,6 +575,36 @@ mod tests {
             placement(3, 7),
         ]);
         assert_eq!(carriers, std::collections::HashSet::from([1]));
+    }
+
+    #[test]
+    fn an_address_judged_from_an_older_reading_does_not_replace_a_newer_one() {
+        let address = |reason: Option<&str>| EnvironmentAddress {
+            environment_id: 9,
+            primary: None,
+            no_address_reason: reason.map(str::to_string),
+            warning: None,
+            reach: None,
+        };
+        let cache = AddressCache::default();
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(5);
+        // The check that read the addresses last finishes first.
+        cache.remember(&address(None), newer);
+        // The one that read them earlier finishes afterwards: not kept.
+        cache.remember(&address(Some("No DNS record exists yet.")), older);
+        let kept = cache.within(9, ADDRESS_TTL).expect("an address");
+        assert_eq!(kept.no_address_reason, None);
+        // The next judgment replaces it, and so does one from the same
+        // reading.
+        cache.remember(&address(Some("The tunnel is down.")), newer);
+        let kept = cache.within(9, LISTED_TTL).expect("an address");
+        assert_eq!(
+            kept.no_address_reason.as_deref(),
+            Some("The tunnel is down.")
+        );
+        assert!(cache.within(9, Duration::ZERO).is_none(), "its age counts");
+        assert!(cache.within(10, ADDRESS_TTL).is_none());
     }
 
     #[test]

@@ -782,8 +782,18 @@ async fn an_alarm_is_raised_to_the_end_when_its_caller_gives_up() {
     assert_eq!(alarms.asked.load(Ordering::SeqCst), 1);
     assert_eq!(alarms.raised(), 0, "the alarm store has not answered yet");
     drop(busy);
+    // The alarm the caller gave up on is raised all the same, by the call
+    // that was under way and not by a later judgment.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alarms.raised() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the alarm that was being raised is raised to the end");
+    assert_eq!(alarms.asked.load(Ordering::SeqCst), 1);
 
-    // The next judgment waits for the alarm, then finds it standing.
+    // The next judgment finds it standing.
     transitions.record(&scope, &down).await.expect("again");
     assert_eq!(alarms.raised(), 1);
     assert_eq!(alarms.asked.load(Ordering::SeqCst), 2);
@@ -793,6 +803,13 @@ async fn an_alarm_is_raised_to_the_end_when_its_caller_gives_up() {
     let log = log_of_after(transitions, db);
     assert_eq!(inserts(&log), 1, "the break is written once: {log}");
 }
+
+/// Statements the mock database answers before the write of the recovery in
+/// [`a_recovery_written_without_an_answer_still_closes_the_alarm`]: the
+/// lock and the row of the first judgment and the removal of old history
+/// after it, the lock of the suspected break, the lock and the row of the
+/// confirmed one, and the lock of the recovery.
+const EXECS_BEFORE_THE_RECOVERY: usize = 7;
 
 fn rows(addresses: &[&str]) -> Vec<BTreeMap<&'static str, Value>> {
     addresses
@@ -829,10 +846,6 @@ async fn a_judgment_made_from_an_older_reading_does_not_forget_a_newer_address()
         gathered_at: older.gathered_at + Duration::from_millis(5),
         ..scope()
     };
-    let newest = TransitionScope {
-        gathered_at: older.gathered_at + Duration::from_millis(10),
-        ..scope()
-    };
     let before = [reachable("a.example.com")];
     let after = [reachable("a.example.com"), reachable("b.example.com")];
 
@@ -845,12 +858,161 @@ async fn a_judgment_made_from_an_older_reading_does_not_forget_a_newer_address()
     }
     // The domain was removed, and a check that read the addresses after
     // that says so.
+    let newest = TransitionScope {
+        gathered_at: Instant::now() + Duration::from_millis(10),
+        ..scope()
+    };
     transitions.record(&newest, &before).await.expect("newest");
 
     let log = log_of_after(transitions, db);
     assert_eq!(reads(&log), 2, "the older judgment read nothing: {log}");
     assert_eq!(inserts(&log), 2, "{log}");
     assert_eq!(forgotten(&log), 1, "only the newest reading removes: {log}");
+}
+
+/// Two checks can read the addresses in one order and be written in the
+/// other. The first reads late, after a domain was added, and is written
+/// first; the second read the old list a moment earlier, although it began
+/// later. The second does not know the new address and may not forget it:
+/// only a check that read the list after the last one was written can say
+/// an address is gone.
+#[tokio::test]
+async fn a_judgment_that_read_the_addresses_before_the_last_write_forgets_nothing() {
+    let db = database(vec![
+        nothing_recorded(),
+        rows(&["a.example.com", "b.example.com"]),
+        rows(&["a.example.com", "b.example.com"]),
+    ]);
+    let transitions = ReachabilityTransitions::new(db.clone(), Arc::new(StoredAlarms::default()));
+    let first = scope();
+    // Began after the first, and read the list before the first was
+    // written.
+    let second = TransitionScope {
+        gathered_at: first.gathered_at + Duration::from_nanos(1),
+        ..scope()
+    };
+    std::thread::sleep(Duration::from_millis(2));
+    let before = [reachable("a.example.com")];
+    let after = [reachable("a.example.com"), reachable("b.example.com")];
+
+    transitions.record(&first, &after).await.expect("first");
+    transitions.record(&second, &before).await.expect("second");
+    {
+        let memory = transitions.memory.lock().expect("memory");
+        assert!(
+            !memory.last.contains_key(&7),
+            "an answer that left an address undecided is not remembered"
+        );
+    }
+    // The domain really was removed: the next check, which read the list
+    // after that, says so.
+    transitions.record(&scope(), &before).await.expect("next");
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(reads(&log), 3, "{log}");
+    assert_eq!(inserts(&log), 2, "{log}");
+    assert_eq!(forgotten(&log), 1, "only the later reading removes: {log}");
+}
+
+/// The order of judgments is remembered for a bounded number of
+/// environments. When it is dropped for being full, a judgment still under
+/// way is not let through as if nothing newer had been recorded: it is
+/// dropped, and the next one counts.
+#[tokio::test]
+async fn a_judgment_under_way_when_the_order_is_dropped_is_not_taken() {
+    let db = database(vec![
+        nothing_recorded(),
+        nothing_recorded(),
+        rows(&["a.example.com", "b.example.com"]),
+    ]);
+    let transitions = ReachabilityTransitions::new(db.clone(), Arc::new(StoredAlarms::default()));
+    // Read before a domain was added, and still being checked.
+    let under_way = scope();
+    let before = [reachable("a.example.com")];
+    let after = [reachable("a.example.com"), reachable("b.example.com")];
+    let newer = TransitionScope {
+        gathered_at: under_way.gathered_at + Duration::from_nanos(1),
+        ..scope()
+    };
+    transitions.record(&newer, &after).await.expect("newer");
+    // Judgments of other environments fill the memory of the order.
+    {
+        let mut memory = transitions.memory.lock().expect("memory");
+        for environment_id in 100..100 + MAX_REMEMBERED as i32 {
+            memory.newest.insert(environment_id, Instant::now());
+        }
+    }
+    let other = TransitionScope {
+        environment_id: 8,
+        ..scope()
+    };
+    transitions.record(&other, &before).await.expect("other");
+    {
+        let memory = transitions.memory.lock().expect("memory");
+        assert_eq!(memory.newest.len(), 1, "the order was dropped");
+    }
+
+    transitions.record(&under_way, &before).await.expect("old");
+    {
+        let memory = transitions.memory.lock().expect("memory");
+        let (_, last) = memory.last.get(&7).expect("remembered");
+        assert!(last.contains_key("b.example.com"), "{last:?}");
+    }
+    // A check that began afterwards is taken, and removes what is gone.
+    transitions.record(&scope(), &before).await.expect("next");
+
+    let log = log_of_after(transitions, db);
+    assert_eq!(reads(&log), 3, "the one under way read nothing: {log}");
+    assert_eq!(forgotten(&log), 1, "{log}");
+}
+
+/// A recovery can be committed without its judgment ever hearing so: the
+/// connection drops as the write ends, or the caller gives up at that
+/// moment. The alarm of the outage is still open, and the next judgment has
+/// nothing left to change. It closes the alarm all the same.
+#[tokio::test]
+async fn a_recovery_written_without_an_answer_still_closes_the_alarm() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                nothing_recorded(),
+                latest_row(None, REACHABLE),
+                latest_row(None, REACHABLE),
+                latest_row(Some(REACHABLE), NOT_REACHABLE),
+                // The recovery is there after all.
+                latest_row(Some(NOT_REACHABLE), REACHABLE),
+            ])
+            .append_exec_results((0..EXECS_BEFORE_THE_RECOVERY).map(|_| done()))
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .append_exec_results((0..8).map(|_| done()))
+            .into_connection(),
+    );
+    let alarms = Arc::new(StoredAlarms::default());
+    let transitions =
+        ReachabilityTransitions::new(db.clone(), alarms.clone()).with_confirm_after(Duration::ZERO);
+    let up = [reachable("a.example.com")];
+    let down = [broken("a.example.com")];
+
+    transitions.record(&scope(), &up).await.expect("up");
+    transitions
+        .record(&scope(), &down)
+        .await
+        .expect("suspected");
+    transitions.record(&scope(), &down).await.expect("down");
+    assert_eq!(alarms.raised(), 1);
+    transitions
+        .record(&scope(), &up)
+        .await
+        .expect_err("the write did not answer");
+    assert_eq!(alarms.resolved(), 0);
+
+    transitions.record(&scope(), &up).await.expect("up, again");
+    assert_eq!(alarms.resolved(), 1, "the alarm of an outage that ended");
+    assert_eq!(
+        inserts(&log_of_after(transitions, db)),
+        3,
+        "up, down and the recovery that did not answer; nothing after it"
+    );
 }
 
 /// While a judgment that found the address reachable again is being
@@ -1597,8 +1759,12 @@ async fn transitions_are_stored_and_the_newest_row_is_the_current_state() {
 
     // The domain is removed from the environment: its rows go, and the
     // episode closes.
+    let later = TransitionScope {
+        gathered_at: Instant::now(),
+        ..scope.clone()
+    };
     restarted
-        .record(&scope, &[never_set_up("shop-production.localho.st")])
+        .record(&later, &[never_set_up("shop-production.localho.st")])
         .await
         .expect("forgotten");
     assert!(rows(db.clone(), environment_id).await.is_empty());

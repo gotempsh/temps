@@ -34,7 +34,9 @@
 //!
 //! Judgments of one environment are taken one at a time, and one made from
 //! an older reading of the environment's addresses than the last one taken
-//! is dropped: it would forget an address added since.
+//! is dropped: it would forget an address added since. For the same reason
+//! a recorded address is forgotten only by a judgment whose addresses were
+//! read after the last one was written; any other leaves it to the next.
 //!
 //! Cost: one comparison in memory per judgment. The database is read once per
 //! environment after a start and once a day ([`REVISIT_AFTER`]), and written
@@ -252,17 +254,37 @@ pub(crate) struct Plan {
     /// Addresses seen not reachable for the first time: asked again before
     /// anything is recorded.
     pub unconfirmed: Vec<String>,
+    /// Recorded addresses this judgment did not see and may not forget
+    /// ([`plan_in_order`]): left for the next judgment.
+    pub forget_postponed: bool,
     pub episode: Episode,
     /// The recorded state once the plan is written.
     pub after: BTreeMap<String, Recorded>,
 }
 
-/// Decide what one judgment changes. `confirmed` says whether a break of the
-/// named address has been seen for long enough to record.
+/// [`plan_in_order`] for the judgment that read the addresses last.
+#[cfg(test)]
 pub(crate) fn plan(
     recorded: &BTreeMap<String, Recorded>,
     seen: &BTreeMap<String, Seen>,
     confirmed: impl Fn(&str) -> bool,
+) -> Plan {
+    plan_in_order(recorded, seen, confirmed, true)
+}
+
+/// Decide what one judgment changes. `confirmed` says whether a break of the
+/// named address has been seen for long enough to record.
+///
+/// `may_forget` is whether the judgment's list of addresses was read after
+/// the last judgment was written: only then does a recorded address missing
+/// from it mean the address is gone. Otherwise the address may have been
+/// added, and recorded, since the list was read, and its history is left
+/// for the next judgment to decide.
+pub(crate) fn plan_in_order(
+    recorded: &BTreeMap<String, Recorded>,
+    seen: &BTreeMap<String, Seen>,
+    confirmed: impl Fn(&str) -> bool,
+    may_forget: bool,
 ) -> Plan {
     let mut after = recorded.clone();
     let mut changes = Vec::new();
@@ -298,11 +320,13 @@ pub(crate) fn plan(
             reason: reason.clone(),
         });
     }
-    let forget: Vec<String> = recorded
+    let missing: Vec<String> = recorded
         .keys()
         .filter(|address| !seen.contains_key(*address))
         .cloned()
         .collect();
+    let forget_postponed = !may_forget && !missing.is_empty();
+    let forget = if may_forget { missing } else { Vec::new() };
     for address in &forget {
         after.remove(address);
     }
@@ -325,6 +349,7 @@ pub(crate) fn plan(
         changes,
         forget,
         unconfirmed,
+        forget_postponed,
         episode,
         after,
     }
@@ -596,6 +621,14 @@ struct Memory {
     /// When the addresses of the newest judgment taken for an environment
     /// were read. [`MAX_REMEMBERED`] entries.
     newest: HashMap<i32, Instant>,
+    /// When the last judgment of an environment began to be written. A
+    /// judgment whose addresses were read before that may not forget a
+    /// recorded address. Dropped together with `newest`.
+    written: HashMap<i32, Instant>,
+    /// When `newest` and `written` were last dropped for being full. A
+    /// judgment whose addresses were read before that is one they no longer
+    /// order, and is dropped.
+    order_floor: Option<Instant>,
 }
 
 /// Records transitions and drives the alarm; see the module documentation.
@@ -706,8 +739,16 @@ impl ReachabilityTransitions {
                 .is_some_and(|since| observed.saturating_duration_since(*since) >= confirm_after)
         };
 
+        // Nothing is remembered from here until the alarm stands. A caller
+        // that gives up while the write or the alarm is under way (the
+        // deployment path does, after a timeout) can leave a change that
+        // was committed and never answered for: with nothing remembered,
+        // the next judgment reads the recorded state and sets the alarm
+        // right, even when it has nothing to change itself.
+        let alarm_matched = self.forget(environment_id);
+        let may_forget = self.begin_write(environment_id, scope.gathered_at);
         let plan = self
-            .write(environment_id, &seen, confirmed)
+            .write(environment_id, &seen, confirmed, may_forget)
             .await
             .map_err(|source| TransitionError::Database {
                 environment_id,
@@ -739,17 +780,10 @@ impl ReachabilityTransitions {
         // The change itself, or, when the alarm is not known to match what
         // is recorded, whatever the recorded state asks for.
         let wanted = match &plan.episode {
-            Episode::Unchanged if self.alarm_matches(environment_id) => Episode::Unchanged,
+            Episode::Unchanged if alarm_matched => Episode::Unchanged,
             Episode::Unchanged => standing(&plan.after, &seen),
             changed => changed.clone(),
         };
-        if wanted != Episode::Unchanged {
-            // Nothing is remembered until the alarm stands. A judgment that
-            // is dropped while it waits for the alarm store (the deployment
-            // path gives up after a timeout) leaves no answer behind, so the
-            // next one reads the recorded state and sets the alarm right.
-            self.forget(environment_id);
-        }
         let (stands, _turn) = self.settle_alarm(scope, wanted, turn).await?;
         if stands {
             self.remember(environment_id, seen, &plan);
@@ -817,18 +851,39 @@ impl ReachabilityTransitions {
         let Ok(mut memory) = self.memory.lock() else {
             return false;
         };
-        if memory
-            .newest
-            .get(&environment_id)
-            .is_some_and(|newest| gathered_at < *newest)
-        {
+        let before = |limit: Option<&Instant>| limit.is_some_and(|limit| gathered_at < *limit);
+        if before(memory.newest.get(&environment_id)) || before(memory.order_floor.as_ref()) {
             return true;
         }
-        if memory.newest.len() >= MAX_REMEMBERED {
+        if memory.newest.len() >= MAX_REMEMBERED && !memory.newest.contains_key(&environment_id) {
+            // The order is forgotten for every environment at once. A
+            // judgment still under way somewhere was made before this
+            // moment: it is dropped when it arrives, as one that might be
+            // older than what was recorded since, and the next one counts.
             memory.newest.clear();
+            memory.written.clear();
+            memory.order_floor = Some(Instant::now());
         }
         memory.newest.insert(environment_id, gathered_at);
         false
+    }
+
+    /// Note that a judgment of the environment is being written, and say
+    /// whether this one may forget recorded addresses it did not see: only
+    /// when its addresses were read after the last judgment began to be
+    /// written. Two checks can read the list in one order and take their
+    /// turn in the other; the later reading is then the only one that knows
+    /// an address is gone rather than new.
+    fn begin_write(&self, environment_id: i32, gathered_at: Instant) -> bool {
+        let Ok(mut memory) = self.memory.lock() else {
+            return false;
+        };
+        let may_forget = memory
+            .written
+            .get(&environment_id)
+            .is_none_or(|written| gathered_at >= *written);
+        memory.written.insert(environment_id, Instant::now());
+        may_forget
     }
 
     /// Drop the suspected breaks of an environment that this judgment does
@@ -876,20 +931,15 @@ impl ReachabilityTransitions {
             .unwrap_or(false)
     }
 
-    fn alarm_matches(&self, environment_id: i32) -> bool {
-        self.memory
-            .lock()
-            .map(|memory| memory.alarm_matches.contains(&environment_id))
-            .unwrap_or(false)
-    }
-
     /// Drop what is remembered of an environment, so its next judgment
-    /// reads the recorded state and sets the alarm right.
-    fn forget(&self, environment_id: i32) {
-        if let Ok(mut memory) = self.memory.lock() {
-            memory.alarm_matches.remove(&environment_id);
-            memory.last.remove(&environment_id);
-        }
+    /// reads the recorded state and sets the alarm right. Says whether the
+    /// alarm was known to match what is recorded.
+    fn forget(&self, environment_id: i32) -> bool {
+        let Ok(mut memory) = self.memory.lock() else {
+            return false;
+        };
+        memory.last.remove(&environment_id);
+        memory.alarm_matches.remove(&environment_id)
     }
 
     /// Remove history beyond the retention for every environment, at most
@@ -983,15 +1033,17 @@ impl ReachabilityTransitions {
             memory.alarm_matches.clear();
         }
         memory.alarm_matches.insert(environment_id);
-        if plan.unconfirmed.is_empty() {
+        if plan.unconfirmed.is_empty() && !plan.forget_postponed {
             memory.last.insert(environment_id, (Instant::now(), seen));
         } else {
-            // Asked again on the next judgment, to confirm the break.
+            // Asked again on the next judgment: to confirm the break, or to
+            // forget an address this one could not say is gone.
             memory.last.remove(&environment_id);
             debug!(
                 environment_id,
                 addresses = ?plan.unconfirmed,
-                "an address stopped being reachable; waiting for the next check to confirm it"
+                forget_postponed = plan.forget_postponed,
+                "the next check decides: a break to confirm, or an address to forget"
             );
         }
     }
@@ -1005,6 +1057,7 @@ impl ReachabilityTransitions {
         environment_id: i32,
         seen: &BTreeMap<String, Seen>,
         confirmed: impl Fn(&str) -> bool,
+        may_forget: bool,
     ) -> Result<Plan, DbErr> {
         let txn = self.db.begin().await?;
         txn.execute(Statement::from_sql_and_values(
@@ -1037,7 +1090,7 @@ impl ReachabilityTransitions {
             );
         }
 
-        let plan = plan(&recorded, seen, confirmed);
+        let plan = plan_in_order(&recorded, seen, confirmed, may_forget);
         for change in &plan.changes {
             // `clock_timestamp()`, the moment the row is written: `now()` is
             // when the transaction began, so a judgment that waited for the
