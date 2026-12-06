@@ -1452,8 +1452,8 @@ impl ExternalServiceManager {
     }
 
     /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
-    /// member restart holds it ([`cluster_claim_is_held`]), else record
-    /// `member` as [`MEMBER_REMOVING_STATUS`]. The member restart claims the
+    /// member restart holds it ([`cluster_claim_is_held`]), else fence any
+    /// stale claim and record `member` as [`MEMBER_REMOVING_STATUS`]. The member restart claims the
     /// cluster under the same lock, so either it sees the member being
     /// removed, or the removal sees it busy.
     pub(super) async fn hold_member_for_removal(
@@ -1468,11 +1468,33 @@ impl ExternalServiceManager {
                 .one(&txn)
                 .await?
                 .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
-            if cluster_claim_is_held(&service.status, service.updated_at, Utc::now()) {
+            if cluster_claim_is_held(
+                &service.status,
+                cluster_claim_refreshed_at(&service),
+                Utc::now(),
+            ) {
                 return Err(ExternalServiceError::ClusterBusy {
                     service_id,
                     action: "remove a member from",
                 });
+            }
+            // A stale claim's holder may only have stalled, with this
+            // member in a list it read before. Replacing the token fences
+            // it: its next refresh, made before it acts on any member,
+            // finds the claim gone. Stale recovery still finishes or
+            // returns the claim.
+            if matches!(
+                service.status.as_str(),
+                "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
+            ) {
+                external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::ClaimToken,
+                        sea_orm::sea_query::Expr::value(Some(uuid::Uuid::new_v4())),
+                    )
+                    .filter(external_services::Column::Id.eq(service_id))
+                    .exec(&txn)
+                    .await?;
             }
             service_members::Entity::update_many()
                 .col_expr(

@@ -106,6 +106,7 @@ pub fn build_router(
         runtime.spawn(async move { compose_state.warn_about_removed_checkouts().await });
     }
     let state = Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer,
         service_runtime: engines.service_runtime,
         plugin_builder: engines.plugin_builder,
