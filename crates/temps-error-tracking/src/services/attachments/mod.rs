@@ -71,6 +71,11 @@ const STORE_TIMEOUT: Duration = Duration::from_secs(30);
 /// is still in the error spool. Ingest acknowledges an event before the
 /// digester writes it, so the owner usually appears within a second.
 pub const OWNER_WAIT: Duration = Duration::from_secs(60);
+/// How long attachments may wait while the error spool still holds events
+/// acknowledged before they arrived, one of which may be their owner: a
+/// digester behind by more than [`OWNER_WAIT`], or a database that is down,
+/// delays the owner without making it missing.
+pub const OWNER_WAIT_WHILE_SPOOLED: Duration = Duration::from_secs(15 * 60);
 /// How often attachments waiting for their owner look for it again.
 pub const OWNER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Envelopes whose attachments may wait for their owner at once. Their
@@ -83,6 +88,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BLOB_PREFIX: &str = ".temps/error-attachments/";
 /// Where blob storage is enabled in the console.
 pub const SETUP_PATH: &str = "/storage";
+
+/// Whether attachments whose owner is not stored yet wait for it: for
+/// [`OWNER_WAIT`], and past it while the error spool still holds events
+/// acknowledged before they arrived, up to [`OWNER_WAIT_WHILE_SPOOLED`],
+/// with at most [`OWNER_WAIT_BATCHES`] envelopes waiting at once.
+fn keep_waiting_for_owner(age: Duration, still_spooled: bool, waiting: usize) -> bool {
+    waiting < OWNER_WAIT_BATCHES
+        && (age < OWNER_WAIT || (still_spooled && age < OWNER_WAIT_WHILE_SPOOLED))
+}
 
 /// The object key of attachment `id`. Each object sits in its own
 /// directory so a prefix delete cannot reach another attachment.
@@ -230,6 +244,9 @@ pub struct AttachmentService {
     receiver: Mutex<Option<AttachmentReceiver>>,
     stats: Arc<AttachmentStats>,
     store: OnceLock<Arc<dyn PayloadBlobStore>>,
+    /// The error spool, to tell an owner still being digested from one
+    /// that does not exist.
+    spool: OnceLock<crate::services::ingest_spool::ErrorSpool>,
     /// Dropped with the service, which tells the sweeper to stop. The
     /// uploader stops when the queue's sender, also held here, is dropped.
     stop: tokio::sync::watch::Sender<()>,
@@ -290,6 +307,7 @@ impl AttachmentService {
             receiver: Mutex::new(Some(receiver)),
             stats,
             store: OnceLock::new(),
+            spool: OnceLock::new(),
             stop: tokio::sync::watch::channel(()).0,
             deleted_project_cursor: std::sync::atomic::AtomicI32::new(0),
             sweep_cursors: SweepCursors::default(),
@@ -300,6 +318,11 @@ impl AttachmentService {
     /// the usage endpoint says blob storage is missing.
     pub fn set_store(&self, store: Arc<dyn PayloadBlobStore>) {
         let _ = self.store.set(store);
+    }
+
+    /// Wait for owners the error spool has not digested yet.
+    pub fn set_spool(&self, spool: crate::services::ingest_spool::ErrorSpool) {
+        let _ = self.spool.set(spool);
     }
 
     fn store(&self) -> Option<&Arc<dyn PayloadBlobStore>> {
@@ -320,8 +343,12 @@ impl AttachmentService {
         let uploader_store = store.clone();
         let uploader_task = tokio::spawn(async move {
             // Attachments whose event the spool digester has not written yet.
-            let mut waiting: std::collections::VecDeque<(std::time::Instant, queue::QueuedBatch)> =
-                std::collections::VecDeque::new();
+            // Each with when it arrived and the spool's mark then.
+            let mut waiting: std::collections::VecDeque<(
+                std::time::Instant,
+                Option<u64>,
+                queue::QueuedBatch,
+            )> = std::collections::VecDeque::new();
             let mut last_retry = std::time::Instant::now();
             loop {
                 let arrived = if waiting.is_empty() {
@@ -347,16 +374,24 @@ impl AttachmentService {
                     last_retry = std::time::Instant::now();
                 }
                 if let Some(queued) = arrived {
-                    work.push((std::time::Instant::now(), queued));
+                    let mark = uploader.spool.get().map(|spool| spool.appended_mark());
+                    work.push((std::time::Instant::now(), mark, queued));
                 }
-                for (since, queued) in work {
+                for (since, mark, queued) in work {
                     let project_id = queued.batch.project_id;
-                    let defer = since.elapsed() < OWNER_WAIT && waiting.len() < OWNER_WAIT_BATCHES;
+                    let still_spooled = mark.is_some_and(|mark| {
+                        uploader
+                            .spool
+                            .get()
+                            .is_some_and(|spool| !spool.digested(mark))
+                    });
+                    let defer =
+                        keep_waiting_for_owner(since.elapsed(), still_spooled, waiting.len());
                     match uploader
                         .try_store_batch(uploader_store.as_ref(), &queued.batch, defer)
                         .await
                     {
-                        Ok(StoreAttempt::OwnerPending) => waiting.push_back((since, queued)),
+                        Ok(StoreAttempt::OwnerPending) => waiting.push_back((since, mark, queued)),
                         Ok(StoreAttempt::Done(_)) => {}
                         Err(error) => {
                             // `try_store_batch` already counted the files it could not handle.

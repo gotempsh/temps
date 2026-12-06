@@ -820,3 +820,42 @@ fn a_segment_is_due_when_full_or_old_enough() {
     assert!(super::segment_due(10, Duration::from_millis(500), max, age));
     assert!(super::segment_due(10, Duration::from_secs(5), max, age));
 }
+
+/// The mark taken after an append is digested only once the segment
+/// holding that append is: a stalled digester or a segment still open keeps
+/// it pending, and a restart keeps the replayed segments pending.
+#[tokio::test]
+async fn a_mark_is_digested_once_every_event_before_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    assert!(spool.digested(spool.appended_mark()), "nothing to wait for");
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+
+    spool.append(&record(&["owner"])).await.unwrap();
+    let mark = spool.appended_mark();
+    assert!(!spool.digested(mark), "still in the open segment");
+    writer.down.store(true, Ordering::SeqCst);
+    spool.seal().await;
+    assert!(digester.drain_once().await.stalled);
+    assert!(!spool.digested(mark), "the digester is stalled");
+    writer.down.store(false, Ordering::SeqCst);
+    assert!(!digester.drain_once().await.stalled);
+    assert!(spool.digested(mark));
+
+    spool.append(&record(&["later"])).await.unwrap();
+    let later = spool.appended_mark();
+    assert!(later > mark);
+    assert!(!spool.digested(later));
+    // Sealed, as shutdown leaves it, so the restart only replays it.
+    spool.seal().await;
+    drop((spool, digester));
+
+    // After a restart the replayed segment is still pending.
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let restarted = spool.appended_mark();
+    assert!(!spool.digested(restarted));
+    digester.drain_once().await;
+    assert!(spool.digested(restarted));
+}

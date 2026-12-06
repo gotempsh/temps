@@ -284,6 +284,10 @@ pub(crate) struct SpoolShared {
     pub(crate) stats: SpoolStats,
     /// Woken when a segment is sealed.
     pub(crate) sealed: Notify,
+    /// Every record appended so far is in a segment numbered below this.
+    pub(crate) appended_below: AtomicU64,
+    /// Every segment numbered below this has been digested.
+    pub(crate) digested_below: AtomicU64,
 }
 
 enum WriterCommand {
@@ -405,6 +409,14 @@ impl ErrorSpool {
             available_disk_bytes: AtomicU64::new(u64::MAX),
             stats: SpoolStats::default(),
             sealed: Notify::new(),
+            appended_below: AtomicU64::new(next_seq),
+            digested_below: AtomicU64::new(
+                segments
+                    .iter()
+                    .map(|(seq, _, _)| *seq)
+                    .min()
+                    .unwrap_or(next_seq),
+            ),
         });
         shared
             .stats
@@ -549,6 +561,19 @@ impl ErrorSpool {
     pub fn status(&self) -> SpoolStatus {
         status_of(&self.shared)
     }
+
+    /// A mark past every event acknowledged so far: once
+    /// [`Self::digested`] says so for it, each of those events is stored
+    /// or dead-lettered.
+    pub fn appended_mark(&self) -> u64 {
+        self.shared.appended_below.load(Ordering::Acquire)
+    }
+
+    /// Whether every event acknowledged before `mark` was taken has been
+    /// through the digester.
+    pub fn digested(&self, mark: u64) -> bool {
+        self.shared.digested_below.load(Ordering::Acquire) >= mark
+    }
 }
 
 pub(crate) fn status_of(shared: &SpoolShared) -> SpoolStatus {
@@ -648,6 +673,8 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
                                     opened_at: Instant::now(),
                                 });
                                 next_seq += 1;
+                                // Before the first append to it is acknowledged.
+                                shared.appended_below.store(next_seq, Ordering::Release);
                             }
                             Err(error) => {
                                 let reason = format!(

@@ -400,6 +400,11 @@ impl SpoolDigester {
             .stats
             .digested_segments
             .fetch_add(1, Ordering::Relaxed);
+        // Segments are digested oldest first, and a stalled one stops the
+        // pass: every segment below this one is gone too.
+        self.shared
+            .digested_below
+            .fetch_max(seq + 1, Ordering::AcqRel);
         FlushResult::Done
     }
 

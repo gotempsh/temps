@@ -640,6 +640,12 @@ impl TempsPlugin for ErrorTrackingPlugin {
             match context.get_service::<dyn temps_core::PayloadBlobStore>() {
                 Some(store) => {
                     attachments.set_store(store);
+                    attachments.set_spool(
+                        context
+                            .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                            .as_ref()
+                            .clone(),
+                    );
                     attachments.start();
                     tracing::debug!("Attachment uploader and sweeper started");
                 }

@@ -1172,3 +1172,20 @@ mod storage {
         assert!(configured.configured && configured.setup_path.is_none());
     }
 }
+
+/// Attachments wait for their owner for a minute, and longer while the
+/// error spool still holds events acknowledged before they arrived: the
+/// owner is behind the digester, not missing.
+#[test]
+fn attachments_wait_for_an_owner_the_spool_has_not_digested() {
+    let late = OWNER_WAIT + Duration::from_secs(30);
+    assert!(keep_waiting_for_owner(Duration::from_secs(1), false, 0));
+    assert!(!keep_waiting_for_owner(late, false, 0), "drained: missing");
+    assert!(keep_waiting_for_owner(late, true, 0), "still spooled");
+    assert!(!keep_waiting_for_owner(OWNER_WAIT_WHILE_SPOOLED, true, 0));
+    assert!(!keep_waiting_for_owner(
+        Duration::from_secs(1),
+        true,
+        OWNER_WAIT_BATCHES
+    ));
+}
