@@ -176,6 +176,7 @@ pub mod projects;
 pub mod proxy_logs;
 pub mod reachability_plans;
 pub mod reachability_runs;
+pub mod reachability_transitions;
 pub mod renewal_attempts;
 pub mod repositories;
 pub mod request_sessions;

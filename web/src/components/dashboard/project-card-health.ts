@@ -23,7 +23,18 @@
  *
  * Whatever the inputs, this never resolves to "render nothing" — "we could not
  * measure it" is itself a state the operator needs to see.
+ *
+ * Beside it, and never merged into it: whether visitors can get to the app
+ * (`reach`). "Up" and "Down" say whether the app answers this server's own
+ * proxy; a broken route (DNS, a tunnel, a certificate) is "not reachable", so
+ * an app reads "Up · not reachable" rather than a red "Down" it did not earn.
  */
+
+import {
+  reachNote,
+  type ReachStatus,
+  type ReachSummaryInput,
+} from '@/lib/reach-summary'
 
 export type ProjectHealthTone =
   'healthy' | 'degraded' | 'down' | 'idle' | 'unavailable' | 'pending'
@@ -34,6 +45,18 @@ export interface ProjectHealthIndicator {
   label: string
   /** Full sentence explaining what the label means and how it was derived. */
   detail: string
+  /**
+   * Whether visitors can get to it, when that is not simply yes: its own
+   * status, with its own tone, shown after the label.
+   */
+  reach?: ReachStatus
+}
+
+/** Both statuses in one line of text: "Up · not reachable". */
+export function healthLabel(indicator: ProjectHealthIndicator): string {
+  return indicator.reach
+    ? `${indicator.label} · ${indicator.reach.label}`
+    : indicator.label
 }
 
 /** The slice of `ProjectHealthSummary` this indicator reads. */
@@ -51,6 +74,8 @@ export interface ProjectMonitorHealthInput {
   status: string
   runtime_status?: string | null
   runtime_reason?: string | null
+  /** Whether visitors can get to it; absent until reachability judged it. */
+  reachable?: ReachSummaryInput | null
 }
 
 export interface ProjectHealthIndicatorOptions {
@@ -135,9 +160,9 @@ function monitorIndicator(
     case 'operational':
       return {
         tone: 'healthy',
-        label: 'Uptime healthy',
+        label: 'Up',
         detail:
-          'The production uptime monitor reports every check operational.',
+          'The app answers: the production uptime monitor reports every check operational.',
       }
     case 'degraded':
       return {
@@ -149,7 +174,7 @@ function monitorIndicator(
     case 'down':
       return {
         tone: 'down',
-        label: 'Uptime down',
+        label: 'Down',
         detail:
           'Every production uptime monitor is failing its checks, or has not reported in over a day.',
       }
@@ -188,7 +213,20 @@ function monitorIndicator(
   }
 }
 
-export function projectHealthIndicator({
+export function projectHealthIndicator(
+  options: ProjectHealthIndicatorOptions
+): ProjectHealthIndicator {
+  const indicator = answersIndicator(options)
+  const status = options.monitor?.status
+  // Nothing deployed has nothing to reach, and a background worker has no
+  // address: neither gets a second status.
+  if (status === 'not_deployed' || status === 'not_applicable') return indicator
+  const reach = reachNote(options.monitor?.reachable)
+  return reach ? { ...indicator, reach } : indicator
+}
+
+/** Whether the app answers: from its monitors, else from its traffic. */
+function answersIndicator({
   health,
   loading = false,
   error = false,

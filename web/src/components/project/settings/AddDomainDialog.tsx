@@ -17,6 +17,8 @@ interface AddDomainDialogProps {
   onOpenChange: (open: boolean) => void
   project: ProjectResponse
   onSuccess: () => void
+  /** The environment the form starts on; the first one when not given. */
+  environmentId?: number
 }
 
 export function AddDomainDialog({
@@ -24,6 +26,7 @@ export function AddDomainDialog({
   onOpenChange,
   project,
   onSuccess,
+  environmentId,
 }: AddDomainDialogProps) {
   const { data: environments } = useQuery({
     ...getEnvironmentsOptions({
@@ -43,6 +46,7 @@ export function AddDomainDialog({
           <DomainForm
             project_id={project.id}
             environments={environments}
+            defaultEnvironmentId={environmentId}
             preset={project.preset}
             onSuccess={onSuccess}
             onCancel={() => onOpenChange(false)}
