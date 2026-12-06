@@ -327,7 +327,9 @@ pub enum WriteOutcome {
 }
 
 /// The new `daemon.json`, written beside the live one but not in its place
-/// yet, so dockerd can check it first.
+/// yet, so dockerd can check it first. Its file is removed when it is
+/// dropped without being committed, including when the task holding it is
+/// cancelled mid-validation.
 #[derive(Debug)]
 pub struct Candidate {
     /// The file it is meant to replace.
@@ -337,6 +339,16 @@ pub struct Candidate {
     /// What `path` held when it was read (`None`: it did not exist).
     original: Option<String>,
     contents: String,
+    /// The file was renamed over `path`; nothing is left to remove.
+    committed: bool,
+}
+
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
 }
 
 impl Candidate {
@@ -347,18 +359,17 @@ impl Candidate {
 
     /// Remove the candidate; `path` is left as it was.
     pub fn discard(self) {
-        let _ = std::fs::remove_file(&self.file);
+        drop(self);
     }
 
     /// Back the live file up and rename the candidate over it, only if it
     /// still holds what was read (another writer's change is never
     /// overwritten), so a failure at any point leaves the previous file in
     /// place. Keeps the live file's permissions (0644 for a new file).
-    pub fn commit(self) -> Result<WriteOutcome, DockerPoolsError> {
+    pub fn commit(mut self) -> Result<WriteOutcome, DockerPoolsError> {
         let result = self.swap_in();
-        if !matches!(result, Ok(WriteOutcome::Written { .. })) {
-            let _ = std::fs::remove_file(&self.file);
-        }
+        // Renamed into place, or removed on drop.
+        self.committed = result.is_ok();
         result
     }
 
@@ -461,6 +472,7 @@ pub fn prepare_pool(path: &Path) -> Result<Prepared, DockerPoolsError> {
         file,
         original,
         contents,
+        committed: false,
     }))
 }
 
@@ -1388,8 +1400,10 @@ pub async fn ensure(
 }
 
 /// Docker's count of containers (running or not), `None` when it does not
-/// answer in time.
-async fn container_count(docker: &bollard::Docker) -> Option<i64> {
+/// answer in time. One `GET /info`, nothing else: unlike [`inspect`], it does
+/// not then list networks, so the count is as fresh as it can be when the
+/// restart is decided.
+pub async fn container_count(docker: &bollard::Docker) -> Option<i64> {
     tokio::time::timeout(API_TIMEOUT, docker.info())
         .await
         .ok()?

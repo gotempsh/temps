@@ -851,3 +851,109 @@ fn a_candidate_is_dropped_when_the_file_changes_before_it_is_committed() {
     // Neither the candidate nor a backup is left behind.
     assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
 }
+
+#[test]
+fn a_dropped_candidate_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"debug\": true}").unwrap();
+    let Prepared::Candidate(candidate) = prepare_pool(&file).unwrap() else {
+        panic!("expected a candidate");
+    };
+    assert!(candidate.file().exists());
+
+    drop(candidate);
+
+    assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"debug\": true}");
+}
+
+#[tokio::test]
+async fn a_staging_cancelled_during_validation_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("daemon.json");
+    std::fs::write(&file, "{\"debug\": true}").unwrap();
+
+    // dockerd never answers, and the caller gives up (a timeout, Ctrl-C).
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        stage_pool(&file, async |_: &Path| std::future::pending().await),
+    )
+    .await;
+
+    assert!(staged.is_err(), "expected the staging to be cancelled");
+    assert_eq!(names(dir.path()), vec!["daemon.json".to_string()]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"debug\": true}");
+}
+
+/// A stand-in Docker API on a local port: answers every request with
+/// `{"Containers": <count>}` and records each request line.
+async fn fake_docker(
+    count: i64,
+) -> (
+    bollard::Docker,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 8192];
+                let mut read = 0;
+                while !buffer[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer[read..]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => read += n,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buffer[..read]);
+                seen.lock()
+                    .unwrap()
+                    .push(text.lines().next().unwrap_or_default().to_string());
+                let body = format!("{{\"Containers\": {count}}}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let docker = bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        5,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .unwrap();
+    (docker, requests)
+}
+
+#[tokio::test]
+async fn the_last_count_before_a_restart_only_asks_for_info() {
+    let (docker, requests) = fake_docker(3).await;
+
+    assert_eq!(container_count(&docker).await, Some(3));
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].starts_with("GET /"), "{requests:?}");
+    assert!(requests[0].contains("/info "), "{requests:?}");
+    assert!(
+        !requests.iter().any(|line| line.contains("/networks")),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_answer_is_no_count() {
+    // Nothing listens on port 1.
+    let docker =
+        bollard::Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+            .unwrap();
+    assert_eq!(container_count(&docker).await, None);
+}
