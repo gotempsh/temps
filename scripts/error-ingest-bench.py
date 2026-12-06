@@ -150,6 +150,46 @@ def ingest_status(url: str, token: str | None) -> dict | None:
         return None
 
 
+def drain_progress(before: dict, now: dict, accepted: int) -> dict:
+    """What the digester did with the burst, from two status snapshots.
+
+    Counters are cumulative, so only their growth since `before` belongs to
+    the burst. A dead-lettered event is settled (the digester is done with
+    it) but not stored, so it is reported apart and never counts as written.
+    """
+
+    def grew(key: str) -> int:
+        return max(0, now.get(key, 0) - before.get(key, 0))
+
+    stored = grew("written_events") + grew("duplicate_events")
+    dead_lettered = grew("dead_lettered")
+    return {
+        "stored": stored,
+        "dead_lettered": dead_lettered,
+        "settled": stored + dead_lettered >= accepted,
+    }
+
+
+def wait_for_drain(status, accepted: int, before: dict, deadline_seconds: float,
+                   clock=time.perf_counter, sleep=time.sleep) -> tuple[dict | None, float | None]:
+    """Poll `status()` until the burst is settled or the deadline passes.
+
+    Returns the last progress seen (None if the status never answered) and
+    the seconds it took, or None when it did not settle in time.
+    """
+    started = clock()
+    progress = None
+    while True:
+        now = status()
+        if now is not None:
+            progress = drain_progress(before, now, accepted)
+            if progress["settled"]:
+                return progress, clock() - started
+        if clock() - started >= deadline_seconds:
+            return progress, None
+        sleep(0.5)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dsn", required=True, help="DSN of the project to send to")
@@ -190,17 +230,27 @@ def main() -> int:
         return latencies[min(len(latencies) - 1, int(p * len(latencies)))] * 1000
 
     digest_seconds = None
-    if args.status_url and before is not None:
-        accepted = statuses.get(200, 0)
-        target = before.get("written_events", 0) + before.get("duplicate_events", 0) + accepted
-        deadline = time.perf_counter() + 600
-        while time.perf_counter() < deadline:
-            now = ingest_status(args.status_url, args.api_token) or {}
-            done = now.get("written_events", 0) + now.get("duplicate_events", 0) + now.get("dead_lettered", 0)
-            if done >= target:
-                digest_seconds = time.perf_counter() - started
-                break
-            time.sleep(0.5)
+    drain = None
+    drain_problem = None
+    if args.status_url:
+        if before is None:
+            drain_problem = "the ingest status could not be read before the burst"
+        else:
+            drained_at = time.perf_counter()
+            drain, waited = wait_for_drain(
+                lambda: ingest_status(args.status_url, args.api_token),
+                statuses.get(200, 0),
+                before,
+                600,
+            )
+            if drain is None:
+                drain_problem = "the ingest status could not be read after the burst"
+            elif waited is None:
+                drain_problem = "the digester did not settle the accepted events within 600 s"
+            elif drain["dead_lettered"]:
+                drain_problem = f"{drain['dead_lettered']} accepted event(s) were dead-lettered, not stored"
+            if waited is not None:
+                digest_seconds = drained_at - started + waited
 
     if sampler:
         sampler.stop_event.set()
@@ -217,6 +267,10 @@ def main() -> int:
         "mean_latency_ms": round(statistics.mean(latencies) * 1000, 1),
         "digested_after_seconds": round(digest_seconds, 2) if digest_seconds else None,
     }
+    if drain is not None:
+        report["digested"] = {"stored": drain["stored"], "dead_lettered": drain["dead_lettered"]}
+    if drain_problem:
+        report["digest_problem"] = drain_problem
     if sampler and sampler.samples:
         report["rss_mib"] = {
             "start": round(sampler.samples[0] / 1024, 1),
@@ -225,7 +279,7 @@ def main() -> int:
         }
     print(json.dumps(report, indent=2))
     failures = sum(count for status, count in statuses.items() if status not in (200, 503))
-    return 1 if failures else 0
+    return 1 if failures or drain_problem else 0
 
 
 if __name__ == "__main__":

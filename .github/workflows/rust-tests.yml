@@ -249,6 +249,9 @@ jobs:
       - name: Test CI test coverage tooling
         run: python3 scripts/test_ci_test_coverage.py
 
+      - name: Test the error ingest benchmark's drain check
+        run: python3 scripts/test_error_ingest_bench.py
+
       - name: Verify every Rust install uses the pinned toolchain
         run: |
           python3 .github/scripts/test-check-toolchain-pin.py
