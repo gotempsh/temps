@@ -611,7 +611,12 @@ mod tests {
             Arc::clone(&shield),
             Arc::clone(&shutdown),
         ));
-        // Past the first two retries a failure would have made.
+        // The startup fetch, then past the two retries (at 1 s and 3 s) a
+        // failure would have made.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while plane.asked.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         tokio::time::sleep(Duration::from_millis(3500)).await;
         assert_eq!(
             plane.asked.lock().unwrap().len(),
@@ -628,7 +633,8 @@ mod tests {
         }
         assert!(shield.has_engine(), "loaded once the routes name it");
         assert_eq!(shield.revision(), 5);
-        shutdown.notify_waiters();
+        // Kept as a permit if `run` is not waiting yet.
+        shutdown.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the sync stops on shutdown")
@@ -672,7 +678,8 @@ mod tests {
         }
         assert!(shield.has_engine(), "loaded without a new revision");
         assert_eq!(shield.revision(), 5);
-        shutdown.notify_waiters();
+        // Kept as a permit if `run` is not waiting yet.
+        shutdown.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the sync stops on shutdown")
