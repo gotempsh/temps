@@ -446,6 +446,10 @@ pub fn bootstrap(
 /// two peers) is removed from its old owner first and stays routed to its new
 /// one. An unchanged peer whose layout changed gets its route rewritten;
 /// one whose layout did not produces nothing.
+///
+/// Each of `current` and `desired` names a node once: peers are matched by
+/// node ID, and a repeated one would have its entries removed and not put
+/// back. [`crate::config::NetworkConfig::validate_with`] rejects such a list.
 pub fn reconcile(
     devices: Devices<'_>,
     local_source: Option<Ipv4Addr>,
