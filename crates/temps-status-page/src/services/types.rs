@@ -622,12 +622,15 @@ pub struct ProjectMonitorHealth {
     /// Whether visitors can get to the environment, which `status` does not
     /// say. `status` rolls up the project's uptime monitors: a monitor Temps
     /// manages asks this server's own proxy whether the app answers (an app
-    /// on a worker that has a public address is asked at that address), and
-    /// a monitor created by hand asks the address it was given. An app can
-    /// be up and not reachable (DNS, a tunnel, a certificate). For an
-    /// address whose TLS ends at this server, a missing or expired
-    /// certificate is not reachable. `None` when reachability has not
-    /// judged the environment recently.
+    /// on a worker is asked at its address instead, when that address is
+    /// public or not settled yet), and a monitor created by hand asks the
+    /// address it was given. An app can be up and not reachable (DNS, a
+    /// tunnel, a certificate). For an address whose TLS ends at this
+    /// server, a missing or expired certificate is not reachable, and one
+    /// that is being issued is still being checked (`unknown` when it is
+    /// the only address). `None` when there is nothing to say: reachability
+    /// has not judged the environment recently, the environment has no
+    /// address to judge, or the project has no active monitor.
     #[serde(default)]
     pub reachable: Option<temps_core::environment_address::ReachSummary>,
 }

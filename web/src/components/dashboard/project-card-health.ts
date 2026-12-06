@@ -176,7 +176,7 @@ function monitorIndicator(
         tone: 'down',
         label: 'Down',
         detail:
-          'The app does not answer: every production uptime monitor is failing its checks, or has not reported in over a day.',
+          'Every production uptime monitor is failing its checks, or has not reported in over a day.',
       }
     case 'not_deployed':
       // The monitor exists but production has no deployment for it to check,

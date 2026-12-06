@@ -174,19 +174,29 @@ into one colour.
   - a public status page counts it when the component says so:
     `status_page_monitors.counts_unreachable`, on for managed monitors
     already on a page at upgrade and for new ones, off when the operator
-    turns it off. It changes the component's current status only, not its
-    uptime history.
+    turns it off. The component shows an outage while the environment has
+    an address recorded as not reachable and none recorded as reachable;
+    with one address broken and another still working, the alarm is raised
+    and the component stays up. It changes the component's current status
+    only, not its uptime history.
 - Reachability judges the certificate of an address whose TLS ends at this
   Temps (the control plane's proxy or a worker's direct ingress), from what
   is stored and with no network: the certificate the proxy would serve for
-  the name, exact or the one-label wildcard. None, or an expired one, is
+  the name, exact or the one-label wildcard (with both stored the proxy
+  may answer with either, so an address is called broken only when neither
+  is valid). None, or an expired one, is
   not reachable; one being issued, or a custom domain added in the last 15
   minutes that has none yet, is checking; one that expires within 7 days
   after a failed renewal stays reachable with a warning. A certificate
   Temps does not serve is not judged: a tunnel host, an address behind a CDN
   or a reverse proxy in front, a private address. Nor is a generated host
-  on an install that links its apps over plain HTTP, unless its environment
-  always redirects to HTTPS: it opens whatever is stored for its name.
+  that visitors open over plain HTTP: on an install that links its apps
+  over plain HTTP, one whose environment never redirects to HTTPS, or one
+  that inherits the proxy's default and has no certificate stored (with
+  one stored the proxy sends visitors on to HTTPS, and it is judged). An
+  address behind a sign-in that this Temps serves is judged like a public
+  one. When what is stored cannot be read, the address is one Temps cannot
+  tell about, neither broken nor recovered.
   Where reachability already asks an address over HTTPS, a certificate the
   handshake refuses is not reachable.
 - An address that only opens on this computer is not an outage. Lists say
