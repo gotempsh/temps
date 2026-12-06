@@ -317,6 +317,20 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<Option<(String, String)>, ExternalServiceError> {
+        self.publish_standalone_service_record_at(service_id, None)
+            .await
+    }
+
+    /// [`Self::publish_standalone_service_record`]. For a worker service,
+    /// `held` is the address its node's agent already reported the container
+    /// holds (a heartbeat): it is published as is, without asking the agent
+    /// again, so a node whose agent API does not answer cannot hold the
+    /// publish up. `None` asks the agent, and falls back to the stored address.
+    pub(super) async fn publish_standalone_service_record_at(
+        &self,
+        service_id: i32,
+        held: Option<&str>,
+    ) -> Result<Option<(String, String)>, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         if service.topology == "cluster" {
             debug!(
@@ -349,17 +363,37 @@ impl ExternalServiceManager {
             // restore) can move it, so the agent is asked which address the
             // container holds now; the stored one is used when it does not
             // answer.
+            Some(_) if held.is_some() => held.map(str::to_string),
             Some(node_id) => {
-                let stored = self
-                    .get_service_parameters(service_id)
-                    .await?
+                let parameters = self.get_service_parameters(service_id).await?;
+                let stored = parameters
                     .get("compute_ip")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|ip| !ip.is_empty())
                     .map(str::to_string);
-                self.live_remote_compute_ip(service_id, node_id, &container_name, stored)
-                    .await?
+                // A service with no persisted container name may run under
+                // the legacy name an earlier release used.
+                let legacy = ServiceType::from_str(&service.service_type)
+                    .ok()
+                    .and_then(|service_type| {
+                        super::remote::expected_remote_container_name(
+                            service_id,
+                            &service.name,
+                            service_type,
+                            &parameters,
+                        )
+                        .ok()
+                    })
+                    .and_then(|(_, legacy)| legacy);
+                self.live_remote_compute_ip(
+                    service_id,
+                    node_id,
+                    &container_name,
+                    legacy.as_deref(),
+                    stored,
+                )
+                .await?
             }
         };
 

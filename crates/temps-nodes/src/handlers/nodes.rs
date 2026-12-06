@@ -39,6 +39,7 @@ use crate::services::node_service::{
     node_address_host, HeartbeatRequest, NodeContainerRecord, NodeError, NodePlacementReference,
     NodeService, RegisterNodeRequest, RegistrationContext, ServingContainers,
 };
+pub use crate::services::standalone_address_queue::StandaloneAddressQueue;
 use crate::services::CONTROL_PLANE_NODE_ID;
 use temps_config::AppSettings;
 use temps_core::problemdetails::{self, Problem};
@@ -79,9 +80,9 @@ pub struct NodeAppState {
     pub metrics_store: Option<Arc<dyn temps_metrics::MetricsStore>>,
     /// Moves the record and stored address of a standalone managed service
     /// whose container a heartbeat reports on another overlay address, and
-    /// alarms. `None` when the providers plugin is not loaded in this
-    /// process; cluster members are still followed.
-    pub service_address_follower: Option<Arc<dyn temps_dns::ServiceAddressFollower>>,
+    /// alarms, in the background. `None` when the providers plugin is not
+    /// loaded in this process; cluster members are still followed.
+    pub service_address_follower: Option<Arc<StandaloneAddressQueue>>,
 }
 
 /// Fixed-window rate limiter for the public node-registration endpoint
@@ -2688,15 +2689,18 @@ async fn node_heartbeat(
             .collect();
         // Standalone services keep their address in their parameters, not
         // in a member row: the providers plugin follows those.
-        if let Some(follower) = app_state.service_address_follower.as_ref() {
-            let parsed = crate::services::node_service::parse_observed_addresses(&observed);
-            follow_standalone_addresses_within_budget(
-                follower.as_ref(),
+        // Only addresses inside the node's own overlay subnet, and followed
+        // in the background: the acknowledgement does not wait for it, and
+        // its deadline cannot cut a move short between record and alarm.
+        if let Some(queue) = app_state.service_address_follower.as_ref() {
+            let parsed = crate::services::node_service::addresses_within_compute_cidr(
                 node_id,
-                &parsed,
-                STANDALONE_FOLLOW_BUDGET,
-            )
-            .await;
+                changes.compute_cidr.as_deref(),
+                crate::services::node_service::parse_observed_addresses(&observed),
+            );
+            if !parsed.is_empty() {
+                queue.submit(node_id, parsed);
+            }
         }
         if let Err(error) = app_state
             .node_service
@@ -4837,63 +4841,9 @@ mod join_telemetry_tests {
     }
 }
 
-/// Longest a heartbeat spends following its node's standalone services'
-/// addresses. A move asks the node's agent for the container's address, up
-/// to 5 s each; the agent gives up on a heartbeat after 10 s and resends
-/// it, so the acknowledgement must not wait for several of them. Work cut
-/// short is rolled back and redone from the agent's next report, which
-/// resends the addresses.
-const STANDALONE_FOLLOW_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Follow the standalone services of `node_id` to `observed`, for at most
-/// `budget`. A failure or an overrun is logged, never returned.
-async fn follow_standalone_addresses_within_budget(
-    follower: &dyn temps_dns::ServiceAddressFollower,
-    node_id: i32,
-    observed: &[(String, std::net::IpAddr)],
-    budget: std::time::Duration,
-) {
-    match tokio::time::timeout(budget, follower.follow_service_addresses(node_id, observed)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => warn!(
-            node_id,
-            %error,
-            "could not follow the node's standalone service overlay addresses"
-        ),
-        Err(_) => warn!(
-            node_id,
-            budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
-            "following the node's standalone service overlay addresses took longer than the \
-             heartbeat allows; the rest is done from its next report"
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
-    /// A follower stuck on an agent that does not answer does not hold the
-    /// heartbeat's acknowledgement past its budget.
-    #[tokio::test(start_paused = true)]
-    async fn following_standalone_addresses_never_outlasts_the_heartbeat_budget() {
-        struct Stuck;
-        #[async_trait::async_trait]
-        impl temps_dns::ServiceAddressFollower for Stuck {
-            async fn follow_service_addresses(
-                &self,
-                _node_id: i32,
-                _observed: &[(String, std::net::IpAddr)],
-            ) -> Result<Vec<temps_dns::ServiceAddressDrift>, temps_dns::ServiceAddressFollowError>
-            {
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-                Ok(Vec::new())
-            }
-        }
-        let started = tokio::time::Instant::now();
-        follow_standalone_addresses_within_budget(&Stuck, 4, &[], STANDALONE_FOLLOW_BUDGET).await;
-        assert_eq!(started.elapsed(), STANDALONE_FOLLOW_BUDGET);
-        assert!(STANDALONE_FOLLOW_BUDGET < std::time::Duration::from_secs(10));
-    }
     #[test]
     fn a_reported_network_id_outside_24_bits_is_dropped() {
         assert_eq!(super::reported_vxlan_vni(1, None), None);

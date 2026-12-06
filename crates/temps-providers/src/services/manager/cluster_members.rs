@@ -1086,6 +1086,14 @@ impl ExternalServiceManager {
                         return;
                     }
                 };
+                // Never an address another record on the node still names.
+                let overlay = match self.cluster_member_overlay_hint(service_id, nid).await {
+                    Ok(hint) => hint,
+                    Err(e) => {
+                        self.fail_member(member_id, e.to_string()).await;
+                        return;
+                    }
+                };
                 let volume_name = format!("{}_data", plan.container_name);
                 let limits_for_remote = if plan.member_params.resource_limits.is_unlimited() {
                     None
@@ -1105,7 +1113,7 @@ impl ExternalServiceManager {
                     network: Some(temps_core::NETWORK_NAME.to_string()),
                     command: plan.member_params.command.clone(),
                     resource_limits: limits_for_remote,
-                    overlay: None,
+                    overlay: Some(overlay),
                 };
                 client
                     .create_service(remote_params)

@@ -34,7 +34,9 @@ pub(super) fn start_node_control(
         alarm_service: service_context.get_service::<AlarmService>(),
         audit_service: service_context.require_service::<dyn temps_core::AuditLogger>(),
         metrics_store: service_context.get_service::<dyn temps_metrics::MetricsStore>(),
-        service_address_follower: standalone_address_follower(service_context),
+        service_address_follower: standalone_address_follower(service_context).map(|follower| {
+            Arc::new(temps_deployments::handlers::nodes::StandaloneAddressQueue::new(follower))
+        }),
     });
     let node_routes =
         temps_deployments::handlers::nodes::configure_routes().with_state(node_app_state);

@@ -648,12 +648,19 @@ async fn a_pinned_environment_whose_other_replica_is_also_offline_is_blocked_onc
         ..FakeTargets::default()
     };
     let mut handled = HashSet::new();
-    let pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
+    let mut pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
 
     assert!(pass.complete);
     assert!(targets.restored.lock().expect("lock").is_empty());
     assert_eq!(pass.blocked.len(), 1);
     assert_eq!(pass.summary.blocked, vec!["shop/api".to_string()]);
+    assert!(
+        targets.retired.lock().expect("lock").is_empty(),
+        "retired once its alarm is raised"
+    );
+    assert_eq!(pass.retire_after_alarm, vec![61]);
+    retire_after_blocked_alarms(2, &mut pass, true, &targets, &mut handled).await;
+    assert!(pass.complete);
     assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
 
     let second = FakeTargets {
@@ -662,6 +669,45 @@ async fn a_pinned_environment_whose_other_replica_is_also_offline_is_blocked_onc
     };
     let pass = failover_node(4, &second, &mut handled, chrono::Utc::now()).await;
     assert!(pass.blocked.is_empty(), "reported once per environment");
+}
+
+/// When the alarm of a blocked environment cannot be raised, its replicas
+/// stay in routing and the pass stays incomplete, so the next pass still
+/// finds the deployment and reports it again; the other offline node's
+/// pass in the same tick reports it too, instead of skipping it as handled.
+#[tokio::test]
+async fn a_blocked_environment_is_reported_again_until_its_alarm_is_raised() {
+    let targets = FakeTargets {
+        affected: vec![AffectedDeployment {
+            containers_on_node: 1,
+            total_active_containers: 2,
+            ..sole_replica(9, 61)
+        }],
+        placements: vec![recovery_placement(9, "api", Some(vec![2, 4]))],
+        nodes: vec![
+            make_node(2, "worker-2", "offline", 600),
+            make_node(4, "worker-4", "offline", 600),
+            make_node(3, "worker-3", "active", 5),
+        ],
+        ..FakeTargets::default()
+    };
+    let mut handled = HashSet::new();
+    let mut pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
+    assert_eq!(pass.blocked.len(), 1);
+
+    retire_after_blocked_alarms(2, &mut pass, false, &targets, &mut handled).await;
+    assert!(!pass.complete, "the node stays unstamped");
+    assert!(
+        targets.retired.lock().expect("lock").is_empty(),
+        "the replicas stay, so the next pass still sees the deployment"
+    );
+
+    let second = FakeTargets {
+        affected: vec![sole_replica(9, 61)],
+        ..targets
+    };
+    let pass = failover_node(4, &second, &mut handled, chrono::Utc::now()).await;
+    assert_eq!(pass.blocked.len(), 1, "reported again by the other node");
 }
 
 #[tokio::test]
@@ -1189,7 +1235,15 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
     // No result queued: the services lookup fails.
     let failing = manager(MockDatabase::new(DatabaseBackend::Postgres));
     let mut failed = pass(true);
-    settle_failover_pass(&node, &mut failed, Some(&failing), None).await;
+    settle_failover_pass(
+        &node,
+        &mut failed,
+        &FakeTargets::default(),
+        &mut HashSet::new(),
+        Some(&failing),
+        None,
+    )
+    .await;
     assert!(
         !failed.complete,
         "a failed marking must leave the pass incomplete"
@@ -1215,12 +1269,28 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
             .append_query_results([Vec::<temps_entities::service_members::Model>::new()]),
     );
     let mut settled = pass(true);
-    settle_failover_pass(&node, &mut settled, Some(&empty), None).await;
+    settle_failover_pass(
+        &node,
+        &mut settled,
+        &FakeTargets::default(),
+        &mut HashSet::new(),
+        Some(&empty),
+        None,
+    )
+    .await;
     assert!(settled.complete);
 
     // Without a service manager the pass is untouched.
     let mut untouched = pass(true);
-    settle_failover_pass(&node, &mut untouched, None, None).await;
+    settle_failover_pass(
+        &node,
+        &mut untouched,
+        &FakeTargets::default(),
+        &mut HashSet::new(),
+        None,
+        None,
+    )
+    .await;
     assert!(untouched.complete);
 }
 

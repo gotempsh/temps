@@ -774,7 +774,15 @@ pub async fn failover_due_nodes(
             chrono::Utc::now(),
         )
         .await;
-        settle_failover_pass(node, &mut pass, external_services, alarm_service).await;
+        settle_failover_pass(
+            node,
+            &mut pass,
+            &targets,
+            &mut redeployed_environments,
+            external_services,
+            alarm_service,
+        )
+        .await;
 
         if record_failover_outcome(node, &pass, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);
@@ -785,12 +793,15 @@ pub async fn failover_due_nodes(
 }
 
 /// What a node's failover pass does after its deployments were handled:
-/// mark the node's managed services lost (with their alarms) and raise the
-/// alarms of recoveries it could not queue. Either failing leaves the pass
-/// incomplete, so the node stays unstamped and the next tick retries.
+/// mark the node's managed services lost (with their alarms), raise the
+/// alarms of recoveries it could not queue, then retire the replicas that
+/// waited for those alarms. Any failing leaves the pass incomplete, so the
+/// node stays unstamped and the next tick retries.
 async fn settle_failover_pass(
     node: &nodes::Model,
     pass: &mut FailoverPass,
+    targets: &dyn FailoverTargets,
+    redeployed_environments: &mut HashSet<(i32, i32)>,
     external_services: Option<&temps_providers::ExternalServiceManager>,
     alarm_service: Option<&std::sync::Arc<AlarmService>>,
 ) {
@@ -807,8 +818,62 @@ async fn settle_failover_pass(
             pass.complete = false;
         }
     }
-    if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
+    let raised = raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await;
+    retire_after_blocked_alarms(node.id, pass, raised, targets, redeployed_environments).await;
+}
+
+/// Retire the replicas of the blocked environments that waited for their
+/// alarm ([`FailoverPass::retire_after_alarm`]) once `raised`. When the
+/// alarms could not be raised, those replicas stay in routing and the
+/// environments are released for this tick: the pass is incomplete, so the
+/// next one (or another node's pass now) finds and reports them again,
+/// instead of finding nothing left to alarm on.
+async fn retire_after_blocked_alarms(
+    node_id: i32,
+    pass: &mut FailoverPass,
+    raised: bool,
+    targets: &dyn FailoverTargets,
+    redeployed_environments: &mut HashSet<(i32, i32)>,
+) {
+    if !raised {
         pass.complete = false;
+        for blocked in &pass.blocked {
+            redeployed_environments.remove(&(
+                blocked.placement.project_id,
+                blocked.placement.environment_id,
+            ));
+        }
+        if !pass.retire_after_alarm.is_empty() {
+            tracing::warn!(
+                node_id,
+                deployments = ?pass.retire_after_alarm,
+                "Failover: keeping the replicas of blocked environments in routing until their \
+                 alarm is raised"
+            );
+        }
+        return;
+    }
+    for deployment_id in std::mem::take(&mut pass.retire_after_alarm) {
+        match targets
+            .retire_containers(node_id, deployment_id, RetireReason::FailoverReplica)
+            .await
+        {
+            Ok(count) => tracing::info!(
+                node_id,
+                deployment_id,
+                retired = count,
+                "Failover: retired the replicas of a blocked environment after raising its alarm"
+            ),
+            Err(e) => {
+                pass.complete = false;
+                tracing::error!(
+                    node_id,
+                    deployment_id,
+                    "Failover: failed to retire the replicas of a blocked environment: {}",
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -963,6 +1028,11 @@ struct FailoverPass {
     /// Environments whose placement allows no node that can run them now:
     /// not redeployed, alarmed on instead.
     blocked: Vec<BlockedRecovery>,
+    /// Deployments of [`Self::blocked`] environments still serving from
+    /// other nodes, whose replicas here are retired only once the alarm is
+    /// raised: until then they keep the deployment visible to the next
+    /// pass, which reports it again.
+    retire_after_alarm: Vec<i32>,
     summary: FailoverSummary,
 }
 
@@ -1389,6 +1459,8 @@ async fn failover_node(
                     );
                     pass.summary.blocked.push(blocked.placement.label());
                     pass.blocked.push(blocked);
+                    pass.retire_after_alarm.push(dep.deployment_id);
+                    continue;
                 }
             } else if !restore_lost_capacity(
                 node_id,
