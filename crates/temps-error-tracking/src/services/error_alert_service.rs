@@ -455,6 +455,28 @@ pub struct StatusChangeConfig {
     pub statuses: Vec<String>,
 }
 
+/// Events of the group stored after the one being evaluated, in the same
+/// batch. The group row and the event table already count them; an
+/// evaluation subtracts them, so each event sees the group as it was when
+/// that event arrived, as it would have one event at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LaterInBatch {
+    /// Later events of the group.
+    pub events: i64,
+    /// Later events of the group that carry a visitor.
+    pub visitor_events: i64,
+}
+
+impl LaterInBatch {
+    /// The group as it was when the evaluated event arrived.
+    fn group_as_of(self, group: &error_groups::Model) -> error_groups::Model {
+        let mut group = group.clone();
+        let later = i32::try_from(self.events).unwrap_or(i32::MAX);
+        group.total_count = group.total_count.saturating_sub(later).max(1);
+        group
+    }
+}
+
 /// Result of alert evaluation — carries rich context for notification rendering
 #[derive(Debug, Clone)]
 pub struct AlertNotification {
@@ -499,8 +521,14 @@ impl ErrorAlertService {
         let Some(rules) = self.enabled_rules(group.project_id).await else {
             return Vec::new();
         };
-        self.evaluate_new_group_with_rules(&rules, group, has_user_context, event_level)
-            .await
+        self.evaluate_new_group_with_rules(
+            &rules,
+            group,
+            has_user_context,
+            event_level,
+            LaterInBatch::default(),
+        )
+        .await
     }
 
     /// The project's enabled rules, loaded once for several evaluations;
@@ -528,7 +556,9 @@ impl ErrorAlertService {
         group: &error_groups::Model,
         has_user_context: bool,
         event_level: Option<&str>,
+        later: LaterInBatch,
     ) -> Vec<AlertNotification> {
+        let group = &later.group_as_of(group);
         let mut notifications = Vec::new();
         for rule in rules {
             if !self.matches_filters(rule, group, event_level) {
@@ -579,6 +609,7 @@ impl ErrorAlertService {
             has_user_context,
             pre_ingestion_status,
             event_level,
+            LaterInBatch::default(),
         )
         .await
     }
@@ -592,7 +623,9 @@ impl ErrorAlertService {
         has_user_context: bool,
         pre_ingestion_status: &str,
         event_level: Option<&str>,
+        later: LaterInBatch,
     ) -> Vec<AlertNotification> {
+        let group = &later.group_as_of(group);
         let mut notifications = Vec::new();
         for rule in rules {
             if !self.matches_filters(rule, group, event_level) {
@@ -613,9 +646,11 @@ impl ErrorAlertService {
                     // Use the pre-ingestion status to detect regression correctly
                     pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored"
                 }
-                AlertTriggerType::Frequency => self.check_frequency_trigger(rule, group).await,
+                AlertTriggerType::Frequency => {
+                    self.check_frequency_trigger(rule, group, later).await
+                }
                 AlertTriggerType::NewUser if has_user_context => {
-                    self.check_new_user_trigger(group).await
+                    self.check_new_user_trigger(group, later).await
                 }
                 AlertTriggerType::UserCount => self.check_user_count_trigger(rule, group).await,
                 _ => false,
@@ -1370,11 +1405,28 @@ impl ErrorAlertService {
         }
     }
 
-    /// Clean up old alert fire records beyond the retention period
+    /// Clean up old alert fire records beyond the retention period.
+    ///
+    /// A new_issue rule's fire is kept: it is the record that the rule
+    /// fired for the group at all, which decides whether it fires again
+    /// ([`Self::has_fired_for_group`]). There is at most one per rule and
+    /// group, so keeping them is bounded by the groups.
     pub async fn cleanup_old_fires(&self, retention_days: i64) {
         let cutoff = Utc::now() - Duration::days(retention_days);
         let result = error_alert_fires::Entity::delete_many()
             .filter(error_alert_fires::Column::FiredAt.lt(cutoff))
+            .filter(
+                error_alert_fires::Column::RuleId.not_in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(error_alert_rules::Column::Id)
+                        .from(error_alert_rules::Entity)
+                        .and_where(
+                            error_alert_rules::Column::TriggerType
+                                .eq(AlertTriggerType::NewIssue.as_str()),
+                        )
+                        .to_owned(),
+                ),
+            )
             .exec(self.db.as_ref())
             .await;
 
@@ -1397,6 +1449,7 @@ impl ErrorAlertService {
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        later: LaterInBatch,
     ) -> bool {
         let config: FrequencyConfig = match serde_json::from_value(rule.trigger_config.clone()) {
             Ok(c) => c,
@@ -1420,10 +1473,14 @@ impl ErrorAlertService {
             .await
             .unwrap_or(0);
 
-        count as i64 >= config.count
+        count as i64 - later.events >= config.count
     }
 
-    async fn check_new_user_trigger(&self, group: &error_groups::Model) -> bool {
+    async fn check_new_user_trigger(
+        &self,
+        group: &error_groups::Model,
+        later: LaterInBatch,
+    ) -> bool {
         // Check if this is the first event with user context in this group
         // by counting events that have visitor_id set
         let user_event_count = error_events::Entity::find()
@@ -1434,7 +1491,7 @@ impl ErrorAlertService {
             .unwrap_or(0);
 
         // Fire only when first user event (count == 1 means we just added the first one)
-        user_event_count == 1
+        user_event_count as i64 - later.visitor_events == 1
     }
 
     async fn check_user_count_trigger(
@@ -1689,6 +1746,109 @@ mod tests {
                 }
             ),
             "{error}"
+        );
+    }
+
+    /// Retention removes old fires, but not the record that a new_issue
+    /// rule fired for a group, which is what keeps it from firing again.
+    #[tokio::test]
+    async fn retention_keeps_the_fire_that_makes_a_new_issue_rule_fire_once() {
+        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert fire retention test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert fire retention test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let new_issue = service
+            .create_rule(
+                project,
+                "Seen twice".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    min_event_count: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create rule");
+        let frequency = service
+            .create_rule(
+                project,
+                "Busy".into(),
+                "frequency".into(),
+                serde_json::json!({ "count": 1, "window_minutes": 60 }),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions::default(),
+            )
+            .await
+            .expect("create rule");
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load")
+            .expect("group");
+        let fired = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            fired.iter().any(|n| n.rule_name == "Seen twice"),
+            "{fired:?}"
+        );
+        db.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "UPDATE error_alert_fires SET fired_at = now() - interval '40 days'",
+        ))
+        .await
+        .expect("age fires");
+
+        service.cleanup_old_fires(30).await;
+
+        let remaining = |rule_id: i32| {
+            let db = db.clone();
+            async move {
+                db.query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM error_alert_fires WHERE rule_id = $1",
+                    [rule_id.into()],
+                ))
+                .await
+                .expect("count")
+                .expect("row")
+                .try_get::<i64>("", "n")
+                .expect("n")
+            }
+        };
+        assert_eq!(
+            remaining(new_issue.id).await,
+            1,
+            "the once-per-group record stays"
+        );
+        assert_eq!(remaining(frequency.id).await, 0, "other old fires go");
+        let again = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            !again.iter().any(|n| n.rule_name == "Seen twice"),
+            "a new_issue rule fires once per group: {again:?}"
         );
     }
 

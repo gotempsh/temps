@@ -558,7 +558,12 @@ impl ErrorTrackingService {
             .process_with_fingerprint(event.data, event.fingerprint, event.previous_fingerprint)
             .await?;
         Ok(self
-            .finish_event(&facts, outcome, &mut ingest::FinishMemo::default())
+            .finish_event(
+                &facts,
+                outcome,
+                crate::services::error_alert_service::LaterInBatch::default(),
+                &mut ingest::FinishMemo::default(),
+            )
             .await)
     }
 

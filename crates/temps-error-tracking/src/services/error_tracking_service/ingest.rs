@@ -6,9 +6,10 @@
 //! An event is prepared (symbolicated, fingerprinted) before it is stored
 //! and finished (ownership, regression, alerts) after. A batch prepares its
 //! events concurrently, stores them in one transaction, and finishes them
-//! with what it already read: a group is loaded once per batch, a project's
-//! alert rules once, and an evaluation the same inputs already had in this
-//! batch is not repeated.
+//! with what it already read: a group is loaded once per batch and a
+//! project's alert rules once. Each event's rules are evaluated against the
+//! group as it was when that event arrived, so a batch alerts as the same
+//! events one at a time would.
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +17,7 @@ use futures::StreamExt;
 use temps_entities::{error_alert_rules, error_groups};
 
 use super::ErrorTrackingService;
+use crate::services::error_alert_service::LaterInBatch;
 use crate::services::error_ingestion_service::{
     keyed_hex, BatchFailure, IngestedError, PreparedEvent,
 };
@@ -30,6 +32,8 @@ const PREPARE_CONCURRENCY: usize = 8;
 pub(super) struct EventFacts {
     project_id: i32,
     has_user_context: bool,
+    /// The event carries a visitor, which `new_user` rules count.
+    has_visitor: bool,
     release: Option<String>,
     /// The event's level, for rules that filter on it. Always set: `None`
     /// is how rules recognise a status change, which `min_level` skips.
@@ -41,10 +45,34 @@ pub(super) struct EventFacts {
 pub(super) struct FinishMemo {
     groups: HashMap<i32, Option<error_groups::Model>>,
     rules: HashMap<i32, Option<Vec<error_alert_rules::Model>>>,
-    /// (group, new group, status before, user context, level) already
-    /// evaluated: rules fire once per cooldown, so the same inputs again
-    /// cannot fire anything new.
-    evaluated: HashSet<(i32, bool, String, bool, Option<String>)>,
+    /// (rule, group) pairs that fired in this batch and cannot fire again
+    /// in it: a new_issue rule fires once per group, and a rule with a
+    /// cooldown is in it now. A rule without a cooldown is evaluated again.
+    spent: HashSet<(i32, i32)>,
+}
+
+/// For each event, the events of its group stored after it in the batch.
+fn later_in_batch<'a>(
+    stored: impl DoubleEndedIterator<Item = (&'a EventFacts, Option<&'a IngestedError>)>,
+) -> Vec<LaterInBatch> {
+    let mut seen: HashMap<i32, LaterInBatch> = HashMap::new();
+    let mut later: Vec<LaterInBatch> = stored
+        .rev()
+        .map(|(facts, outcome)| {
+            let Some(outcome) = outcome.filter(|outcome| outcome.inserted) else {
+                return LaterInBatch::default();
+            };
+            let after = seen.entry(outcome.group_id).or_default();
+            let this = *after;
+            after.events += 1;
+            if facts.has_visitor {
+                after.visitor_events += 1;
+            }
+            this
+        })
+        .collect();
+    later.reverse();
+    later
 }
 
 /// An event's level, for rules that filter on it: an event without one is
@@ -82,18 +110,31 @@ impl ErrorTrackingService {
                 let BatchFailure { committed, error } = *failure;
                 // Events committed before the failure are duplicates on the
                 // retry, which never finishes them: finish them now.
-                for (index, outcome) in committed {
-                    if let Some(facts) = facts.get(index) {
-                        self.finish_event(facts, outcome, &mut memo).await;
-                    }
+                let committed: Vec<_> = committed
+                    .into_iter()
+                    .filter_map(|(index, outcome)| Some((facts.get(index)?, outcome)))
+                    .collect();
+                let later = later_in_batch(
+                    committed
+                        .iter()
+                        .map(|(facts, outcome)| (*facts, Some(outcome))),
+                );
+                for ((facts, outcome), later) in committed.into_iter().zip(later) {
+                    self.finish_event(facts, outcome, later, &mut memo).await;
                 }
                 return Err(error);
             }
         };
+        let later = later_in_batch(
+            facts
+                .iter()
+                .zip(&outcomes)
+                .map(|(facts, outcome)| (facts, outcome.as_ref().ok())),
+        );
         let mut receipts = Vec::with_capacity(outcomes.len());
-        for (facts, outcome) in facts.iter().zip(outcomes) {
+        for ((facts, outcome), later) in facts.iter().zip(outcomes).zip(later) {
             receipts.push(match outcome {
-                Ok(outcome) => Ok(self.finish_event(facts, outcome, &mut memo).await),
+                Ok(outcome) => Ok(self.finish_event(facts, outcome, later, &mut memo).await),
                 Err(error) => Err(error),
             });
         }
@@ -128,6 +169,7 @@ impl ErrorTrackingService {
             has_user_context: error_data.user_id.is_some()
                 || error_data.user_email.is_some()
                 || error_data.visitor_id.is_some(),
+            has_visitor: error_data.visitor_id.is_some(),
             release: error_data.release_version.clone(),
             level: Some(event_level(&error_data)),
         };
@@ -144,6 +186,7 @@ impl ErrorTrackingService {
         &self,
         facts: &EventFacts,
         outcome: IngestedError,
+        later: LaterInBatch,
         memo: &mut FinishMemo,
     ) -> ErrorIngestReceipt {
         let project_id = facts.project_id;
@@ -221,16 +264,6 @@ impl ErrorTrackingService {
             .await;
         }
 
-        let evaluation = (
-            group_id,
-            is_new_group,
-            pre_ingestion_status.clone(),
-            facts.has_user_context,
-            facts.level.clone(),
-        );
-        if !memo.evaluated.insert(evaluation) {
-            return stored;
-        }
         let rules = match memo.rules.get(&group.project_id) {
             Some(rules) => rules.clone(),
             None => {
@@ -239,9 +272,17 @@ impl ErrorTrackingService {
                 rules
             }
         };
-        let Some(rules) = rules.filter(|rules| !rules.is_empty()) else {
+        let Some(rules) = rules.map(|rules| {
+            rules
+                .into_iter()
+                .filter(|rule| !memo.spent.contains(&(rule.id, group_id)))
+                .collect::<Vec<_>>()
+        }) else {
             return stored;
         };
+        if rules.is_empty() {
+            return stored;
+        }
         let notifications = if is_new_group {
             self.alerts
                 .evaluate_new_group_with_rules(
@@ -249,6 +290,7 @@ impl ErrorTrackingService {
                     &group,
                     facts.has_user_context,
                     facts.level.as_deref(),
+                    later,
                 )
                 .await
         } else {
@@ -259,9 +301,24 @@ impl ErrorTrackingService {
                     facts.has_user_context,
                     &pre_ingestion_status,
                     facts.level.as_deref(),
+                    later,
                 )
                 .await
         };
+        for notification in &notifications {
+            // Rule names are unique within a project.
+            if let Some(rule) = rules
+                .iter()
+                .find(|rule| rule.name == notification.rule_name)
+            {
+                if rule.cooldown_minutes > 0
+                    || rule.trigger_type
+                        == crate::services::error_alert_service::AlertTriggerType::NewIssue.as_str()
+                {
+                    memo.spent.insert((rule.id, group_id));
+                }
+            }
+        }
         let enriched = self.enrich_notifications(notifications, project_id).await;
         self.send_alert_notifications(enriched).await;
         stored
@@ -272,6 +329,208 @@ impl ErrorTrackingService {
 mod tests {
     use super::*;
     use crate::services::error_alert_service::event_meets_level;
+
+    /// A batch alerts as the same events one at a time would: each event
+    /// is evaluated against the group as it was when it arrived.
+    mod batched_alerts {
+        use std::sync::Arc;
+
+        use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        use crate::services::error_alert_service::{ErrorAlertService, RuleActions};
+        use crate::services::error_tracking_service::ErrorTrackingService;
+        use crate::services::group_workflow::tests::create_project;
+        use crate::services::types::CreateErrorEventData;
+
+        async fn database(test: &str) -> Option<TestDatabase> {
+            match TestDatabase::with_migrations().await {
+                Ok(db) => Some(db),
+                Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                    eprintln!("Skipping {test}: {error}");
+                    None
+                }
+                Err(error) => panic!("{test} database setup failed: {error}"),
+            }
+        }
+
+        fn event(project_id: i32, n: usize, level: &str) -> CreateErrorEventData {
+            CreateErrorEventData {
+                source: Some("sentry".into()),
+                exception_type: Some("TypeError".into()),
+                exception_value: Some("cart total is undefined".into()),
+                raw_sentry_event: Some(serde_json::json!({
+                    "event_id": format!("{n:032x}"),
+                    "level": level,
+                })),
+                project_id,
+                ..Default::default()
+            }
+        }
+
+        async fn rule(
+            db: &Arc<DatabaseConnection>,
+            project: i32,
+            trigger: &str,
+            config: serde_json::Value,
+            cooldown_minutes: i32,
+            actions: RuleActions,
+        ) -> i32 {
+            ErrorAlertService::new(db.clone())
+                .create_rule(
+                    project,
+                    format!("{trigger} rule"),
+                    trigger.into(),
+                    config,
+                    None,
+                    None,
+                    "High".into(),
+                    cooldown_minutes,
+                    true,
+                    actions,
+                )
+                .await
+                .expect("create rule")
+                .id
+        }
+
+        async fn fires(db: &DatabaseConnection, rule_id: i32) -> i64 {
+            db.query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_alert_fires WHERE rule_id = $1",
+                [rule_id.into()],
+            ))
+            .await
+            .expect("count fires")
+            .expect("row")
+            .try_get::<i64>("", "n")
+            .expect("n")
+        }
+
+        async fn visitor(db: &DatabaseConnection, project: i32, name: &str) -> i32 {
+            db.query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO visitor (visitor_id, project_id, first_seen, last_seen, \
+                                      is_crawler, has_activity) \
+                 VALUES ($1, $2, now(), now(), false, true) RETURNING id",
+                [name.into(), project.into()],
+            ))
+            .await
+            .expect("insert visitor")
+            .expect("row")
+            .try_get::<i32>("", "id")
+            .expect("id")
+        }
+
+        /// A fatal event, then an info event, create a group: in order, the
+        /// fatal one found one event and the info one is below the level,
+        /// so a "fatal, at least two events" rule does not fire.
+        #[tokio::test]
+        async fn count_and_level_are_those_of_the_same_event() {
+            let Some(test_db) = database("batched count and level").await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let project = create_project(db.as_ref()).await;
+            let rule_id = rule(
+                &db,
+                project,
+                "new_issue",
+                serde_json::json!({}),
+                30,
+                RuleActions {
+                    open_issue: false,
+                    min_event_count: Some(2),
+                    min_level: Some("fatal".into()),
+                },
+            )
+            .await;
+            let tracking = ErrorTrackingService::new(db.clone());
+            let receipts = tracking
+                .process_error_events_batch(vec![
+                    event(project, 1, "fatal"),
+                    event(project, 2, "info"),
+                ])
+                .await
+                .expect("batch");
+            assert!(
+                receipts.iter().all(|receipt| receipt.is_ok()),
+                "{receipts:?}"
+            );
+            assert_eq!(fires(db.as_ref(), rule_id).await, 0);
+        }
+
+        /// The first two events with a visitor of an existing group arrive
+        /// in one batch: the first is the group's first affected user.
+        #[tokio::test]
+        async fn the_first_user_of_a_batch_is_a_new_user() {
+            let Some(test_db) = database("batched new user").await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let project = create_project(db.as_ref()).await;
+            let rule_id = rule(
+                &db,
+                project,
+                "new_user",
+                serde_json::json!({}),
+                30,
+                RuleActions::default(),
+            )
+            .await;
+            let tracking = ErrorTrackingService::new(db.clone());
+            tracking
+                .process_error_event_with_receipt(event(project, 1, "error"))
+                .await
+                .expect("group");
+            let (ana, bo) = (
+                visitor(db.as_ref(), project, "ana").await,
+                visitor(db.as_ref(), project, "bo").await,
+            );
+            let with = |n, visitor_id| CreateErrorEventData {
+                visitor_id: Some(visitor_id),
+                ..event(project, n, "error")
+            };
+            tracking
+                .process_error_events_batch(vec![with(2, ana), with(3, bo)])
+                .await
+                .expect("batch");
+            assert_eq!(fires(db.as_ref(), rule_id).await, 1);
+        }
+
+        /// A rule without a cooldown fires for every matching event, however
+        /// the events were batched.
+        #[tokio::test]
+        async fn a_rule_without_a_cooldown_fires_for_each_event_of_a_batch() {
+            let Some(test_db) = database("batched zero cooldown").await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let project = create_project(db.as_ref()).await;
+            let rule_id = rule(
+                &db,
+                project,
+                "frequency",
+                serde_json::json!({ "count": 1, "window_minutes": 60 }),
+                0,
+                RuleActions::default(),
+            )
+            .await;
+            let tracking = ErrorTrackingService::new(db.clone());
+            tracking
+                .process_error_event_with_receipt(event(project, 1, "error"))
+                .await
+                .expect("group");
+            tracking
+                .process_error_events_batch(vec![
+                    event(project, 2, "error"),
+                    event(project, 3, "error"),
+                ])
+                .await
+                .expect("batch");
+            assert_eq!(fires(db.as_ref(), rule_id).await, 2);
+        }
+    }
 
     #[test]
     fn an_event_without_a_level_is_an_error_for_level_filters() {
