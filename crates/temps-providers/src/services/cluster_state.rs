@@ -374,6 +374,25 @@ pub(super) struct ClusterLifecycleReport {
     pub(super) failed_member_ids: Vec<i32>,
 }
 
+impl ClusterLifecycleReport {
+    /// What the action did before it stopped, for an error that ends it
+    /// early: the members done, then those it attempted that failed, with
+    /// why (a container that changed but whose row could not be written
+    /// is one of them). "none" when it acted on no member.
+    pub(super) fn progress(&self) -> String {
+        match (self.done.is_empty(), self.failures.is_empty()) {
+            (true, true) => "none".to_string(),
+            (false, true) => self.done.join(", "),
+            (true, false) => format!("none done; failed: {}", self.failures.join(", ")),
+            (false, false) => format!(
+                "{}; failed: {}",
+                self.done.join(", "),
+                self.failures.join(", ")
+            ),
+        }
+    }
+}
+
 /// The members a cluster Stop/Start acts on, in the order it acts on them.
 ///
 /// Stop, when the monitor named the live `primary`: standbys, then the
@@ -1252,6 +1271,28 @@ mod tests {
     /// Greptile on #1366: a retried Stop/Start passes remote members an
     /// earlier attempt already handled, judged by the container's state
     /// because agents report "already stopped/started" as errors.
+    /// CodeRabbit on #2293: a member whose container changed but whose row
+    /// write failed counted only as a failure, and an error that ended the
+    /// action early reported "none", dropping it. Failures are reported too.
+    #[test]
+    fn progress_names_done_and_failed_members() {
+        let report = |done: &[&str], failures: &[&str]| ClusterLifecycleReport {
+            done: done.iter().map(|s| s.to_string()).collect(),
+            failures: failures.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(report(&[], &[]).progress(), "none");
+        assert_eq!(report(&["pg-0", "pg-1"], &[]).progress(), "pg-0, pg-1");
+        assert_eq!(
+            report(&[], &["'pg-0' (its row could not be updated)"]).progress(),
+            "none done; failed: 'pg-0' (its row could not be updated)"
+        );
+        assert_eq!(
+            report(&["pg-0"], &["'pg-1' (agent unreachable)"]).progress(),
+            "pg-0; failed: 'pg-1' (agent unreachable)"
+        );
+    }
+
     #[test]
     fn remote_member_outcome_is_judged_by_container_state() {
         use crate::remote_service_client::RemoteServiceStatus;

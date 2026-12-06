@@ -705,8 +705,8 @@ impl ExternalServiceManager {
             // Taken over after the last member: this action's result was
             // not recorded, and the new holder decides the cluster.
             let done = match &outcome {
-                Ok(report) if !report.done.is_empty() => report.done.join(", "),
-                _ => "none".to_string(),
+                Ok(report) => report.progress(),
+                Err(_) => "none".to_string(),
             };
             return Err(ExternalServiceError::ClusterClaimTakenOver {
                 service_id,
@@ -1096,13 +1096,7 @@ impl ExternalServiceManager {
         let ClusterClaim {
             service_id, action, ..
         } = *claim;
-        let done = || {
-            if report.done.is_empty() {
-                "none".to_string()
-            } else {
-                report.done.join(", ")
-            }
-        };
+        let done = || report.progress();
         match self.refresh_cluster_claim(claim).await {
             Ok(true) => Ok(()),
             // Taken over after this action stalled past the stale window:
