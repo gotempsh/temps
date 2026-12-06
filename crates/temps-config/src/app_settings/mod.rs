@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 mod env_migration;
 mod error_ingest;
+mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ pub use env_migration::{
     ENV_MIGRATION_LEDGER_KEY,
 };
 pub use error_ingest::ErrorIngestSettings;
+pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
