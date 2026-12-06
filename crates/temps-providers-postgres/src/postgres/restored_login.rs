@@ -90,6 +90,12 @@ probe() {
 refused_login() {
   grep -qiE 'authentication failed|no password supplied|no pg_hba.conf entry' "$err"
 }
+# Whether the restored data is still replaying WAL: until it ends, replay can
+# still change a role's password (or create the role), so a refusal is not
+# final yet. Both files are removed when recovery ends.
+recovering() {
+  [ -n "${PGDATA:-}" ] && { [ -e "$PGDATA/recovery.signal" ] || [ -e "$PGDATA/standby.signal" ]; }
+}
 who=
 state=
 refusals=0
@@ -119,10 +125,10 @@ while :; do
       who=$fallback
       state=$fallback_state
     fi
-    # The server answers and turns every role away for its credentials: the
-    # backup's authentication settings want a password nobody here has.
-    # Waiting does not change that, so say so now.
-    if [ -z "$who" ] && [ -n "$refusal" ]; then
+    # The server answers, has replayed all its WAL, and turns every role
+    # away for its credentials: the backup's authentication settings refuse
+    # this login. Waiting does not change that, so say so now.
+    if [ -z "$who" ] && [ -n "$refusal" ] && ! recovering; then
       refusals=$((refusals + 1))
       if [ "$refusals" -ge 3 ]; then
         rm -f "$err"
@@ -363,15 +369,9 @@ impl PostgresService {
                 "the restored server had not finished recovery after \
                  {RESTORED_LOGIN_WAIT_SECONDS} seconds"
             ))),
-            Some("local-login-refused") => Err(failed(format!(
-                "the restored server is running but refused every local login (as '{}', \
-                 'postgres' and the roles stored in the backup) for its credentials: the \
-                 backup's authentication settings require a password on the container's \
-                 socket, and neither this service's password nor no password was accepted. \
-                 Set this service's username and password to the ones of the server that \
-                 made the backup, then retry. PostgreSQL said: {}",
-                config.username,
-                outcome_detail(&output)
+            Some("local-login-refused") => Err(failed(refused_login_reason(
+                &config.username,
+                &outcome_detail(&output),
             ))),
             Some("no-local-login") => Err(failed(format!(
                 "the restored server did not accept a local connection as '{}', 'postgres' \
@@ -390,6 +390,29 @@ impl PostgresService {
             ))),
         }
     }
+}
+
+/// Why the restored server refused every local login, from PostgreSQL's own
+/// `detail`. Only a refused password points at the service's credentials;
+/// a `pg_hba.conf` rule (peer, reject, no entry) is not about them.
+fn refused_login_reason(username: &str, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let password =
+        lower.contains("password authentication failed") || lower.contains("no password supplied");
+    let fix = if password {
+        "The backup's authentication settings want a password on the container's socket, and \
+         this service's password was refused: set this service's username and password to \
+         the ones of the server that made the backup, then retry."
+    } else {
+        "The backup's authentication settings (pg_hba.conf) do not admit a local login on the \
+         container's socket; allow one for the configured user in the backup's settings, or \
+         restore a backup whose settings do, then retry."
+    };
+    format!(
+        "the restored server finished recovery but refused every local login (as \
+         '{username}', 'postgres' and the roles stored in the backup). {fix} PostgreSQL said: \
+         {detail}"
+    )
 }
 
 /// What the script printed besides its outcome line, on one line.
@@ -535,6 +558,47 @@ mod tests {
             ),
             "FATAL: password authentication failed"
         );
+    }
+
+    /// A refused password is about the service's credentials; a
+    /// `pg_hba.conf` rule is not, and the message does not claim it is.
+    #[test]
+    fn a_refused_login_names_its_cause_from_postgres() {
+        let password = refused_login_reason(
+            "app",
+            "FATAL: password authentication failed for user \"app\"",
+        );
+        assert!(
+            password.contains("set this service's username and password"),
+            "{password}"
+        );
+        assert!(
+            password.contains("password authentication failed"),
+            "{password}"
+        );
+
+        for detail in [
+            "FATAL: Peer authentication failed for user \"app\"",
+            "FATAL: no pg_hba.conf entry for host \"[local]\", user \"app\"",
+        ] {
+            let reason = refused_login_reason("app", detail);
+            assert!(!reason.contains("password was refused"), "{reason}");
+            assert!(reason.contains("pg_hba.conf"), "{reason}");
+            assert!(reason.contains(detail), "{reason}");
+        }
+    }
+
+    /// Replay can still change a password: refusals end the wait early only
+    /// once the data has left recovery.
+    #[test]
+    fn a_refusal_ends_the_wait_only_after_recovery() {
+        let script = set_login_script();
+        assert!(
+            script.contains("[ -n \"$refusal\" ] && ! recovering; then"),
+            "{script}"
+        );
+        assert!(script.contains("$PGDATA/recovery.signal"), "{script}");
+        assert!(script.contains("$PGDATA/standby.signal"), "{script}");
     }
 
     fn hex_string(bytes: &[u8]) -> String {
@@ -849,17 +913,33 @@ mod tests {
             }))
             .map_err(|error| format!("config: {error}"))?;
 
-            let started = std::time::Instant::now();
-            let error = service
-                .set_configured_login(&container, &config)
-                .await
-                .err()
-                .ok_or("a refused login must fail")?
-                .to_string();
-            let took = started.elapsed();
-            if took >= Duration::from_secs(45) {
-                return Err(format!("the refusal took {took:?}, not seconds: {error}"));
-            }
+            // Still replaying WAL, which could yet change the password:
+            // refusals do not end the wait.
+            sh(&docker, &container, "touch \"$PGDATA/recovery.signal\"").await?;
+            let error = {
+                let attempt = service.set_configured_login(&container, &config);
+                tokio::pin!(attempt);
+                tokio::select! {
+                    early = &mut attempt => {
+                        return Err(format!("refused while still recovering: {early:?}"));
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+                // Recovery ends: the refusal is now final, and said at once.
+                sh(&docker, &container, "rm -f \"$PGDATA/recovery.signal\"").await?;
+                let started = std::time::Instant::now();
+                let error = tokio::time::timeout(Duration::from_secs(45), attempt)
+                    .await
+                    .map_err(|_| "no refusal within 45s of recovery ending".to_string())?
+                    .err()
+                    .ok_or("a refused login must fail")?
+                    .to_string();
+                let took = started.elapsed();
+                if took >= Duration::from_secs(45) {
+                    return Err(format!("the refusal took {took:?}, not seconds: {error}"));
+                }
+                error
+            };
             if !error.contains("refused every local login")
                 || !error.contains("password authentication failed")
             {
