@@ -33,13 +33,18 @@ impl ErrorTrackingPlugin {
         Self
     }
 
-    /// Process project lifecycle jobs (create default alert rules)
+    /// Process project lifecycle jobs (create default alert rules) and
+    /// pushes (resolve the groups a commit message closes).
     async fn process_jobs(
         mut receiver: Box<dyn JobReceiver>,
         alert_service: Arc<ErrorAlertService>,
+        tracking: Arc<ErrorTrackingService>,
     ) {
         loop {
             match receiver.recv().await {
+                Ok(Job::GitPushEvent(push)) => {
+                    Self::resolve_from_push(&tracking, &push).await;
+                }
                 Ok(job) => {
                     if let Job::ProjectCreated(job) = job {
                         tracing::info!(
@@ -69,6 +74,39 @@ impl ErrorTrackingPlugin {
                     tracing::error!("Error receiving job in error tracking plugin: {:?}", e);
                     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 }
+            }
+        }
+    }
+
+    /// Resolve the groups a push's commit messages close ("Fixes SLUG-12").
+    /// A failure is logged; the push itself is unaffected.
+    async fn resolve_from_push(
+        tracking: &ErrorTrackingService,
+        push: &temps_core::jobs::GitPushEventJob,
+    ) {
+        match tracking
+            .workflow
+            .resolve_from_commits(push.project_id, push.branch.as_deref(), &push.commits)
+            .await
+        {
+            Ok(resolved) => {
+                for group in resolved {
+                    tracing::info!(
+                        project_id = push.project_id,
+                        group_id = group.group_id,
+                        short_id = %group.short_id,
+                        commit = %group.commit,
+                        "error group resolved by a commit message"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    project_id = push.project_id,
+                    commit = %push.commit,
+                    commits = push.commits.len(),
+                    "failed to resolve error groups named by pushed commits: {error}"
+                );
             }
         }
     }
@@ -421,9 +459,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
             if let Some(queue_service) = context.get_service::<dyn JobQueue>() {
                 let job_receiver = queue_service.subscribe();
                 let alert_service_for_jobs = alert_service.clone();
+                let tracking_for_jobs = error_tracking_service.clone();
                 tokio::spawn(async move {
                     tracing::debug!("Starting error tracking job listener");
-                    Self::process_jobs(job_receiver, alert_service_for_jobs).await;
+                    Self::process_jobs(job_receiver, alert_service_for_jobs, tracking_for_jobs)
+                        .await;
                 });
 
                 // Start periodic cleanup of old alert fire records

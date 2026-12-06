@@ -16,6 +16,21 @@ impl GitProviderManager {
         tag: Option<String>,
         commit: String,
     ) -> Result<(), GitProviderManagerError> {
+        self.handle_push_event_with_commits(owner, repo, branch, tag, commit, Vec::new())
+            .await
+    }
+
+    /// [`Self::handle_push_event`], carrying the commits the webhook listed
+    /// so error tracking can resolve issues a message names ("Fixes APP-12").
+    pub async fn handle_push_event_with_commits(
+        &self,
+        owner: String,
+        repo: String,
+        branch: Option<String>,
+        tag: Option<String>,
+        commit: String,
+        commits: Vec<temps_core::PushedCommit>,
+    ) -> Result<(), GitProviderManagerError> {
         // Branch/tag deletions send the all-zeros "null SHA" in the `after`
         // field (GitHub, GitLab, and others all follow this Git convention).
         // There is no commit to deploy, so creating a deployment from it would
@@ -47,7 +62,7 @@ impl GitProviderManager {
                 GitProviderManagerError::DatabaseError(e)
             })?;
 
-        self.queue_push_event_for_projects(branch, tag, commit, matching_projects)
+        self.queue_push_event_for_projects(branch, tag, commit, matching_projects, commits)
             .await
             .map(|_| ())
     }
@@ -64,7 +79,21 @@ impl GitProviderManager {
         commit: String,
         projects: Vec<projects::Model>,
     ) -> Result<usize, GitProviderManagerError> {
-        self.queue_push_event_for_projects(branch, tag, commit, projects)
+        self.queue_push_event_for_projects(branch, tag, commit, projects, Vec::new())
+            .await
+    }
+
+    /// [`Self::handle_push_event_for_projects`], carrying the commits the
+    /// webhook listed.
+    pub async fn handle_push_event_for_projects_with_commits(
+        &self,
+        branch: Option<String>,
+        tag: Option<String>,
+        commit: String,
+        projects: Vec<projects::Model>,
+        commits: Vec<temps_core::PushedCommit>,
+    ) -> Result<usize, GitProviderManagerError> {
+        self.queue_push_event_for_projects(branch, tag, commit, projects, commits)
             .await
     }
 
@@ -146,6 +175,7 @@ impl GitProviderManager {
         tag: Option<String>,
         commit: String,
         matching_projects: Vec<projects::Model>,
+        commits: Vec<temps_core::PushedCommit>,
     ) -> Result<usize, GitProviderManagerError> {
         // A payload with no commit names nothing to deploy and is not a
         // deletion either: it must never retire a preview.
@@ -232,6 +262,7 @@ impl GitProviderManager {
                 // Webhook: infer the target environment(s) from the branch.
                 target_environment_id: None,
                 recovery_of_deployment_id: None,
+                commits: commits.clone(),
             };
 
             if let Err(e) = self
@@ -749,12 +780,17 @@ mod tests {
             "only the project whose secret signed the delivery is authorized"
         );
 
+        let commits = vec![temps_core::PushedCommit {
+            sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            message: "Fixes WEB-12".to_string(),
+        }];
         let queued = manager
-            .handle_push_event_for_projects(
+            .handle_push_event_for_projects_with_commits(
                 Some("main".to_string()),
                 None,
                 "0123456789abcdef0123456789abcdef01234567".to_string(),
                 authorized,
+                commits.clone(),
             )
             .await
             .unwrap();
@@ -766,6 +802,10 @@ mod tests {
             Job::GitPushEvent(job) => {
                 assert_eq!(job.project_id, 1);
                 assert_eq!(job.branch.as_deref(), Some("main"));
+                assert_eq!(
+                    job.commits, commits,
+                    "the pushed commit messages reach error tracking"
+                );
                 assert!(
                     !job.manual_trigger,
                     "a webhook push honours automatic_deploy"

@@ -216,6 +216,10 @@ pub struct ErrorDashboardStatsResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorGroupResponse {
     pub id: i32,
+    /// Short, human ID of the issue (`SLUG-12`): the project slug and a
+    /// per-project number. Paste it in a commit as "Fixes SLUG-12" to resolve
+    /// the issue when the commit is pushed.
+    pub short_id: Option<String>,
     pub title: String,
     pub error_type: String,
     pub message_template: Option<String>,
@@ -322,6 +326,7 @@ impl From<ErrorGroupDomain> for ErrorGroupResponse {
     fn from(group: ErrorGroupDomain) -> Self {
         Self {
             id: group.id,
+            short_id: group.short_id,
             title: group.title,
             error_type: group.error_type,
             message_template: group.message_template,

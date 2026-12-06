@@ -12161,3 +12161,149 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
     assert_eq!(kept.try_get::<i32>("", "count")?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counting(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error group short id migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error group short id migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000001_error_group_short_ids";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project = |slug: &str| {
+        format!(
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('{slug}', '', '', '.', 'main', 'dockerfile', now(), now(), '{slug}') RETURNING id"
+        )
+    };
+    let mut project_ids = Vec::new();
+    for slug in ["shop", "blog"] {
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                project(slug),
+            ))
+            .await?
+            .expect("inserted project");
+        project_ids.push(row.try_get::<i32>("", "id")?);
+    }
+    let (shop, blog) = (project_ids[0], project_ids[1]);
+    let group = |project_id: i32, title: &str, days_ago: i32| {
+        format!(
+            "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+             status, project_id, created_at, updated_at) \
+             VALUES ('{title}', 'TypeError', now() - interval '{days_ago} days', now(), 1, \
+                     'unresolved', {project_id}, now(), now())"
+        )
+    };
+    // Inserted out of first-seen order: numbering follows first_seen.
+    db.execute_unprepared(&group(shop, "newest", 1)).await?;
+    db.execute_unprepared(&group(shop, "oldest", 9)).await?;
+    db.execute_unprepared(&group(shop, "middle", 5)).await?;
+    db.execute_unprepared(&group(blog, "only", 3)).await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let numbers = || {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT p.slug, g.title, g.short_id_number FROM error_groups g \
+             JOIN projects p ON p.id = g.project_id ORDER BY p.slug, g.short_id_number"
+                .to_string(),
+        ))
+    };
+    let read = |rows: Vec<sea_orm::QueryResult>| {
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String>("", "slug")?,
+                    row.try_get::<String>("", "title")?,
+                    row.try_get::<i32>("", "short_id_number")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, sea_orm::DbErr>>()
+    };
+    let expected = |rows: &[(&str, &str, i32)]| {
+        rows.iter()
+            .map(|(s, t, n)| (s.to_string(), t.to_string(), *n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read(numbers().await?)?,
+        expected(&[
+            ("blog", "only", 1),
+            ("shop", "oldest", 1),
+            ("shop", "middle", 2),
+            ("shop", "newest", 3),
+        ])
+    );
+
+    // New groups continue after the backfilled numbers, per project.
+    db.execute_unprepared(&group(shop, "after upgrade", 0))
+        .await?;
+    db.execute_unprepared(&group(blog, "after upgrade", 0))
+        .await?;
+    let after = read(numbers().await?)?;
+    assert!(after.contains(&("shop".to_string(), "after upgrade".to_string(), 4)));
+    assert!(after.contains(&("blog".to_string(), "after upgrade".to_string(), 2)));
+    // The unique index refuses a duplicate number in one project.
+    assert!(db
+        .execute_unprepared(&format!(
+            "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+             status, project_id, created_at, updated_at, short_id_number) \
+             VALUES ('dup', 'TypeError', now(), now(), 1, 'unresolved', {shop}, now(), now(), 2)"
+        ))
+        .await
+        .is_err());
+
+    // Only the target was applied above, so one step reverts exactly it.
+    Migrator::down(&db, Some(1)).await?;
+    let column = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_groups' AND column_name IN ('short_id_number', 'resolved_in_release')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(column.is_empty(), "both columns are gone after down");
+    db.execute_unprepared(&group(shop, "after downgrade", 0))
+        .await?;
+
+    Migrator::up(&db, None).await?;
+    let renumbered = read(numbers().await?)?;
+    assert_eq!(renumbered.len(), 7);
+    assert!(renumbered.contains(&("shop".to_string(), "after downgrade".to_string(), 5)));
+    Ok(())
+}

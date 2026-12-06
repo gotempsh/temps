@@ -41,7 +41,9 @@ pub(crate) fn user_key(event: &CreateErrorEventData) -> Option<String> {
 ///
 /// - `resolved` reopens to `unresolved`, as before, unless it was resolved in
 ///   the next release (D1.5): then only an event from a release newer than
-///   the one it was resolved after reopens it.
+///   the one it was resolved after reopens it. Resolved in a release (by a
+///   commit message), only an event from that release or a newer one
+///   reopens it; while that release is unknown, nothing does.
 /// - `ignored` with no condition reopens to `unresolved`, as before.
 /// - `ignored` with conditions stays `ignored` until any one is met: the time
 ///   has passed, `total_count` reached the target, or enough new distinct
@@ -85,6 +87,13 @@ pub(crate) async fn count_event_in_group<C: ConnectionTrait>(
                updated_at = NOW(), \
                ignore_user_count = ignore_user_count + $3, \
                status = CASE \
+                 WHEN status = 'resolved' AND resolved_in_release IS NOT NULL AND NOT EXISTS ( \
+                   SELECT 1 FROM error_releases r \
+                   JOIN error_releases f ON f.project_id = r.project_id \
+                     AND f.version = error_groups.resolved_in_release \
+                   WHERE r.project_id = error_groups.project_id AND r.version = $4 \
+                     AND (r.released_at, r.id) >= (f.released_at, f.id)) \
+                   THEN 'resolved' \
                  WHEN status = 'resolved' AND resolved_in_next_release AND NOT EXISTS ( \
                    SELECT 1 FROM error_releases r \
                    LEFT JOIN error_releases b ON b.id = error_groups.resolved_in_release_after_id \
@@ -143,8 +152,8 @@ pub(crate) async fn clear_ignore_conditions_many<C: ConnectionTrait>(
         DatabaseBackend::Postgres,
         "UPDATE error_groups SET ignore_until = NULL, ignore_until_event_count = NULL, \
          ignore_until_user_count = NULL, ignore_user_count = 0, ignore_forever = FALSE, \
-         resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL \
-         WHERE id = ANY($1)",
+         resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
+         resolved_in_release = NULL WHERE id = ANY($1)",
         [group_ids.to_vec().into()],
     ))
     .await?;

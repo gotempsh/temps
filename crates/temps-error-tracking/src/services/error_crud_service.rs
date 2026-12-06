@@ -291,12 +291,15 @@ impl ErrorCRUDService {
                 )));
             }
             let pattern = super::group_workflow::like_pattern(search);
-            query = query.filter(
-                sea_orm::Condition::any()
-                    .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
-                    .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
-                    .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern)),
-            );
+            let mut any = sea_orm::Condition::any()
+                .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern));
+            // A short ID (`APP-12`) finds its group.
+            if let Some(number) = super::group_workflow::short_id::search_short_id_number(search) {
+                any = any.add(error_groups::Column::ShortIdNumber.eq(number));
+            }
+            query = query.filter(any);
         }
 
         // Apply time-range filter: restrict to groups that have at least one event in the window.
@@ -386,6 +389,8 @@ impl ErrorCRUDService {
                 issue_type: group.issue_type.clone(),
                 assignee: None,
                 id: group.id,
+                short_id_number: group.short_id_number,
+                short_id: None,
                 title: group.title,
                 error_type: group.error_type,
                 message_template: group.message_template,
@@ -456,6 +461,8 @@ impl ErrorCRUDService {
             }
         }
 
+        super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain_groups)
+            .await?;
         Ok((domain_groups, total))
     }
 
@@ -725,12 +732,14 @@ impl ErrorCRUDService {
             None => None,
         };
 
-        Ok(ErrorGroupDomain {
+        let mut domain = ErrorGroupDomain {
             ignore: super::types::GroupIgnoreState::from_group(&group),
             resolution,
             issue_type: group.issue_type.clone(),
             assignee,
             id: group.id,
+            short_id_number: group.short_id_number,
+            short_id: None,
             title: group.title,
             error_type: group.error_type,
             message_template: group.message_template,
@@ -749,7 +758,13 @@ impl ErrorCRUDService {
             events_in_range: None,
             affected_users: None,
             deployment,
-        })
+        };
+        super::group_workflow::short_id::attach_short_ids(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        Ok(domain)
     }
 
     /// Update an error group's status, and its ignore conditions with it.

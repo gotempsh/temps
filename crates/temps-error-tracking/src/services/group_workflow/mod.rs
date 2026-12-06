@@ -21,6 +21,8 @@ pub mod ignore;
 pub mod merge;
 pub mod next_release;
 pub mod saved_search;
+/// Short issue IDs and "Fixes SLUG-12" in commit messages.
+pub mod short_id;
 
 #[cfg(test)]
 mod activity_tests;
@@ -34,6 +36,8 @@ mod merge_tests;
 mod next_release_tests;
 #[cfg(test)]
 mod saved_search_tests;
+#[cfg(test)]
+mod short_id_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -353,7 +357,7 @@ impl StatusWrite {
                ELSE LEAST(total_count::bigint + ${events}::int, 2147483647)::int END, \
              ignore_until_user_count = ${users}, ignore_user_count = 0, \
              ignore_forever = ${forever}, resolved_in_next_release = ${next_release}, \
-             resolved_in_release_after_id = ${after_release}"
+             resolved_in_release_after_id = ${after_release}, resolved_in_release = NULL"
         )
     }
 
@@ -483,9 +487,16 @@ fn filter_sql(
         }
         values.push(like_pattern(search).into());
         let index = values.len();
+        let short_id = match short_id::search_short_id_number(search) {
+            Some(number) => {
+                values.push(number.into());
+                format!(" OR g.short_id_number = ${}", values.len())
+            }
+            None => String::new(),
+        };
         conditions.push(format!(
             "(g.title ILIKE ${index} OR g.error_type ILIKE ${index} \
-             OR g.message_template ILIKE ${index})"
+             OR g.message_template ILIKE ${index}{short_id})"
         ));
     }
     Ok(FilterSql {

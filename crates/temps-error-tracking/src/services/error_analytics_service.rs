@@ -495,7 +495,7 @@ impl ErrorAnalyticsService {
 
         let groups = query.all(self.db.as_ref()).await?;
 
-        Ok(groups
+        let mut domain: Vec<ErrorGroupDomain> = groups
             .into_iter()
             .map(|group| ErrorGroupDomain {
                 ignore: super::types::GroupIgnoreState::from_group(&group),
@@ -503,6 +503,8 @@ impl ErrorAnalyticsService {
                 issue_type: group.issue_type.clone(),
                 assignee: None,
                 id: group.id,
+                short_id_number: group.short_id_number,
+                short_id: None,
                 title: group.title,
                 error_type: group.error_type,
                 message_template: group.message_template,
@@ -522,7 +524,9 @@ impl ErrorAnalyticsService {
                 affected_users: None,
                 deployment: None,
             })
-            .collect())
+            .collect();
+        super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain).await?;
+        Ok(domain)
     }
 }
 

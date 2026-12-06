@@ -502,6 +502,11 @@ pub struct CreateErrorEventData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorGroupDomain {
     pub id: i32,
+    /// Per-project sequential number of the group.
+    pub short_id_number: Option<i32>,
+    /// `SLUG-12`: the project slug and `short_id_number`, for commits and
+    /// chats. Filled for the page served; `None` while the number is unset.
+    pub short_id: Option<String>,
     pub title: String,
     pub error_type: String,
     pub message_template: Option<String>,
@@ -764,25 +769,43 @@ pub struct GroupListRefinement {
     pub issue_type: Option<String>,
 }
 
-/// A group resolved in the next release (ADR 111, D1.5).
+/// A group resolved in the next release (ADR 111, D1.5) or in a given
+/// release (by a commit message that names it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GroupResolutionState {
-    /// Always true; the field exists so clients can test one value.
+    /// Resolved in the next release.
     pub in_next_release: bool,
     /// Id of the release the group was resolved after; events from a newer
     /// release reopen it.
     pub after_release_id: Option<i32>,
     /// That release's version, filled in on the single-group read.
     pub after_release: Option<String>,
+    /// Resolved in this release (a commit SHA for a git deployment); events
+    /// from this release or a newer one reopen it.
+    #[serde(default)]
+    pub in_release: Option<String>,
 }
 
 impl GroupResolutionState {
-    /// The state of a group resolved in the next release; `None` otherwise.
+    /// The state of a group resolved in the next release or in a given
+    /// release; `None` otherwise.
     pub fn from_group(group: &temps_entities::error_groups::Model) -> Option<Self> {
-        (group.status == "resolved" && group.resolved_in_next_release).then_some(Self {
+        if group.status != "resolved" {
+            return None;
+        }
+        if let Some(release) = &group.resolved_in_release {
+            return Some(Self {
+                in_next_release: false,
+                after_release_id: None,
+                after_release: None,
+                in_release: Some(release.clone()),
+            });
+        }
+        group.resolved_in_next_release.then_some(Self {
             in_next_release: true,
             after_release_id: group.resolved_in_release_after_id,
             after_release: None,
+            in_release: None,
         })
     }
 }

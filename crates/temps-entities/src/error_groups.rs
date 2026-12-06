@@ -72,10 +72,20 @@ pub struct Model {
     pub resolved_in_next_release: bool,
     /// The newest release of the project when the group was resolved.
     pub resolved_in_release_after_id: Option<i32>,
+    /// Resolved in this release (a commit SHA for a git deployment), read
+    /// only while `status` is 'resolved': only an event from this release or
+    /// a newer one reopens the group.
+    pub resolved_in_release: Option<String>,
 
     /// `error` for a group filed from an exception, `performance` for one a
     /// trace detector filed (ADR 111, D2).
     pub issue_type: String,
+
+    /// Per-project sequential number, shown with the project slug as
+    /// `SLUG-12`. Allocated by a database trigger on insert, so it is set on
+    /// every row; `Option` only because an older binary's insert leaves the
+    /// field out.
+    pub short_id_number: Option<i32>,
 
     // Relations
     pub project_id: i32,

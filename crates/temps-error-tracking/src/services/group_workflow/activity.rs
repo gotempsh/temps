@@ -40,10 +40,12 @@ pub enum ActivityKind {
     IssueLinked,
     /// A linked issue was unlinked; the issue itself is unchanged.
     IssueUnlinked,
+    /// A pushed commit's message ("Fixes SLUG-12") resolved the group.
+    ResolvedByCommit,
 }
 
 impl ActivityKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Comment => "comment",
             Self::StatusChanged => "status_changed",
@@ -54,6 +56,7 @@ impl ActivityKind {
             Self::Split => "split",
             Self::IssueLinked => "issue_linked",
             Self::IssueUnlinked => "issue_unlinked",
+            Self::ResolvedByCommit => "resolved_by_commit",
         }
     }
 
@@ -68,6 +71,7 @@ impl ActivityKind {
             "split" => Self::Split,
             "issue_linked" => Self::IssueLinked,
             "issue_unlinked" => Self::IssueUnlinked,
+            "resolved_by_commit" => Self::ResolvedByCommit,
             _ => return None,
         })
     }
@@ -111,6 +115,13 @@ pub struct ActivityDetails {
     /// `assigned`: the ownership rule pattern that assigned a new group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership_rule: Option<String>,
+    /// `resolved_by_commit`: the SHA of the commit whose message resolved
+    /// the group; also the release it was resolved in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// `resolved_by_commit`: the short ID the message named (`SLUG-12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<String>,
 }
 
 /// One entry of a group's activity log.

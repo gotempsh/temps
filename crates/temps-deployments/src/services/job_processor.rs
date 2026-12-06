@@ -5075,6 +5075,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         // Try to find the project (should return None)
@@ -5536,6 +5537,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: target,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         // Explicit target → exactly production, despite no branch match.
@@ -6088,6 +6090,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
         assert!(
             matches!(git_deployment_duplicate_key(&job, None), DeploymentDuplicateKey::Commit(ref commit) if commit == "abc123")

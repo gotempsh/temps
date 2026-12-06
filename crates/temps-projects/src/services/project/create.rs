@@ -1461,6 +1461,7 @@ impl ProjectService {
             // environment tracks main_branch).
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         self.queue_service

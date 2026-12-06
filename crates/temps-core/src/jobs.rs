@@ -52,6 +52,20 @@ pub struct GitPushEventJob {
     /// treats them as ordinary deployments.
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The commits the push carried, newest last, when the provider's webhook
+    /// lists them. Error tracking reads their messages for "Fixes SLUG-12".
+    /// Empty for manual triggers and for providers that list none.
+    ///
+    /// `#[serde(default)]` keeps jobs queued by older versions compatible.
+    #[serde(default)]
+    pub commits: Vec<PushedCommit>,
+}
+
+/// One commit of a push, as the provider's webhook lists it.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct PushedCommit {
+    pub sha: String,
+    pub message: String,
 }
 
 /// Why a branch's preview environment is no longer needed.
