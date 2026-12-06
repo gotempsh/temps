@@ -236,6 +236,12 @@ bounded query per rule per tick, never on ingest.
   under a Beta(1, 1) prior with a beta-binomial posterior (one method,
   computed by deterministic numerical integration, no sampling). "Enough
   data" means at least 100 exposed visitors and 10 conversions per variant.
+  The reported `rate_lower`/`rate_upper` is the frequentist 95% Wilson score
+  interval, not a credible interval: it is closed-form, well behaved at 0
+  and 1, and within a fraction of a point of the Beta(1, 1) posterior's
+  equal-tailed interval at the sample sizes "enough data" requires. The
+  Bayesian posterior is used where a probability is reported
+  (`probability_best`); the two are labelled separately in the API.
 - **Safety checks.** Per variant: error rate (exposed visitors with an error
   event after exposure, over exposed visitors), p95 latency of their requests
   (`not_supported_on_backend` with ClickHouse request logs) and AI gateway
@@ -256,9 +262,15 @@ bounded query per rule per tick, never on ingest.
   allocating. The writer batches 500 rows or one second. Exposures dropped
   on a full queue are counted per process and reported in every
   experiment's results. "Enough data" for a safety breach is the project's
-  `min_exposed_per_variant` (default 100) on both sides; an error-rate
-  breach also needs the 95% interval of the difference above zero, a
-  latency breach 100 requests per side. Without automatic stop a breach is
+  `min_exposed_per_variant` (default and lowest 100) on both sides. An
+  error-rate breach also needs at least 5 visitors with an error on the
+  treatment and the lower bound of Newcombe's hybrid score interval of the
+  difference (built from the two Wilson intervals) above zero; a Wald
+  interval is far too narrow at small counts. A latency breach needs 500
+  requests per side and the treatment's p95 interval to lie wholly above
+  the control's interval raised by the threshold, each interval bounded by
+  the order statistics of a 95% binomial interval on the 95th percentile's
+  rank, so two samples of the same latency do not breach by chance. Without automatic stop a breach is
   notified once per experiment (`breach_notified_at`). A manual stop may
   serve the control too (`serve_control`). Experiment writes need
   `flags:write` (`flags:delete` to delete) because they change the flag;

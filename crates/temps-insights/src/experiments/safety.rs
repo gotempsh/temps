@@ -125,10 +125,13 @@ pub fn validate_settings(
         }
     }
     if let Some(v) = request.min_exposed_per_variant {
-        if v < 10 {
+        if v < super::results::MIN_EXPOSED_FLOOR {
             return Err(InsightsError::validation(
                 project_id,
-                format!("min_exposed_per_variant must be at least 10; got {v}"),
+                format!(
+                    "min_exposed_per_variant must be at least {}; got {v}",
+                    super::results::MIN_EXPOSED_FLOOR
+                ),
             ));
         }
     }

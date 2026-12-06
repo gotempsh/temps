@@ -30,6 +30,63 @@ pub fn wilson(successes: i64, trials: i64) -> Option<(f64, f64)> {
     Some(((centre - half).max(0.0), (centre + half).min(1.0)))
 }
 
+/// Difference `after - before` of two proportions with Newcombe's hybrid
+/// score interval (from the two Wilson intervals), which keeps its 95%
+/// coverage at small counts and rates near 0 or 1, where a Wald interval
+/// is far too narrow.
+pub fn newcombe_difference(
+    before_successes: i64,
+    before_trials: i64,
+    after_successes: i64,
+    after_trials: i64,
+) -> Option<crate::impact::stats::Difference> {
+    let (l1, u1) = wilson(before_successes, before_trials)?;
+    let (l2, u2) = wilson(after_successes, after_trials)?;
+    let p1 = before_successes.clamp(0, before_trials) as f64 / before_trials as f64;
+    let p2 = after_successes.clamp(0, after_trials) as f64 / after_trials as f64;
+    let change = p2 - p1;
+    Some(crate::impact::stats::Difference {
+        before: p1,
+        after: p2,
+        change,
+        lower: change - ((p2 - l2).powi(2) + (u1 - p1).powi(2)).sqrt(),
+        upper: change + ((u2 - p2).powi(2) + (p1 - l1).powi(2)).sqrt(),
+    })
+}
+
+/// 1-based ranks `(lower, upper)` of the order statistics bounding a 95%
+/// confidence interval for the 95th percentile of `n` samples (normal
+/// approximation to the binomial), clamped to `1..=n`. The SQL that reads
+/// request latency computes the same ranks.
+pub fn p95_interval_ranks(n: i64) -> (i64, i64) {
+    let n_f = n as f64;
+    let half = Z95 * (n_f * 0.95 * 0.05).sqrt();
+    let lower = (n_f * 0.95 - half).floor().max(1.0) as i64;
+    let upper = (n_f * 0.95 + half).ceil().min(n_f).max(1.0) as i64;
+    (lower, upper)
+}
+
+/// `(lower, p95, upper)` of samples: the order-statistic interval and the
+/// interpolated 95th percentile (as PostgreSQL's `percentile_cont`).
+pub fn p95_with_interval(samples: &[f64]) -> Option<(f64, f64, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let position = 0.95 * (n - 1) as f64;
+    let below = position.floor() as usize;
+    let above = position.ceil() as usize;
+    let p95 = sorted[below] + (sorted[above] - sorted[below]) * (position - below as f64);
+    let (lower, upper) = p95_interval_ranks(n as i64);
+    Some((
+        sorted[(lower - 1) as usize],
+        p95,
+        sorted[(upper - 1) as usize],
+    ))
+}
+
 /// Probability that each variant has the highest true rate, given
 /// `(conversions, exposed)` per variant. Sums to 1.
 pub fn probability_best(counts: &[(i64, i64)]) -> Vec<f64> {
@@ -111,6 +168,31 @@ pub fn probability_best(counts: &[(i64, i64)]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newcombe_is_wider_than_wald_at_small_counts() {
+        // 0/10 against 3/10: a Wald interval excludes zero, Newcombe does not.
+        let wald = crate::impact::stats::proportion_difference(0, 10, 3, 10).unwrap();
+        let newcombe = newcombe_difference(0, 10, 3, 10).unwrap();
+        assert!(wald.lower > 0.0, "{wald:?}");
+        assert!(newcombe.lower < 0.0, "{newcombe:?}");
+        // A large clear rise is still significant.
+        assert!(newcombe_difference(10, 1000, 80, 1000).unwrap().lower > 0.0);
+    }
+
+    #[test]
+    fn p95_ranks_bracket_the_95th_sample() {
+        assert_eq!(p95_interval_ranks(1), (1, 1));
+        let (lower, upper) = p95_interval_ranks(1000);
+        assert!(
+            lower < 950 && upper > 950 && upper <= 1000,
+            "{lower} {upper}"
+        );
+        let samples: Vec<f64> = (1..=100).map(f64::from).collect();
+        let (lo, p95, hi) = p95_with_interval(&samples).unwrap();
+        assert!(lo < p95 && p95 < hi, "{lo} {p95} {hi}");
+        assert!((p95 - 95.05).abs() < 1e-9);
+    }
 
     #[test]
     fn wilson_matches_a_known_interval() {

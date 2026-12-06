@@ -180,7 +180,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .expect_err("already running");
     assert!(error.to_string().contains("only a draft"), "{error}");
 
-    // Twelve visitors per side. Control visitors convert; test visitors
+    // A hundred visitors per side. Control visitors convert; test visitors
     // hit an error and do not.
     let group = error_groups::ActiveModel {
         title: Set("TypeError: button is undefined".into()),
@@ -201,7 +201,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
     .insert(db.as_ref())
     .await
     .expect("group");
-    for index in 0..24 {
+    for index in 0..200 {
         let side = if index % 2 == 0 { "control" } else { "test" };
         let visitor = create_visitor(
             db.as_ref(),
@@ -265,36 +265,36 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
             .expect("error event");
         }
     }
-    assert_eq!(drain(db.as_ref(), &mut receiver).await, 24);
+    assert_eq!(drain(db.as_ref(), &mut receiver).await, 200);
 
     let results = service
         .results(project_id, draft.id, now)
         .await
         .expect("results");
-    assert_eq!(results.exposed_total, 24);
+    assert_eq!(results.exposed_total, 200);
     let primary = &results.metrics[0];
     assert!(primary.primary && primary.goal_id == Some(signup));
     let control = &primary.variants[0];
     assert_eq!(
         (control.variant.as_str(), control.exposed, control.converted),
-        ("control", 12, 12)
+        ("control", 100, 100)
     );
     assert_eq!(
         (primary.variants[1].exposed, primary.variants[1].converted),
-        (12, 0)
+        (100, 0)
     );
     assert!(control.probability_best > 0.99);
-    assert!(!primary.enough_data, "100 exposed per variant are needed");
+    assert!(
+        !primary.enough_data,
+        "10 conversions per variant are needed"
+    );
     let error_check = results
         .safety
         .iter()
         .find(|c| c.check == "error_rate")
         .expect("error check");
     assert_eq!(error_check.variant_value, Some(1.0));
-    assert!(
-        !error_check.enough_data,
-        "the default minimum is 100 exposed"
-    );
+    assert!(error_check.enough_data && error_check.breached);
     assert!(results.unavailable.iter().any(|u| u.section == "ai_cost"));
 
     // Without automatic stop, the checker notifies once.
@@ -308,7 +308,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .update_safety_settings(
             project_id,
             UpdateExperimentSafetySettingsRequest {
-                min_exposed_per_variant: Some(10),
+                min_exposed_per_variant: Some(100),
                 ..Default::default()
             },
             None,
@@ -334,7 +334,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         )
         .await
         .expect("settings");
-    assert!(after.auto_stop && !after.is_default && after.min_exposed_per_variant == 10);
+    assert!(after.auto_stop && !after.is_default && after.min_exposed_per_variant == 100);
     let outcome = checker.tick(now).await.expect("tick");
     assert_eq!(outcome.stopped, vec![draft.id]);
     let stopped = service.get(project_id, draft.id).await.unwrap();
@@ -732,4 +732,26 @@ async fn two_concurrent_stops_leave_one_winner_and_the_originals_intact() {
     stop(true).await.expect_err("already stopped");
     let again = service.get(project_id, experiment_id).await.unwrap();
     assert_eq!(again.replaced_rules[0].rules, split);
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_minimum_below_one_hundred_exposed() {
+    use sea_orm::ConnectionTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, _) = create_project(db.as_ref(), "safety-floor").await;
+    let insert = |min: i32| {
+        format!(
+            "INSERT INTO experiment_safety_settings (project_id, min_exposed_per_variant) \
+             VALUES ({project_id}, {min})"
+        )
+    };
+    db.execute_unprepared(&insert(50))
+        .await
+        .expect_err("below the floor");
+    db.execute_unprepared(&insert(100))
+        .await
+        .expect("at the floor");
 }

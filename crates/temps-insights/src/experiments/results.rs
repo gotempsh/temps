@@ -19,12 +19,12 @@ use temps_analytics_funnels::services::FunnelFilter;
 use temps_entities::{experiment_safety_settings, experiments};
 
 use super::service::ExperimentService;
+use super::stats::newcombe_difference;
 use super::stats::{probability_best, wilson};
 use super::types::*;
 use crate::common::{statement, Binds};
 use crate::error::InsightsError;
 use crate::funnels::UnavailableSection;
-use crate::impact::stats::proportion_difference;
 use crate::persons::service::goal_lateral;
 
 /// "Enough data" for a metric: per variant.
@@ -32,8 +32,14 @@ pub const MIN_EXPOSED: i64 = 100;
 pub const MIN_CONVERSIONS: i64 = 10;
 /// A leader is named once it is this likely best.
 pub const LEADER_PROBABILITY: f64 = 0.95;
-/// Requests each side needs before a latency comparison is made.
-pub const MIN_REQUESTS: i64 = 100;
+/// Requests each side needs before a latency comparison is made: enough
+/// for the 95th percentile's interval to be a few ranks wide.
+pub const MIN_REQUESTS: i64 = 500;
+/// Visitors with an error a treatment needs before its error rate can
+/// breach: a handful of errors never stops an experiment.
+pub const MIN_ERRORS: i64 = 5;
+/// The lowest `min_exposed_per_variant` a project may set.
+pub const MIN_EXPOSED_FLOOR: i32 = 100;
 
 #[derive(Debug, FromQueryResult)]
 struct VariantCount {
@@ -53,6 +59,20 @@ struct LatencyRow {
     variant: String,
     requests: i64,
     p95: Option<f64>,
+    p95_lower: Option<f64>,
+    p95_upper: Option<f64>,
+}
+
+/// One variant's request latency after exposure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatencySide {
+    pub variant: String,
+    pub exposed: i64,
+    pub requests: i64,
+    pub p95: Option<f64>,
+    /// 95% order-statistic interval of the p95.
+    pub p95_lower: Option<f64>,
+    pub p95_upper: Option<f64>,
 }
 
 /// The thresholds a check uses; the defaults when the project saved none.
@@ -170,8 +190,11 @@ pub fn error_rate_checks(
             let enough_data = *exposed >= thresholds.min_exposed_per_variant
                 && *control_exposed >= thresholds.min_exposed_per_variant;
             let difference =
-                proportion_difference(*control_errors, *control_exposed, *errors, *exposed);
+                newcombe_difference(*control_errors, *control_exposed, *errors, *exposed);
+            // The rise must pass the threshold, be significant on an
+            // interval that holds at small counts, and rest on a few errors.
             let breached = enough_data
+                && *errors >= MIN_ERRORS
                 && difference.is_some_and(|d| {
                     d.change > thresholds.max_error_rate_increase && d.lower > 0.0
                 });
@@ -198,41 +221,47 @@ pub fn error_rate_checks(
         .collect()
 }
 
-/// p95 latency checks of every treatment against control, from
-/// `(variant, exposed, requests, p95)`.
+/// p95 latency checks of every treatment against control. A breach needs
+/// enough requests on both sides and the treatment's p95 interval to lie
+/// wholly above the control's interval raised by the threshold, so two
+/// samples of the same latency never breach by chance.
 pub fn latency_checks(
     control: &str,
-    rows: &[(String, i64, i64, Option<f64>)],
+    rows: &[LatencySide],
     thresholds: &Thresholds,
 ) -> Vec<SafetyCheck> {
-    let Some((_, control_exposed, control_requests, control_p95)) =
-        rows.iter().find(|(v, ..)| v == control)
-    else {
+    let Some(base) = rows.iter().find(|r| r.variant == control) else {
         return Vec::new();
     };
     rows.iter()
-        .filter(|(v, ..)| v != control)
-        .map(|(variant, exposed, requests, p95)| {
-            let enough_data = *exposed >= thresholds.min_exposed_per_variant
-                && *control_exposed >= thresholds.min_exposed_per_variant
-                && *requests >= MIN_REQUESTS
-                && *control_requests >= MIN_REQUESTS;
-            let increase = match (p95, control_p95) {
-                (Some(v), Some(c)) if *c > 0.0 => Some((v - c) / c),
-                _ => None,
+        .filter(|r| r.variant != control)
+        .map(|row| {
+            let variant = &row.variant;
+            let enough_data = row.exposed >= thresholds.min_exposed_per_variant
+                && base.exposed >= thresholds.min_exposed_per_variant
+                && row.requests >= MIN_REQUESTS
+                && base.requests >= MIN_REQUESTS;
+            let clearly_slower = match (row.p95_lower, base.p95_upper) {
+                (Some(lower), Some(upper)) if upper > 0.0 => {
+                    lower > upper * (1.0 + thresholds.max_p95_latency_increase)
+                }
+                _ => false,
             };
             SafetyCheck {
                 check: "p95_latency".into(),
                 variant: variant.clone(),
-                control_value: *control_p95,
-                variant_value: *p95,
+                control_value: base.p95,
+                variant_value: row.p95,
                 threshold: thresholds.max_p95_latency_increase,
                 enough_data,
-                breached: enough_data
-                    && increase.is_some_and(|i| i > thresholds.max_p95_latency_increase),
-                detail: match (p95, control_p95) {
+                breached: enough_data && clearly_slower,
+                detail: match (row.p95, base.p95) {
                     (Some(v), Some(c)) => format!(
-                        "p95 latency of '{variant}' visitors' requests is {v:.0} ms, against {c:.0} ms on '{control}'"
+                        "p95 latency of '{variant}' visitors' requests is {v:.0} ms ({:.0}-{:.0}), against {c:.0} ms ({:.0}-{:.0}) on '{control}'",
+                        row.p95_lower.unwrap_or(v),
+                        row.p95_upper.unwrap_or(v),
+                        base.p95_lower.unwrap_or(c),
+                        base.p95_upper.unwrap_or(c),
                     ),
                     _ => format!("No requests yet from '{variant}' or '{control}' visitors"),
                 },
@@ -486,16 +515,31 @@ impl ExperimentService {
         model: &experiments::Model,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<HashMap<String, (i64, Option<f64>)>, InsightsError> {
+    ) -> Result<HashMap<String, LatencyRow>, InsightsError> {
         let mut b = Binds::default();
+        // The interval's ranks are those of `stats::p95_interval_ranks`.
         let sql = format!(
-            "SELECT x.variant, COUNT(*) AS requests, \
-                    percentile_cont(0.95) WITHIN GROUP (ORDER BY pl.response_time_ms)::float8 AS p95 \
-             FROM experiment_exposures x \
-             JOIN proxy_logs pl ON pl.project_id = {p} AND pl.visitor_id = x.visitor_id \
-                  AND pl.timestamp >= x.exposed_at AND pl.timestamp >= {lo} AND pl.timestamp < {hi} \
-                  AND pl.response_time_ms IS NOT NULL \
-             WHERE x.experiment_id = {id} GROUP BY x.variant",
+            "WITH lat AS ( \
+                 SELECT x.variant, pl.response_time_ms::float8 AS ms \
+                 FROM experiment_exposures x \
+                 JOIN proxy_logs pl ON pl.project_id = {p} AND pl.visitor_id = x.visitor_id \
+                      AND pl.timestamp >= x.exposed_at AND pl.timestamp >= {lo} \
+                      AND pl.timestamp < {hi} AND pl.response_time_ms IS NOT NULL \
+                 WHERE x.experiment_id = {id} \
+             ), ranked AS ( \
+                 SELECT variant, ms, \
+                        row_number() OVER (PARTITION BY variant ORDER BY ms) AS r, \
+                        count(*) OVER (PARTITION BY variant) AS n \
+                 FROM lat \
+             ) \
+             SELECT variant, MAX(n)::bigint AS requests, \
+                    percentile_cont(0.95) WITHIN GROUP (ORDER BY ms)::float8 AS p95, \
+                    MIN(ms) FILTER (WHERE r >= GREATEST(1, floor(n * 0.95 - {z} * sqrt(n * 0.0475))))::float8 \
+                        AS p95_lower, \
+                    MIN(ms) FILTER (WHERE r >= LEAST(n, GREATEST(1, ceil(n * 0.95 + {z} * sqrt(n * 0.0475)))))::float8 \
+                        AS p95_upper \
+             FROM ranked GROUP BY variant",
+            z = crate::impact::stats::Z95,
             p = b.push(project_id),
             lo = b.push(start),
             hi = b.push(end),
@@ -509,7 +553,7 @@ impl ExperimentService {
                 format!("read request latency of experiment {}", model.id),
             ))?
             .into_iter()
-            .map(|r| (r.variant, (r.requests, r.p95)))
+            .map(|r| (r.variant.clone(), r))
             .collect())
     }
 
@@ -548,17 +592,19 @@ impl ExperimentService {
             });
         } else {
             let latency = self.latency(project_id, model, start, end).await?;
-            let rows: Vec<(String, i64, i64, Option<f64>)> = model
+            let rows: Vec<LatencySide> = model
                 .variants
                 .iter()
                 .map(|v| {
-                    let (requests, p95) = latency.get(v).copied().unwrap_or((0, None));
-                    (
-                        v.clone(),
-                        exposed.get(v).copied().unwrap_or(0),
-                        requests,
-                        p95,
-                    )
+                    let row = latency.get(v);
+                    LatencySide {
+                        variant: v.clone(),
+                        exposed: exposed.get(v).copied().unwrap_or(0),
+                        requests: row.map_or(0, |r| r.requests),
+                        p95: row.and_then(|r| r.p95),
+                        p95_lower: row.and_then(|r| r.p95_lower),
+                        p95_upper: row.and_then(|r| r.p95_upper),
+                    }
                 })
                 .collect();
             checks.extend(latency_checks(&model.control_variant, &rows, thresholds));
@@ -742,19 +788,81 @@ mod tests {
     }
 
     #[test]
-    fn a_latency_breach_is_relative_to_control() {
-        let t = Thresholds::default();
-        let rows = |p95: f64| {
-            vec![
-                ("control".to_string(), 500, 5000, Some(200.0)),
-                ("test".to_string(), 500, 5000, Some(p95)),
-            ]
+    fn small_samples_never_stop_an_experiment() {
+        // The lowest minimum a project may set.
+        let t = Thresholds {
+            min_exposed_per_variant: i64::from(MIN_EXPOSED_FLOOR),
+            ..Thresholds::default()
         };
-        assert!(latency_checks("control", &rows(300.0), &t)[0].breached);
-        assert!(!latency_checks("control", &rows(240.0), &t)[0].breached);
-        let few = vec![
-            ("control".to_string(), 500, 50, Some(200.0)),
-            ("test".to_string(), 500, 50, Some(900.0)),
+        // 0/10 against 3/10 is below the minimum exposure.
+        assert!(!error_rate_checks("control", &rows((0, 10), (3, 10)), &t)[0].breached);
+        // At the minimum exposure, fewer than five errors never breach,
+        // whatever the control saw.
+        for errors in 0..MIN_ERRORS {
+            let check = &error_rate_checks("control", &rows((0, 100), (errors, 100)), &t)[0];
+            assert!(check.enough_data && !check.breached, "{errors} errors");
+        }
+        // Nor does a rise the score interval cannot tell from noise.
+        assert!(!error_rate_checks("control", &rows((1, 100), (6, 100)), &t)[0].breached);
+    }
+
+    /// A deterministic generator, so every run tests the same samples.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn uniform(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        }
+
+        /// A long-tailed latency in ms (log-normal around 120 ms).
+        fn latency(&mut self) -> f64 {
+            let (u1, u2) = (self.uniform(), self.uniform());
+            let normal = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            (120f64.ln() + 0.8 * normal).exp()
+        }
+    }
+
+    fn side(variant: &str, samples: &[f64]) -> LatencySide {
+        let (lower, p95, upper) = super::super::stats::p95_with_interval(samples).unwrap();
+        LatencySide {
+            variant: variant.into(),
+            exposed: 1_000,
+            requests: samples.len() as i64,
+            p95: Some(p95),
+            p95_lower: Some(lower),
+            p95_upper: Some(upper),
+        }
+    }
+
+    #[test]
+    fn identical_latency_distributions_never_breach() {
+        let t = Thresholds::default();
+        for seed in 0..500u64 {
+            let mut rng = Lcg(seed);
+            let control: Vec<f64> = (0..MIN_REQUESTS).map(|_| rng.latency()).collect();
+            let test: Vec<f64> = (0..MIN_REQUESTS).map(|_| rng.latency()).collect();
+            let rows = [side("control", &control), side("test", &test)];
+            let check = &latency_checks("control", &rows, &t)[0];
+            assert!(check.enough_data, "seed {seed}");
+            assert!(!check.breached, "seed {seed}: {}", check.detail);
+        }
+    }
+
+    #[test]
+    fn a_real_latency_regression_breaches() {
+        let t = Thresholds::default();
+        let mut rng = Lcg(7);
+        let control: Vec<f64> = (0..2_000).map(|_| rng.latency()).collect();
+        let doubled: Vec<f64> = (0..2_000).map(|_| rng.latency() * 2.0).collect();
+        let rows = [side("control", &control), side("test", &doubled)];
+        assert!(latency_checks("control", &rows, &t)[0].breached);
+        let few = [
+            side("control", &control[..100]),
+            side("test", &doubled[..100]),
         ];
         assert!(!latency_checks("control", &few, &t)[0].enough_data);
     }

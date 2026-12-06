@@ -175,7 +175,8 @@ pub struct VariantResult {
     /// Of those, visitors who converted after their exposure.
     pub converted: i64,
     pub conversion_rate: Option<f64>,
-    /// 95% Wilson interval of the rate.
+    /// 95% Wilson score interval of the rate (frequentist; not the
+    /// posterior's credible interval, which `probability_best` uses).
     pub rate_lower: Option<f64>,
     pub rate_upper: Option<f64>,
     /// `(rate - control rate) / control rate`.
