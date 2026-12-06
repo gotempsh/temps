@@ -252,44 +252,133 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
 fn daemon_visible_root() -> Option<&'static Path> {
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
+        // Docker answers (the caller checked), so a probe that cannot run is
+        // a failure to report, not a reason to skip every test.
+        if let Err(error) = ensure_image() {
+            panic!("preparing the bind-mount probe: {error}");
+        }
         let home = std::env::home_dir().map(|home| home.join(".cache").join("temps-tests"));
         [Some(std::env::temp_dir()), home]
             .into_iter()
             .flatten()
-            .find(|root| daemon_sees(root))
+            .find(|root| match daemon_sees(root) {
+                Ok(seen) => seen,
+                Err(error) => panic!(
+                    "probing whether the Docker daemon sees {}: {error}",
+                    root.display()
+                ),
+            })
     })
     .as_deref()
 }
 
+/// How long pulling the probe's image may take, and one probe.
+const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pulls [`IMAGE`] unless the daemon has it, so a probe never pulls and a
+/// failed pull is reported as one.
+fn ensure_image() -> Result<(), String> {
+    let inspect = run_within(
+        std::process::Command::new("docker").args(["image", "inspect", IMAGE]),
+        PROBE_TIMEOUT,
+    )?;
+    if inspect.status.success() {
+        return Ok(());
+    }
+    let pull = run_within(
+        std::process::Command::new("docker").args(["pull", IMAGE]),
+        PULL_TIMEOUT,
+    )?;
+    if pull.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "docker pull {IMAGE} exited with {}: {}",
+            pull.status,
+            String::from_utf8_lossy(&pull.stderr).trim()
+        ))
+    }
+}
+
 /// Whether a file written under `root` shows up in a container that
-/// bind-mounts its directory.
-fn daemon_sees(root: &Path) -> bool {
+/// bind-mounts its directory. `Ok(false)` when it does not, or when the
+/// daemon refuses to mount it; `Err` when the probe itself fails.
+fn daemon_sees(root: &Path) -> Result<bool, String> {
     if std::fs::create_dir_all(root).is_err() {
-        return false;
+        return Ok(false);
     }
     let Ok(probe) = tempfile::Builder::new()
         .prefix("temps-bind-probe-")
         .tempdir_in(root)
     else {
-        return false;
+        return Ok(false);
     };
     if std::fs::write(probe.path().join("marker"), b"seen").is_err() {
-        return false;
+        return Ok(false);
     }
     let mount = format!("{}:/probe:ro", probe.path().display());
-    std::process::Command::new("docker")
-        .args([
+    let output = run_within(
+        std::process::Command::new("docker").args([
             "run",
             "--rm",
+            "--pull",
+            "never",
             "-v",
             &mount,
             IMAGE,
             "test",
             "-f",
             "/probe/marker",
-        ])
-        .output()
-        .is_ok_and(|output| output.status.success())
+        ]),
+        PROBE_TIMEOUT,
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match output.status.code() {
+        Some(0) => Ok(true),
+        // `test -f` found no file: the daemon mounted a directory of its own.
+        Some(1) => Ok(false),
+        // The daemon refused the path (a VM that does not share it).
+        Some(125) if stderr.to_lowercase().contains("mount") => Ok(false),
+        _ => Err(format!(
+            "docker run exited with {}: {}",
+            output.status,
+            stderr.trim()
+        )),
+    }
+}
+
+/// Runs `command` to completion, killing it if it takes longer than
+/// `timeout`. Its output is small (an image pull's progress at most), so
+/// the pipes are read once it exits.
+fn run_within(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("starting {command:?}: {error}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{command:?} did not finish within {timeout:?}"));
+            }
+            Err(error) => return Err(format!("waiting for {command:?}: {error}")),
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|error| format!("reading the output of {command:?}: {error}"))
 }
 
 /// Runs as this test's user, so what it writes can be removed with the test's
