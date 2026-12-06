@@ -21,7 +21,11 @@
 //! - A backup whose engine can be stopped (an HA cluster's WAL-G backup)
 //!   registers a cancellation token; [`BackupOutcomes::cancel`] fires it, so
 //!   a backup cancelled on the control plane stops here too and frees this
-//!   node's slot instead of uploading to its end.
+//!   node's slot instead of uploading to its end. A cancel can overtake the
+//!   request that starts the backup (they travel on separate connections):
+//!   one for a backup not running here is remembered for
+//!   [`CANCELLED_RETENTION`] (at most [`CANCELLED_KEPT`]), and that backup is
+//!   handed an already-cancelled token when it starts, so it never runs.
 //!
 //! The running backup of each service, which holds it, is kept apart from
 //! the outcomes of ended backups, which are kept by service and backup id:
@@ -46,6 +50,13 @@ pub(crate) const RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// How many ended outcomes are kept per service: far more than the backups
 /// a caller can still be waiting on, as a service runs one at a time.
 pub(crate) const ENDED_PER_SERVICE: usize = 16;
+
+/// How long a cancel for a backup not (yet) running here is remembered: far
+/// longer than its start request can be in flight.
+pub(crate) const CANCELLED_RETENTION: Duration = Duration::from_secs(3600);
+
+/// How many such cancels are remembered; the oldest go first.
+pub(crate) const CANCELLED_KEPT: usize = 256;
 
 /// The worker backups of this node.
 pub(crate) static WORKER_BACKUPS: LazyLock<BackupOutcomes> = LazyLock::new(BackupOutcomes::default);
@@ -83,6 +94,30 @@ struct State {
     ended: HashMap<(String, String), Ended>,
     /// Orders ended outcomes, oldest first, as instants can tie.
     next_seq: u64,
+    /// (service name, backup id) → when a cancel for it came while it was
+    /// not running here; see the module documentation.
+    cancelled: HashMap<(String, String), Instant>,
+}
+
+impl State {
+    /// Remember a cancel for a backup not running here, in case its start
+    /// request is still on its way.
+    fn remember_cancel(&mut self, key: (String, String)) {
+        let now = Instant::now();
+        self.cancelled
+            .retain(|_, at| now.saturating_duration_since(*at) < CANCELLED_RETENTION);
+        if self.cancelled.len() >= CANCELLED_KEPT {
+            if let Some(oldest) = self
+                .cancelled
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+            {
+                self.cancelled.remove(&oldest);
+            }
+        }
+        self.cancelled.insert(key, now);
+    }
 }
 
 struct Ended {
@@ -177,9 +212,19 @@ impl BackupOutcomes {
 
     /// Stop the backup of `service` started under `backup_uuid`, when its
     /// engine can be stopped. Its outcome is recorded as usual once its task
-    /// ends, which frees the service and this node's slot.
+    /// ends, which frees the service and this node's slot. A backup not
+    /// running here, and not ended either, may not have started yet: the
+    /// cancel is remembered for it.
     pub(crate) fn cancel(&self, service: &str, backup_uuid: &str) -> PostgresWalgBackupCancel {
-        let state = self.lock();
+        let mut state = self.lock();
+        let key = (service.to_string(), backup_uuid.to_string());
+        let running_it = state
+            .running
+            .get(service)
+            .is_some_and(|running| running.backup_uuid == backup_uuid);
+        if !running_it && !state.ended.contains_key(&key) {
+            state.remember_cancel(key);
+        }
         match state.running.get(service) {
             Some(running) if running.backup_uuid == backup_uuid => match &running.cancel {
                 Some(cancel) => {
@@ -242,10 +287,19 @@ pub(crate) struct BackupTracker {
 
 impl BackupTracker {
     /// Make this backup stoppable by [`BackupOutcomes::cancel`]: the token
-    /// its engine watches.
+    /// its engine watches. Already cancelled when a cancel for this backup
+    /// came before it started.
     pub(crate) fn cancellation(&self) -> CancellationToken {
         let token = CancellationToken::new();
         let mut state = self.outcomes.lock();
+        let key = (self.service.clone(), self.backup_uuid.clone());
+        if state
+            .cancelled
+            .remove(&key)
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < CANCELLED_RETENTION)
+        {
+            token.cancel();
+        }
         if let Some(running) = state
             .running
             .get_mut(&self.service)
@@ -456,6 +510,50 @@ mod tests {
             outcomes.begin("orders", "b-2").is_ok(),
             "the service is free"
         );
+    }
+
+    /// The reported race: the stop request overtook the request starting the
+    /// backup, found nothing running, and was forgotten, so the backup then
+    /// started and uploaded to its end. The cancel is remembered and the
+    /// backup starts already cancelled; only that backup.
+    #[test]
+    fn a_cancel_that_overtakes_its_backup_cancels_it_when_it_starts() {
+        let outcomes = outcomes();
+        assert_eq!(
+            outcomes.cancel("orders", "b-1"),
+            PostgresWalgBackupCancel::NotRunning
+        );
+        let tracker = outcomes.begin("orders", "b-1").expect("begin");
+        assert!(tracker.cancellation().is_cancelled());
+        tracker.finish_walg::<String>(&Ok(completed()));
+
+        let other = outcomes.begin("orders", "b-2").expect("begin");
+        assert!(
+            !other.cancellation().is_cancelled(),
+            "only the cancelled id"
+        );
+        other.finish_walg::<String>(&Ok(completed()));
+
+        // An ended backup's cancel leaves nothing behind for a later run.
+        assert_eq!(
+            outcomes.cancel("orders", "b-2"),
+            PostgresWalgBackupCancel::NotRunning
+        );
+        let again = outcomes.begin("orders", "b-2").expect("begin");
+        assert!(!again.cancellation().is_cancelled());
+    }
+
+    #[test]
+    fn remembered_cancels_are_bounded() {
+        let outcomes = outcomes();
+        for n in 0..CANCELLED_KEPT + 10 {
+            outcomes.cancel("orders", &format!("b-{n}"));
+        }
+        let state = outcomes.lock();
+        assert_eq!(state.cancelled.len(), CANCELLED_KEPT);
+        assert!(!state
+            .cancelled
+            .contains_key(&("orders".to_string(), "b-0".to_string())));
     }
 
     #[test]

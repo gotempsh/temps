@@ -342,6 +342,13 @@ pub async fn cluster_walg_base_backup(
         s3,
         backup_uuid,
     } = request;
+    // Cancelled before it started (the agent remembers a cancel that
+    // overtook its start request): nothing may start in the container.
+    if cancel.is_cancelled() {
+        return Err(WalgBaseBackupError::Cancelled {
+            container: container_name,
+        });
+    }
     refuse_overlapping_backup_push(
         docker,
         service_id,
@@ -590,6 +597,41 @@ mod tests {
         assert!(!exec_ended(&Err(WalgBaseBackupError::Cancelled {
             container: "postgres-orders-ha-1".to_string(),
         })));
+    }
+
+    /// A backup cancelled before it started touches nothing: no Docker call
+    /// is made (this client has no daemon behind it).
+    #[tokio::test]
+    async fn a_backup_cancelled_before_it_starts_runs_nothing() {
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("a client needs no daemon to be built");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let request = request();
+        let backup = ClusterWalgBaseBackup {
+            service_id: request.service_id,
+            service: request.service,
+            container_name: "postgres-orders-ha-1".to_string(),
+            pg_port: request.pg_port,
+            login: PostgresLogin {
+                username: request.username,
+                password: request.password,
+                database: request.database,
+            },
+            s3: node_s3(request.destination, request.bucket_path),
+            backup_uuid: request.backup_uuid,
+        };
+        let ended = cluster_walg_base_backup(&docker, backup, &cancel).await;
+        assert!(
+            matches!(&ended, Err(WalgBaseBackupError::Cancelled { container })
+                if container == "postgres-orders-ha-1"),
+            "{:?}",
+            ended.map(|outcome| outcome.stdout)
+        );
     }
 
     /// The node backs up the member the request names by ordinal, in the
