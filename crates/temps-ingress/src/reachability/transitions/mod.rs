@@ -1,0 +1,956 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! "Can visitors get to it?" as a status of its own.
+//!
+//! The uptime monitor of an environment asks this server's own proxy whether
+//! the app answers, so a broken route (DNS, a tunnel) no longer shows as the
+//! app being down. It is said here instead, as far as reachability (ADR 064)
+//! judges the route: it does not yet check the certificate of an address
+//! this machine serves itself.
+//!
+//! - [`summarize`] turns the addresses of an environment into the one line
+//!   lists show beside Up and Down.
+//! - [`ReachabilityTransitions`] writes a row each time an address changes
+//!   between reachable and not reachable, and raises one alarm per
+//!   environment when an address that was reachable stops being so. The
+//!   alarm closes when every such address is reachable again.
+//!
+//! Only addresses a way in was set up for are recorded: an address that only
+//! opens on this computer, or that nothing was ever set up for, is not an
+//! outage (ADR 068 D4). An address that was recorded as reachable had a way
+//! in, whatever it looks like afterwards: a generated host whose DNS record
+//! goes away is a break, not an address to forget. While Temps is still
+//! checking or cannot tell, the recorded state stays as it is, so a lookup
+//! that fails once changes nothing. A break is recorded once it has been
+//! seen twice, at least [`CONFIRM_AFTER`] apart.
+//!
+//! The alarm follows what is recorded, not the moment it changed: when
+//! opening or closing it fails, is held back by the alarm cooldown, or the
+//! server stops between the two, the next judgment sets it right.
+//!
+//! Cost: one comparison in memory per judgment. The database is read once per
+//! environment after a start and once a day ([`REVISIT_AFTER`]), and written
+//! only when a state changes, so the table grows with changes, not with
+//! checks. History beyond [`TRANSITION_RETENTION_DAYS`] is removed once a
+//! day for every environment. The one exception to the retention: an address
+//! that leaves its environment (a domain is removed) takes its rows with it
+//! at once, because the newest row of an address is read as a current state
+//! and a removed address has none. The memory is bounded by
+//! [`MAX_REMEMBERED`].
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
+};
+use temps_alarms::{AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
+use temps_core::environment_address::{ReachSummary, ReachSummaryState};
+use temps_core::retry::RetryConfig;
+use temps_entities::reachability_transitions::{NOT_REACHABLE, REACHABLE};
+use thiserror::Error;
+use tracing::{debug, error, info, warn};
+
+use super::compute::is_local_only;
+use super::model::{AddressReachability, ReachState};
+
+/// How long a transition is kept. The newest row of an address is kept
+/// whatever its age: it is the address's current state.
+pub const TRANSITION_RETENTION_DAYS: i64 = 90;
+
+/// How long an address has to stay not reachable before the break is
+/// recorded. Addresses are judged about once a minute, so a break is seen
+/// twice before anyone is told.
+pub const CONFIRM_AFTER: Duration = Duration::from_secs(30);
+
+/// Most environments, and most suspected breaks, kept in memory; beyond it
+/// that memory is dropped: the states are read again from the database and
+/// a suspected break is confirmed from the start.
+const MAX_REMEMBERED: usize = 4096;
+
+/// How long an environment's remembered answer stands before the database is
+/// asked again. It is what lets old history be removed for an environment
+/// whose addresses never change.
+pub const REVISIT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often history beyond the retention is removed, for every environment.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a suspected break is remembered when its environment is not
+/// judged again (it was deleted, or its monitor turned off).
+const SUSPECT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Attempts to open or close the alarm: a database blip must not lose it.
+const ALARM_ATTEMPTS: u32 = 4;
+
+/// Advisory lock class of one environment's transitions, so two judgments of
+/// the same environment cannot both record the same change.
+const LOCK_CLASS: i32 = 0x7265_6163;
+
+/// The one line a list shows for an environment: how many of the addresses
+/// visitors could use are reachable.
+///
+/// An address that only opens on this computer is counted only when the
+/// environment has no other: with a real address beside it, it is not one
+/// visitors are missing. `None` when there is no address to judge.
+pub fn summarize(addresses: &[AddressReachability]) -> Option<ReachSummary> {
+    if addresses.is_empty() {
+        return None;
+    }
+    let outward: Vec<&AddressReachability> = addresses
+        .iter()
+        .filter(|a| !is_local_only(&a.address))
+        .collect();
+    if outward.is_empty() {
+        return Some(ReachSummary {
+            state: ReachSummaryState::LocalOnly,
+            reachable: 0,
+            total: addresses.len() as u32,
+            reason: addresses.first().map(|a| a.reason.clone()),
+        });
+    }
+    let total = outward.len() as u32;
+    let reachable = outward
+        .iter()
+        .filter(|a| a.state == ReachState::Reachable)
+        .count() as u32;
+    let broken = outward.iter().find(|a| a.state == ReachState::NotReachable);
+    let undecided = outward
+        .iter()
+        .find(|a| matches!(a.state, ReachState::Checking | ReachState::Unknown));
+    let state = if reachable == total {
+        ReachSummaryState::Reachable
+    } else if reachable > 0 {
+        ReachSummaryState::PartlyReachable
+    } else if undecided.is_none() {
+        // Every address is settled as broken.
+        ReachSummaryState::NotReachable
+    } else {
+        // "Visitors cannot get in at any address" is not said while Temps
+        // is still checking one of them.
+        ReachSummaryState::Unknown
+    };
+    let reason = match state {
+        ReachSummaryState::Reachable => None,
+        _ => broken.or(undecided).map(|a| a.reason.clone()),
+    };
+    Some(ReachSummary {
+        state,
+        reachable,
+        total,
+        reason,
+    })
+}
+
+/// One address as a judgment left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// A way in was set up, and it works or it does not.
+    Settled {
+        reachable: bool,
+        way_in: Option<String>,
+        reason: String,
+    },
+    /// Not reachable, in a way that by itself reads as "nothing was ever set
+    /// up" (a generated host with no DNS record and no tunnel). Whether it
+    /// is a break depends on what is recorded: it is one for an address
+    /// that was reachable, and nothing for an address never recorded.
+    NothingSetUp { reason: String },
+    /// Being set up, or Temps cannot tell: what is recorded stays.
+    Undecided,
+}
+
+/// What a judgment says about each address of the environment.
+///
+/// With nothing deployed there is no route to judge: its addresses are left
+/// out, which forgets them and closes their alarm. The app being gone is the
+/// uptime monitor's to say.
+pub(crate) fn seen(addresses: &[AddressReachability], deployed: bool) -> BTreeMap<String, Seen> {
+    addresses
+        .iter()
+        .filter_map(|a| {
+            let seen = match a.state {
+                ReachState::Reachable => Seen::Settled {
+                    reachable: true,
+                    way_in: a.way_in.clone(),
+                    reason: a.reason.clone(),
+                },
+                ReachState::NotReachable if a.nothing_set_up && !deployed => return None,
+                ReachState::NotReachable if a.nothing_set_up => Seen::NothingSetUp {
+                    reason: a.reason.clone(),
+                },
+                ReachState::NotReachable => Seen::Settled {
+                    reachable: false,
+                    way_in: a.way_in.clone(),
+                    reason: a.reason.clone(),
+                },
+                ReachState::Checking | ReachState::Unknown => Seen::Undecided,
+            };
+            Some((a.address.clone(), seen))
+        })
+        .collect()
+}
+
+/// The newest recorded transition of an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    /// The state it left; `None` the first time it was judged.
+    pub from: Option<bool>,
+    pub reachable: bool,
+}
+
+impl Recorded {
+    /// It was reachable and no longer is: the condition the alarm is about.
+    fn broke(self) -> bool {
+        self.from == Some(true) && !self.reachable
+    }
+}
+
+/// A row to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub address: String,
+    pub from: Option<bool>,
+    pub reachable: bool,
+    pub way_in: Option<String>,
+    pub reason: String,
+}
+
+/// What the alarm of an environment does after a judgment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Episode {
+    Unchanged,
+    /// An address that was reachable stopped being so, and none was broken
+    /// before: tell the operator once.
+    Opened {
+        address: String,
+        reason: String,
+        /// Whether any recorded address of the environment is still
+        /// reachable.
+        another_is_reachable: bool,
+    },
+    /// Every address that broke is reachable again, or gone.
+    Closed,
+}
+
+/// What to write for one judgment of an environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub changes: Vec<Change>,
+    /// Recorded addresses the environment no longer has a way in for.
+    pub forget: Vec<String>,
+    /// Addresses seen not reachable for the first time: asked again before
+    /// anything is recorded.
+    pub unconfirmed: Vec<String>,
+    pub episode: Episode,
+    /// The recorded state once the plan is written.
+    pub after: BTreeMap<String, Recorded>,
+}
+
+/// Decide what one judgment changes. `confirmed` says whether a break of the
+/// named address has been seen for long enough to record.
+pub(crate) fn plan(
+    recorded: &BTreeMap<String, Recorded>,
+    seen: &BTreeMap<String, Seen>,
+    confirmed: impl Fn(&str) -> bool,
+) -> Plan {
+    let mut after = recorded.clone();
+    let mut changes = Vec::new();
+    let mut unconfirmed = Vec::new();
+    for (address, seen) in seen {
+        let before = recorded.get(address).copied();
+        let (reachable, way_in, reason) = match seen {
+            Seen::Settled {
+                reachable,
+                way_in,
+                reason,
+            } => (*reachable, way_in.clone(), reason),
+            // An address never recorded was never given a way in. One that
+            // was recorded had one, and no longer has.
+            Seen::NothingSetUp { reason } if before.is_some() => (false, None, reason),
+            Seen::NothingSetUp { .. } | Seen::Undecided => continue,
+        };
+        if before.is_some_and(|b| b.reachable == reachable) {
+            continue;
+        }
+        let breaks = before.is_some_and(|b| b.reachable) && !reachable;
+        if breaks && !confirmed(address) {
+            unconfirmed.push(address.clone());
+            continue;
+        }
+        let from = before.map(|b| b.reachable);
+        after.insert(address.clone(), Recorded { from, reachable });
+        changes.push(Change {
+            address: address.clone(),
+            from,
+            reachable,
+            way_in,
+            reason: reason.clone(),
+        });
+    }
+    let forget: Vec<String> = recorded
+        .keys()
+        .filter(|address| !seen.contains_key(*address))
+        .cloned()
+        .collect();
+    for address in &forget {
+        after.remove(address);
+    }
+
+    let was_broken = recorded.values().any(|r| r.broke());
+    let is_broken = after.values().any(|r| r.broke());
+    let episode = match (was_broken, is_broken) {
+        (false, true) => changes
+            .iter()
+            .find(|c| c.from == Some(true) && !c.reachable)
+            .map_or(Episode::Unchanged, |change| Episode::Opened {
+                address: change.address.clone(),
+                reason: change.reason.clone(),
+                another_is_reachable: after.values().any(|r| r.reachable),
+            }),
+        (true, false) => Episode::Closed,
+        _ => Episode::Unchanged,
+    };
+    Plan {
+        changes,
+        forget,
+        unconfirmed,
+        episode,
+        after,
+    }
+}
+
+/// What the alarm of an environment should be, from what is recorded: used
+/// when it is not known to match (after a start, a failed or held-back
+/// alarm call), so an outage is never left without its alarm, nor a
+/// recovered address with one.
+pub(crate) fn standing(
+    after: &BTreeMap<String, Recorded>,
+    seen: &BTreeMap<String, Seen>,
+) -> Episode {
+    let Some((address, _)) = after.iter().find(|(_, recorded)| recorded.broke()) else {
+        return Episode::Closed;
+    };
+    let reason = match seen.get(address) {
+        Some(Seen::Settled { reason, .. } | Seen::NothingSetUp { reason }) => reason.clone(),
+        Some(Seen::Undecided) | None => format!("{address} was reachable and no longer is."),
+    };
+    Episode::Opened {
+        address: address.clone(),
+        reason,
+        another_is_reachable: after.values().any(|recorded| recorded.reachable),
+    }
+}
+
+/// The environment a judgment is about, as the alarm names it.
+#[derive(Debug, Clone)]
+pub struct TransitionScope {
+    pub project_id: i32,
+    pub project_slug: String,
+    pub environment_id: i32,
+    pub environment_name: String,
+    /// The deployment visitors would get, when there is one.
+    pub deployment_id: Option<i32>,
+    /// Whether anything is deployed to it. With nothing deployed there is no
+    /// route to judge.
+    pub deployed: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum TransitionError {
+    #[error(
+        "Failed to record the reachability transitions of environment {environment_id}: {source}"
+    )]
+    Database {
+        environment_id: i32,
+        #[source]
+        source: DbErr,
+    },
+    #[error(
+        "Failed to raise the alarm for {address} of environment {environment_id} becoming \
+         unreachable: {source}"
+    )]
+    OpenAlarm {
+        environment_id: i32,
+        address: String,
+        #[source]
+        source: AlarmError,
+    },
+    #[error(
+        "Failed to close the unreachable-address alarm of environment {environment_id} \
+         (project {project_id}): {source}"
+    )]
+    CloseAlarm {
+        project_id: i32,
+        environment_id: i32,
+        #[source]
+        source: AlarmError,
+    },
+}
+
+/// Where the alarm goes. A trait so the recorder is tested without the alarm
+/// store.
+#[async_trait]
+pub trait RouteAlarms: Send + Sync {
+    /// Tell the operator an address that was reachable no longer is. Asked
+    /// again for the same outage after a restart or a failure, so it must
+    /// not raise a second alarm while one is open.
+    ///
+    /// `Ok(true)` when an alarm now stands for the outage; `Ok(false)` when
+    /// it was held back (the alarm cooldown) and has to be asked again.
+    async fn open(
+        &self,
+        scope: &TransitionScope,
+        address: &str,
+        reason: &str,
+        another_is_reachable: bool,
+    ) -> Result<bool, TransitionError>;
+
+    /// Every broken address of the environment is reachable again. A no-op
+    /// when no alarm is open.
+    async fn close(&self, scope: &TransitionScope) -> Result<(), TransitionError>;
+}
+
+/// [`RouteAlarms`] on the alarm service: one open `address_unreachable`
+/// alarm per environment, retried over a database failure.
+pub struct AlarmServiceRouteAlarms {
+    alarms: Arc<AlarmService>,
+    retry: RetryConfig,
+}
+
+impl AlarmServiceRouteAlarms {
+    pub fn new(alarms: Arc<AlarmService>) -> Self {
+        Self {
+            alarms,
+            retry: RetryConfig::new(ALARM_ATTEMPTS),
+        }
+    }
+}
+
+fn is_transient(error: &AlarmError) -> bool {
+    matches!(error, AlarmError::Database { .. })
+}
+
+/// The alarm an unreachable address raises.
+pub(crate) fn alarm_request(
+    scope: &TransitionScope,
+    address: &str,
+    reason: &str,
+    another_is_reachable: bool,
+) -> FireAlarmRequest {
+    let rest = if another_is_reachable {
+        "Another address of the environment is still reachable."
+    } else {
+        "No address of the environment is reachable now."
+    };
+    FireAlarmRequest {
+        project_id: Some(scope.project_id),
+        environment_id: Some(scope.environment_id),
+        // For the record. The alarm's cooldown is the environment's,
+        // whichever deployment is live.
+        deployment_id: scope.deployment_id,
+        container_id: None,
+        service_id: None,
+        alarm_type: AlarmType::AddressUnreachable,
+        severity: if another_is_reachable {
+            AlarmSeverity::Warning
+        } else {
+            AlarmSeverity::Critical
+        },
+        title: format!("{address} is not reachable"),
+        message: format!(
+            "{address} ({} / {}) was reachable and no longer is: {reason} {rest} This is about \
+             the route to the app, not the app: its uptime monitor says whether it answers. \
+             Open Domains to see each address.",
+            scope.project_slug, scope.environment_name
+        ),
+        metadata: Some(serde_json::json!({
+            "address": address,
+            "episode": super::environment_address::episode_key(scope.environment_id),
+        })),
+    }
+}
+
+#[async_trait]
+impl RouteAlarms for AlarmServiceRouteAlarms {
+    async fn open(
+        &self,
+        scope: &TransitionScope,
+        address: &str,
+        reason: &str,
+        another_is_reachable: bool,
+    ) -> Result<bool, TransitionError> {
+        let request = alarm_request(scope, address, reason, another_is_reachable);
+        self.retry
+            .retry_if(
+                || {
+                    let request = request.clone();
+                    async move {
+                        // Already told, and still open (acknowledged counts):
+                        // the same outage is not raised twice.
+                        if self
+                            .alarms
+                            .has_open_environment_alarm(
+                                scope.project_id,
+                                scope.environment_id,
+                                AlarmType::AddressUnreachable,
+                            )
+                            .await?
+                        {
+                            return Ok(true);
+                        }
+                        // `None` is the alarm cooldown: an earlier outage of
+                        // this environment was raised minutes ago and has
+                        // since been resolved. This one still has no alarm.
+                        Ok(self.alarms.fire_alarm(request).await?.is_some())
+                    }
+                },
+                is_transient,
+            )
+            .await
+            .map_err(|source| TransitionError::OpenAlarm {
+                environment_id: scope.environment_id,
+                address: address.to_string(),
+                source,
+            })
+    }
+
+    async fn close(&self, scope: &TransitionScope) -> Result<(), TransitionError> {
+        self.retry
+            .retry_if(
+                || async move {
+                    self.alarms
+                        .resolve_environment_alarms(
+                            scope.project_id,
+                            scope.environment_id,
+                            AlarmType::AddressUnreachable,
+                        )
+                        .await
+                },
+                is_transient,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|source| TransitionError::CloseAlarm {
+                project_id: scope.project_id,
+                environment_id: scope.environment_id,
+                source,
+            })
+    }
+}
+
+#[derive(Default)]
+struct Memory {
+    /// What the last judgment of each environment said and when, once it was
+    /// written and its alarm matched: the same answer again needs no
+    /// database, for [`REVISIT_AFTER`].
+    last: HashMap<i32, (Instant, BTreeMap<String, Seen>)>,
+    /// When an address was first seen not reachable after being reachable.
+    /// Kept [`SUSPECT_KEPT`] at most, and [`MAX_REMEMBERED`] entries.
+    suspects: HashMap<(i32, String), Instant>,
+    /// Environments whose alarm is known to match what is recorded.
+    alarm_matches: HashSet<i32>,
+    /// When history beyond the retention was last removed.
+    pruned_at: Option<Instant>,
+    /// The lock that gives one judgment of an environment its turn, from
+    /// the write to its alarm. [`MAX_REMEMBERED`] entries.
+    turns: HashMap<i32, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Records transitions and drives the alarm; see the module documentation.
+pub struct ReachabilityTransitions {
+    db: Arc<DatabaseConnection>,
+    alarms: Arc<dyn RouteAlarms>,
+    confirm_after: Duration,
+    revisit_after: Duration,
+    suspect_kept: Duration,
+    memory: Mutex<Memory>,
+}
+
+impl ReachabilityTransitions {
+    pub fn new(db: Arc<DatabaseConnection>, alarms: Arc<dyn RouteAlarms>) -> Self {
+        Self {
+            db,
+            alarms,
+            confirm_after: CONFIRM_AFTER,
+            revisit_after: REVISIT_AFTER,
+            suspect_kept: SUSPECT_KEPT,
+            memory: Mutex::new(Memory::default()),
+        }
+    }
+
+    /// Record a break as soon as it has been seen for `confirm_after`.
+    pub fn with_confirm_after(mut self, confirm_after: Duration) -> Self {
+        self.confirm_after = confirm_after;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_revisit_after(mut self, revisit_after: Duration) -> Self {
+        self.revisit_after = revisit_after;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_suspect_kept(mut self, suspect_kept: Duration) -> Self {
+        self.suspect_kept = suspect_kept;
+        self
+    }
+
+    /// Take in one judgment of an environment's addresses. Never fails the
+    /// caller: a failure is logged, and the next judgment tries again.
+    pub async fn observe(&self, scope: &TransitionScope, addresses: &[AddressReachability]) {
+        if let Err(error) = self.record(scope, addresses).await {
+            error!(
+                project_id = scope.project_id,
+                environment_id = scope.environment_id,
+                %error,
+                "could not record whether the environment's addresses are reachable"
+            );
+        }
+    }
+
+    pub(crate) async fn record(
+        &self,
+        scope: &TransitionScope,
+        addresses: &[AddressReachability],
+    ) -> Result<(), TransitionError> {
+        let environment_id = scope.environment_id;
+        let seen = seen(addresses, scope.deployed);
+        if self.unchanged(environment_id, &seen) {
+            return Ok(());
+        }
+        // When this judgment was made. Waiting for a turn or for the
+        // database must not age a suspected break into a confirmed one.
+        let observed = Instant::now();
+        // One judgment of an environment at a time, from the write to its
+        // alarm: two that overlap (a deployment going live during a monitor
+        // check) would otherwise both raise the alarm of one outage, or
+        // raise it after a newer judgment had closed it.
+        let turn = self.turn(environment_id);
+        let _turn = turn.lock().await;
+        if self.unchanged(environment_id, &seen) {
+            // Settled by the judgment this one waited for.
+            return Ok(());
+        }
+        let confirm_after = self.confirm_after;
+        let suspected_since: HashMap<String, Instant> = self
+            .memory
+            .lock()
+            .map(|memory| {
+                memory
+                    .suspects
+                    .iter()
+                    .filter(|((id, _), _)| *id == environment_id)
+                    .map(|((_, address), since)| (address.clone(), *since))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let confirmed = |address: &str| {
+            suspected_since
+                .get(address)
+                .is_some_and(|since| observed.saturating_duration_since(*since) >= confirm_after)
+        };
+
+        let plan = self
+            .write(environment_id, &seen, confirmed)
+            .await
+            .map_err(|source| TransitionError::Database {
+                environment_id,
+                source,
+            })?;
+
+        for change in &plan.changes {
+            info!(
+                environment_id,
+                address = %change.address,
+                from = change.from.map(state_name).unwrap_or("none"),
+                to = state_name(change.reachable),
+                reason = %change.reason,
+                "an address changed between reachable and not reachable"
+            );
+        }
+        if let Episode::Opened {
+            address, reason, ..
+        } = &plan.episode
+        {
+            warn!(
+                environment_id,
+                %address,
+                %reason,
+                "an address that was reachable is not reachable any more"
+            );
+        }
+        self.note_suspects(environment_id, &plan, observed);
+        // The change itself, or, when the alarm is not known to match what
+        // is recorded, whatever the recorded state asks for.
+        let wanted = match &plan.episode {
+            Episode::Unchanged if self.alarm_matches(environment_id) => Episode::Unchanged,
+            Episode::Unchanged => standing(&plan.after, &seen),
+            changed => changed.clone(),
+        };
+        if wanted != Episode::Unchanged {
+            // Nothing is remembered until the alarm stands. A judgment that
+            // is dropped while it waits for the alarm store (the deployment
+            // path gives up after a timeout) leaves no answer behind, so the
+            // next one reads the recorded state and sets the alarm right.
+            self.forget(environment_id);
+        }
+        let settled = match &wanted {
+            Episode::Unchanged => Ok(true),
+            Episode::Opened {
+                address,
+                reason,
+                another_is_reachable,
+            } => {
+                self.alarms
+                    .open(scope, address, reason, *another_is_reachable)
+                    .await
+            }
+            Episode::Closed => self.alarms.close(scope).await.map(|()| true),
+        };
+        match settled {
+            Ok(true) => self.remember(environment_id, seen, &plan),
+            Ok(false) => debug!(
+                environment_id,
+                "the alarm for an unreachable address is held back by the alarm cooldown; \
+                 asking again at the next check"
+            ),
+            Err(error) => return Err(error),
+        }
+        self.prune_if_due().await;
+        Ok(())
+    }
+
+    /// The lock that gives one judgment of an environment its turn.
+    fn turn(&self, environment_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut memory) = self.memory.lock() else {
+            return Arc::default();
+        };
+        if memory.turns.len() >= MAX_REMEMBERED {
+            // Keep only the ones a judgment holds or waits for.
+            memory.turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+        memory.turns.entry(environment_id).or_default().clone()
+    }
+
+    fn unchanged(&self, environment_id: i32, seen: &BTreeMap<String, Seen>) -> bool {
+        let revisit_after = self.revisit_after;
+        self.memory
+            .lock()
+            .map(|memory| {
+                memory
+                    .last
+                    .get(&environment_id)
+                    .is_some_and(|(at, last)| last == seen && at.elapsed() < revisit_after)
+            })
+            .unwrap_or(false)
+    }
+
+    fn alarm_matches(&self, environment_id: i32) -> bool {
+        self.memory
+            .lock()
+            .map(|memory| memory.alarm_matches.contains(&environment_id))
+            .unwrap_or(false)
+    }
+
+    /// Drop what is remembered of an environment, so its next judgment
+    /// reads the recorded state and sets the alarm right.
+    fn forget(&self, environment_id: i32) {
+        if let Ok(mut memory) = self.memory.lock() {
+            memory.alarm_matches.remove(&environment_id);
+            memory.last.remove(&environment_id);
+        }
+    }
+
+    /// Remove history beyond the retention for every environment, at most
+    /// once every [`PRUNE_EVERY`]. Never the newest row of an address: that
+    /// one is its current state. A failure, or a caller that gave up while
+    /// it ran, leaves it due, and the next write tries again.
+    async fn prune_if_due(&self) {
+        let due = self
+            .memory
+            .lock()
+            .map(|memory| {
+                memory
+                    .pruned_at
+                    .is_none_or(|at| at.elapsed() >= PRUNE_EVERY)
+            })
+            .unwrap_or(false);
+        if !due {
+            return;
+        }
+        let pruned = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM reachability_transitions t \
+                 WHERE t.at < now() - make_interval(days => $1) \
+                   AND EXISTS ( \
+                     SELECT 1 FROM reachability_transitions newer \
+                     WHERE newer.environment_id = t.environment_id \
+                       AND newer.address = t.address \
+                       AND (newer.at, newer.id) > (t.at, t.id))",
+                [(TRANSITION_RETENTION_DAYS as i32).into()],
+            ))
+            .await;
+        match pruned {
+            Ok(result) => {
+                if result.rows_affected() > 0 {
+                    debug!(
+                        rows = result.rows_affected(),
+                        retention_days = TRANSITION_RETENTION_DAYS,
+                        "removed reachability history beyond its retention"
+                    );
+                }
+                if let Ok(mut memory) = self.memory.lock() {
+                    memory.pruned_at = Some(Instant::now());
+                }
+            }
+            Err(error) => warn!(
+                %error,
+                "could not remove reachability history beyond its retention; trying again \
+                 at the next change"
+            ),
+        }
+    }
+
+    /// Note the breaks this judgment suspects and has not confirmed, and
+    /// drop the suspicions it no longer holds.
+    fn note_suspects(&self, environment_id: i32, plan: &Plan, observed: Instant) {
+        let Ok(mut memory) = self.memory.lock() else {
+            return;
+        };
+        let suspect_kept = self.suspect_kept;
+        // This environment keeps only what is still unconfirmed; any other
+        // keeps its suspicion for a day, in case it is never judged again.
+        memory.suspects.retain(|(id, address), since| {
+            since.elapsed() < suspect_kept
+                && (*id != environment_id || plan.unconfirmed.iter().any(|a| a == address))
+        });
+        if memory.suspects.len() >= MAX_REMEMBERED {
+            memory.suspects.clear();
+        }
+        for address in &plan.unconfirmed {
+            memory
+                .suspects
+                .entry((environment_id, address.clone()))
+                .or_insert(observed);
+        }
+    }
+
+    /// The judgment is written and its alarm stands: the same answer again
+    /// needs no database.
+    fn remember(&self, environment_id: i32, seen: BTreeMap<String, Seen>, plan: &Plan) {
+        let Ok(mut memory) = self.memory.lock() else {
+            return;
+        };
+        if memory.last.len() >= MAX_REMEMBERED || memory.alarm_matches.len() >= MAX_REMEMBERED {
+            memory.last.clear();
+            memory.alarm_matches.clear();
+        }
+        memory.alarm_matches.insert(environment_id);
+        if plan.unconfirmed.is_empty() {
+            memory.last.insert(environment_id, (Instant::now(), seen));
+        } else {
+            // Asked again on the next judgment, to confirm the break.
+            memory.last.remove(&environment_id);
+            debug!(
+                environment_id,
+                addresses = ?plan.unconfirmed,
+                "an address stopped being reachable; waiting for the next check to confirm it"
+            );
+        }
+    }
+
+    /// Read what is recorded, write what the judgment changes, and return
+    /// the plan that was written. One transaction under the environment's
+    /// advisory lock, so a change is written once however many judgments see
+    /// it at the same time.
+    async fn write(
+        &self,
+        environment_id: i32,
+        seen: &BTreeMap<String, Seen>,
+        confirmed: impl Fn(&str) -> bool,
+    ) -> Result<Plan, DbErr> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1, $2)",
+            [LOCK_CLASS.into(), environment_id.into()],
+        ))
+        .await?;
+        let rows = txn
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT DISTINCT ON (address) address, from_state, state \
+                 FROM reachability_transitions \
+                 WHERE environment_id = $1 \
+                 ORDER BY address, at DESC, id DESC",
+                [environment_id.into()],
+            ))
+            .await?;
+        let mut recorded = BTreeMap::new();
+        for row in rows {
+            let address: String = row.try_get("", "address")?;
+            let from: Option<String> = row.try_get("", "from_state")?;
+            let state: String = row.try_get("", "state")?;
+            recorded.insert(
+                address,
+                Recorded {
+                    from: from.map(|state| state == REACHABLE),
+                    reachable: state == REACHABLE,
+                },
+            );
+        }
+
+        let plan = plan(&recorded, seen, confirmed);
+        for change in &plan.changes {
+            // `clock_timestamp()`, the moment the row is written: `now()` is
+            // when the transaction began, so a judgment that waited for the
+            // lock would record an earlier time than the one it waited for,
+            // and the newest row would not be the current state.
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO reachability_transitions \
+                 (environment_id, address, way_in, from_state, state, reason, at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())",
+                [
+                    environment_id.into(),
+                    change.address.clone().into(),
+                    change.way_in.clone().into(),
+                    change.from.map(state_name).into(),
+                    state_name(change.reachable).into(),
+                    change.reason.clone().into(),
+                ],
+            ))
+            .await?;
+        }
+        // As many statements as addresses the environment lost: a handful.
+        for address in &plan.forget {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM reachability_transitions \
+                 WHERE environment_id = $1 AND address = $2",
+                [environment_id.into(), address.clone().into()],
+            ))
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(plan)
+    }
+}
+
+fn state_name(reachable: bool) -> &'static str {
+    if reachable {
+        REACHABLE
+    } else {
+        NOT_REACHABLE
+    }
+}
+
+#[cfg(test)]
+mod tests;

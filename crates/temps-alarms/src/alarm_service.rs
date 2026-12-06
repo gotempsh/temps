@@ -1691,7 +1691,21 @@ impl AlarmService {
             }
         }
 
+        // Whether visitors can get to an environment is about the environment,
+        // whichever deployment is live. Keyed by deployment, two environments
+        // of a project with no deployment recorded shared one bucket (the
+        // first one's alarm swallowed the second's), and a redeploy between
+        // two outages of one environment escaped the cooldown.
+        let per_environment = request.alarm_type == AlarmType::AddressUnreachable;
+        if per_environment {
+            query = query.filter(match request.environment_id {
+                Some(environment_id) => alarms::Column::EnvironmentId.eq(environment_id),
+                None => alarms::Column::EnvironmentId.is_null(),
+            });
+        }
+
         match request.deployment_id {
+            _ if per_environment => {}
             Some(deployment_id) => {
                 query = query.filter(alarms::Column::DeploymentId.eq(deployment_id));
             }
@@ -2259,6 +2273,59 @@ mod tests {
         // Notification and job should be sent
         assert_eq!(notification_service.send_count(), 1);
         assert_eq!(job_queue.send_count(), 1);
+    }
+
+    /// The cooldown of an unreachable address is the environment's, whichever
+    /// deployment is live; every other alarm keeps its deployment bucket.
+    #[tokio::test]
+    async fn the_cooldown_of_an_unreachable_address_is_per_environment() {
+        async fn cooldown_query(alarm_type: AlarmType) -> String {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([[maplit::btreemap! {
+                        "num_items" => sea_orm::Value::BigInt(Some(1)),
+                    }]])
+                    .into_connection(),
+            );
+            let service = AlarmService::new(
+                db.clone(),
+                Arc::new(TrackingNotificationService::new()),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            let fired = service
+                .fire_alarm(FireAlarmRequest {
+                    environment_id: Some(7),
+                    deployment_id: Some(11),
+                    alarm_type,
+                    ..sample_fire_request()
+                })
+                .await
+                .expect("cooldown check");
+            assert_eq!(fired, None, "inside the cooldown");
+            drop(service);
+            let log = format!(
+                "{:?}",
+                Arc::try_unwrap(db)
+                    .expect("one owner")
+                    .into_transaction_log()
+            )
+            .replace('\\', "");
+            // What the query filters on, without the columns it selects.
+            log.split_once(" WHERE ")
+                .map(|(_, filters)| filters.to_string())
+                .expect("a filtered query")
+        }
+
+        let route = cooldown_query(AlarmType::AddressUnreachable).await;
+        assert!(
+            route.contains(r#""alarms"."environment_id" = $"#),
+            "{route}"
+        );
+        assert!(!route.contains("deployment_id"), "{route}");
+
+        let other = cooldown_query(AlarmType::ContainerRestart).await;
+        assert!(other.contains(r#""alarms"."deployment_id" = $"#), "{other}");
+        assert!(!other.contains("environment_id"), "{other}");
     }
 
     #[tokio::test]
