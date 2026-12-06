@@ -1870,6 +1870,11 @@ async fn delete_and_reconcile(
     metadata: RequestMetadata,
 ) -> Result<StatusCode, Problem> {
     let id = service.id;
+    // So its down alarms can be matched to it after the deletion clears
+    // their `service_id` (see `resolve_deleted_service_alarms`).
+    if let Some(monitor) = app_state.health_monitor.as_ref() {
+        monitor.prepare_service_deletion(id).await;
+    }
     let deleted = if unlink {
         app_state
             .external_service_manager

@@ -1079,21 +1079,24 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
     assert!(untouched.complete);
 }
 
-/// CodeRabbit on #2287: a lost-node alarm suppressed by the cooldown or a
-/// silence of another alarm of the same scope (an ordinary down alarm of
-/// the service) was not recorded, so the pass is retried until it is.
-#[tokio::test]
-async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
+/// Raise the alarm of one lost standalone service with no open lost-node
+/// alarm, the cooldown query answering `in_cooldown` matching alarms, and an
+/// insert answering when it gets that far. Returns whether the pass recorded
+/// it and the statements it ran.
+async fn raise_with_cooldown_count(in_cooldown: i64) -> (bool, Vec<String>) {
+    let mut down = inserted(31);
+    down.alarm_type = "external_service_down".to_string();
+    down.service_id = Some(11);
     let db = std::sync::Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             // No open lost-node alarm of either type.
             .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
             .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
-            // The cooldown finds an alarm of the same scope.
             .append_query_results([[std::collections::BTreeMap::from([(
                 "num_items",
-                sea_orm::Value::BigInt(Some(1)),
+                sea_orm::Value::BigInt(Some(in_cooldown)),
             )])]])
+            .append_query_results([vec![down]])
             .into_connection(),
     );
     let alarms = std::sync::Arc::new(AlarmService::new(
@@ -1109,17 +1112,54 @@ async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
         member_is_monitor: false,
         project_id: Some(3),
     }];
-    assert!(
-        !lost_node_services::raise_lost_service_alarms(4, "worker-4", &lost, &alarms).await,
-        "a suppressed alarm was not recorded"
-    );
+    let recorded =
+        lost_node_services::raise_lost_service_alarms(4, "worker-4", &lost, &alarms).await;
     drop(alarms);
-    let log = std::sync::Arc::try_unwrap(db)
+    let statements = std::sync::Arc::try_unwrap(db)
         .unwrap_or_else(|_| panic!("db still has owners"))
-        .into_transaction_log();
+        .into_transaction_log()
+        .into_iter()
+        .flat_map(|transaction| {
+            transaction
+                .statements()
+                .iter()
+                .map(|statement| statement.sql.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    (recorded, statements)
+}
+
+/// CodeRabbit on #2287: a lost-node alarm suppressed by the cooldown or a
+/// silence of another alarm of the same scope (an ordinary down alarm of
+/// the service) was not recorded, so the pass is retried until it is. The
+/// control shows the same lookups reach the cooldown query and insert when
+/// nothing suppresses the alarm.
+#[tokio::test]
+async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
+    let (recorded, statements) = raise_with_cooldown_count(1).await;
+    assert!(!recorded, "a suppressed alarm was not recorded");
+    assert_eq!(statements.len(), 3, "{statements:#?}");
     assert!(
-        !format!("{log:?}").contains("INSERT"),
-        "nothing was inserted: {log:?}"
+        statements[2].starts_with("SELECT COUNT(*)") && statements[2].contains("fired_at"),
+        "the third statement is the cooldown query: {statements:#?}"
+    );
+    assert!(
+        !statements.iter().any(|sql| sql.contains("INSERT")),
+        "nothing was inserted: {statements:#?}"
+    );
+
+    let (recorded, statements) = raise_with_cooldown_count(0).await;
+    assert!(recorded, "an alarm out of cooldown is recorded");
+    assert!(
+        statements[2].starts_with("SELECT COUNT(*)"),
+        "{statements:#?}"
+    );
+    assert!(
+        statements
+            .get(3)
+            .is_some_and(|sql| sql.starts_with("INSERT INTO \"alarms\"")),
+        "{statements:#?}"
     );
 }
 
@@ -1169,8 +1209,12 @@ async fn nodes_failed_over_before_startup_have_their_services_marked() {
     let listed = format!("{:?}", nodes_db.into_transaction_log());
     assert!(
         listed.contains("failover_at") && listed.contains("IS NOT NULL"),
-        "only failed-over offline nodes: {listed}"
+        "only failed-over nodes: {listed}"
     );
+    // A stamped node drained since, without coming back, is reconciled too.
+    for status in ["offline", "draining", "drained"] {
+        assert!(listed.contains(status), "{status}: {listed}");
+    }
     drop(manager);
     let marked = format!(
         "{:?}",

@@ -386,6 +386,7 @@ impl ExternalServiceHealthMonitor {
                 error!("External service health check cycle failed: {}", e);
             }
             self.resolve_alarms_of_deleted_services().await;
+            self.resolve_alarms_of_recovered_services().await;
 
             // Once an hour, prune old check rows.
             prune_counter = prune_counter.wrapping_add(1);
@@ -1526,6 +1527,55 @@ impl ExternalServiceHealthMonitor {
                 "Failed to resolve the down alarms of deleted services; retrying next cycle: {}",
                 e
             ),
+        }
+    }
+
+    /// Close the down alarms of running services probed healthy since the
+    /// alarm fired, with no failure counted, each cycle. A check that counted
+    /// the third failure of a service on a lost node can raise its alarm
+    /// after the node came back and the restore reset the count; later
+    /// healthy probes then see no failures to recover from and would leave
+    /// it open. A failure is logged and retried next cycle. One indexed
+    /// query per cycle.
+    async fn resolve_alarms_of_recovered_services(&self) {
+        match self
+            .alarm_service
+            .resolve_alarms_of_recovered_services(
+                AlarmType::ExternalServiceDown,
+                &[
+                    HealthProbeStatus::Operational.as_str(),
+                    HealthProbeStatus::Degraded.as_str(),
+                ],
+            )
+            .await
+        {
+            Ok(closed) if !closed.is_empty() => info!(
+                alarms = closed.len(),
+                "Resolved the down alarms of services probed healthy since"
+            ),
+            Ok(_) => {}
+            Err(e) => warn!(
+                "Failed to resolve the down alarms of recovered services; retrying next \
+                 cycle: {}",
+                e
+            ),
+        }
+    }
+
+    /// Record the service in its open down alarms before it is deleted, so
+    /// they can still be matched to it once the foreign key clears their
+    /// `service_id` (alarms raised before they carried it in their
+    /// metadata). A failure is logged; the deletion goes ahead.
+    pub async fn prepare_service_deletion(&self, service_id: i32) {
+        if let Err(e) = self
+            .alarm_service
+            .record_service_in_alarms(service_id, AlarmType::ExternalServiceDown)
+            .await
+        {
+            warn!(
+                service_id,
+                "Failed to record the service in its down alarms before deleting it: {}", e
+            );
         }
     }
 

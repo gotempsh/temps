@@ -983,7 +983,68 @@ async fn the_sweep_closes_the_down_alarms_of_deleted_services() {
         .into_transaction_log();
     let sql = format!("{log:?}");
     assert!(
-        sql.contains("\\\"service_id\\\" IS NULL") && sql.contains("external_service_down"),
+        sql.contains("\\\"service_id\\\" IS NULL")
+            && sql.contains("NOT EXISTS (SELECT 1 FROM external_services")
+            && sql.contains("external_service_down"),
+        "only alarms naming a service that no longer exists: {sql}"
+    );
+}
+
+/// CodeRabbit on #2287: a down alarm raised after a restore reset the
+/// failure count is closed by the cycle once a healthy probe follows it.
+#[tokio::test]
+async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    monitor.resolve_alarms_of_recovered_services().await;
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    let sql = format!("{log:?}");
+    for part in [
+        "external_services.consecutive_health_failures = 0",
+        "external_services.last_health_check_at > alarms.fired_at",
+        "operational",
+        "degraded",
+        "external_service_down",
+    ] {
+        assert!(sql.contains(part), "{part}: {sql}");
+    }
+    assert!(
+        !sql.contains("Some(\"down\")"),
+        "a down probe never closes: {sql}"
+    );
+}
+
+/// CodeRabbit on #2287: before a service is deleted, its open down alarms
+/// record it in their metadata, so the sweep can match them once the foreign
+/// key clears their `service_id`.
+#[tokio::test]
+async fn deleting_a_service_records_it_in_its_down_alarms_first() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    monitor.prepare_service_deletion(42).await;
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    let sql = format!("{log:?}");
+    assert!(
+        sql.contains("jsonb_set") && sql.contains("{service_id}") && sql.contains("42"),
         "{sql}"
     );
 }

@@ -404,6 +404,28 @@ test('removing a member keeps two data members, or one when its node is lost', (
   ).toBe(true)
 })
 
+// Greptile on #2287: a draining or drained node is not marked offline when
+// it goes silent, so the server judges it by its heartbeat; so does this.
+test('a silent draining or drained node is lost, a heartbeating one is not', () => {
+  const now = Date.parse('2026-12-06T08:00:00Z')
+  const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString()
+  for (const status of ['draining', 'drained']) {
+    const at = (last_heartbeat: string | null) => [
+      { id: 4, status, last_heartbeat },
+    ]
+    expect(memberOnLostNode(onNode(1, 4), at(ago(91)), now)).toBe(true)
+    expect(memberOnLostNode(onNode(1, 4), at(null), now)).toBe(true)
+    expect(memberOnLostNode(onNode(1, 4), at(ago(5)), now)).toBe(false)
+  }
+  expect(
+    memberOnLostNode(
+      onNode(1, 4),
+      [{ id: 4, status: 'active', last_heartbeat: ago(600) }],
+      now
+    )
+  ).toBe(false)
+})
+
 // CodeRabbit on #2287: after a failed refresh the query keeps the last
 // report, whose rows never age; it must not confirm a replacement.
 test('a report a failed refresh left in place confirms no replacement', () => {

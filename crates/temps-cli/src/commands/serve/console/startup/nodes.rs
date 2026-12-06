@@ -167,6 +167,21 @@ pub(super) fn start_node_control(
                     }
                 }
 
+                // Put the managed services a failover marked lost back to
+                // running once their node sends heartbeats again. Before the
+                // replicas below: their recovery redeploys read the running
+                // cluster members, so a returning member is back first.
+                if let Some(ref external_services) = health_external_services {
+                    let restored = restore_services_on_recovered_nodes(external_services).await;
+                    if restored > 0 {
+                        tracing::info!(
+                            "Node health check: restored {} managed service(s) or cluster \
+                             member(s) of recovered node(s)",
+                            restored
+                        );
+                    }
+                }
+
                 // Restore the replicas a failover took out of routing on nodes
                 // that are sending heartbeats again.
                 if let Some(ref deployment_service) = deployment_service_for_failover {
@@ -194,19 +209,6 @@ pub(super) fn start_node_control(
                         }
                         None => true,
                     };
-                }
-
-                // Put the managed services a failover marked lost back to
-                // running once their node sends heartbeats again.
-                if let Some(ref external_services) = health_external_services {
-                    let restored = restore_services_on_recovered_nodes(external_services).await;
-                    if restored > 0 {
-                        tracing::info!(
-                            "Node health check: restored {} managed service(s) or cluster \
-                             member(s) of recovered node(s)",
-                            restored
-                        );
-                    }
                 }
 
                 // Alert on node resource pressure (CPU/mem/disk) against the

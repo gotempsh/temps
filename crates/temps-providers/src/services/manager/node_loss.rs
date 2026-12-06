@@ -135,9 +135,25 @@ pub struct ClusterMemberRemoval {
     pub orphaned_container: Option<OrphanedServiceContainer>,
 }
 
-/// `node` is lost when it reports no heartbeat; `None` while it does.
-pub(super) fn lost_node_of(node: &nodes::Model) -> Option<LostNode> {
-    (node.status == NODE_STATUS_OFFLINE).then(|| LostNode {
+/// `nodes.status` values an operator sets on a node to move work off it.
+/// The health check does not mark such a node offline when it goes silent,
+/// so whether it is reachable is judged from its heartbeat.
+const DRAIN_STATUSES: [&str; 2] = ["draining", "drained"];
+
+/// `node` is lost when it reports no heartbeat; `None` while it does. An
+/// offline node is lost. A draining or drained node is lost when its last
+/// heartbeat is older than the staleness window
+/// ([`LOST_NODE_RECOVERY_HEARTBEAT_SECS`]), or it never sent one: draining
+/// changes where work goes, not whether the node answers.
+pub(super) fn lost_node_of(node: &nodes::Model, now: chrono::DateTime<Utc>) -> Option<LostNode> {
+    let silent = || {
+        node.last_heartbeat.is_none_or(|at| {
+            now - at > chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)
+        })
+    };
+    let lost = node.status == NODE_STATUS_OFFLINE
+        || (DRAIN_STATUSES.contains(&node.status.as_str()) && silent());
+    lost.then(|| LostNode {
         node_id: node.id,
         node_name: node.name.clone(),
     })
@@ -169,7 +185,7 @@ impl ExternalServiceManager {
                 .one(self.db.as_ref())
                 .await?
             {
-                Some(node) => lost_node_of(&node),
+                Some(node) => lost_node_of(&node, Utc::now()),
                 None => Some(LostNode {
                     node_id,
                     node_name: format!("node-{node_id}"),
@@ -187,6 +203,7 @@ impl ExternalServiceManager {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
+        let now = Utc::now();
         let found: HashMap<i32, nodes::Model> = nodes::Entity::find()
             .filter(nodes::Column::Id.is_in(ids.iter().copied()))
             .all(self.db.as_ref())
@@ -198,7 +215,7 @@ impl ExternalServiceManager {
             .into_iter()
             .filter_map(|node_id| {
                 let lost = match found.get(&node_id) {
-                    Some(node) => lost_node_of(node)?,
+                    Some(node) => lost_node_of(node, now)?,
                     None => LostNode {
                         node_id,
                         node_name: format!("node-{node_id}"),
@@ -391,9 +408,29 @@ impl ExternalServiceManager {
     ) -> Result<RestoredLostServices, ExternalServiceError> {
         let now = Utc::now();
         let txn = self.db.begin().await?;
+        // Only nodes that still have something marked lost: the query is
+        // driven by those rows (none on almost every tick), not by every
+        // healthy node.
+        let lost_services = sea_orm::sea_query::Query::select()
+            .column(external_services::Column::NodeId)
+            .from(external_services::Entity)
+            .and_where(external_services::Column::Status.eq(SERVICE_STATUS_UNAVAILABLE))
+            .and_where(external_services::Column::NodeId.is_not_null())
+            .to_owned();
+        let lost_members = sea_orm::sea_query::Query::select()
+            .column(service_members::Column::NodeId)
+            .from(service_members::Entity)
+            .and_where(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
+            .and_where(service_members::Column::NodeId.is_not_null())
+            .to_owned();
         let online_nodes: Vec<i32> = nodes::Entity::find()
             .select_only()
             .column(nodes::Column::Id)
+            .filter(
+                Condition::any()
+                    .add(nodes::Column::Id.in_subquery(lost_services))
+                    .add(nodes::Column::Id.in_subquery(lost_members)),
+            )
             .filter(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
             .filter(nodes::Column::FailoverAt.is_null())
             .filter(
@@ -547,15 +584,43 @@ mod tests {
 
     #[test]
     fn only_an_offline_node_is_lost() {
-        assert_eq!(lost_node_of(&node(4, "active")), None);
-        assert_eq!(lost_node_of(&node(4, "draining")), None);
-        assert_eq!(
-            lost_node_of(&node(4, "offline")),
-            Some(LostNode {
-                node_id: 4,
-                node_name: "worker-4".to_string()
-            })
-        );
+        let now = Utc::now();
+        let heartbeat = |mut node: nodes::Model, secs_ago: i64| {
+            node.last_heartbeat = Some(now - chrono::Duration::seconds(secs_ago));
+            node
+        };
+        let lost = Some(LostNode {
+            node_id: 4,
+            node_name: "worker-4".to_string(),
+        });
+        assert_eq!(lost_node_of(&heartbeat(node(4, "active"), 10), now), None);
+        assert_eq!(lost_node_of(&heartbeat(node(4, "draining"), 10), now), None);
+        assert_eq!(lost_node_of(&heartbeat(node(4, "offline"), 10), now), lost);
+    }
+
+    /// Greptile on #2287: draining a node does not mark it offline when it
+    /// goes silent (and draining an offline node changes its status without
+    /// bringing it back), so a draining or drained node is judged by its
+    /// heartbeat.
+    #[test]
+    fn a_silent_draining_or_drained_node_is_lost() {
+        let now = Utc::now();
+        for status in ["draining", "drained"] {
+            let mut silent = node(4, status);
+            silent.last_heartbeat =
+                Some(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS + 1));
+            assert!(lost_node_of(&silent, now).is_some(), "{status}");
+            silent.last_heartbeat = None;
+            assert!(
+                lost_node_of(&silent, now).is_some(),
+                "{status}, never heard"
+            );
+            silent.last_heartbeat = Some(now - chrono::Duration::seconds(5));
+            assert!(
+                lost_node_of(&silent, now).is_none(),
+                "{status}, heartbeating"
+            );
+        }
     }
 
     /// Mock transaction log as `sql values` strings, one per logged entry
@@ -833,7 +898,8 @@ mod tests {
 
     /// Both updates run in one transaction, only for rows on nodes that
     /// heartbeated since their outage (read once, so both updates use the
-    /// same nodes), and the failure counter is raised to the alert
+    /// same nodes, and only among nodes with rows still marked lost, so an
+    /// idle tick reads no healthy node), and the failure counter is raised to the alert
     /// threshold (not reset) so the health monitor's next probe closes the
     /// alarm only if the service is really back.
     #[tokio::test]
@@ -881,6 +947,12 @@ mod tests {
             .iter()
             .find(|sql| sql.starts_with("SELECT"))
             .expect("the recovered nodes are read first");
+        assert!(
+            online.contains("FROM \"nodes\"")
+                && online.contains("FROM \"external_services\"")
+                && online.contains("FROM \"service_members\""),
+            "driven by the rows still marked lost: {online}"
+        );
         assert!(
             online.contains("FROM \"nodes\"")
                 && online.contains("\"status\" <>")

@@ -1037,17 +1037,94 @@ impl AlarmService {
         self.resolve_firing_alarms(open, alarm_type).await
     }
 
+    /// Record `service_id` in the metadata of its open alarms of
+    /// `alarm_type` that do not carry it yet, before the service is deleted:
+    /// the foreign key clears `service_id` on deletion, and the metadata is
+    /// then the only way to tell the alarm belonged to a deleted service
+    /// (see [`Self::resolve_alarms_of_deleted_services`]). Harmless when the
+    /// deletion then fails: it only states which service the alarm is about.
+    pub async fn record_service_in_alarms(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<u64, AlarmError> {
+        let result = self
+            .db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE alarms \
+                 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{service_id}', \
+                     to_jsonb($1::integer)) \
+                 WHERE service_id = $1 AND alarm_type = $2 \
+                   AND status IN ('firing', 'acknowledged') \
+                   AND metadata->>'service_id' IS NULL",
+                [service_id.into(), alarm_type.as_str().into()],
+            ))
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
-    /// whose service was deleted: the foreign key cleared its `service_id`.
-    /// Only for an alarm type always raised about a service, where a
-    /// missing service means a deleted one. Returns the IDs this call
-    /// closed.
+    /// whose service was deleted: the foreign key cleared its `service_id`,
+    /// and the service its metadata names no longer exists. An alarm with
+    /// neither (one written before alarms recorded their service) is left
+    /// alone: it cannot be told apart from one about a live service.
+    /// Returns the IDs this call closed.
     pub async fn resolve_alarms_of_deleted_services(
         &self,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
         let open = alarms::Entity::find()
             .filter(alarms::Column::ServiceId.is_null())
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'service_id' IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \
+                 external_services WHERE external_services.id::text = \
+                 alarms.metadata->>'service_id')",
+            ))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// about a running service that has been probed healthy since the alarm
+    /// fired and counts no failures: the alarm outlived its condition. The
+    /// usual recovery closes an alarm when a healthy probe follows the
+    /// failures that raised it; this catches one raised after its service's
+    /// failure count was reset under it (a lost node coming back while the
+    /// check that counted the third failure was still raising it), which no
+    /// later probe would see as a recovery. `healthy_statuses` are the
+    /// `health_status` values that mean the service answers. Returns the IDs
+    /// this call closed.
+    pub async fn resolve_alarms_of_recovered_services(
+        &self,
+        alarm_type: AlarmType,
+        healthy_statuses: &[&str],
+    ) -> Result<Vec<i32>, AlarmError> {
+        if healthy_statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=healthy_statuses.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let open = alarms::Entity::find()
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                format!(
+                    "EXISTS (SELECT 1 FROM external_services \
+                     WHERE external_services.id = alarms.service_id \
+                     AND external_services.status = 'running' \
+                     AND external_services.consecutive_health_failures = 0 \
+                     AND external_services.health_status IN ({placeholders}) \
+                     AND external_services.last_health_check_at > alarms.fired_at)"
+                ),
+                healthy_statuses.iter().map(|status| status.to_string()),
+            ))
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
@@ -3266,6 +3343,166 @@ mod tests {
         let result = service.fire_alarm(request).await;
         assert!(result.is_ok());
         assert_eq!(notification_service.send_count(), 1);
+    }
+
+    /// CodeRabbit on #2287, against a real database: the sweep closes only
+    /// the down alarms of a deleted service. An alarm whose service still
+    /// exists, or one that names no service at all (written before alarms
+    /// recorded it), stays open; recording the service before deletion lets
+    /// an older alarm be matched once the foreign key clears it.
+    #[tokio::test]
+    async fn only_the_down_alarms_of_deleted_services_are_swept() {
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        use temps_entities::external_services;
+        let Some(fixture) =
+            test_support::alarm_db("only_the_down_alarms_of_deleted_services_are_swept").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let service = |name: &str| external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let live = service("live-db").insert(db.as_ref()).await.expect("live");
+        let doomed = service("doomed-db")
+            .insert(db.as_ref())
+            .await
+            .expect("doomed");
+        let down = |service_id: Option<i32>, metadata: Option<serde_json::Value>| {
+            let now = Utc::now();
+            alarms::ActiveModel {
+                service_id: Set(service_id),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                metadata: Set(metadata),
+                fired_at: Set(now),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+        };
+        // An alarm about a live service written before `service_id` existed.
+        let legacy_live = down(None, None).insert(db.as_ref()).await.expect("legacy");
+        // One naming a live service in its metadata, with the column cleared.
+        let named_live = down(None, Some(serde_json::json!({ "service_id": live.id })))
+            .insert(db.as_ref())
+            .await
+            .expect("named live");
+        // An older alarm of the service about to be deleted: no metadata id.
+        let older = down(
+            Some(doomed.id),
+            Some(serde_json::json!({ "service_name": "doomed-db" })),
+        )
+        .insert(db.as_ref())
+        .await
+        .expect("older");
+
+        assert_eq!(
+            fixture
+                .service
+                .record_service_in_alarms(doomed.id, AlarmType::ExternalServiceDown)
+                .await
+                .expect("record"),
+            1
+        );
+        external_services::Entity::delete_by_id(doomed.id)
+            .exec(db.as_ref())
+            .await
+            .expect("delete the service");
+
+        let closed = fixture
+            .service
+            .resolve_alarms_of_deleted_services(AlarmType::ExternalServiceDown)
+            .await
+            .expect("sweep");
+        assert_eq!(closed, vec![older.id]);
+        for kept in [legacy_live.id, named_live.id] {
+            assert_eq!(fixture.reload(kept).await.status, "firing");
+        }
+        let older = fixture.reload(older.id).await;
+        assert_eq!(older.status, "resolved");
+        assert_eq!(
+            older.metadata.as_ref().and_then(|m| m.get("service_name")),
+            Some(&serde_json::json!("doomed-db")),
+            "recording the service keeps the rest of the metadata"
+        );
+    }
+
+    /// CodeRabbit on #2287, against a real database: a down alarm is closed
+    /// once its running service has been probed healthy since it fired with
+    /// no failure counted, and only then.
+    #[tokio::test]
+    async fn only_down_alarms_outlived_by_a_healthy_probe_are_swept() {
+        use sea_orm::ActiveModelTrait;
+        let Some(fixture) =
+            test_support::alarm_db("only_down_alarms_outlived_by_a_healthy_probe_are_swept").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let fired = Utc::now() - chrono::Duration::minutes(5);
+        let service = |name: &str, failures: i32, health: &str, checked: chrono::DateTime<Utc>| {
+            external_services::ActiveModel {
+                name: Set(name.to_string()),
+                service_type: Set("postgres".to_string()),
+                status: Set("running".to_string()),
+                topology: Set("standalone".to_string()),
+                consecutive_health_failures: Set(failures),
+                health_status: Set(Some(health.to_string())),
+                last_health_check_at: Set(Some(checked)),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+        };
+        let later = Utc::now();
+        let recovered = service("recovered-db", 0, "operational", later);
+        let still_failing = service("failing-db", 3, "down", later);
+        let not_probed_since = service(
+            "quiet-db",
+            0,
+            "operational",
+            fired - chrono::Duration::minutes(1),
+        );
+        let mut alarm_ids = Vec::new();
+        for service in [recovered, still_failing, not_probed_since] {
+            let service = service.insert(db.as_ref()).await.expect("service");
+            let alarm = alarms::ActiveModel {
+                service_id: Set(Some(service.id)),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                fired_at: Set(fired),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("alarm");
+            alarm_ids.push(alarm.id);
+        }
+
+        let closed = fixture
+            .service
+            .resolve_alarms_of_recovered_services(
+                AlarmType::ExternalServiceDown,
+                &["operational", "degraded"],
+            )
+            .await
+            .expect("sweep");
+        assert_eq!(closed, vec![alarm_ids[0]]);
+        assert_eq!(fixture.reload(alarm_ids[1]).await.status, "firing");
+        assert_eq!(fixture.reload(alarm_ids[2]).await.status, "firing");
     }
 
     // ── Bulk acknowledge/resolve against a real database ──────────────

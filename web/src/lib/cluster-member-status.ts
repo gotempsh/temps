@@ -164,7 +164,17 @@ function replacingPrimary(
   return writers.length === 1 ? writers[0].nodename : undefined
 }
 
-type NodeState = { id: number; status: string }
+type NodeState = {
+  id: number
+  status: string
+  last_heartbeat?: string | null
+}
+
+/** The server's staleness window (`LOST_NODE_RECOVERY_HEARTBEAT_SECS`). */
+const NODE_HEARTBEAT_STALE_MS = 90_000
+
+/** Statuses an operator sets to move work off a node. */
+const DRAIN_STATUSES = new Set(['draining', 'drained'])
 type QuorumMember = Pick<
   ServiceMemberInfo,
   'id' | 'role' | 'status' | 'node_id'
@@ -189,19 +199,25 @@ function confirmedWriter(
 
 /**
  * Whether `member` runs on a node the server counts as lost: one that is
- * offline, or no longer exists. The server decides from the node, not from
- * the member's `unreachable` mark (which lags a returning node by a health
- * tick); without the node list (still loading, or no access to it) the
- * mark is the best signal.
+ * offline, no longer exists, or is draining or drained and silent (no
+ * heartbeat within the staleness window; draining changes where work
+ * goes, not whether the node answers). The server decides from the node,
+ * not from the member's `unreachable` mark (which lags a returning node by
+ * a health tick); without the node list (still loading, or no access to
+ * it) the mark is the best signal.
  */
 export function memberOnLostNode(
   member: QuorumMember,
-  nodes: ReadonlyArray<NodeState> | undefined
+  nodes: ReadonlyArray<NodeState> | undefined,
+  now: number = Date.now()
 ): boolean {
   if (member.node_id == null) return false
   if (!nodes) return member.status === 'unreachable'
   const node = nodes.find((candidate) => candidate.id === member.node_id)
-  return !node || node.status === 'offline'
+  if (!node || node.status === 'offline') return true
+  if (!DRAIN_STATUSES.has(node.status)) return false
+  const heartbeat = node.last_heartbeat ? Date.parse(node.last_heartbeat) : NaN
+  return Number.isNaN(heartbeat) || now - heartbeat > NODE_HEARTBEAT_STALE_MS
 }
 
 /**
@@ -209,8 +225,8 @@ export function memberOnLostNode(
  * server decides it: two data members are needed and members already being
  * removed do not count. A member on a lost node, which protects nothing,
  * may go as long as one data member stays, but only once the monitor
- * (`health`, unless its last refresh failed) confirms that another data member, not itself being removed,
- * is the sole writer: with the monitor unreadable, or no such writer, the
+ * (`health`, unless its last refresh failed) confirms that another data
+ * member, not itself being removed, is the sole writer: with the monitor unreadable, or no such writer, the
  * usual floor applies. A member already being removed was admitted before,
  * so retrying its removal is never refused, as on the server.
  */
