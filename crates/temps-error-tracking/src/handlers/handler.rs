@@ -1505,6 +1505,11 @@ fn source_control_status(
             "https://temps.sh/probs/source-control-lookup-failed",
             "Repository Lookup Failed",
         ),
+        E::Ambiguous { .. } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "https://temps.sh/probs/source-control-unconfirmed",
+            "Repository Did Not Confirm The Request",
+        ),
     }
 }
 
@@ -1520,6 +1525,21 @@ mod tests {
     use temps_authz::{AuthContext, Role};
     use temps_entities::{error_groups, projects, users};
     use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+    #[test]
+    fn an_unconfirmed_repository_write_is_a_gateway_timeout() {
+        let (status, kind, title) =
+            source_control_status(&temps_core::SourceControlError::Ambiguous {
+                project_id: 1,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "operation timed out".into(),
+            });
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(kind, "https://temps.sh/probs/source-control-unconfirmed");
+        assert_eq!(title, "Repository Did Not Confirm The Request");
+    }
 
     /// Audit logger that records every operation it receives so tests can
     /// assert exactly which audit events a handler emitted.

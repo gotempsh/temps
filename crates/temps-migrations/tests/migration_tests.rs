@@ -12864,3 +12864,101 @@ async fn test_proguard_mappings_table_is_unique_per_project_and_uuid() -> anyhow
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_error_issue_claims_allow_one_claim_per_group() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error issue claims migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error issue claims migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000008_error_issue_claims";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    let group: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+                 status, project_id, created_at, updated_at) \
+                 VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', {project}, \
+                 now(), now()) RETURNING id"
+            ),
+        ))
+        .await?
+        .expect("inserted group")
+        .try_get("", "id")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let claim = format!(
+        "INSERT INTO error_group_issue_claims (project_id, error_group_id) \
+         VALUES ({project}, {group})"
+    );
+    db.execute_unprepared(&claim).await?;
+    assert!(
+        db.execute_unprepared(&claim).await.is_err(),
+        "one claim per project and group"
+    );
+    // Deleting the group deletes its claim.
+    db.execute_unprepared(&format!("DELETE FROM error_groups WHERE id = {group}"))
+        .await?;
+    let left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_group_issue_claims".to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(left.try_get::<i64>("", "n")?, 0);
+
+    Migrator::down(&db, Some(1)).await?;
+    let tables = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'error_group_issue_claims'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(tables.is_empty(), "the table is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

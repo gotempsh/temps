@@ -130,6 +130,31 @@ impl Drop for IssueInFlight {
 const LINK_COLUMNS: &str = "id, error_group_id, provider, repository, number, url, title, \
                             state, state_checked_at, created_by, created_at";
 
+/// How long a claim on opening a group's issue is honoured before another
+/// attempt may take it over. Longer than any provider call (10 s timeout).
+pub const ISSUE_CLAIM_STALE_AFTER_SECS: i64 = 10 * 60;
+
+/// The marker every issue opened for a group carries in its body, so the
+/// issue can be found again when the answer to opening it was lost.
+pub fn issue_marker(project_id: i32, group_id: i32) -> String {
+    format!("temps-error-group:{project_id}:{group_id}")
+}
+
+/// An issue body with the group's marker, as an HTML comment that does not
+/// show in the rendered issue.
+pub fn body_with_marker(body: &str, marker: &str) -> String {
+    format!("{}\n\n<!-- {marker} -->\n", body.trim_end())
+}
+
+/// What claiming a group's issue found.
+enum IssueClaim {
+    /// This attempt holds the claim now.
+    Taken,
+    /// Another attempt holds it; `stale` when it is older than
+    /// [`ISSUE_CLAIM_STALE_AFTER_SECS`].
+    Held { stale: bool },
+}
+
 fn link_from_row(row: &QueryResult) -> Result<IssueLink, ErrorTrackingError> {
     Ok(IssueLink {
         id: row.try_get("", "id")?,
@@ -702,26 +727,170 @@ impl SourceControlService {
             }
             txn.rollback().await?;
         }
+        // A durable claim, so another server, or this one after a restart,
+        // never opens a second issue while this one may be opening it.
+        let marker = issue_marker(project_id, group_id);
+        if let IssueClaim::Held { stale } = self.claim_issue(project_id, group_id).await? {
+            // An earlier attempt may have opened the issue and lost the
+            // answer, or stopped before linking it: link that one.
+            let found = source_control
+                .find_issue_with_marker(project_id, &marker)
+                .await
+                .map_err(|error| ErrorTrackingError::SourceControl {
+                    project_id,
+                    source: error,
+                })?;
+            if let Some(issue) = found {
+                tracing::info!(
+                    project_id,
+                    group_id,
+                    number = issue.number,
+                    "Linking the issue an earlier attempt opened for an error group"
+                );
+                return self
+                    .store_opened_issue(project_id, group_id, &repository, issue, actor_user_id)
+                    .await;
+            }
+            if !stale {
+                return Err(ErrorTrackingError::IssueCreationInProgress { group_id });
+            }
+            self.renew_claim(project_id, group_id).await?;
+        }
         let title = title.unwrap_or_else(|| truncate_chars(&source.title, MAX_ISSUE_TITLE_CHARS));
         let rendered = template::issue_template(self.db.as_ref(), project_id)
             .await?
             .apply(&title, &issue_body(&source));
-        let issue = source_control
-            .create_issue(
-                project_id,
-                &rendered.title,
-                &rendered.body,
-                &rendered.labels,
-            )
-            .await
-            .map_err(|error| ErrorTrackingError::SourceControl {
-                project_id,
-                source: error,
-            })?;
+        let body = body_with_marker(&rendered.body, &marker);
+        let created = source_control
+            .create_issue(project_id, &rendered.title, &body, &rendered.labels)
+            .await;
+        let issue = match created {
+            Ok(issue) => issue,
+            Err(error @ SourceControlError::Ambiguous { .. }) => {
+                // The issue may exist: look for it before saying anything.
+                match source_control
+                    .find_issue_with_marker(project_id, &marker)
+                    .await
+                {
+                    Ok(Some(issue)) => {
+                        tracing::warn!(project_id, group_id, number = issue.number, %error, "Opening an issue looked like it failed, but the issue exists; linking it");
+                        issue
+                    }
+                    Ok(None) => {
+                        self.release_claim(project_id, group_id).await;
+                        return Err(ErrorTrackingError::SourceControl {
+                            project_id,
+                            source: error,
+                        });
+                    }
+                    Err(search) => {
+                        // Unknown either way: keep the claim, so the next
+                        // attempt looks for the issue before opening one.
+                        tracing::warn!(project_id, group_id, %error, search_error = %search, "Could not check whether an issue was opened for an error group");
+                        return Err(ErrorTrackingError::SourceControl {
+                            project_id,
+                            source: error,
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                self.release_claim(project_id, group_id).await;
+                return Err(ErrorTrackingError::SourceControl {
+                    project_id,
+                    source: error,
+                });
+            }
+        };
         tracing::info!(project_id, group_id, number = issue.number, repository = %repository.repository, "Opened an issue for an error group");
-        // The issue exists now whatever happens here: a failure to store
-        // its link says which issue it was, so it can be linked by URL
-        // instead of opened again.
+        self.store_opened_issue(project_id, group_id, &repository, issue, actor_user_id)
+            .await
+    }
+
+    /// Claim opening the group's issue, durably.
+    async fn claim_issue(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<IssueClaim, ErrorTrackingError> {
+        let inserted = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO error_group_issue_claims (project_id, error_group_id) \
+                 VALUES ($1, $2) \
+                 ON CONFLICT (project_id, error_group_id) DO NOTHING \
+                 RETURNING 1 AS claimed",
+                [project_id.into(), group_id.into()],
+            ))
+            .await?;
+        if inserted.is_some() {
+            return Ok(IssueClaim::Taken);
+        }
+        let stale = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT claimed_at < now() - make_interval(secs => $3) AS stale \
+                 FROM error_group_issue_claims \
+                 WHERE project_id = $1 AND error_group_id = $2",
+                [
+                    project_id.into(),
+                    group_id.into(),
+                    (ISSUE_CLAIM_STALE_AFTER_SECS as f64).into(),
+                ],
+            ))
+            .await?
+            // Released in between: treat it as stale and take it over.
+            .map(|row| row.try_get::<bool>("", "stale"))
+            .transpose()?
+            .unwrap_or(true);
+        Ok(IssueClaim::Held { stale })
+    }
+
+    /// Take over a stale claim.
+    async fn renew_claim(&self, project_id: i32, group_id: i32) -> Result<(), ErrorTrackingError> {
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO error_group_issue_claims (project_id, error_group_id) \
+                 VALUES ($1, $2) \
+                 ON CONFLICT (project_id, error_group_id) DO UPDATE SET claimed_at = now()",
+                [project_id.into(), group_id.into()],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Drop the claim after a failure that opened no issue. A failure to
+    /// drop it only delays the next attempt until the claim is stale.
+    async fn release_claim(&self, project_id: i32, group_id: i32) {
+        if let Err(error) = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM error_group_issue_claims \
+                 WHERE project_id = $1 AND error_group_id = $2",
+                [project_id.into(), group_id.into()],
+            ))
+            .await
+        {
+            tracing::warn!(project_id, group_id, %error, "Could not release the claim on opening an issue for an error group");
+        }
+    }
+
+    /// Link an issue that now exists and release the claim, in one
+    /// transaction. A failure says which issue it was, so it can be linked
+    /// by URL instead of opened again; the claim stays, so the next
+    /// attempt finds and links it.
+    async fn store_opened_issue(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        repository: &ProjectRepository,
+        issue: temps_core::source_control::RepositoryIssue,
+        actor_user_id: Option<i32>,
+    ) -> Result<IssueLink, ErrorTrackingError> {
         let stored = async {
             let txn = self.db.begin().await?;
             let link = Self::insert_link(
@@ -736,6 +905,13 @@ impl SourceControlService {
                 Some(issue.state.as_str()),
                 actor_user_id,
             )
+            .await?;
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM error_group_issue_claims \
+                 WHERE project_id = $1 AND error_group_id = $2",
+                [project_id.into(), group_id.into()],
+            ))
             .await?;
             txn.commit().await?;
             Ok::<_, ErrorTrackingError>(link)

@@ -55,6 +55,11 @@ fn gitlab_root(api_url: Option<&str>, base_url: Option<&str>) -> String {
 struct Attempt {
     error: SourceControlError,
     retryable: bool,
+    /// The provider may have applied the request: it was sent and the
+    /// answer was lost (a timeout, a reset), a 5xx came back, or a success
+    /// could not be read. A write that fails this way has an unknown
+    /// outcome.
+    maybe_applied: bool,
 }
 
 impl std::fmt::Display for Attempt {
@@ -135,9 +140,11 @@ impl Api {
         }
     }
 
-    /// Send the request once and decode a successful JSON answer. `what`
-    /// names the thing a 404 is missing.
-    async fn send<T: serde::de::DeserializeOwned>(
+    /// Send a write once and decode a successful JSON answer. A failure
+    /// after which the write may have been applied is
+    /// [`SourceControlError::Ambiguous`]; any other failure means it was
+    /// not. `what` names the thing a 404 is missing.
+    async fn send_write<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,
         operation: &'static str,
@@ -145,7 +152,19 @@ impl Api {
     ) -> Result<T, SourceControlError> {
         self.attempt(request, operation, what)
             .await
-            .map_err(|attempt| attempt.error)
+            .map_err(|attempt| {
+                if attempt.maybe_applied {
+                    SourceControlError::Ambiguous {
+                        project_id: self.project_id,
+                        provider: self.flavor.name().into(),
+                        repository: self.repository(),
+                        operation,
+                        reason: attempt.error.to_string(),
+                    }
+                } else {
+                    attempt.error
+                }
+            })
     }
 
     /// Send a read, trying again after a connection failure, a 429 or a
@@ -165,6 +184,7 @@ impl Api {
                             error: self
                                 .provider_error(operation, "the request cannot be repeated".into()),
                             retryable: false,
+                            maybe_applied: false,
                         });
                     };
                     self.attempt(request, operation, what).await
@@ -184,8 +204,13 @@ impl Api {
         let fail = |error: SourceControlError| Attempt {
             error,
             retryable: false,
+            maybe_applied: false,
         };
         let response = request.send().await.map_err(|error| Attempt {
+            // A connection that was never made carried nothing; anything
+            // else (a timeout, a reset) may have lost the answer to a
+            // request the provider applied.
+            maybe_applied: !error.is_connect() && !error.is_builder(),
             error: self.provider_error(operation, error.to_string()),
             retryable: true,
         })?;
@@ -226,14 +251,22 @@ impl Api {
                 error: self.provider_error(operation, format!("HTTP {status}")),
                 retryable: status == reqwest::StatusCode::TOO_MANY_REQUESTS
                     || status.is_server_error(),
+                // A 5xx may come from a proxy after the provider applied the
+                // request; a 4xx is a refusal.
+                maybe_applied: status.is_server_error(),
             });
         }
+        // From here the request succeeded: an answer that cannot be read
+        // still means it was applied.
         let body = read_capped(response).await.map_err(|reason| Attempt {
             error: self.provider_error(operation, reason),
             retryable: false,
+            maybe_applied: true,
         })?;
-        serde_json::from_slice(&body).map_err(|error| {
-            fail(self.provider_error(operation, format!("unexpected answer: {error}")))
+        serde_json::from_slice(&body).map_err(|error| Attempt {
+            error: self.provider_error(operation, format!("unexpected answer: {error}")),
+            retryable: false,
+            maybe_applied: true,
         })
     }
 }
@@ -276,6 +309,11 @@ struct GhIssue {
     html_url: String,
     title: String,
     state: String,
+    #[serde(default)]
+    body: Option<String>,
+    /// Set on pull requests, which GitHub lists among issues.
+    #[serde(default)]
+    pull_request: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +322,13 @@ struct GlIssue {
     web_url: String,
     title: String,
     state: String,
+    #[serde(default)]
+    description: Option<String>,
 }
+
+/// Issues read when looking for a marker: the ones opened most recently.
+/// An issue opened by a request whose answer was lost is among them.
+const MARKER_SEARCH_ISSUES: usize = 100;
 
 #[derive(Deserialize)]
 struct GhCommitAuthor {
@@ -350,7 +394,9 @@ async fn create_issue(
                     } else {
                         serde_json::json!({ "title": title, "body": body, "labels": labels })
                     });
-            let issue: GhIssue = api.send(request, "create an issue", "repository").await?;
+            let issue: GhIssue = api
+                .send_write(request, "create an issue", "repository")
+                .await?;
             Ok(RepositoryIssue {
                 number: issue.number,
                 url: issue.html_url,
@@ -372,13 +418,73 @@ async fn create_issue(
                             "labels": labels.join(","),
                         })
                     });
-            let issue: GlIssue = api.send(request, "create an issue", "repository").await?;
+            let issue: GlIssue = api
+                .send_write(request, "create an issue", "repository")
+                .await?;
             Ok(RepositoryIssue {
                 number: issue.iid,
                 url: issue.web_url,
                 title: issue.title,
                 state: issue_state(&issue.state),
             })
+        }
+    }
+}
+
+/// The newest of the most recently opened issues whose body contains
+/// `marker`. Lists issues instead of using a search API, whose index lags
+/// behind a just-opened issue.
+async fn find_issue_with_marker(
+    http: &reqwest::Client,
+    api: &Api,
+    marker: &str,
+) -> Result<Option<RepositoryIssue>, SourceControlError> {
+    let base = api.api_base.trim_end_matches('/');
+    match api.flavor {
+        Flavor::GitHub => {
+            let url = format!(
+                "{base}/repos/{}/{}/issues?state=all&sort=created&direction=desc&per_page={MARKER_SEARCH_ISSUES}",
+                api.owner, api.repo
+            );
+            let request = api.request(http, reqwest::Method::GET, &url);
+            let issues: Vec<GhIssue> = api.send_read(request, "list issues", "repository").await?;
+            Ok(issues
+                .into_iter()
+                .filter(|issue| issue.pull_request.is_none())
+                .find(|issue| {
+                    issue
+                        .body
+                        .as_deref()
+                        .is_some_and(|body| body.contains(marker))
+                })
+                .map(|issue| RepositoryIssue {
+                    number: issue.number,
+                    url: issue.html_url,
+                    title: issue.title,
+                    state: issue_state(&issue.state),
+                }))
+        }
+        Flavor::GitLab => {
+            let url = format!(
+                "{base}/api/v4/projects/{}/issues?scope=all&order_by=created_at&sort=desc&per_page={MARKER_SEARCH_ISSUES}",
+                api.gitlab_project()
+            );
+            let request = api.request(http, reqwest::Method::GET, &url);
+            let issues: Vec<GlIssue> = api.send_read(request, "list issues", "repository").await?;
+            Ok(issues
+                .into_iter()
+                .find(|issue| {
+                    issue
+                        .description
+                        .as_deref()
+                        .is_some_and(|body| body.contains(marker))
+                })
+                .map(|issue| RepositoryIssue {
+                    number: issue.iid,
+                    url: issue.web_url,
+                    title: issue.title,
+                    state: issue_state(&issue.state),
+                }))
         }
     }
 }
@@ -654,6 +760,15 @@ impl ProjectSourceControl for GitSourceControl {
         create_issue(http, &api, title, body, labels).await
     }
 
+    async fn find_issue_with_marker(
+        &self,
+        project_id: i32,
+        marker: &str,
+    ) -> Result<Option<RepositoryIssue>, SourceControlError> {
+        let (api, http) = self.api(project_id).await?;
+        find_issue_with_marker(http, &api, marker).await
+    }
+
     async fn issue(
         &self,
         project_id: i32,
@@ -690,6 +805,154 @@ mod tests {
             repo: "shop".into(),
             retry: RetryConfig::new(READ_ATTEMPTS).with_base_delay(Duration::from_millis(1)),
         }
+    }
+
+    #[tokio::test]
+    async fn a_5xx_on_opening_an_issue_is_ambiguous_and_a_4xx_is_not() {
+        let mut server = Server::new_async().await;
+        let http = temps_core::http_client::client();
+        let api = api(Flavor::GitHub, &server.url());
+        let gateway = server
+            .mock("POST", "/repos/acme/shop/issues")
+            .with_status(502)
+            .expect(1)
+            .create_async()
+            .await;
+        let error = create_issue(&http, &api, "t", "b", &[])
+            .await
+            .expect_err("502");
+        assert!(
+            matches!(
+                error,
+                SourceControlError::Ambiguous {
+                    operation: "create an issue",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        gateway.assert_async().await;
+        gateway.remove_async().await;
+
+        server
+            .mock("POST", "/repos/acme/shop/issues")
+            .with_status(422)
+            .create_async()
+            .await;
+        let error = create_issue(&http, &api, "t", "b", &[])
+            .await
+            .expect_err("422");
+        assert!(
+            matches!(error, SourceControlError::Provider { .. }),
+            "a refusal is not ambiguous: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_issue_request_is_ambiguous_and_a_refused_connection_is_not() {
+        // A listener that accepts and never answers: the request was sent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let silent = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .expect("client");
+        let error = create_issue(
+            &http,
+            &api(Flavor::GitHub, &format!("http://{silent}")),
+            "t",
+            "b",
+            &[],
+        )
+        .await
+        .expect_err("timeout");
+        assert!(
+            matches!(error, SourceControlError::Ambiguous { .. }),
+            "{error:?}"
+        );
+
+        // Nothing listens: the request never left.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr")
+        };
+        let error = create_issue(
+            &http,
+            &api(Flavor::GitHub, &format!("http://{closed}")),
+            "t",
+            "b",
+            &[],
+        )
+        .await
+        .expect_err("refused");
+        assert!(
+            matches!(error, SourceControlError::Provider { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_finds_the_issue_carrying_a_marker_and_skips_pull_requests() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/repos/acme/shop/issues")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("state".into(), "all".into()),
+                Matcher::UrlEncoded("sort".into(), "created".into()),
+            ]))
+            .with_status(200)
+            .with_body(
+                r#"[
+                {"number":9,"html_url":"https://github.com/acme/shop/pull/9","title":"PR","state":"open","body":"<!-- temps-error-group:4:77 -->","pull_request":{}},
+                {"number":8,"html_url":"https://github.com/acme/shop/issues/8","title":"Other","state":"open","body":"nothing"},
+                {"number":7,"html_url":"https://github.com/acme/shop/issues/7","title":"TypeError","state":"open","body":"details\n<!-- temps-error-group:4:77 -->"}
+            ]"#,
+            )
+            .create_async()
+            .await;
+        let http = temps_core::http_client::client();
+        let api = api(Flavor::GitHub, &server.url());
+        let found = find_issue_with_marker(&http, &api, "temps-error-group:4:77")
+            .await
+            .expect("listed")
+            .expect("found");
+        assert_eq!(found.number, 7);
+        assert!(
+            find_issue_with_marker(&http, &api, "temps-error-group:4:78")
+                .await
+                .expect("listed")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn gitlab_finds_the_issue_carrying_a_marker() {
+        let mut server = Server::new_async().await;
+        server
+            .mock("GET", "/api/v4/projects/acme%2Fshop/issues")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(
+                r#"[{"iid":3,"web_url":"https://git.example.test/acme/shop/-/issues/3","title":"TypeError","state":"opened","description":"<!-- temps-error-group:4:77 -->"}]"#,
+            )
+            .create_async()
+            .await;
+        let http = temps_core::http_client::client();
+        let api = api(Flavor::GitLab, &server.url());
+        let found = find_issue_with_marker(&http, &api, "temps-error-group:4:77")
+            .await
+            .expect("listed")
+            .expect("found");
+        assert_eq!(found.number, 3);
+        assert_eq!(found.state, IssueState::Open);
     }
 
     #[tokio::test]
@@ -1016,8 +1279,9 @@ mod tests {
         let error = create_issue(&http, &api, "t", "b", &[])
             .await
             .expect_err("a failed create is not retried");
+        // A 503 may come after the issue was opened: its outcome is unknown.
         assert!(
-            matches!(error, SourceControlError::Provider { .. }),
+            matches!(error, SourceControlError::Ambiguous { .. }),
             "{error:?}"
         );
         create.assert_async().await;

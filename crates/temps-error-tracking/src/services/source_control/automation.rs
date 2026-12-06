@@ -103,10 +103,14 @@ pub enum AutoIssueOutcome {
     Skipped,
 }
 
-/// Whether a failure to open an issue can pass on its own: the provider
-/// failed or could not be reached. A refusal (no repository, no permission,
-/// an unsupported provider) does not, and neither does an issue that was
-/// opened but not linked, which a retry would open twice.
+/// Whether a failure to open an issue can pass on its own, and retrying it
+/// cannot open a second issue: the provider failed before it took the
+/// request ([`SourceControlError::Provider`] is only that since writes
+/// report a possibly applied request as `Ambiguous`), or the repository
+/// could not be looked up. A refusal (no repository, no permission, an
+/// unsupported provider) does not pass; an ambiguous failure or an issue
+/// opened but not linked is never retried, which could open it twice. The
+/// durable claim makes the next attempt find such an issue instead.
 pub fn is_retryable(error: &ErrorTrackingError) -> bool {
     matches!(
         error,
@@ -221,5 +225,39 @@ impl IssueAutomationWorker {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(source: SourceControlError) -> ErrorTrackingError {
+        ErrorTrackingError::SourceControl {
+            project_id: 1,
+            source,
+        }
+    }
+
+    #[test]
+    fn only_failures_before_the_provider_took_the_request_are_retried() {
+        assert!(is_retryable(&source(SourceControlError::Provider {
+            project_id: 1,
+            provider: "github".into(),
+            repository: "acme/shop".into(),
+            operation: "create an issue",
+            reason: "connection refused".into(),
+        })));
+        assert!(is_retryable(&source(SourceControlError::Lookup {
+            project_id: 1,
+            reason: "database unavailable".into(),
+        })));
+        assert!(!is_retryable(&source(SourceControlError::Ambiguous {
+            project_id: 1,
+            provider: "github".into(),
+            repository: "acme/shop".into(),
+            operation: "create an issue",
+            reason: "operation timed out".into(),
+        })));
     }
 }
