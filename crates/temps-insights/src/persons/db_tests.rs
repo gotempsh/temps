@@ -323,6 +323,74 @@ async fn visitors_sharing_a_user_id_are_found_as_one_person() {
         .await
         .expect("search with no hit");
     assert_eq!(nobody.total, 0);
+    assert!(!by_email.truncated && !nobody.truncated);
+}
+
+#[tokio::test]
+async fn a_search_over_5000_visitors_reads_the_most_recent_and_says_so() {
+    let Some(s) = scenario("persons-search-cap").await else {
+        return;
+    };
+    // 5,001 anonymous visitors sharing a trait; visitor k was last seen k
+    // minutes ago, so the least recent one is the one left out. They are
+    // inserted least recent first, so a cut in table order would keep it.
+    s.db.execute_unprepared(&format!(
+        "INSERT INTO visitor (visitor_id, project_id, environment_id, first_seen, last_seen, \
+                              is_crawler, has_activity, custom_data) \
+         SELECT 'cap-' || k, {project}, (SELECT environment_id FROM visitor WHERE id = {laptop}), \
+                now() - interval '30 days', \
+                now() - k * interval '1 minute', false, true, \
+                jsonb_build_object('customer_ref', 'cus_shared') \
+         FROM generate_series(5001, 1, -1) k",
+        project = s.project_id,
+        laptop = s.laptop,
+    ))
+    .await
+    .expect("visitors");
+    let page = |page: u64| {
+        let persons = &s.persons;
+        let project_id = s.project_id;
+        async move {
+            persons
+                .search(
+                    project_id,
+                    &PersonSearchQuery {
+                        page: Some(page),
+                        page_size: Some(100),
+                        ..search("cus_shared", Some(PersonSearchField::CustomerRef))
+                    },
+                )
+                .await
+                .expect("search")
+        }
+    };
+    let first = page(1).await;
+    assert!(first.truncated, "5,001 visitors matched");
+    assert_eq!(first.total, 5_000);
+    let last = page(50).await;
+    let oldest_kept: i32 =
+        sea_orm::FromQueryResult::find_by_statement(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT id FROM visitor WHERE project_id = {} AND visitor_id = 'cap-5000'",
+                s.project_id
+            ),
+        ))
+        .one(s.db.as_ref())
+        .await
+        .expect("lookup")
+        .map(|row: IdRow| row.id)
+        .expect("cap-5000");
+    assert_eq!(
+        last.persons.last().and_then(|p| p.visitor_id),
+        Some(oldest_kept),
+        "the cut is by recency, not by whatever order the table returns"
+    );
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct IdRow {
+    id: i32,
 }
 
 #[tokio::test]

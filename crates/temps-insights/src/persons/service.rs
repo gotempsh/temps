@@ -114,6 +114,7 @@ struct SearchRow {
     plan: Option<String>,
     customer_ref: Option<String>,
     total: i64,
+    truncated: bool,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -178,8 +179,10 @@ impl PersonService {
         Self { db, goals }
     }
 
-    /// Find persons by user id or trait. Matching looks at up to 5,000
-    /// visitors; matched persons then count all their visitors.
+    /// Find persons by user id or trait. Matching looks at the 5,000 most
+    /// recently seen matching visitors (ties by id), so the same query
+    /// always reads the same visitors and pages never shift; `truncated`
+    /// says more matched. Matched persons then count all their visitors.
     pub async fn search(
         &self,
         project_id: i32,
@@ -220,13 +223,19 @@ impl PersonService {
         };
         let limit = binds.push(page_size as i64);
         let offset = binds.push(((page - 1) * page_size) as i64);
+        // One more than the cap, to tell "exactly 5,000" from "more".
+        let over = MAX_SEARCH_VISITORS + 1;
         let sql = format!(
             "WITH hits AS ( \
-                 SELECT v.id, v.user_id FROM visitor v \
+                 SELECT v.id, v.user_id, \
+                        row_number() OVER (ORDER BY v.last_seen DESC, v.id DESC) AS n \
+                 FROM visitor v \
                  WHERE v.project_id = {project} AND {condition} \
-                 LIMIT {MAX_SEARCH_VISITORS} \
+                 ORDER BY v.last_seen DESC, v.id DESC \
+                 LIMIT {over} \
              ), keys AS ( \
-                 SELECT DISTINCT user_id, CASE WHEN user_id IS NULL THEN id END AS anon_id FROM hits \
+                 SELECT DISTINCT user_id, CASE WHEN user_id IS NULL THEN id END AS anon_id \
+                 FROM hits WHERE n <= {MAX_SEARCH_VISITORS} \
              ), members AS ( \
                  SELECT k.user_id, k.anon_id, v.first_seen, v.last_seen, v.custom_data \
                  FROM keys k JOIN visitor v ON v.project_id = {project} AND v.user_id = k.user_id \
@@ -246,7 +255,8 @@ impl PersonService {
                         FILTER (WHERE custom_data ->> 'plan' IS NOT NULL))[1] AS plan, \
                     (array_agg(custom_data ->> 'customer_ref' ORDER BY last_seen DESC) \
                         FILTER (WHERE custom_data ->> 'customer_ref' IS NOT NULL))[1] AS customer_ref, \
-                    COUNT(*) OVER ()::bigint AS total \
+                    COUNT(*) OVER ()::bigint AS total, \
+                    (SELECT COUNT(*) FROM hits) > {MAX_SEARCH_VISITORS} AS truncated \
              FROM members GROUP BY user_id, anon_id \
              ORDER BY MAX(last_seen) DESC, user_id, anon_id \
              LIMIT {limit} OFFSET {offset}"
@@ -256,6 +266,7 @@ impl PersonService {
             .await
             .map_err(InsightsError::db(project_id, "search persons"))?;
         let total = rows.first().map_or(0, |r| r.total.max(0) as u64);
+        let truncated = rows.first().is_some_and(|r| r.truncated);
         Ok(PersonSearchResponse {
             persons: rows
                 .into_iter()
@@ -275,6 +286,7 @@ impl PersonService {
             page,
             page_size,
             total_pages: total.div_ceil(page_size),
+            truncated,
         })
     }
 

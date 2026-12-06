@@ -63,11 +63,16 @@ pub struct PersonSummary {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct PersonSearchResponse {
     pub persons: Vec<PersonSummary>,
-    /// Persons matching, across pages. Matching stops at 5,000 visitors.
+    /// Persons matching, across pages. Matching reads the 5,000 most
+    /// recently seen matching visitors.
     pub total: u64,
     pub page: u64,
     pub page_size: u64,
     pub total_pages: u64,
+    /// More than 5,000 visitors matched: the persons of the less recently
+    /// seen ones are left out. Narrow the query (an exact email, user id or
+    /// customer reference) to reach them. False on a page past the end.
+    pub truncated: bool,
 }
 
 /// Who a person request is about: exactly one of the two.
