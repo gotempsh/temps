@@ -620,9 +620,12 @@ pub struct ProjectMonitorHealth {
     /// Short, credential-free explanation of the worker observation.
     pub runtime_reason: Option<String>,
     /// Whether visitors can get to the environment, which `status` does not
-    /// say: `status` is whether the app answers this server's own proxy. An
-    /// app can be up and not reachable (DNS, a tunnel, a certificate). `None`
-    /// when reachability has not judged the environment recently.
+    /// say. `status` rolls up the project's uptime monitors: a monitor Temps
+    /// manages asks this server's own proxy whether the app answers (an app
+    /// on a worker that has a public address is asked at that address), and
+    /// a monitor created by hand asks the address it was given. An app can
+    /// be up and not reachable (DNS, a tunnel). `None` when reachability has
+    /// not judged the environment recently.
     #[serde(default)]
     pub reachable: Option<temps_core::environment_address::ReachSummary>,
 }

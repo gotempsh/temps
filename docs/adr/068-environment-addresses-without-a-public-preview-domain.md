@@ -144,8 +144,8 @@ into one colour.
   `Host`, signed with the probe credential, following only the proxy's own
   marked redirect to the local TLS listener. Nothing about the probe is read
   from the primary address or the console URL. The proxy lets a signed probe
-  past its HTTP to HTTPS redirect, since a certificate is a visitor's
-  concern. DNS, the console URL, certificates and CDNs cannot make a managed
+  past its HTTP to HTTPS redirect, and past the answer it gives while a
+  certificate is being issued, since a certificate is a visitor's concern. DNS, the console URL, certificates and CDNs cannot make a managed
   monitor Down. This replaces "the uptime monitor" in the list of surfaces
   that use the primary address, and the two paragraphs below about a managed
   monitor probing a broken way in.
@@ -170,12 +170,17 @@ into one colour.
     already on a page at upgrade and for new ones, off when the operator
     turns it off. It changes the component's current status only, not its
     uptime history.
+- Reachability does not check the certificate of an address this machine
+  serves itself. Until it does, a certificate that expired there shows
+  neither as Down nor as not reachable; the certificate's own expiry
+  notification is what announces it.
 - An address that only opens on this computer is not an outage. Lists say
   "This computer only", and the Domains row is shown before any domain is
   added.
 - One case keeps the earlier behaviour: an app whose containers run on a
-  worker and that has a public primary address is still asked at that
-  address, because the control plane cannot ask a worker's app through its
+  worker and that has a public primary address (a custom domain, a tunnel
+  host, or its generated host when that is the reachable one) is still
+  asked at that address, because the control plane cannot ask a worker's app through its
   own proxy (ADR 096). It ends when the worker's runtime health is the Up
   signal for such apps.
 - A monitor created by hand is unchanged, `no_address` included.

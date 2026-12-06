@@ -174,12 +174,13 @@ pub enum ReachSummaryState {
     Reachable,
     /// Some addresses are reachable and some are not.
     PartlyReachable,
-    /// No address is reachable.
+    /// Every address is settled as not reachable.
     NotReachable,
     /// Its only addresses open on the computer Temps runs on (`localhost`,
     /// `localho.st`). Nothing is broken; nobody else was given a way in.
     LocalOnly,
-    /// Temps is still checking, or cannot tell from here.
+    /// No address is reachable so far, and Temps is still checking one of
+    /// them or cannot tell from here.
     Unknown,
 }
 
@@ -207,7 +208,10 @@ pub struct ReachSummary {
     /// How many addresses were counted.
     #[schema(example = 2)]
     pub total: u32,
-    /// Why, for the first address that is not reachable.
+    /// What reachability said about one address: the first that is not
+    /// reachable when there is one, otherwise the first Temps is still
+    /// checking or cannot tell about, and for `local_only` the first address
+    /// of the environment. `None` when every address is reachable.
     #[schema(example = "No DNS record for myapp.example.com exists yet.")]
     pub reason: Option<String>,
 }

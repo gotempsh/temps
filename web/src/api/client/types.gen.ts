@@ -32465,7 +32465,10 @@ export type ReachSummary = {
      */
     reachable: number;
     /**
-     * Why, for the first address that is not reachable.
+     * What reachability said about one address: the first that is not
+     * reachable when there is one, otherwise the first Temps is still
+     * checking or cannot tell about, and for `local_only` the first address
+     * of the environment. `None` when every address is reachable.
      */
     reason?: string | null;
     state: ReachSummaryState;
