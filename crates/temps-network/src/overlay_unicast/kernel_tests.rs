@@ -372,8 +372,15 @@ impl Lab {
         .await;
     }
 
+    /// Remove a workload at once. `ip netns del` alone only unmounts the
+    /// namespace: the kernel destroys it, and its veth with it, later and
+    /// asynchronously, so for a moment the workload could still answer.
+    /// Deleting the veth removes both of its ends before this returns.
     async fn remove_workload(&self, name: &str) {
-        self.ok(&format!("ip netns del {name}")).await;
+        self.ok(&format!(
+            "ip -n {name} link del eth0 && ip netns del {name}"
+        ))
+        .await;
     }
 
     /// The layout before this change: broadcast entries only, and each
