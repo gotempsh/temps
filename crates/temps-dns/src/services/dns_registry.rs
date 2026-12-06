@@ -376,14 +376,16 @@ const OBSERVED: &str = "SELECT name, ip FROM jsonb_array_elements_text($2::jsonb
 /// Member statuses whose records the provisioning path still owns.
 const PROVISIONING: &str = "('pending', 'creating')";
 
-/// `members_seen`: every overlay member of host `$1` with the address its
-/// container holds (`seen_ip`, NULL when it is not running), whether it has
-/// a record, and whether every record of its matches `seen_ip`.
+/// `members_seen`: every overlay member of host `$1`, whether its container
+/// was reported running (`seen`), the address it holds (`seen_ip`, NULL when
+/// it is not running or its address is not trusted), whether it has a
+/// record, and whether every record of its matches `seen_ip`.
 fn members_seen() -> String {
     format!(
         "members_seen AS ( \
          SELECT sm.id, sm.compute_ip, sm.status, sm.port, sm.ordinal, \
                 es.name AS service_name, es.topology, o.ip AS seen_ip, \
+                o.name IS NOT NULL AS seen, \
                 EXISTS (SELECT 1 FROM service_endpoints se \
                         WHERE se.owner_kind = 'service_member' AND se.owner_id = sm.id) \
                   AS has_record, \
@@ -838,13 +840,40 @@ impl DnsRegistry {
         node_id: Option<i32>,
         observed: &[(String, IpAddr)],
     ) -> Result<MemberFollow, DnsRegistryError> {
+        self.follow_member_addresses_with_unverified(node_id, observed, &[])
+            .await
+    }
+
+    /// [`Self::follow_member_addresses`] of a report some of whose
+    /// containers were seen running but with an address the caller does not
+    /// trust (outside the host's overlay subnet). Those `unverified`
+    /// containers are running, so their members' records are not withdrawn,
+    /// but their address is never followed: they are neither moved nor
+    /// republished, and keep the records they have. With no trusted address
+    /// in `observed` nothing changes, as for an empty report.
+    pub async fn follow_member_addresses_with_unverified(
+        &self,
+        node_id: Option<i32>,
+        observed: &[(String, IpAddr)],
+        unverified: &[String],
+    ) -> Result<MemberFollow, DnsRegistryError> {
         if observed.is_empty() {
             return Ok(MemberFollow::default());
         }
-        let names: Vec<String> = observed.iter().map(|(name, _)| name.clone()).collect();
-        let ips: Vec<String> = observed.iter().map(|(_, ip)| ip.to_string()).collect();
+        // An unverified container is observed with no address (a JSON null,
+        // so `o.ip` is NULL): present for the withdrawal, never a move.
+        let names: Vec<String> = observed
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(unverified.iter().cloned())
+            .collect();
+        let ips: Vec<serde_json::Value> = observed
+            .iter()
+            .map(|(_, ip)| serde_json::Value::from(ip.to_string()))
+            .chain(unverified.iter().map(|_| serde_json::Value::Null))
+            .collect();
         let names = serde_json::Value::from(names);
-        let ips = serde_json::Value::from(ips);
+        let ips = serde_json::Value::Array(ips);
         let observed_params = || -> Vec<sea_orm::Value> {
             vec![node_id.into(), names.clone().into(), ips.clone().into()]
         };
@@ -858,7 +887,7 @@ impl DnsRegistry {
                     "WITH {} \
                      SELECT count(*) FILTER (WHERE seen_ip IS NOT NULL \
                                                AND seen_ip <> compute_ip) AS drifted, \
-                            count(*) FILTER (WHERE seen_ip IS NULL AND has_record \
+                            count(*) FILTER (WHERE NOT seen AND has_record \
                                                AND status NOT IN {PROVISIONING}) AS absent, \
                             count(*) FILTER (WHERE seen_ip IS NOT NULL AND {REPUBLISH}) \
                               AS unpublished \

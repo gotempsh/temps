@@ -1224,6 +1224,68 @@ async fn worker_member_is_withdrawn_and_republished_from_the_heartbeat() {
     );
 }
 
+/// A member whose container was reported running with an address the
+/// caller does not trust (outside its node's subnet) is running: a report
+/// that also names another container in the subnet neither withdraws its
+/// record nor moves it, and the generation does not move.
+#[tokio::test]
+async fn an_unverified_member_keeps_its_record_in_a_mixed_report() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let node = insert_node(db.as_ref(), "wk-mixed", "wk-mixed-hash").await;
+    let service = insert_cluster(db.as_ref(), "mixdb").await;
+    let member = insert_member(
+        db.as_ref(),
+        service,
+        node,
+        "postgres-mixdb-1",
+        Some("10.20.1.250"),
+        1,
+    )
+    .await;
+    db.execute(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!("UPDATE service_members SET port = 6032, status = 'running' WHERE id = {member}"),
+    ))
+    .await
+    .expect("set port");
+    let fqdn = cluster_member_fqdn("mixdb", 1);
+    let mut record = draft(&fqdn, "10.20.1.250", member);
+    record.node_id = Some(node);
+    record.target_port = Some(6032);
+    registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, member, &[record])
+        .await
+        .expect("publish");
+    let before = generation(db.as_ref()).await;
+
+    let follow = registry
+        .follow_member_addresses_with_unverified(
+            Some(node),
+            &seen(&[("app-replica-1", "10.20.1.249")]),
+            &["postgres-mixdb-1".to_string()],
+        )
+        .await
+        .expect("mixed heartbeat");
+    assert_eq!(follow, temps_dns::MemberFollow::default());
+    assert_eq!(
+        text(db.as_ref(), record_of(member)).await.as_deref(),
+        Some("10.20.1.250")
+    );
+    assert_eq!(generation(db.as_ref()).await, before);
+
+    // The same report without it: the member is not running.
+    let follow = registry
+        .follow_member_addresses_with_unverified(
+            Some(node),
+            &seen(&[("app-replica-1", "10.20.1.249")]),
+            &[],
+        )
+        .await
+        .expect("heartbeat without the member");
+    assert_eq!(follow.withdrawn, 1);
+}
+
 async fn text_rows(db: &DatabaseConnection, sql: String) -> usize {
     db.query_all(Statement::from_string(
         sea_orm::DatabaseBackend::Postgres,

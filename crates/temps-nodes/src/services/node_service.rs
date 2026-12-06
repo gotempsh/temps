@@ -662,8 +662,20 @@ pub fn addresses_within_compute_cidr(
     compute_cidr: Option<&str>,
     observed: Vec<(String, std::net::IpAddr)>,
 ) -> Vec<(String, std::net::IpAddr)> {
+    partition_by_compute_cidr(node_id, compute_cidr, observed).0
+}
+
+/// [`addresses_within_compute_cidr`], with the names of the containers
+/// whose address was dropped: they were reported running, so a caller that
+/// withdraws the records of absent containers must not take them for
+/// stopped ones.
+pub fn partition_by_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> (Vec<(String, std::net::IpAddr)>, Vec<String>) {
     if observed.is_empty() {
-        return observed;
+        return (observed, Vec::new());
     }
     let (inside, outside): (Vec<_>, Vec<_>) = observed
         .into_iter()
@@ -680,7 +692,8 @@ pub fn addresses_within_compute_cidr(
              DNS records are left as they are"
         );
     }
-    inside
+    let rejected = outside.into_iter().map(|(name, _)| name).collect();
+    (inside, rejected)
 }
 
 /// A managed service that blocks a node's removal.
@@ -2615,22 +2628,22 @@ impl NodeService {
     /// from the node's heartbeat; entries that are not addresses are dropped.
     ///
     /// Only addresses inside `compute_cidr`, the node's allocated overlay
-    /// subnet, are followed ([`addresses_within_compute_cidr`]), as for
-    /// standalone services.
+    /// subnet, are followed ([`partition_by_compute_cidr`]), as for
+    /// standalone services. A container reported with an address outside
+    /// it is still running: its member keeps its record, neither moved nor
+    /// withdrawn. A report with no address inside the subnet changes
+    /// nothing.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
         compute_cidr: Option<&str>,
         observed: Vec<(String, String)>,
     ) -> Result<temps_dns::MemberFollow, NodeError> {
-        let observed = addresses_within_compute_cidr(
-            node_id,
-            compute_cidr,
-            parse_observed_addresses(&observed),
-        );
+        let (observed, unverified) =
+            partition_by_compute_cidr(node_id, compute_cidr, parse_observed_addresses(&observed));
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
-            .follow_member_addresses(Some(node_id), &observed)
+            .follow_member_addresses_with_unverified(Some(node_id), &observed, &unverified)
             .await?)
     }
 
@@ -4454,6 +4467,12 @@ mod tests {
                 "postgres-appdb".to_string(),
                 "10.0.4.12".parse::<std::net::IpAddr>().unwrap()
             )]
+        );
+        // The dropped containers are still named: they were running.
+        let (_, rejected) = super::partition_by_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            rejected,
+            ["postgres-otherdb", "postgres-public", "postgres-v6"]
         );
         // No subnet allocated (or an unreadable one): nothing is trusted.
         assert!(super::addresses_within_compute_cidr(4, None, report()).is_empty());
