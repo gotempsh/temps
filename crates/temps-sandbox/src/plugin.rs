@@ -412,6 +412,14 @@ impl TempsPlugin for SandboxPlugin {
                 sweeper.run().await;
             });
 
+            // Destroy ephemeral sandboxes left stopped past the retention
+            // period; the sweeper above only stops them.
+            if let Some(service) = sandbox_service.clone() {
+                tokio::spawn(async move {
+                    service.run_stopped_sandbox_retention().await;
+                });
+            }
+
             // Keep the hosts an operator asked to keep prepared on the
             // current default image: re-pull after an upgrade changes it and
             // remove the image it replaced. Only hosts with the policy on.

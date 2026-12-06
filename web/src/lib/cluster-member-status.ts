@@ -3,6 +3,7 @@
 
 import type {
   ClusterHealthReportResponse,
+  ClusterMemberHealthResponse,
   ServiceMemberInfo,
 } from '@/api/client'
 
@@ -63,7 +64,10 @@ type Member = Pick<
  * `node-{ordinal}` for clusters created before members registered under
  * their container names.
  */
-function isMemberNode(nodename: string, member: Member): boolean {
+function isMemberNode(
+  nodename: string,
+  member: Pick<Member, 'container_name' | 'ordinal'>
+): boolean {
   return (
     nodename === member.container_name || nodename === `node-${member.ordinal}`
   )
@@ -95,6 +99,15 @@ const EXITED_BADGE: MemberBadge = {
 }
 
 function containerStatus(status: string): MemberBadge {
+  if (status === 'unreachable') {
+    return {
+      label: 'Node lost',
+      variant: 'destructive',
+      title:
+        'The node this member runs on is offline and was failed over. ' +
+        'Remove the member once another node is the primary.',
+    }
+  }
   if (status === EXITED_MEMBER_STATUS) return EXITED_BADGE
   return {
     label: status,
@@ -111,6 +124,137 @@ function containerStatus(status: string): MemberBadge {
 
 function isPrimaryState(state: string | null | undefined): boolean {
   return state === 'primary' || state === 'single'
+}
+
+/** States in which pg_auto_failover lets a node take writes. */
+function isWritableState(state: string | null | undefined): boolean {
+  return isPrimaryState(state) || state === 'wait_primary'
+}
+
+const STALE_REPORT_SECONDS = 30
+
+/** The monitor heard from this node recently and its check passes. */
+function isFreshRow(entry: ClusterMemberHealthResponse): boolean {
+  return (
+    (entry.health ?? 1) === 1 &&
+    (entry.seconds_since_report ?? 0) < STALE_REPORT_SECONDS
+  )
+}
+
+/**
+ * The node the monitor now treats as the primary in place of `entry`: a
+ * stale row still claiming a writable state (pg_auto_failover keeps a lost
+ * node's last report) while exactly one other, fresh row is a writer.
+ * Mirrors the server's removal gate, so a former primary is removable
+ * exactly when the server allows it.
+ */
+function replacingPrimary(
+  entry: ClusterMemberHealthResponse,
+  report: ClusterHealthReportResponse
+): string | undefined {
+  if (!isWritableState(entry.reported_state) || isFreshRow(entry)) {
+    return undefined
+  }
+  const writers = report.members.filter(
+    (candidate) =>
+      candidate.nodename !== entry.nodename &&
+      isFreshRow(candidate) &&
+      isWritableState(candidate.reported_state)
+  )
+  return writers.length === 1 ? writers[0].nodename : undefined
+}
+
+type NodeState = {
+  id: number
+  status: string
+  last_heartbeat?: string | null
+}
+
+/** The server's staleness window (`LOST_NODE_RECOVERY_HEARTBEAT_SECS`). */
+const NODE_HEARTBEAT_STALE_MS = 90_000
+
+/** Statuses an operator sets to move work off a node. */
+const DRAIN_STATUSES = new Set(['draining', 'drained'])
+type QuorumMember = Pick<
+  ServiceMemberInfo,
+  'id' | 'role' | 'status' | 'node_id'
+>
+type RemovalMember = QuorumMember &
+  Pick<ServiceMemberInfo, 'container_name' | 'ordinal'>
+
+/**
+ * The monitor name of the sole fresh writer the monitor reports, as the
+ * server's `healthy_writable_primary_nodename`: nothing while the monitor
+ * cannot be read or more than one row claims to take writes.
+ */
+function confirmedWriter(
+  report: ClusterHealthReportResponse | undefined
+): string | undefined {
+  if (!report || report.monitor_error) return undefined
+  const writers = report.members.filter(
+    (entry) => isFreshRow(entry) && isWritableState(entry.reported_state)
+  )
+  return writers.length === 1 ? writers[0].nodename : undefined
+}
+
+/**
+ * Whether `member` runs on a node the server counts as lost: one that is
+ * offline, no longer exists, or is draining or drained and silent (no
+ * heartbeat within the staleness window; draining changes where work
+ * goes, not whether the node answers). The server decides from the node,
+ * not from the member's `unreachable` mark (which lags a returning node by
+ * a health tick); without the node list (still loading, or no access to
+ * it) the mark is the best signal.
+ */
+export function memberOnLostNode(
+  member: QuorumMember,
+  nodes: ReadonlyArray<NodeState> | undefined,
+  now: number = Date.now()
+): boolean {
+  if (member.node_id == null) return false
+  if (!nodes) return member.status === 'unreachable'
+  const node = nodes.find((candidate) => candidate.id === member.node_id)
+  if (!node || node.status === 'offline') return true
+  if (!DRAIN_STATUSES.has(node.status)) return false
+  const heartbeat = node.last_heartbeat ? Date.parse(node.last_heartbeat) : NaN
+  return Number.isNaN(heartbeat) || now - heartbeat > NODE_HEARTBEAT_STALE_MS
+}
+
+/**
+ * Whether removing `member` would leave the cluster without HA, as the
+ * server decides it: two data members are needed and members already being
+ * removed do not count. A member on a lost node, which protects nothing,
+ * may go as long as one data member stays, but only once the monitor
+ * (`health`, unless its last refresh failed) confirms that another data
+ * member, not itself being removed, is the sole writer: with the monitor unreadable, or no such writer, the
+ * usual floor applies. A member already being removed was admitted before,
+ * so retrying its removal is never refused, as on the server.
+ */
+export function memberRemovalBreaksQuorum(
+  member: RemovalMember,
+  members: ReadonlyArray<RemovalMember>,
+  nodes: ReadonlyArray<NodeState> | undefined,
+  health: ClusterHealthInput | undefined
+): boolean {
+  if (member.role === 'monitor' || member.status === 'removing') return false
+  // A failed refresh keeps the last report, whose rows then never age:
+  // it confirms nothing, as for the member badges.
+  const report = health?.failed ? undefined : health?.report
+  const counted = members.filter(
+    (candidate) =>
+      candidate.role !== 'monitor' &&
+      (candidate.id === member.id || candidate.status !== 'removing')
+  )
+  const writer = confirmedWriter(report)
+  const replaced =
+    writer !== undefined &&
+    counted.some(
+      (candidate) =>
+        candidate.id !== member.id && isMemberNode(writer, candidate)
+    )
+  return memberOnLostNode(member, nodes) && replaced
+    ? counted.length < 2
+    : counted.length <= 2
 }
 
 function roleFromState(state: string): MemberBadge {
@@ -177,6 +321,24 @@ export function describeClusterMember(
   const entry = report?.members.find((candidate) =>
     isMemberNode(candidate.nodename, member)
   )
+
+  const replacedBy =
+    entry && report ? replacingPrimary(entry, report) : undefined
+  if (entry && replacedBy) {
+    return {
+      role: {
+        label: 'former primary',
+        variant: 'outline',
+        title: `The monitor promoted ${replacedBy}; this node has not reported since`,
+      },
+      status: containerRunning
+        ? BUCKET_STATUS[bucketMemberHealth(entry)]
+        : containerStatus(member.status),
+      registered: true,
+      isPrimary: false,
+      confirmedNotPrimary: true,
+    }
+  }
 
   if (entry) {
     return {

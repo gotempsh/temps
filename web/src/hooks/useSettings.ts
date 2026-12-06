@@ -96,16 +96,20 @@ export async function loadLatestSettings(
  * (`useFormBaseRevision`); a form that merges refetches into unsaved edits
  * passes it, so a refetch does not make a save of those edits unconditional.
  * Without it, the revision of the cached read is sent. `onLatestLoaded`
- * runs when the operator loads the latest settings after a refused save.
+ * runs when the operator loads the latest settings after a refused save;
+ * `onLoadLatestStarted` runs as that read starts, so a page can tell whether
+ * the form was edited while it was out.
  */
 export function useUpdateSettings(
   options: {
     baseRevision?: string
+    onLoadLatestStarted?: () => void
     onLatestLoaded?: (latest: PlatformSettings) => void
   } = {}
 ) {
   const queryClient = useQueryClient()
   const loadLatest = async () => {
+    options.onLoadLatestStarted?.()
     try {
       await loadLatestSettings(queryClient, options.onLatestLoaded)
     } catch (error) {

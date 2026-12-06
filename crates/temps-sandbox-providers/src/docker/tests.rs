@@ -3614,12 +3614,19 @@ fn the_proxy_process_sends_internal_names_to_the_internal_proxy_in_every_mode() 
     }
 }
 
-/// Every refusal answers at once (well under 100 ms), the second identical
-/// request included, for both forms of internal name and for any other
-/// `.local` name. A `.local` name used to be looked up: the lookup went to
-/// multicast DNS and waited out its timeout on one of the four threads every
-/// lookup shares, so a few such calls stalled every later request, refusals
-/// included. Here the resolver never answers at all, and is never asked.
+/// Every refusal answers at once, the second identical request included, for
+/// both forms of internal name and for any other `.local` name. A `.local`
+/// name used to be looked up: the lookup went to multicast DNS and waited out
+/// its timeout on one of the four threads every lookup shares, so a few such
+/// calls stalled every later request, refusals included. Here the resolver
+/// never answers at all, and is never asked.
+///
+/// "At once" is measured against the one request that does wait for the
+/// resolver: it is refused at the lookup deadline, so a refusal that waited
+/// for the resolver would take at least as long. Each refusal must take less
+/// than half of that, measured in the same run. A fixed bound (it was 100 ms)
+/// failed on a loaded machine where the proxy process itself was slow to be
+/// scheduled, without anything waiting for the resolver.
 #[test]
 fn refusals_answer_at_once_even_when_the_resolver_never_answers() {
     let never = r#"const dns = { lookup: (host) => {
@@ -3655,21 +3662,26 @@ fn refusals_answer_at_once_even_when_the_resolver_never_answers() {
     ) else {
         return;
     };
+    // The one name that is looked up is refused at the deadline.
+    let (deadline_millis, response) = &run.responses[5];
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        response.contains("did not resolve within 3 seconds"),
+        "{response}"
+    );
+    assert!(
+        (2_900..6_000).contains(deadline_millis),
+        "lookup deadline took {deadline_millis}ms"
+    );
     for (index, (millis, response)) in run.responses.iter().enumerate() {
         if index == 5 {
-            // The one name that is looked up is refused at the deadline.
-            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-            assert!(
-                response.contains("did not resolve within 3 seconds"),
-                "{response}"
-            );
-            assert!(
-                (2_900..6_000).contains(millis),
-                "lookup deadline took {millis}ms"
-            );
             continue;
         }
-        assert!(*millis < 100, "request {index} took {millis}ms: {response}");
+        assert!(
+            millis * 2 < *deadline_millis,
+            "request {index} took {millis}ms, not well under the {deadline_millis}ms \
+             the looked-up name waited for the resolver: {response}"
+        );
     }
     for index in [0, 1, 6, 7, 8] {
         let response = &run.responses[index].1;

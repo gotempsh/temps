@@ -17394,7 +17394,9 @@ export const listEgressRecords = <ThrowOnError extends boolean = false>(options:
 
 /**
  * The operations timeline for a sandbox (lifecycle events only — never
- * shell/exec activity), newest first.
+ * shell/exec activity), newest first. Still readable by its owner after the
+ * sandbox is destroyed, so the last event (`destroyed` or
+ * `destroyed_by_retention`) says why it is gone.
  */
 export const listEvents = <ThrowOnError extends boolean = false>(options: Options<ListEventsData, ThrowOnError>): RequestResult<ListEventsResponses, unknown, ThrowOnError> => (options.client ?? client).get<ListEventsResponses, unknown, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

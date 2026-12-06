@@ -27,10 +27,17 @@ use crate::services::node_service::{
 use crate::services::{DeploymentError, RecoveryPlacement, MAX_REDEPLOY_PLAN_BATCH};
 use crate::DeploymentService;
 
+mod lost_node_services;
 mod pinned_recovery;
+pub use lost_node_services::{
+    mark_services_on_silent_drained_nodes, reconcile_failed_over_node_services,
+    restore_services_on_recovered_nodes,
+};
+mod replica_return;
 use pinned_recovery::{
     blocked_recovery_alarm, failover_alarm_text, unavailable_pins, BlockedRecovery, FailoverSummary,
 };
+pub use replica_return::{restore_recovered_replicas, ReplicaReturnSummary};
 pub use temps_nodes::services::node_health::{
     latest_control_plane_metrics, notify_node_recovered, refresh_control_plane_metrics,
     spawn_node_alarm_recovery,
@@ -52,9 +59,9 @@ const MAX_HEALTH_TICK_GAP_SECS: i64 = 180;
 const MAX_REPLICA_RESTORES_PER_TICK: u64 = 100;
 
 /// How long a queued restoring redeploy has to replace its deployment before
-/// it is queued again. Long enough for a build and rollout; a redeploy still
-/// in flight when it passes is not duplicated (the job processor drops a
-/// recovery of a deployment that already has one in flight).
+/// it is queued again. Long enough for an image pull and rollout; a redeploy
+/// still in flight when it passes is not duplicated (the job processor drops
+/// a recovery of a deployment that already has one in flight).
 const REPLICA_RESTORE_RETRY_SECS: i64 = 600;
 
 /// When the control plane started watching node heartbeats, for the current
@@ -715,12 +722,18 @@ fn effective_failover_after_secs(configured: u64) -> i64 {
 /// idempotent (see [`failover_node`]); stamping first would instead strand the
 /// workloads for the rest of the outage, since only a heartbeat clears the stamp.
 ///
+/// The node's managed services are marked lost too (standalone services
+/// `unavailable`, cluster members `unreachable`), with an alarm naming each;
+/// see [`lost_node_services`]. `external_services` is `None` only where no
+/// service manager is registered.
+///
 /// Returns the node IDs whose failover completed this tick.
 pub async fn failover_due_nodes(
     failover_after_secs: u64,
     watching_since: chrono::DateTime<chrono::Utc>,
     node_service: &NodeService,
     deployment_service: &DeploymentService,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
     alarm_service: Option<&std::sync::Arc<AlarmService>>,
 ) -> Vec<i32> {
     let after_secs = effective_failover_after_secs(failover_after_secs);
@@ -759,9 +772,7 @@ pub async fn failover_due_nodes(
             chrono::Utc::now(),
         )
         .await;
-        if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
-            pass.complete = false;
-        }
+        settle_failover_pass(node, &mut pass, external_services, alarm_service).await;
 
         if record_failover_outcome(node, &pass, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);
@@ -769,6 +780,34 @@ pub async fn failover_due_nodes(
     }
 
     failed_over
+}
+
+/// What a node's failover pass does after its deployments were handled:
+/// mark the node's managed services lost (with their alarms) and raise the
+/// alarms of recoveries it could not queue. Either failing leaves the pass
+/// incomplete, so the node stays unstamped and the next tick retries.
+async fn settle_failover_pass(
+    node: &nodes::Model,
+    pass: &mut FailoverPass,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
+    alarm_service: Option<&std::sync::Arc<AlarmService>>,
+) {
+    if let Some(services) = external_services {
+        if !lost_node_services::mark_lost_node_services(
+            node.id,
+            &node.name,
+            node.last_heartbeat,
+            services,
+            alarm_service,
+        )
+        .await
+        {
+            pass.complete = false;
+        }
+    }
+    if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
+        pass.complete = false;
+    }
 }
 
 /// Raise one alarm per environment failover could not redeploy. Returns
@@ -1257,107 +1296,6 @@ async fn failover_node(
         }
     }
     pass
-}
-
-/// Restore the replica count of deployments whose replicas a failover took
-/// out of routing, once the node they were on sends heartbeats again.
-///
-/// A failover only retires replicas when the environment keeps serving from
-/// other nodes, so nothing else would ever bring the count back: the
-/// environment kept running short until someone redeployed it. For each such
-/// deployment that its environment still serves, this queues the same
-/// recovery redeploy a failover uses (`redeploy_environment_for_failover`),
-/// so the job processor's existing fencing applies: it is dropped when a
-/// newer generation exists or another recovery of the same deployment is
-/// already in flight. The redeploy supersedes the deployment, and the
-/// superseding cleanup then removes the retired replica from its node.
-///
-/// The replicas stay pending until that happens: once queued they are
-/// marked as recovering, and if their deployment is still the serving one
-/// [`REPLICA_RESTORE_RETRY_SECS`] later (the redeploy failed, or was never
-/// started), it is queued again. Only when the deployment is no longer
-/// served are the rows settled to `retired`. Queuing failures are retried
-/// on the next tick. At most [`MAX_REPLICA_RESTORES_PER_TICK`] rows per tick.
-/// Returns how many deployments were queued for a redeploy.
-pub async fn restore_recovered_replicas(
-    node_service: &NodeService,
-    deployment_service: &DeploymentService,
-) -> usize {
-    let retry_queued_before =
-        chrono::Utc::now() - chrono::Duration::seconds(REPLICA_RESTORE_RETRY_SECS);
-    let replicas = match node_service
-        .failed_over_replicas_on_recovered_nodes(MAX_REPLICA_RESTORES_PER_TICK, retry_queued_before)
-        .await
-    {
-        Ok(replicas) => replicas,
-        Err(e) => {
-            tracing::error!(
-                "Failed to query failed-over replicas on recovered nodes: {}",
-                e
-            );
-            return 0;
-        }
-    };
-    if replicas.is_empty() {
-        return 0;
-    }
-
-    let mut queued = 0;
-    for (deployment, group) in group_by_deployment(&replicas) {
-        let rows: Vec<i32> = group.iter().map(|r| r.container_row_id).collect();
-        if !deployment.is_current() {
-            // Replaced (by the restoring redeploy or anything newer): the
-            // replica count is the new deployment's now.
-            if let Err(e) = node_service.settle_failed_over_replicas(&rows).await {
-                tracing::error!(
-                    deployment_id = deployment.deployment_id,
-                    "Failed to settle failed-over replicas of a replaced deployment; retrying \
-                     next health check: {}",
-                    e
-                );
-            }
-            continue;
-        }
-        match deployment_service
-            .redeploy_environment_for_failover(
-                deployment.project_id,
-                deployment.environment_id,
-                deployment.deployment_id,
-            )
-            .await
-        {
-            Ok(()) => {
-                queued += 1;
-                tracing::info!(
-                    project_id = deployment.project_id,
-                    environment_id = deployment.environment_id,
-                    deployment_id = deployment.deployment_id,
-                    node_id = deployment.node_id,
-                    replicas = rows.len(),
-                    "Node recovered: queued a recovery redeploy to restore the replicas a \
-                     failover took out of routing"
-                );
-                if let Err(e) = node_service.mark_failed_over_recovery_queued(&rows).await {
-                    tracing::error!(
-                        deployment_id = deployment.deployment_id,
-                        "Failed to record the queued replica restore; the next health check \
-                         repeats it, which the recovery redeploy fencing absorbs: {}",
-                        e
-                    );
-                }
-            }
-            Err(e) => tracing::error!(
-                project_id = deployment.project_id,
-                environment_id = deployment.environment_id,
-                deployment_id = deployment.deployment_id,
-                node_id = deployment.node_id,
-                "Node recovered, but restoring its failed-over replicas could not be queued; \
-                 retrying next health check: {}",
-                e
-            ),
-        }
-    }
-    queued
 }
 
 /// `replicas` grouped by deployment, in first-seen order. The first row of

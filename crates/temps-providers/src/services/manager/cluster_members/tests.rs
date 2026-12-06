@@ -328,6 +328,7 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
 fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     let health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -335,7 +336,7 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     };
 
     assert!(
-        ExternalServiceManager::primary_member_from_health(&health, "orders-2"),
+        ExternalServiceManager::primary_member_from_health(&health, &["orders-2".to_string()]),
         "a member reported as wait_primary must be treated as the live primary"
     );
 
@@ -343,6 +344,7 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     // and a name absent from the health report must never match.
     let secondary_health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -350,12 +352,61 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     };
     assert!(!ExternalServiceManager::primary_member_from_health(
         &secondary_health,
-        "orders-3"
+        &["orders-3".to_string()]
     ));
     assert!(!ExternalServiceManager::primary_member_from_health(
         &health,
-        "orders-does-not-exist"
+        &["orders-does-not-exist".to_string()]
     ));
+}
+
+/// F-ha-6: after a node with the primary was lost, the monitor promoted the
+/// standby, but the dead node's row still reads `primary`. The removal gate
+/// follows the monitor: the dead former primary is removable, the promoted
+/// node is not. Removing it also frees its node for removal.
+#[test]
+fn primary_member_from_health_allows_removing_a_failed_over_former_primary() {
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    dead.goal_state = "demoted".to_string();
+    let report = health_report(vec![
+        dead,
+        cluster_member_health("orders-2", "wait_primary"),
+    ]);
+
+    assert!(
+        !ExternalServiceManager::primary_member_from_health(&report, &["orders-1".to_string()]),
+        "a former primary the monitor replaced must be removable"
+    );
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&report, &["orders-2".to_string()]),
+        "the promoted node is the primary"
+    );
+}
+
+/// The safety side: while the monitor reports a member as primary and its
+/// node is reachable (a fresh row), or no other node is a trustworthy
+/// primary, the member stays protected.
+#[test]
+fn primary_member_from_health_keeps_a_reachable_or_sole_primary_protected() {
+    let reachable = health_report(vec![
+        cluster_member_health("orders-1", "primary"),
+        cluster_member_health("orders-2", "secondary"),
+    ]);
+    assert!(ExternalServiceManager::primary_member_from_health(
+        &reachable,
+        &["orders-1".to_string()]
+    ));
+
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    let outage = health_report(vec![dead, cluster_member_health("orders-2", "secondary")]);
+    assert!(
+        ExternalServiceManager::primary_member_from_health(&outage, &["orders-1".to_string()]),
+        "with no promoted replacement the last primary must not be removable"
+    );
 }
 
 #[tokio::test]
@@ -1236,4 +1287,84 @@ async fn a_member_exec_gives_up_busy_and_never_retries_other_errors() {
         Err(ExternalServiceError::InternalError { .. })
     ));
     assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// CodeRabbit on #2287: a cluster registered before members were named
+/// after their containers knows them as `node-{ordinal}`. The primary guard
+/// checks that name too, so a reachable legacy primary is never removable.
+#[test]
+fn the_primary_guard_knows_a_member_by_its_legacy_monitor_name() {
+    let health = ClusterHealthReport {
+        configured_standbys: 1,
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: None,
+        members: vec![
+            cluster_member_health("node-1", "primary"),
+            cluster_member_health("node-2", "secondary"),
+        ],
+        down_members: Vec::new(),
+    };
+    let mut member = cluster_member(1, "replica", "running");
+    member.container_name = "postgres-orders-1".to_string();
+    member.ordinal = 1;
+    assert!(ExternalServiceManager::member_is_primary_in(
+        &health, &member
+    ));
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(&health, &monitor_names(&member)),
+        None
+    );
+}
+
+/// Greptile and CodeRabbit on #2287: a lost member may go with one data
+/// member left only once the monitor confirms another primary. With the
+/// monitor unreadable the stored role (`replica` for every data member)
+/// cannot tell, so nothing is confirmed.
+#[test]
+fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
+    let names = ["orders-1".to_string(), "node-1".to_string()];
+    let mut dead = cluster_member_health("orders-1", "primary");
+    dead.health = 0;
+    dead.seconds_since_report = 600;
+    let promoted = cluster_member_health("orders-2", "wait_primary");
+    let report = |members, monitor_error: Option<String>| ClusterHealthReport {
+        configured_standbys: 1,
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error,
+        members,
+        down_members: Vec::new(),
+    };
+
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![dead.clone(), promoted.clone()], None),
+            &names
+        ),
+        Some("orders-2")
+    );
+    assert!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![], Some("connection refused".to_string())),
+            &names
+        )
+        .is_none(),
+        "an unreadable monitor confirms nothing"
+    );
+    assert!(
+        ExternalServiceManager::confirmed_replacement(&report(vec![dead.clone()], None), &names)
+            .is_none(),
+        "no other writer: the lost member may be the last primary"
+    );
+    let mut second = cluster_member_health("orders-3", "primary");
+    second.nodename = "orders-3".to_string();
+    assert!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![dead, promoted, second], None),
+            &names
+        )
+        .is_none(),
+        "two writers are ambiguous"
+    );
 }

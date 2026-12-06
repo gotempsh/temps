@@ -46,8 +46,10 @@ Behavioural differences, and only these:
 |---|---|---|
 | Sweeper on idle | stop | stop (identical) |
 | Access while stopped | `409 InvalidState` | transparent wake, then proceed |
-| Auto-destroy | never (today) | never, and this is now a contract |
+| Auto-destroy | after `agent_sandbox.stopped_sandbox_retention_days` stopped (default 7, `0` = never; see note) | never, and this is now a contract |
 | Surfaced in UI | Sandboxes list | Sandboxes list, workspace-flagged |
+
+> **Amended (2026-12).** A stopped ephemeral sandbox can only be resumed, never used, so one nobody resumes held its container, volume and work directory forever. Ephemeral sandboxes stopped for longer than the retention period are now destroyed (`services/sandbox_service/retention.rs`). Workspaces, AI application workspaces and agent-run sandboxes are excluded. The period is never counted from before the upgrade that introduced it (a one-row `sandbox_retention_clock` records when that migration ran), so sandboxes stopped long before get one full period's notice. Each sandbox response carries `retention_destroys_at`, shown on the sandbox page, and a retention destroy records `destroyed_by_retention` rather than `destroyed`.
 
 Note what is *not* different: workspaces are still swept, still bounded by the same idle window, still hold the same resource limits. A workspace is not a licence to pin RAM.
 

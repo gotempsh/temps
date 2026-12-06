@@ -14,7 +14,7 @@ pub(super) fn docker_network_matches_policy(
     let managed_sandbox_data_network = network
         .labels
         .as_ref()
-        .and_then(|labels| labels.get("sh.temps.sandbox-data-network"))
+        .and_then(|labels| labels.get(SANDBOX_DATA_NETWORK_LABEL))
         .is_some_and(|value| value == "true");
     network.enable_ipv6 == Some(false)
         && network.internal == Some(internal)

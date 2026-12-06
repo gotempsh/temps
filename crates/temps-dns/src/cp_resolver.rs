@@ -191,15 +191,21 @@ fn serving_now(slot: Option<&OverlayDnsSlot>, listen_gateway: IpAddr) -> Option<
 
 /// The zone the control-plane resolver serves: environment names narrowed
 /// to its own proxy while `serving` is its gateway, and the workers'
-/// addresses otherwise (ADR-104 D9).
+/// addresses otherwise, leaving out the `silent` ones while another worker
+/// has the name (ADR-104 D9).
 fn control_plane_view(
     records: Vec<service_endpoints::Model>,
     serving: Option<IpAddr>,
+    silent: &[i32],
 ) -> Vec<ZoneRecord> {
-    scope_internal_names(records, ResolverScope::ControlPlane { gateway: serving })
-        .into_iter()
-        .map(to_zone_record)
-        .collect()
+    scope_internal_names(
+        records,
+        ResolverScope::ControlPlane { gateway: serving },
+        silent,
+    )
+    .into_iter()
+    .map(to_zone_record)
+    .collect()
 }
 
 async fn start_resolver(
@@ -238,9 +244,13 @@ async fn start_resolver(
     // Keep ownership with the caller so gateway reconciliation can shut down
     // both the feeder and the bound DNS listener.
     let feeder = tokio::spawn(async move {
-        // What the zone was last built from: the registry generation and
-        // the gateway the proxy served. Either changing rebuilds it.
-        let mut applied: Option<(i64, Option<IpAddr>)> = None;
+        // What the zone was last built from: the registry generation, the
+        // gateway the proxy served and the workers that stopped sending
+        // heartbeats. Any changing rebuilds it.
+        let mut applied: Option<(i64, Option<IpAddr>, Vec<i32>)> = None;
+        // The last silent set read, kept while the database is unreachable.
+        let mut silent: Vec<i32> = Vec::new();
+        let watching_since = temps_core::node_liveness::process_watching_since();
         // The last zone read, so a change of serving gateway is applied
         // while the database is unreachable too.
         let mut last_read: Option<(i64, Vec<service_endpoints::Model>)> = None;
@@ -255,13 +265,23 @@ async fn start_resolver(
                     );
                 }
             }
+            match registry.silent_worker_ids(watching_since).await {
+                Ok(read) => silent = read,
+                Err(e) => warn!(
+                    error = %e,
+                    "could not read which workers stopped sending heartbeats; keeping the last set read"
+                ),
+            }
             if let Some((generation, records)) = &last_read {
-                let built_from = (*generation, serving);
-                if applied != Some(built_from) {
+                let built_from = (*generation, serving, silent.clone());
+                if applied.as_ref() != Some(&built_from) {
                     // The control plane's containers get its own internal
                     // proxy for environment names while it serves (ADR-104
                     // D9, D10).
-                    zone.replace(*generation, control_plane_view(records.clone(), serving));
+                    zone.replace(
+                        *generation,
+                        control_plane_view(records.clone(), serving, &silent),
+                    );
                     applied = Some(built_from);
                 }
             }
@@ -317,11 +337,11 @@ mod tests {
             ]
         };
         assert_eq!(
-            addresses(&control_plane_view(zone(), Some(gateway))),
+            addresses(&control_plane_view(zone(), Some(gateway), &[])),
             ["172.20.0.1"]
         );
         assert_eq!(
-            addresses(&control_plane_view(zone(), None)),
+            addresses(&control_plane_view(zone(), None, &[])),
             ["172.20.0.1", "10.206.0.1"]
         );
     }
@@ -404,11 +424,11 @@ mod tests {
             ]
         };
         assert_eq!(
-            addresses(&control_plane_view(zone(), Some(gateway))),
+            addresses(&control_plane_view(zone(), Some(gateway), &[])),
             ["172.30.0.1"]
         );
         assert_eq!(
-            addresses(&control_plane_view(zone(), None)),
+            addresses(&control_plane_view(zone(), None, &[])),
             ["10.206.0.1", "10.206.1.1"]
         );
     }

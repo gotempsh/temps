@@ -741,8 +741,8 @@ pub enum ServingContainers {
 
 /// How long a node may go without a heartbeat before the control plane
 /// treats it as unreachable. The health check marks an `active` node
-/// `offline` after this long.
-pub const NODE_HEARTBEAT_STALE_SECS: i64 = 90;
+/// `offline` after this long. Shared with the proxy and the DNS publisher.
+pub use temps_core::node_liveness::NODE_HEARTBEAT_STALE_SECS;
 
 /// Environments listed by name when a removal reports the ones serving from
 /// a node; the rest are counted.
@@ -4021,7 +4021,12 @@ impl NodeService {
     /// restored, and those whose restoring redeploy was queued before
     /// `retry_queued_before` without replacing their deployment yet. At most
     /// `limit` rows, least recently handled first, so a pass is bounded
-    /// however many accumulated.
+    /// however many accumulated. A node that still has a managed service
+    /// marked `unavailable` or a cluster member marked `unreachable` (by the
+    /// lost-node handling, whose restore has not run or failed) waits: a
+    /// redeploy reads the running cluster members, so queued now it would
+    /// leave the returning member out of its connection settings. Its
+    /// replicas stay pending and are selected once the restore commits.
     pub async fn failed_over_replicas_on_recovered_nodes(
         &self,
         limit: u64,
@@ -4055,6 +4060,14 @@ impl NodeService {
                     ),
             )
             .filter(nodes::Column::Status.eq("active"))
+            .filter(Expr::cust(
+                "NOT EXISTS (SELECT 1 FROM external_services \
+                 WHERE external_services.node_id = nodes.id \
+                 AND external_services.status = 'unavailable') \
+                 AND NOT EXISTS (SELECT 1 FROM service_members \
+                 WHERE service_members.node_id = nodes.id \
+                 AND service_members.status = 'unreachable')",
+            ))
             .order_by_asc(deployment_containers::Column::DeletedAt)
             .order_by_asc(deployment_containers::Column::Id)
             .limit(limit)
@@ -4091,6 +4104,34 @@ impl NodeService {
                 deployment_containers::Column::Status,
                 Expr::value(CONTAINER_STATUS_FAILED_OVER_RECOVERING),
             )
+            .col_expr(
+                deployment_containers::Column::DeletedAt,
+                Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(deployment_containers::Column::Id.is_in(container_row_ids.to_vec()))
+            .filter(deployment_containers::Column::Status.is_in([
+                CONTAINER_STATUS_FAILED_OVER,
+                CONTAINER_STATUS_FAILED_OVER_RECOVERING,
+            ]))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(result.rows_affected)
+    }
+
+    /// Move the failed-over replicas `container_row_ids` behind the others
+    /// in [`Self::failed_over_replicas_on_recovered_nodes`]: their node could
+    /// not be asked about them this pass, and they must not keep the rows of
+    /// other recovered nodes out of every bounded pass. Their status is
+    /// unchanged; their `deleted_at` (when they were last handled while out
+    /// of routing) is stamped now.
+    pub async fn defer_failed_over_replicas(
+        &self,
+        container_row_ids: &[i32],
+    ) -> Result<u64, NodeError> {
+        if container_row_ids.is_empty() {
+            return Ok(0);
+        }
+        let result = deployment_containers::Entity::update_many()
             .col_expr(
                 deployment_containers::Column::DeletedAt,
                 Expr::value(Some(chrono::Utc::now())),
@@ -9168,6 +9209,44 @@ mod tests {
         );
     }
 
+    /// A replica whose node could not be asked is moved behind the others
+    /// (its `deleted_at` stamped) without leaving the pending statuses.
+    #[tokio::test]
+    async fn test_deferred_replicas_keep_their_status_and_move_behind() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 2,
+                }])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        assert_eq!(service.defer_failed_over_replicas(&[]).await.unwrap(), 0);
+        assert_eq!(
+            service.defer_failed_over_replicas(&[3, 4]).await.unwrap(),
+            2
+        );
+        drop(service);
+
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("db still has owners"));
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "an empty defer issues no statement");
+        let update = &log[0].statements()[0];
+        assert!(
+            update.sql.contains(r#"SET "deleted_at" ="#),
+            "{}",
+            update.sql
+        );
+        assert!(!update.sql.contains(r#""status" ="#), "{}", update.sql);
+        let values = format!("{:?}", update.values);
+        assert!(values.contains(CONTAINER_STATUS_FAILED_OVER), "{values}");
+        assert!(
+            values.contains(CONTAINER_STATUS_FAILED_OVER_RECOVERING),
+            "{values}"
+        );
+    }
+
     #[tokio::test]
     async fn test_failed_over_replicas_are_found_only_on_active_nodes_and_settled_once() {
         let db = Arc::new(
@@ -9202,6 +9281,19 @@ mod tests {
         let select_values = format!("{:?}", select.values);
         assert!(select_values.contains("failed_over"), "{select_values}");
         assert!(select_values.contains("active"), "{select_values}");
+        // CodeRabbit on #2287: a node whose lost managed services or cluster
+        // members are not restored yet waits, so the redeploy sees them.
+        assert!(
+            select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM external_services WHERE external_services.node_id = \
+                 nodes.id AND external_services.status = 'unavailable')"
+            ) && select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM service_members WHERE service_members.node_id = \
+                 nodes.id AND service_members.status = 'unreachable')"
+            ),
+            "{}",
+            select.sql
+        );
         let update = &log[1].statements()[0];
         let update_values = format!("{:?}", update.values);
         // Only rows still `failed_over` become `retired`.
