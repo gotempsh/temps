@@ -1157,6 +1157,58 @@ mod docker {
         assert_eq!(service.claim_token, Some(new_token));
     }
 
+    /// Greptile on #2293: a takeover found after earlier members changed
+    /// was reported with "none" done, and the claim was handled as if
+    /// nothing had changed. The error names the members already started,
+    /// no further member is started, and the new holder keeps the cluster.
+    #[tokio::test]
+    async fn a_start_taken_over_between_members_reports_what_it_did() {
+        use sea_orm::ConnectionTrait;
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("between");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        // Another action takes the cluster over as soon as the first member
+        // is recorded running.
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION take_over_cluster() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.status = 'running' THEN \
+                 UPDATE external_services SET claim_token = gen_random_uuid() \
+                 WHERE id = NEW.service_id; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER take_over_cluster AFTER UPDATE ON service_members \
+                 FOR EACH ROW EXECUTE FUNCTION take_over_cluster();",
+            )
+            .await
+            .unwrap();
+
+        let error = manager
+            .drive_claimed_cluster(service, claim)
+            .await
+            .expect_err("the Start was taken over");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimTakenOver { service_id: id, done, .. }
+                    if *id == service_id && done == &monitor
+            ),
+            "{error:?}"
+        );
+        assert!(is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting", "left to the new holder");
+        assert_ne!(service.claim_token, Some(claim.token()));
+        manager.stop_role_reconciler(service_id).await;
+    }
+
     /// CodeRabbit on #2293: a refresh that failed (the database write, not
     /// a takeover) was only logged, and the Start went on to its next
     /// member without knowing whether it still held the cluster. It stops.
@@ -1187,7 +1239,7 @@ mod docker {
             .unwrap();
 
         let error = manager
-            .drive_cluster_members(&service, &claim)
+            .drive_claimed_cluster(service, claim)
             .await
             .expect_err("the Start cannot confirm its claim");
         assert!(
@@ -1200,6 +1252,11 @@ mod docker {
         );
         assert!(!is_running(&containers, &monitor).await);
         assert!(!is_running(&containers, &primary).await);
+        // Greptile on #2293: the claim is not released to the previous
+        // status as if nothing had changed; it is left for stale recovery.
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(claim.token()));
     }
 
     /// CodeRabbit on #2293: a Start taken over after its last member had its

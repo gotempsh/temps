@@ -631,6 +631,18 @@ impl ExternalServiceManager {
         let service_id = service.id;
         let action = claim.action;
         let outcome = self.drive_cluster_members(&service, &claim).await;
+        // Taken over, or ownership unknown, possibly after some members
+        // changed: neither is "nothing changed", so the claim is not
+        // released to the previous status. A new holder decides the
+        // cluster; an unconfirmed claim is left to go stale, and stale
+        // recovery finishes a Start (or the operator a Stop).
+        if let Err(
+            lost @ (ExternalServiceError::ClusterClaimTakenOver { .. }
+            | ExternalServiceError::ClusterClaimUnconfirmed { .. }),
+        ) = outcome
+        {
+            return Err(lost);
+        }
 
         let previous = cluster_status_before_claim(&service.status);
         let (status, error_message) = match &outcome {
