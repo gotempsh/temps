@@ -624,6 +624,10 @@ async fn run(
     // Started after first successful bootstrap. Held here (not dropped)
     // so the resolver tasks stay alive for the lifetime of the agent.
     let mut _resolver_handle: Option<DnsResolverHandle> = None;
+    // The node's standby resolver, which answers containers' DNS while this
+    // agent is down. Armed once the resolver above answers; dropped with
+    // this loop, which is what hands DNS to it.
+    let dns_standby = crate::dns_standby::start_link(&config.dns_data_dir, dns_policy.clone());
 
     // The inputs of the last container route sweep, which a stranded
     // container scan repeats for the containers it started.
@@ -640,6 +644,7 @@ async fn run(
         dns_health: &dns_health,
         dns_policy: &dns_policy,
         agent_dns: &agent_dns,
+        dns_standby: &dns_standby,
     };
 
     let mesh_url = format!(
@@ -2369,6 +2374,7 @@ struct SharedSlots<'a> {
     dns_health: &'a SharedDnsHealth,
     dns_policy: &'a DnsPolicySlot,
     agent_dns: &'a crate::dns_report::SharedAgentDns,
+    dns_standby: &'a temps_node_dns::standby::StandbyLink,
 }
 
 async fn apply(
@@ -2711,9 +2717,12 @@ async fn reconcile_resolver(
         dns_health,
         dns_policy,
         agent_dns,
+        dns_standby,
         ..
     } = *slots;
     if !cluster_dns_enabled {
+        // No resolver, so no standby either.
+        dns_standby.retire();
         if let Some(handle) = resolver.take() {
             info!(
                 "cluster DNS resolver disabled (AppSettings.cluster_dns.enabled=false from \
@@ -2738,6 +2747,12 @@ async fn reconcile_resolver(
             // timeout per lookup.
             let answering = resolver_answers(bridge_address).await;
             publish_resolver_address(overlay_bridge_address, answering.then_some(bridge_address));
+            // The standby answers whenever this resolver does not.
+            if answering {
+                dns_standby.arm(handle.standby_config(), handle.liveness());
+            } else {
+                dns_standby.detach();
+            }
             let probe_error = (!answering).then(|| {
                 format!(
                     "resolver on {bridge_address}:53 is running but did not answer its readiness probe"
@@ -2796,7 +2811,13 @@ async fn reconcile_resolver(
             // resolver actually answers, never merely because it started.
             if resolver_answers(bridge_address).await {
                 publish_resolver_address(overlay_bridge_address, Some(bridge_address));
+                // Only now does a standby that answered while the agent was
+                // down stand back; a first start launches one.
+                if let Some(handle) = resolver.as_ref() {
+                    dns_standby.arm(handle.standby_config(), handle.liveness());
+                }
             } else {
+                dns_standby.detach();
                 publish_resolver_address(overlay_bridge_address, None);
                 start_error = Some(format!(
                     "resolver on {bridge_address}:53 started but did not answer its readiness probe"
@@ -2821,6 +2842,8 @@ async fn reconcile_resolver(
             if let Ok(mut slot) = overlay_bridge_address.write() {
                 *slot = None;
             }
+            // The standby, if one was ever armed, answers meanwhile.
+            dns_standby.detach();
             start_error = Some(e.to_string());
         }
     }
@@ -2838,9 +2861,12 @@ async fn reconcile_resolver(
     publish_dns_health(dns_health, running, status.as_ref(), start_error);
 }
 
-/// Whether the resolver on `bridge_address` answers its readiness marker.
+/// Whether this agent's own resolver on `bridge_address` answers its
+/// readiness marker. Not the node's standby, which may share the address:
+/// handing DNS back to the agent on the standby's answer would leave the
+/// address silent if the agent's resolver does not answer.
 async fn resolver_answers(bridge_address: IpAddr) -> bool {
-    temps_node_dns::probe::probe_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
+    temps_node_dns::probe::probe_agent_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
 }
 
 /// Set (or clear) the resolver address handed to new containers.

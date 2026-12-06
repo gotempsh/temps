@@ -113,6 +113,16 @@ pub struct Model {
     pub healthcheck_start_period_secs: Option<i32>,
     pub healthcheck_timeout_secs: Option<i32>,
     pub healthcheck_retries: Option<i32>,
+    /// The identity of the lifecycle claim (`stopping`, `starting`,
+    /// `restarting`) the cluster is held by: a fresh value per claim or
+    /// takeover, NULL when nobody holds it. A holder writes only while the
+    /// row carries its own token. Added by
+    /// `m20261205_000002_add_external_services_claim_token`.
+    pub claim_token: Option<Uuid>,
+    /// When the claim's holder last refreshed it; a claim is judged
+    /// abandoned by this, not by `updated_at`. NULL with no claim, or for
+    /// one taken by a binary older than this column.
+    pub claim_heartbeat_at: Option<DBDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

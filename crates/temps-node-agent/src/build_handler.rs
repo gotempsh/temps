@@ -1056,6 +1056,7 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: remote.clone(),
@@ -1241,6 +1242,7 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: remote_for_containers,
@@ -1391,6 +1393,7 @@ mod tests {
                 node_name: "worker-1".to_string(),
             })))
             .with_state(Arc::new(AgentState {
+                lifecycle_fence: Default::default(),
                 container_deployer: remote,
                 image_builder: Arc::new(RecordingBuilder::default()),
                 docker: None,
@@ -1507,6 +1510,7 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: container,
@@ -1728,6 +1732,7 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: remote,
@@ -1868,6 +1873,7 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: remote,
@@ -2068,6 +2074,7 @@ mod tests {
         ));
         let platform = builder.ensure_platform_discovered().await.unwrap();
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: Arc::new(

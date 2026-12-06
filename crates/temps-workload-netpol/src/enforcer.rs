@@ -881,6 +881,10 @@ impl NodeEnforcer {
         }
         if slot.open.is_none() && !slot.pin_dir.exists() {
             slot.applied = Some((NodeMode::Off, 0));
+            // Nothing to undo, but the DNS view is published like every
+            // other first pass does: until then the slot holds whatever it
+            // started with, which a node's standby resolver waits on.
+            self.dns.store(Arc::new(DnsPolicy::open()));
             return Ok(PassOutcome::Off);
         }
         let datapath = open_slot(slot)?;
@@ -2860,6 +2864,30 @@ mod tests {
         assert_eq!(record.lock().unwrap().modes, vec![NodeMode::Off]);
         assert_eq!(h.enforcer.reconcile().await.unwrap(), PassOutcome::Off);
         assert_eq!(record.lock().unwrap().modes.len(), 1);
+    }
+
+    /// The first pass of a process publishes the DNS view in `off` too,
+    /// with either backend: the slot it was given may hold a placeholder
+    /// that a node's standby resolver waits on until a pass stores one.
+    #[tokio::test]
+    async fn a_first_off_pass_publishes_the_open_dns_view() {
+        for datapath in [false, true] {
+            let h = harness(NodeMode::Off);
+            let mut h = if datapath {
+                with_datapath(h, NO_PINS).0
+            } else {
+                h
+            };
+            let placeholder = Arc::new(DnsPolicy::open());
+            h.dns.store(placeholder.clone());
+            assert_eq!(h.enforcer.reconcile().await.unwrap(), PassOutcome::Off);
+            let published = h.dns.load_full();
+            assert!(
+                !Arc::ptr_eq(&published, &placeholder),
+                "datapath={datapath}: the first pass stores its own view"
+            );
+            assert_eq!(published.restricted_sources(), 0, "datapath={datapath}");
+        }
     }
 
     #[tokio::test]

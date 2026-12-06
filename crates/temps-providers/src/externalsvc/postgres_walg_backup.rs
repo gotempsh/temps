@@ -170,6 +170,16 @@ pub enum WalgBaseBackupError {
         service: String,
         reason: String,
     },
+    #[error(
+        "WAL-G in '{container}' (service {service_id}) cannot reach the S3 store: {detail}. Not \
+         retried: fix the S3 source's endpoint, or the network between the service's node and \
+         the store, and run the backup again"
+    )]
+    StoreUnreachable {
+        service_id: i32,
+        container: String,
+        detail: String,
+    },
 }
 
 impl WalgBaseBackupError {
@@ -177,7 +187,9 @@ impl WalgBaseBackupError {
     /// a recreate the guard refuses because of the container's storage.
     pub fn is_refusal(&self) -> bool {
         match self {
-            Self::RestartNotConfirmed { .. } | Self::Target { .. } => true,
+            Self::RestartNotConfirmed { .. }
+            | Self::Target { .. }
+            | Self::StoreUnreachable { .. } => true,
             Self::Archiving { source, .. } => match source.as_ref() {
                 EngineError::RecreateGuard(guard) => guard.is_refusal(),
                 // The container cannot connect to the archive target: a
