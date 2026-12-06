@@ -182,8 +182,10 @@ impl GroupWorkflowService {
     ///
     /// Groups already resolved, and groups merged into another, are left
     /// alone; numbers that name no group are ignored. Each resolved group
-    /// gets a `resolved_by_commit` activity entry with the commit. At most
-    /// four statements whatever the push holds, the writes in one
+    /// gets a `resolved_by_commit` activity entry with the commit, and each
+    /// fix commit is registered as a release, so a later release can be
+    /// ordered against it even before the fix release reports an event. At
+    /// most five statements whatever the push holds, the writes in one
     /// transaction.
     pub async fn resolve_from_commits(
         &self,
@@ -249,6 +251,10 @@ impl GroupWorkflowService {
         }
         let group_ids: Vec<i32> = resolved.iter().map(|r| r.group_id).collect();
         clear_ignore_users_many(&tx, &group_ids).await?;
+        // Without the release row, no newer release compares against the
+        // fix and the group would never reopen.
+        let fix_releases: Vec<String> = resolved.iter().map(|r| r.commit.clone()).collect();
+        super::next_release::register_releases(&tx, project_id, &fix_releases).await?;
         let details = resolved
             .iter()
             .map(|r| {

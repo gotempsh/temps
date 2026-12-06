@@ -102,6 +102,31 @@ pub(crate) async fn register_release<C: ConnectionTrait>(
     Ok(())
 }
 
+/// [`register_release`] for several versions at once, in one statement.
+pub(crate) async fn register_releases<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    versions: &[String],
+) -> Result<(), ErrorTrackingError> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at, deployment_id) \
+         SELECT $1, v.version, COALESCE(d.created_at, NOW()), NOW(), d.id \
+         FROM (SELECT DISTINCT version FROM unnest($2::text[]) AS u(version)) v \
+         LEFT JOIN LATERAL ( \
+             SELECT id, created_at FROM deployments \
+             WHERE project_id = $1 AND commit_sha = v.version \
+             ORDER BY created_at, id LIMIT 1) d ON TRUE \
+         ON CONFLICT (project_id, version) DO NOTHING",
+        [project_id.into(), versions.to_vec().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The newest release of a project, after registering the commit SHAs of its
 /// recent deployments that became ready. A group resolved in the next release
 /// stays resolved for events from this release and older ones.

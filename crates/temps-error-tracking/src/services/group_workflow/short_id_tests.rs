@@ -306,3 +306,56 @@ async fn the_list_and_the_detail_show_the_short_id_and_search_finds_it() {
     assert_eq!(groups[0].id, first);
     assert_eq!(groups[0].short_id, Some(format_short_id(&slug, 1)));
 }
+
+#[tokio::test]
+async fn a_newer_release_reopens_a_group_resolved_by_a_commit_that_never_reported() {
+    let test_db = test_db!("resolved by commit, reopened by a newer release");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    let id = ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("old111")))
+        .await
+        .expect("ingest from the old release");
+    let number = group(db.as_ref(), id)
+        .await
+        .short_id_number
+        .expect("numbered");
+    let short = format_short_id(&slug(db.as_ref(), project).await, number);
+    GroupWorkflowService::new(db.clone())
+        .resolve_from_commits(
+            project,
+            Some("main"),
+            &[commit("fix222", &format!("Fixes {short}"))],
+        )
+        .await
+        .expect("resolve from the push");
+    // The fix commit is a release now, though no event came from it.
+    let registered = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_releases WHERE project_id = $1 AND version = 'fix222'",
+            [project.into()],
+        ))
+        .await
+        .expect("query")
+        .expect("row")
+        .try_get::<i64>("", "n")
+        .expect("n");
+    assert_eq!(registered, 1);
+
+    // An older release keeps it resolved.
+    ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("old111")))
+        .await
+        .expect("ingest from the old release");
+    assert_eq!(status_of(db.as_ref(), id).await, "resolved");
+
+    // A release after the fix reports the error, while the fix release
+    // itself never did: a regression.
+    ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("new333")))
+        .await
+        .expect("ingest from a newer release");
+    assert_eq!(status_of(db.as_ref(), id).await, "unresolved");
+}
