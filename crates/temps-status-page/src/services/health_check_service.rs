@@ -305,10 +305,43 @@ async fn public_probe_target(url: &str) -> Result<PublicProbeTarget, StatusPageE
     pinned_public_client(url, Duration::from_secs(30), "Temps-Status-Monitor/1.0").await
 }
 
-fn should_route_probe_locally(is_managed: bool, uses_external_url: bool) -> bool {
-    is_managed && !uses_external_url
+/// The URL a managed monitor asks this machine's own proxy for: the
+/// environment's generated host over plain HTTP, whatever scheme and port
+/// `generated_url` gives visitors.
+///
+/// A managed monitor answers "does the app answer?", so nothing a visitor
+/// needs to get in may decide it: not the console URL the generated address
+/// copies its scheme and port from, not DNS, not a certificate, not a CDN.
+/// Whether visitors can get in is reachability's question (ADR 064), shown
+/// beside this one.
+fn managed_probe_base(generated_url: &str) -> Result<String, StatusPageError> {
+    let url = reqwest::Url::parse(generated_url).map_err(|error| {
+        StatusPageError::InvalidRequest(format!(
+            "Generated deployment URL '{generated_url}' is invalid: {error}"
+        ))
+    })?;
+    let host = url.host_str().ok_or_else(|| {
+        StatusPageError::InvalidRequest(format!(
+            "Generated deployment URL '{generated_url}' has no hostname"
+        ))
+    })?;
+    Ok(format!("http://{host}"))
 }
 
+/// Whether a managed monitor asks this machine's own proxy, which is the rule,
+/// rather than the address visitors use.
+///
+/// The exception is an app whose containers run on a worker and that has a
+/// public address: a control plane that cannot route to that worker would
+/// call a healthy app Down, so it keeps asking at the address as before.
+/// (Without an address, the worker's own runtime health answers: ADR-096.)
+fn managed_probes_locally(is_managed: bool, on_worker: bool, has_public_primary: bool) -> bool {
+    is_managed && !(on_worker && has_public_primary)
+}
+
+/// The listener a probe through the local proxy uses when it is not a managed
+/// one: the one its URL's scheme names. A managed probe never asks; it starts
+/// at the HTTP listener.
 fn local_listener_for_url<'a>(
     logical_url: &str,
     http_listener: &'a str,
@@ -1358,9 +1391,9 @@ impl HealthCheckService {
         };
 
         // ADR-096: without configured ingress, remote workloads use their
-        // existing worker runtime observations. Local installations retain
-        // proxy checks. A broken configured route or uncertain address lookup
-        // still uses the external monitor, so runtime success cannot hide it.
+        // existing worker runtime observations. Everything this machine runs
+        // is asked through its own proxy, so a broken route cannot make it
+        // Down; reachability (ADR-064) announces the route instead.
         let address = match &addresses {
             Some(addresses) => match addresses.address(environment.project_id, env_id).await {
                 Ok(address) => Some(address),
@@ -1379,7 +1412,8 @@ impl HealthCheckService {
         let no_address = address
             .as_ref()
             .is_some_and(EnvironmentAddress::has_no_address);
-        let has_worker = if no_address {
+        let primary_url = primary_probe_url(address.as_ref());
+        let has_worker = if no_address || (monitor.is_managed && primary_url.is_some()) {
             deployment_containers::Entity::find()
                 .filter(deployment_containers::Column::DeploymentId.eq(current_deployment_id))
                 .filter(deployment_containers::Column::DeletedAt.is_null())
@@ -1446,22 +1480,34 @@ impl HealthCheckService {
                 })?;
             return Ok(());
         }
-        let primary_url = primary_probe_url(address.as_ref());
         let accepted = stored_accepted_statuses(monitor.id, monitor.accepted_statuses.as_ref());
 
-        // IMPORTANT: Always use the public URL for health checks
-        // This ensures we're testing the actual user-facing endpoint, not internal container networking
-        let public_url = match primary_url {
-            Some(url) => Ok((url, true)),
-            None => {
-                config_service
+        // A managed monitor asks this machine's own proxy for the generated
+        // host over plain HTTP: it says whether the app answers, and never
+        // depends on the address visitors use. A monitor created by hand
+        // keeps probing the address visitors use: the primary one, else the
+        // generated URL.
+        let through_local_proxy =
+            managed_probes_locally(monitor.is_managed, has_worker, primary_url.is_some());
+        let public_url = if through_local_proxy {
+            config_service
+                .get_deployment_url_by_slug_with_source(&environment.subdomain)
+                .await
+                .map_err(|error| format!("{error:?}"))
+                .and_then(|(url, _)| managed_probe_base(&url).map_err(|error| error.to_string()))
+        } else {
+            match primary_url {
+                Some(url) => Ok(url),
+                None => config_service
                     .get_deployment_url_by_slug_with_source(&environment.subdomain)
                     .await
+                    .map(|(url, _)| url)
+                    .map_err(|error| format!("{error:?}")),
             }
         };
-        let (health_url, uses_external_url) = match public_url {
-            Ok((public_url, uses_external_url)) => {
-                debug!("Using public URL for health check: {}", public_url);
+        let health_url = match public_url {
+            Ok(public_url) => {
+                debug!("Using URL for health check: {}", public_url);
                 // Use custom check_path if set, otherwise fall back to monitor_type logic.
                 // Defense-in-depth: re-validate the stored path at use time so that any
                 // rows written before write-time validation was added (or written by a
@@ -1481,10 +1527,9 @@ impl HealthCheckService {
                         public_url
                     }
                 };
-                (health_url, uses_external_url)
+                health_url
             }
             Err(e) => {
-                let e = format!("{e:?}");
                 error!(
                     "Failed to get public URL for deployment {}: {}",
                     environment.subdomain, e
@@ -1503,15 +1548,18 @@ impl HealthCheckService {
             }
         };
 
-        // Probes that do not go through the local proxy dial the public URL.
-        // Its host is re-resolved and validated here, and the client pinned
-        // to the validated addresses, so it cannot be steered at an internal
+        // A monitor created by hand dials the public URL. Its host is
+        // re-resolved and validated here, and the client pinned to the
+        // validated addresses, so it cannot be steered at an internal
         // address. A deployment hostname that resolves to a non-public address
         // (a LAN or local install whose wildcard DNS points at this server) is
         // served by the Temps proxy anyway, so it is probed through the local
         // listener -- never by dialing the resolved internal address.
+        //
+        // A probe through the local proxy never resolves a name, so DNS cannot
+        // make it Down.
         let mut pinned_public_client = None;
-        if !should_route_probe_locally(monitor.is_managed, uses_external_url) {
+        if !through_local_proxy {
             match public_probe_target(&health_url).await {
                 Ok(PublicProbeTarget::Pinned(client)) => pinned_public_client = Some(client),
                 Ok(PublicProbeTarget::NonPublic(reason)) => {
@@ -1569,16 +1617,24 @@ impl HealthCheckService {
                 (client, health_url.clone(), false, None, None)
             } else {
                 let server_config = config_service.get_server_config();
-                let Some(listener) = local_listener_for_url(
-                    &health_url,
-                    &server_config.address,
-                    server_config.tls_address.as_deref(),
-                ) else {
+                // Managed: always the HTTP listener. The proxy lets a signed
+                // probe through without its HTTPS redirect; an older proxy
+                // that still redirects is followed to the TLS listener below.
+                let listener = if through_local_proxy {
+                    Some(server_config.address.as_str())
+                } else {
+                    local_listener_for_url(
+                        &health_url,
+                        &server_config.address,
+                        server_config.tls_address.as_deref(),
+                    )
+                };
+                let Some(listener) = listener else {
                     Self::record_check(
                         &db,
                         probe.clone(),
                         CheckOutcome::unverified(
-                            "Managed HTTPS health URL has no configured local TLS proxy listener; \
+                            "HTTPS health URL has no configured local TLS proxy listener; \
                              application health is unverified"
                                 .to_string(),
                         ),
@@ -1596,7 +1652,7 @@ impl HealthCheckService {
                             logical_url = %health_url,
                             %request_url,
                             proxy_listener = %listener,
-                            "Routing managed health check through the configured local proxy"
+                            "Routing health check through this machine's own proxy"
                         );
                         (
                             client,
@@ -2686,10 +2742,52 @@ mod tests {
     }
 
     #[test]
-    fn only_unconfigured_managed_monitors_route_through_local_proxy() {
-        assert!(should_route_probe_locally(true, false));
-        assert!(!should_route_probe_locally(true, true));
-        assert!(!should_route_probe_locally(false, false));
+    fn a_managed_monitor_asks_this_machines_own_proxy_whatever_the_address() {
+        // Run here: with no address, with a generated one, with a public one.
+        assert!(managed_probes_locally(true, false, false));
+        assert!(managed_probes_locally(true, false, true));
+        // On a worker without a public address: here too, as before.
+        assert!(managed_probes_locally(true, true, false));
+        // On a worker with a public address this machine may have no route
+        // to the app, so the address is still what is asked.
+        assert!(!managed_probes_locally(true, true, true));
+        // A monitor created by hand is never rerouted.
+        for on_worker in [false, true] {
+            for has_public_primary in [false, true] {
+                assert!(!managed_probes_locally(
+                    false,
+                    on_worker,
+                    has_public_primary
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_managed_probe_asks_for_the_generated_host_over_plain_http() {
+        // The scheme and port visitors use come from the console URL. Neither
+        // survives: the probe starts at this machine's HTTP listener.
+        for (generated, asked) in [
+            (
+                "https://proj-env-1.localho.st:8443",
+                "http://proj-env-1.localho.st",
+            ),
+            (
+                "https://proj-env-1.example.com",
+                "http://proj-env-1.example.com",
+            ),
+            (
+                "http://proj-env-1.example.com:8080/",
+                "http://proj-env-1.example.com",
+            ),
+        ] {
+            assert_eq!(
+                managed_probe_base(generated).expect("a generated URL"),
+                asked
+            );
+        }
+        let error = managed_probe_base("not a url").expect_err("not a URL");
+        assert!(error.to_string().contains("not a url"), "{error}");
     }
 
     #[test]
@@ -4457,6 +4555,43 @@ mod tests {
     }
 
     async fn probe_on_a_local_install(is_managed: bool) {
+        let request = probe_answered_by_the_local_proxy(LocalProbe {
+            is_managed,
+            preview_domain: "localho.st",
+            console_url: None,
+            address: settled(
+                None,
+                Some("proj-env-1.localho.st only resolves to this computer"),
+            ),
+            asks_where_it_runs: true,
+        })
+        .await;
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("host: proj-env-1.localho.st"),
+            "{request}"
+        );
+    }
+
+    /// An install whose app answers this machine's own HTTP listener, and
+    /// what reachability says about the address visitors would use.
+    struct LocalProbe {
+        is_managed: bool,
+        preview_domain: &'static str,
+        /// The console URL, which the generated address copies its scheme
+        /// and port from.
+        console_url: Option<&'static str>,
+        address: EnvironmentAddress,
+        /// Whether the monitor looks up where the deployment runs: it does
+        /// with no address, and for a managed monitor with a public one.
+        asks_where_it_runs: bool,
+    }
+
+    /// Runs the check against a local HTTP listener that answers 200 once,
+    /// with no TLS listener and no certificate anywhere, and expects it
+    /// recorded operational. Returns the request the listener received.
+    async fn probe_answered_by_the_local_proxy(install: LocalProbe) -> String {
         use sea_orm::{DatabaseBackend, MockDatabase};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -4474,15 +4609,20 @@ mod tests {
             request
         });
         let mut monitor = make_monitor(1, Some(1));
-        monitor.is_managed = is_managed;
+        monitor.is_managed = install.is_managed;
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![make_env(1, false)]])
-            .append_query_results([vec![health_probe_deployment()]])
-            .append_query_results([Vec::<deployment_containers::Model>::new()])
+            .append_query_results([vec![health_probe_deployment()]]);
+        let db = if install.asks_where_it_runs {
+            db.append_query_results([Vec::<deployment_containers::Model>::new()])
+        } else {
+            db
+        };
+        let db = db
             .append_query_results([vec![health_probe_counts(1, 1)]])
             .append_query_results([vec![settings_row(temps_config::AppSettings {
-                preview_domain: "localho.st".into(),
-                external_url: None,
+                preview_domain: install.preview_domain.into(),
+                external_url: install.console_url.map(str::to_string),
                 ..temps_config::AppSettings::default()
             })]]);
         let db = Arc::new(persisted_check(db, &monitor, "operational").into_connection());
@@ -4497,10 +4637,7 @@ mod tests {
             Arc::new(config),
             db.clone(),
         ));
-        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(FixedAddress(settled(
-            None,
-            Some("proj-env-1.localho.st only resolves to this computer"),
-        )));
+        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(FixedAddress(install.address));
         HealthCheckService::check_monitor_with(
             db.clone(),
             config_service,
@@ -4511,12 +4648,6 @@ mod tests {
         .await
         .expect("the check is recorded");
         let request = proxy.await.expect("the local proxy was probed");
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("host: proj-env-1.localho.st"),
-            "{request}"
-        );
         let log = format!(
             "{:?}",
             Arc::try_unwrap(db)
@@ -4525,20 +4656,160 @@ mod tests {
         );
         assert!(log.contains("operational"), "{log}");
         assert!(!log.contains(NO_ADDRESS_STATUS), "{log}");
+        request
+    }
+
+    /// The reported shape: the console is on HTTPS on a port of its own, the
+    /// preview domain is `localho.st`, and there is no certificate and no TLS
+    /// listener. The generated address is therefore
+    /// `https://proj-env-1.localho.st:8443`, which nothing serves. The app
+    /// answers this machine's proxy, so it is Up. Before, the probe took its
+    /// listener from that URL's scheme and recorded "unverified".
+    #[tokio::test]
+    async fn an_https_console_on_its_own_port_cannot_make_a_local_app_down() {
+        let request = probe_answered_by_the_local_proxy(LocalProbe {
+            is_managed: true,
+            preview_domain: "localho.st",
+            console_url: Some("https://console.example.com:8443"),
+            address: settled(
+                None,
+                Some("proj-env-1.localho.st only resolves to this computer"),
+            ),
+            asks_where_it_runs: true,
+        })
+        .await;
+        let request = request.to_ascii_lowercase();
+        assert!(request.starts_with("get / http/1.1"), "{request}");
+        assert!(request.contains("host: proj-env-1.localho.st"), "{request}");
+        assert!(!request.contains("8443"), "{request}");
+        // Signed, so the proxy answers with the app, not its HTTPS redirect.
+        assert!(
+            request.contains(temps_core::probe_auth::HEADER),
+            "{request}"
+        );
+    }
+
+    /// The name visitors use does not resolve at all (`.invalid` never does,
+    /// RFC 6761) and nobody was ever given a way in. A managed monitor does
+    /// not resolve it: the app answers here, so it is Up. Before, this was
+    /// `no_address`, and with a way in that broke, an outage.
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_cannot_make_a_managed_monitor_down() {
+        for (address, asks_where_it_runs) in [
+            // Never given an address.
+            (
+                settled(
+                    None,
+                    Some("proj-env-1.apps.example.invalid does not resolve"),
+                ),
+                true,
+            ),
+            // A way in was set up and broke: no primary, and no "nothing to
+            // check" either. Reachability announces it; the monitor does not.
+            (settled(None, None), false),
+        ] {
+            let request = probe_answered_by_the_local_proxy(LocalProbe {
+                is_managed: true,
+                preview_domain: "apps.example.invalid",
+                console_url: Some("https://temps.example.invalid"),
+                address,
+                asks_where_it_runs,
+            })
+            .await;
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("host: proj-env-1.apps.example.invalid"),
+                "{request}"
+            );
+        }
+    }
+
+    /// A custom domain is the primary address and the app runs on this
+    /// machine: the domain is not dialled (it does not resolve here, so
+    /// dialling it would record an outage). DNS and certificates of the
+    /// domain are reachability's to judge.
+    #[tokio::test]
+    async fn a_managed_monitor_does_not_dial_the_custom_domain_of_an_app_it_runs() {
+        let request = probe_answered_by_the_local_proxy(LocalProbe {
+            is_managed: true,
+            preview_domain: "apps.example.invalid",
+            console_url: None,
+            address: settled(
+                Some(("shop.example.invalid", AddressKind::CustomDomain)),
+                None,
+            ),
+            asks_where_it_runs: true,
+        })
+        .await;
+        let request = request.to_ascii_lowercase();
+        assert!(
+            request.contains("host: proj-env-1.apps.example.invalid"),
+            "{request}"
+        );
+        assert!(!request.contains("shop.example.invalid"), "{request}");
+    }
+
+    /// The same custom domain for an app on a worker: this machine may have
+    /// no route to it, so the address is still what is asked, and its broken
+    /// DNS is still an outage.
+    #[tokio::test]
+    async fn an_app_on_a_worker_with_a_public_address_is_still_asked_at_that_address() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let mut monitor = make_monitor(1, Some(1));
+        monitor.is_managed = true;
+        let on_a_worker: deployment_containers::Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "deployment_id": 1, "container_id": "c1", "container_name": "web",
+            "health_state": "healthy", "created_at": Utc::now(), "deployed_at": Utc::now(),
+            "node_id": 3
+        }))
+        .expect("a container row");
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![make_env(1, false)]])
+            .append_query_results([vec![health_probe_deployment()]])
+            .append_query_results([vec![on_a_worker]])
+            .append_query_results([vec![health_probe_counts(1, 1)]]);
+        let db = Arc::new(persisted_check(db, &monitor, "major_outage").into_connection());
+        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(FixedAddress(settled(
+            Some(("shop.example.invalid", AddressKind::CustomDomain)),
+            None,
+        )));
+        let queue = Arc::new(CaptureCheck::default());
+        HealthCheckService::check_monitor_with(
+            db.clone(),
+            test_config_service(&db, "postgres://localhost/test"),
+            monitor,
+            queue.clone(),
+            ProbeLookups::with_addresses(addresses),
+        )
+        .await
+        .expect("the outage is recorded");
+        let check = queue
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .expect("a check was emitted");
+        assert_eq!(check.status, "major_outage", "{check:?}");
+        assert!(
+            check
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("DNS resolution failed")),
+            "{check:?}"
+        );
     }
 
     #[tokio::test]
     async fn an_unresolved_name_with_nothing_set_up_records_no_address() {
-        // The probe goes where it always went: out over the public internet
-        // for a monitor created by hand, or for a managed one behind an
-        // external URL. The name does not resolve (`.invalid` never does,
-        // RFC 6761) and the environment was never given an address, so the
-        // failure is `no_address` rather than an outage.
+        // A monitor created by hand goes where it always went: out over the
+        // public internet, whatever the console URL is. The name does not
+        // resolve (`.invalid` never does, RFC 6761) and the environment was
+        // never given an address, so the failure is `no_address` rather than
+        // an outage. (A managed monitor no longer resolves the name at all.)
         use sea_orm::{DatabaseBackend, MockDatabase};
-        for (is_managed, external_url) in [
-            (false, None),
-            (true, Some("https://temps.example.invalid".to_string())),
-        ] {
+        for external_url in [None, Some("https://temps.example.invalid".to_string())] {
+            let is_managed = false;
             let mut monitor = make_monitor(1, Some(1));
             monitor.is_managed = is_managed;
             let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -4577,10 +4848,12 @@ mod tests {
 
     #[tokio::test]
     async fn health_probe_of_a_broken_way_in_records_an_outage_not_no_address() {
-        // ADR 068 D4: the primary was a tunnel host and the tunnel is now in
-        // error. Reachability gives no primary and no `no_address` reason --
-        // a way in was set up and broke -- so the monitor probes the
-        // generated URL as before and records the outage.
+        // ADR 068 D4, for a monitor created by hand: the primary was a tunnel
+        // host and the tunnel is now in error. Reachability gives no primary
+        // and no `no_address` reason -- a way in was set up and broke -- so
+        // the monitor probes the generated URL as before and records the
+        // outage. (A managed monitor asks the local proxy instead: see
+        // `a_name_that_does_not_resolve_cannot_make_a_managed_monitor_down`.)
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
         struct ExpectOutage;
         #[async_trait::async_trait]
