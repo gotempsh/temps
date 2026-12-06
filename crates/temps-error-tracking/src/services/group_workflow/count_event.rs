@@ -85,6 +85,7 @@ pub(crate) async fn count_event_in_group<C: ConnectionTrait>(
             DatabaseBackend::Postgres,
             "UPDATE error_groups SET \
                total_count = total_count + 1, \
+               first_seen = LEAST(first_seen, $2), \
                last_seen = GREATEST(last_seen, $2), \
                updated_at = NOW(), \
                ignore_user_count = ignore_user_count + $3, \

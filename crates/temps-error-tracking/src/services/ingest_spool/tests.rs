@@ -652,3 +652,54 @@ async fn a_replayed_record_is_stored_once_at_its_receive_time() {
         assert!(close(at), "{column} is {at}, accepted at {accepted}");
     }
 }
+
+/// A backlog digested concurrently stores events out of order: an older
+/// one counted after a newer one moves the group's first sighting back and
+/// leaves its last sighting alone.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_older_event_counted_late_moves_first_seen_back() {
+    use sea_orm::EntityTrait;
+    let test_db = temps_test_utils::setup_test_db().await;
+    let db = test_db.connection_arc();
+    let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+    let ingestion =
+        crate::services::error_ingestion_service::ErrorIngestionService::new(db.clone());
+    let accepted = |hours: i64, message: &str| {
+        let mut stored = SpoolRecord::new(project_id, None, vec![event(project_id, message)]);
+        stored.received_at = Utc::now() - chrono::Duration::hours(hours);
+        let frame = frame_of(&stored);
+        (
+            stored.received_at,
+            super::digester::spooled_events(stored, &frame),
+        )
+    };
+    let (newer_at, newer) = accepted(1, "out of order");
+    let (older_at, older) = accepted(2, "out of order");
+    let mut group_id = 0;
+    for spooled in newer.into_iter().chain(older) {
+        group_id = ingestion
+            .process_with_outcome(spooled.event)
+            .await
+            .expect("store a spooled event")
+            .group_id;
+    }
+    let group = temps_entities::error_groups::Entity::find_by_id(group_id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let close =
+        |a: chrono::DateTime<Utc>, b: chrono::DateTime<Utc>| (a - b).num_milliseconds().abs() < 1;
+    assert_eq!(group.total_count, 2);
+    assert!(
+        close(group.first_seen, older_at),
+        "first_seen {}",
+        group.first_seen
+    );
+    assert!(
+        close(group.last_seen, newer_at),
+        "last_seen {}",
+        group.last_seen
+    );
+}
