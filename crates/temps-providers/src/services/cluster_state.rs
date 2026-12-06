@@ -891,6 +891,7 @@ mod tests {
         let promoted = cluster_member_health("orders-2", "wait_primary");
         let unhealthy_report = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -906,6 +907,7 @@ mod tests {
         stale_primary.seconds_since_report = 30;
         let stale_report = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -918,6 +920,7 @@ mod tests {
 
         let ambiguous = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -930,6 +933,7 @@ mod tests {
 
         let unreachable = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 0,
             monitor_error: Some("monitor unavailable".to_string()),

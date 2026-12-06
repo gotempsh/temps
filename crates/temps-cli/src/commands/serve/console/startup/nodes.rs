@@ -167,70 +167,16 @@ pub(super) fn start_node_control(
                     }
                 }
 
-                // Put the managed services a failover marked lost back to
-                // running once their node sends heartbeats again. Before the
-                // replicas below: their recovery redeploys read the running
-                // cluster members, so a returning member is back first.
+                // Keep the managed services of lost and returning nodes in
+                // step with their nodes (see `track_lost_node_services`).
                 if let Some(ref external_services) = health_external_services {
-                    let restored = restore_services_on_recovered_nodes(external_services).await;
-                    if restored > 0 {
-                        tracing::info!(
-                            "Node health check: restored {} managed service(s) or cluster \
-                             member(s) of recovered node(s)",
-                            restored
-                        );
-                    }
-                }
-
-                // Restore the replicas a failover took out of routing on nodes
-                // that are sending heartbeats again. A node whose lost managed
-                // services or members are not restored yet (the restore above
-                // failed, or the node came back just after it read) waits for
-                // a later tick.
-                if let Some(ref deployment_service) = deployment_service_for_failover {
-                    let restored =
-                        restore_recovered_replicas(&health_node_service, deployment_service).await;
-                    if restored > 0 {
-                        tracing::info!(
-                            "Node health check: queued {} recovery redeploy(s) for recovered node(s)",
-                            restored
-                        );
-                    }
-                }
-
-                // Mark the managed services of nodes failed over before this
-                // process started, until that succeeds once.
-                if !failed_over_services_reconciled {
-                    failed_over_services_reconciled = match health_external_services {
-                        Some(ref external_services) => {
-                            reconcile_failed_over_node_services(
-                                health_db.as_ref(),
-                                external_services,
-                                health_alarm_service.as_ref(),
-                            )
-                            .await
-                        }
-                        None => true,
-                    };
-                }
-
-                // Mark the managed services of drained nodes that stopped
-                // sending heartbeats: they are never failed over, so the
-                // failover pass above never reaches them.
-                if let Some(ref external_services) = health_external_services {
-                    let incomplete = mark_services_on_silent_drained_nodes(
+                    track_lost_node_services(
                         health_db.as_ref(),
                         external_services,
                         health_alarm_service.as_ref(),
+                        &mut failed_over_services_reconciled,
                     )
                     .await;
-                    if incomplete > 0 {
-                        tracing::warn!(
-                            "Node health check: {} silent drained node(s) not fully marked; \
-                             retrying next tick",
-                            incomplete
-                        );
-                    }
                 }
 
                 // Alert on node resource pressure (CPU/mem/disk) against the
@@ -283,6 +229,36 @@ pub(super) fn start_node_control(
         debug!("Node alarm recovery started (every 60s)");
     }
 
+    // Restore the replicas a failover took out of routing on nodes that are
+    // sending heartbeats again. Each replica is inspected on its node, so a
+    // pass can take a while: its own task, like the superseded-container
+    // cleanup below, so it never delays offline detection and failover, and
+    // one loop awaiting each pass, so passes never overlap and none is
+    // cancelled half way through a replica.
+    if let Some(deployment_service) =
+        service_context.get_service::<temps_deployments::DeploymentService>()
+    {
+        let return_node_service = node_service.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let restored =
+                    restore_recovered_replicas(&return_node_service, &deployment_service).await;
+                if restored != Default::default() {
+                    tracing::info!(
+                        reinstated = restored.reinstated,
+                        dropped = restored.dropped,
+                        redeployed = restored.redeployed,
+                        "Reconciled the failed-over replicas of recovered node(s)"
+                    );
+                }
+            }
+        });
+        debug!("Failed-over replica return started (every 60s)");
+    }
+
     // Remove containers of superseded deployments that their deploy could
     // not remove because the node was down, now that it is back: Docker's
     // restart policy starts them again, and nothing else would remove them
@@ -314,4 +290,43 @@ pub(super) fn start_node_control(
     }
 
     node_routes
+}
+
+/// One health tick's lost-node work on managed services:
+///
+/// - put the services and cluster members a failover marked lost back to
+///   running once their node sends heartbeats again. The replica return task
+///   waits for this on each node (see `failed_over_replicas_on_recovered_nodes`):
+///   its recovery redeploys read the running cluster members;
+/// - mark the managed services of nodes failed over before this process
+///   started, until that succeeds once (`reconciled`);
+/// - mark the managed services of drained nodes that stopped sending
+///   heartbeats: they are never failed over, so the failover pass never
+///   reaches them.
+async fn track_lost_node_services(
+    db: &sea_orm::DatabaseConnection,
+    external_services: &temps_providers::ExternalServiceManager,
+    alarm_service: Option<&Arc<AlarmService>>,
+    reconciled: &mut bool,
+) {
+    let restored = restore_services_on_recovered_nodes(external_services).await;
+    if restored > 0 {
+        tracing::info!(
+            "Node health check: restored {} managed service(s) or cluster member(s) of recovered \
+             node(s)",
+            restored
+        );
+    }
+    if !*reconciled {
+        *reconciled =
+            reconcile_failed_over_node_services(db, external_services, alarm_service).await;
+    }
+    let incomplete =
+        mark_services_on_silent_drained_nodes(db, external_services, alarm_service).await;
+    if incomplete > 0 {
+        tracing::warn!(
+            "Node health check: {} silent drained node(s) not fully marked; retrying next tick",
+            incomplete
+        );
+    }
 }

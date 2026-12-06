@@ -598,6 +598,8 @@ pub fn setup_proxy_server(
     // visible to real traffic within at most 60 seconds via that loop.
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
     refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),
@@ -1186,6 +1188,8 @@ pub fn create_proxy_service(
     // `has_route_for_host` never query Postgres on the request hot path (WS6-G).
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
     refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),

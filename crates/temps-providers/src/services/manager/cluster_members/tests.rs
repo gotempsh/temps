@@ -328,6 +328,7 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
 fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     let health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -343,6 +344,7 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     // and a name absent from the health report must never match.
     let secondary_health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -1301,6 +1303,7 @@ fn the_primary_guard_knows_a_member_by_its_legacy_monitor_name() {
             cluster_member_health("node-1", "primary"),
             cluster_member_health("node-2", "secondary"),
         ],
+        down_members: Vec::new(),
     };
     let mut member = cluster_member(1, "replica", "running");
     member.container_name = "postgres-orders-1".to_string();
@@ -1331,6 +1334,7 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         monitor_response_ms: 5,
         monitor_error,
         members,
+        down_members: Vec::new(),
     };
 
     assert_eq!(
