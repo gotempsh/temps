@@ -125,6 +125,15 @@ function isPrimaryState(state: string | null | undefined): boolean {
  */
 const MEMBER_SILENT_AFTER_SECONDS = 60
 
+/**
+ * How long a member's keeper may go without reporting before its last state
+ * is no longer trusted; the server uses the same bound for `live_state`.
+ */
+const KEEPER_SILENT_AFTER_SECONDS = 30
+
+/** States in which a member takes writes; the server's list. */
+const WRITABLE_STATES = ['primary', 'wait_primary', 'single', 'apply_settings']
+
 /** `live_state` of a member lost with its node (see the API). */
 export const LOST_LIVE_STATE = 'lost'
 /** `live_state` of a member the monitor's health checks cannot reach. */
@@ -134,9 +143,10 @@ const LOST_ROLE: MemberBadge = {
   label: 'lost',
   variant: 'destructive',
   title:
-    'Its node was lost: offline past the failover grace period. Temps ' +
-    'dropped it from the failover monitor so the other members can elect a ' +
-    'primary. Remove it and add a replica on another node.',
+    'Its node was lost: offline past the failover grace period, so this ' +
+    'member is not serving. Temps drops such a member from the failover ' +
+    'monitor so the other members can elect a primary, and raises an alarm ' +
+    'either way. Remove it and add a replica on another node.',
 }
 
 const LOST_STATUS: MemberBadge = {
@@ -235,18 +245,24 @@ export function describeClusterMember(
   )
 
   if (entry) {
-    // A member the monitor's checks fail keeps reporting what it last was:
-    // in a total outage up to every member reads `primary`. It is not
-    // serving as anything now.
-    if (entry.health === 0) {
+    // A member the monitor's checks fail, or whose keeper went silent,
+    // keeps reporting what it last was: in a total outage up to every
+    // member reads `primary`. It is not shown serving as anything now.
+    const silentFor = entry.seconds_since_report ?? 0
+    if (entry.health === 0 || silentFor >= KEEPER_SILENT_AFTER_SECONDS) {
+      // Silent and failing for a minute: the server counts it lost too.
+      const lost =
+        entry.health === 0 && silentFor >= MEMBER_SILENT_AFTER_SECONDS
       return {
         role: unreachableRole(entry.reported_state),
         status: BUCKET_STATUS.unreachable,
         registered: true,
         isPrimary: false,
-        // Silent for a minute: the server counts it lost too.
-        lost: (entry.seconds_since_report ?? 0) >= MEMBER_SILENT_AFTER_SECONDS,
-        confirmedNotPrimary: true,
+        lost,
+        // Until it counts as lost, a member that last reported a writable
+        // state may still be the writer: the server refuses its removal.
+        confirmedNotPrimary:
+          lost || !WRITABLE_STATES.includes(entry.reported_state),
       }
     }
     return {
@@ -318,19 +334,20 @@ export function describeClusterMember(
 /**
  * Whether the monitor answered and no member it reaches can take a write:
  * every linked app's writes fail, whatever the service's own status says
- * (F-ui-4). `false` while the monitor's answer is unknown.
+ * (F-ui-4). An answer listing no member at all has no writer either.
+ * `false` while the current answer is unknown: no report, a monitor error,
+ * or a failed request whose last report may be stale.
  */
 export function clusterHasNoWritablePrimary(
-  report: ClusterHealthReportResponse | undefined
+  health: ClusterHealthInput
 ): boolean {
-  if (!report || report.monitor_error || report.members.length === 0) {
+  const report = health.report
+  if (!report || report.monitor_error || health.failed) {
     return false
   }
   return !report.members.some(
     (member) =>
-      member.health !== 0 &&
-      (isPrimaryState(member.reported_state) ||
-        member.reported_state === 'wait_primary')
+      member.health !== 0 && WRITABLE_STATES.includes(member.reported_state)
   )
 }
 

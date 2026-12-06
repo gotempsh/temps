@@ -767,7 +767,7 @@ export function ServiceDetail() {
   const noWritablePrimary =
     service.service.topology === 'cluster' &&
     service.service.status === 'running' &&
-    clusterHasNoWritablePrimary(clusterHealth.report)
+    clusterHasNoWritablePrimary(clusterHealth)
   const verdict = noWritablePrimary
     ? { tone: 'error' as StatusTone, label: 'No writable primary' }
     : downMembers

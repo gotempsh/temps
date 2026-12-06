@@ -294,7 +294,7 @@ test('in a total outage no dead member is shown as primary (F-ui-4)', () => {
   // the two-member quorum; a short silence is not.
   expect(describeClusterMember(dataNode(1), outage).lost).toBe(true)
   expect(describeClusterMember(dataNode(2), outage).lost).toBe(false)
-  expect(clusterHasNoWritablePrimary(outage.report)).toBe(true)
+  expect(clusterHasNoWritablePrimary(outage)).toBe(true)
 })
 
 test('a member lost with its node reads lost, listed by the monitor or not', () => {
@@ -319,31 +319,71 @@ test('a member lost with its node reads lost, listed by the monitor or not', () 
 
 test('a cluster has a writable primary while one reachable member can take writes', () => {
   expect(
-    clusterHasNoWritablePrimary(
-      report([
+    clusterHasNoWritablePrimary({
+      report: report([
         nodeHealth('postgres-orders-1', {
           reported_state: 'primary',
           health: 0,
         }),
         nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
-      ])
-    )
+      ]),
+    })
   ).toBe(false)
   // Not yet health-checked (-1) is not a failure.
   expect(
-    clusterHasNoWritablePrimary(
-      report([
+    clusterHasNoWritablePrimary({
+      report: report([
         nodeHealth('postgres-orders-1', {
           reported_state: 'single',
           health: -1,
         }),
-      ])
-    )
+      ]),
+    })
   ).toBe(false)
-  // Unknown is not "none": no answer, an unreachable monitor, no members.
-  expect(clusterHasNoWritablePrimary(undefined)).toBe(false)
-  expect(clusterHasNoWritablePrimary(report([], 'connection refused'))).toBe(
-    false
-  )
-  expect(clusterHasNoWritablePrimary(report([]))).toBe(false)
+  // A member applying settings still takes writes, as on the server.
+  expect(
+    clusterHasNoWritablePrimary({
+      report: report([
+        nodeHealth('postgres-orders-1', { reported_state: 'apply_settings' }),
+        nodeHealth('postgres-orders-2', { reported_state: 'secondary' }),
+      ]),
+    })
+  ).toBe(false)
+  // The monitor answered and lists no member: nobody can take a write.
+  expect(clusterHasNoWritablePrimary({ report: report([]) })).toBe(true)
+  // Unknown is not "none": no answer, an unreachable monitor, or a failed
+  // request still holding the last, possibly stale, report.
+  expect(clusterHasNoWritablePrimary({})).toBe(false)
+  expect(
+    clusterHasNoWritablePrimary({ report: report([], 'connection refused') })
+  ).toBe(false)
+  expect(
+    clusterHasNoWritablePrimary({ report: report([]), failed: true })
+  ).toBe(false)
+})
+
+test('a member whose keeper went silent is not shown as primary, yet stays protected until lost', () => {
+  const stale = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'primary',
+        health: 1,
+        seconds_since_report: 45,
+      }),
+      nodeHealth('postgres-orders-2', {
+        reported_state: 'primary',
+        health: 0,
+        seconds_since_report: 10,
+      }),
+    ]),
+  }
+  for (const ordinal of [1, 2]) {
+    const view = describeClusterMember(dataNode(ordinal), stale)
+    expect(view.isPrimary).toBe(false)
+    expect(view.status.label).toBe('Unreachable')
+    expect(view.lost).toBe(false)
+    // It may still be the writer: nothing that must not touch the primary
+    // acts on it.
+    expect(view.confirmedNotPrimary).toBe(false)
+  }
 })
