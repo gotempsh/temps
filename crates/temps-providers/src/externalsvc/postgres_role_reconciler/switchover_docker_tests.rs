@@ -725,3 +725,175 @@ async fn an_app_on_the_stable_endpoint_follows_an_added_member_after_another_is_
         std::panic::resume_unwind(panic);
     }
 }
+
+/// The writable member among `candidates` the monitor reports and assigns,
+/// if any.
+fn writable_member(state: &str, candidates: &[&str]) -> Option<String> {
+    state.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        let writable = |s: &str| matches!(s, "primary" | "wait_primary" | "single");
+        (cols.len() >= 7 && candidates.contains(&cols[0]) && writable(cols[5]) && writable(cols[6]))
+            .then(|| cols[0].to_string())
+    })
+}
+
+/// Cut `container` off the test network, as its host disappearing does: the
+/// monitor and the other members stop reaching it and it stops reaching
+/// them.
+async fn lose_host(fx: &Fixture, container: &str) {
+    fx.docker
+        .disconnect_network(
+            &fx.network,
+            bollard::models::NetworkDisconnectRequest {
+                container: container.to_string(),
+                force: Some(true),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("disconnect {container}: {e}"));
+}
+
+/// F-ha-11: lose the primary's host, let the cluster fail over, then lose
+/// the new primary's host too. The monitor keeps both lost members, still
+/// reading `primary` (assigned `demoted`/`draining`), and the last member
+/// waits in `report_lsn` for their WAL positions: no primary. Once they are
+/// dropped from the monitor with `--force` (a plain drop waits for a
+/// confirmation a lost member never sends) it is promoted within seconds,
+/// and a dropped old primary whose host returns does not accept writes.
+#[tokio::test]
+async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
+    use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
+
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(4);
+    let member_ports = [ports[0], ports[1], ports[2], ports[3]];
+    let cluster = TestCluster::new(&fx, ports[0]);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        cluster.start_member(&mut fx, 0, member_ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, member_ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, member_ports[2]).await;
+        let n3 = cluster.start_member(&mut fx, 3, member_ports[3]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n3, "secondary", Duration::from_secs(240))
+            .await;
+
+        // ---- The primary's host disappears; the cluster fails over ----
+        lose_host(&fx, &n1).await;
+        let started = Instant::now();
+        let second = loop {
+            let state = fx.state(&monitor).await;
+            if let Some(name) = writable_member(&state, &[&n2, &n3]) {
+                break name;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "no failover after losing n1:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        let last = if second == n2 { n3.clone() } else { n2.clone() };
+        eprintln!("failed over to {second} after {:?}", started.elapsed());
+
+        // ---- The new primary's host disappears too ----
+        lose_host(&fx, &second).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let stuck = fx.state(&monitor).await;
+        eprintln!("60 s after losing {second} too:\n{stuck}");
+        assert_eq!(
+            writable_member(&stuck, &[&last]),
+            None,
+            "with both lost members still listed the last member is not promoted"
+        );
+
+        // ---- Temps drops the lost members, forced ----
+        for lost in [&n1, &second] {
+            let (code, out) = fx
+                .exec(
+                    &monitor,
+                    drop_node_command(lost, MonitorDrop::Force),
+                    Some("postgres"),
+                )
+                .await;
+            assert_eq!(code, 0, "force-drop {lost}: {out}");
+        }
+        let dropped = Instant::now();
+        let promoted = loop {
+            let state = fx.state(&monitor).await;
+            if let Some(name) = writable_member(&state, &[&last]) {
+                break (name, state);
+            }
+            assert!(
+                dropped.elapsed() < Duration::from_secs(180),
+                "{last} was not promoted after the lost members were dropped:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        eprintln!(
+            "{} writable {:?} after the forced drops:\n{}",
+            promoted.0,
+            dropped.elapsed(),
+            promoted.1
+        );
+        assert!(
+            !promoted.1.contains(&n1) && !promoted.1.contains(&second),
+            "the dropped members are gone from the monitor:\n{}",
+            promoted.1
+        );
+
+        // ---- n1's host comes back: what does a dropped old primary do? ----
+        fx.docker
+            .connect_network(
+                &fx.network,
+                bollard::models::NetworkConnectRequest {
+                    container: n1.clone(),
+                    endpoint_config: None,
+                },
+            )
+            .await
+            .expect("reconnect n1");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (code, out) = fx
+            .exec(
+                &n1,
+                vec![
+                    "bash".into(),
+                    "-c".into(),
+                    format!(
+                        "psql -h /tmp -p {} -U postgres -d postgres -Atc 'select pg_is_in_recovery()' \
+                         || psql -p {} -U postgres -d postgres -Atc 'select pg_is_in_recovery()'",
+                        member_ports[1], member_ports[1]
+                    ),
+                ],
+                Some("postgres"),
+            )
+            .await;
+        // Cut off from the monitor and its standbys, its keeper stopped
+        // Postgres during the partition, so the forced drop leaves no second
+        // writable primary behind when the host returns.
+        assert!(
+            code != 0 || out.trim() == "t",
+            "the dropped old primary accepts writes after its host returned: {out}"
+        );
+        let after = fx.state(&monitor).await;
+        assert_eq!(
+            writable_member(&after, &[&last]),
+            Some(last.clone()),
+            "the promoted member stays the primary:\n{after}"
+        );
+    })
+    .catch_unwind()
+    .await;
+    fx.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

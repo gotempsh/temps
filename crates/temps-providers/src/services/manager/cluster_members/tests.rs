@@ -314,50 +314,41 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
 }
 
 /// Regression for `remove_cluster_member`'s delete-protection gate
-/// (routed through `member_is_live_primary` -> `primary_member_from_health`):
-/// a 2-node cluster's survivor lands in `wait_primary` after failover
-/// (no third node left to attach as a standby) and stays there
-/// indefinitely -- it is genuinely the writable primary, not a
-/// transient state. Live evidence already proved a DELETE against a
-/// `wait_primary` member returns 400; this pins the same behaviour at
-/// the unit level so a future refactor back to a hand-rolled
-/// `"primary" | "single"` match (which previously let an operator
-/// delete the cluster's only writable node) fails the fast suite
-/// immediately instead of only being caught live.
+/// (routed through `member_is_live_primary` -> `standing_of`): a 2-node
+/// cluster's survivor lands in `wait_primary` after failover (no third node
+/// left to attach as a standby) and stays there indefinitely -- it is
+/// genuinely the writable primary, not a transient state. A future refactor
+/// back to a hand-rolled `"primary" | "single"` match (which previously let
+/// an operator delete the cluster's only writable node) fails here.
 #[test]
-fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
-    let health = ClusterHealthReport {
+fn standing_blocks_deletion_of_a_wait_primary_member() {
+    use super::super::lost_members::standing_of;
+
+    let report = |members| ClusterHealthReport {
         configured_standbys: 0,
         down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
-        members: vec![cluster_member_health("orders-2", "wait_primary")],
+        members,
+    };
+    let member = |name: &str| {
+        let mut member = cluster_member(2, "replica", "running");
+        member.container_name = name.to_string();
+        member
     };
 
+    let health = report(vec![cluster_member_health("orders-2", "wait_primary")]);
     assert!(
-        ExternalServiceManager::primary_member_from_health(&health, "orders-2"),
+        standing_of(&member("orders-2"), false, &health).live_primary,
         "a member reported as wait_primary must be treated as the live primary"
     );
 
     // Sanity: an unambiguous non-primary state must not be blocked,
     // and a name absent from the health report must never match.
-    let secondary_health = ClusterHealthReport {
-        configured_standbys: 0,
-        down_members: Vec::new(),
-        checked_at: chrono::Utc::now(),
-        monitor_response_ms: 5,
-        monitor_error: None,
-        members: vec![cluster_member_health("orders-3", "secondary")],
-    };
-    assert!(!ExternalServiceManager::primary_member_from_health(
-        &secondary_health,
-        "orders-3"
-    ));
-    assert!(!ExternalServiceManager::primary_member_from_health(
-        &health,
-        "orders-does-not-exist"
-    ));
+    let secondary_health = report(vec![cluster_member_health("orders-3", "secondary")]);
+    assert!(!standing_of(&member("orders-3"), false, &secondary_health).live_primary);
+    assert!(!standing_of(&member("orders-does-not-exist"), false, &health).live_primary);
 }
 
 #[tokio::test]
@@ -1238,4 +1229,106 @@ async fn a_member_exec_gives_up_busy_and_never_retries_other_errors() {
         Err(ExternalServiceError::InternalError { .. })
     ));
     assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// F-ui-4: in a total outage the monitor still lists every dead member as
+/// it last was, up to three `primary`. The API reports them as lost or
+/// unreachable, never as primary.
+#[test]
+fn a_dead_member_is_never_reported_as_primary() {
+    use super::live_member_state;
+    assert_eq!(
+        live_member_state(true, Some(("primary", 1))).as_deref(),
+        Some("lost"),
+        "its node was given up"
+    );
+    assert_eq!(live_member_state(true, None).as_deref(), Some("lost"));
+    assert_eq!(
+        live_member_state(false, Some(("primary", 0))).as_deref(),
+        Some("unreachable")
+    );
+    assert_eq!(
+        live_member_state(false, Some(("primary", 1))).as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        live_member_state(false, Some(("secondary", -1))).as_deref(),
+        Some("secondary"),
+        "not health-checked yet is not a failure"
+    );
+    assert_eq!(live_member_state(false, None), None);
+}
+
+/// F-ha-11: a member whose host was deleted is removed, although the cluster
+/// has only two data members (the quorum rule would refuse a live one), its
+/// node never answers, its container is gone and the monitor cannot confirm
+/// a drop. Removing it is what lets the remaining members elect a primary.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+
+    let service_id = insert_test_service(
+        manager.db.as_ref(),
+        "test-rm-lost",
+        "postgres",
+        "cluster",
+        "running",
+    )
+    .await;
+    insert_test_member(
+        manager.db.as_ref(),
+        service_id,
+        "monitor",
+        0,
+        "postgres-test-rm-lost-monitor",
+    )
+    .await;
+    insert_test_member(
+        manager.db.as_ref(),
+        service_id,
+        "replica",
+        1,
+        "postgres-test-rm-lost-1",
+    )
+    .await;
+    let lost_id = insert_test_member(
+        manager.db.as_ref(),
+        service_id,
+        "replica",
+        2,
+        "postgres-test-rm-lost-2",
+    )
+    .await;
+
+    // Its node: offline past the failover grace period, at an address
+    // nothing answers on.
+    let node_id = 4343;
+    let mut node = crate::services::test_support::nodes_test_model(node_id);
+    node.address = "https://127.0.0.1:1".to_string();
+    node.status = "offline".to_string();
+    node.failover_at = Some(Utc::now());
+    let node: nodes::ActiveModel = node.into();
+    nodes::Entity::insert(node)
+        .exec(manager.db.as_ref())
+        .await
+        .unwrap();
+    let mut lost: service_members::ActiveModel = service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    lost.node_id = sea_orm::Set(Some(node_id));
+    lost.update(manager.db.as_ref()).await.unwrap();
+
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("a member lost with its host is removed");
+    assert!(service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
 }

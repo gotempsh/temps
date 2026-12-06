@@ -21,6 +21,7 @@ use sea_orm::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use temps_entities::{external_services, nodes, service_members};
+use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
 use tracing::{debug, error, info, warn};
 
 /// Validated, fully-resolved input for the background member-creation
@@ -251,46 +252,11 @@ impl ExternalServiceManager {
         if service.topology != "cluster" {
             return Ok(false);
         }
-        let health = self.cluster_health(service).await;
-        if health.monitor_error.is_some() {
-            // Monitor is unreachable. Fall back to the persisted role label
-            // so we still refuse to delete the node that was last known to
-            // be primary — otherwise the "monitor down" branch turns
-            // `remove_cluster_member` into an unconditional escape hatch
-            // and can silently delete the writable node. The operator
-            // override path is to first manually flip the role column or
-            // run `pg_autoctl perform failover` once the monitor recovers.
-            return Ok(is_role_primary(&member.role));
-        }
-        Ok(Self::primary_member_from_health(
-            &health,
-            &member.container_name,
-        ))
-    }
-
-    /// Pure decision backing `member_is_live_primary`'s live-monitor
-    /// branch: given an already-fetched health report and the container
-    /// name being checked, decide whether that member is the writable
-    /// primary right now. No I/O — kept as its own function so
-    /// `remove_cluster_member`'s delete-protection gate can be exercised
-    /// directly in tests (including `wait_primary`, which only a live
-    /// pg_auto_failover monitor would otherwise report) without needing a
-    /// real monitor connection.
-    ///
-    /// Uses `PgAutoFailoverState::is_primary` (not a hand-rolled string
-    /// match) so this gate can't drift from the DNS reconciler's
-    /// definition of "writable primary" again — that exact drift
-    /// previously let a `wait_primary` node (promotion complete, no
-    /// standby attached — genuinely writable, and the normal steady state
-    /// a 2-node cluster settles into after failover) pass this check as
-    /// "not the primary", which would have let `remove_cluster_member`
-    /// delete the cluster's only writable node.
-    fn primary_member_from_health(health: &ClusterHealthReport, container_name: &str) -> bool {
-        health
-            .members
-            .iter()
-            .find(|h| h.nodename == container_name)
-            .is_some_and(|h| live_state_is_writable_primary(Some(&h.reported_state)))
+        // A member lost with its node is never the live primary, whatever
+        // it last reported (F-ha-11). With the monitor unreachable the
+        // persisted role label still refuses the node last known to be
+        // primary, so "monitor down" is not an unconditional escape hatch.
+        Ok(self.member_standing(service, member).await?.live_primary)
     }
 
     /// Same shape as `get_service_members`, but for cluster topologies
@@ -323,29 +289,52 @@ impl ExternalServiceManager {
         // someone started it by hand).
         self.overlay_local_member_states(&mut members).await;
 
-        // Monitor probe — best-effort. `cluster_health` already swallows
-        // monitor errors and returns an empty `members` list, so we just
-        // skip enrichment when that happens.
-        let health = self.cluster_health(&service).await;
-        if health.monitor_error.is_some() || health.members.is_empty() {
-            return Ok(members);
-        }
+        // A member lost with its node reads `lost` whatever the monitor
+        // last heard, or whether it still lists it (F-ui-4).
+        let lost_nodes = match self
+            .confirmed_lost_nodes(
+                members
+                    .iter()
+                    .filter(|m| !m.is_monitor())
+                    .filter_map(|m| m.node_id),
+            )
+            .await
+        {
+            Ok(lost) => lost,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    error = %e,
+                    "Could not read the nodes of the cluster's members"
+                );
+                std::collections::HashSet::new()
+            }
+        };
 
-        // Index live state by container name (== `nodename` in the monitor
-        // since the rename in postgres_cluster.rs::container_params).
-        let live: HashMap<String, String> = health
-            .members
-            .into_iter()
-            .map(|m| (m.nodename, m.reported_state))
-            .collect();
+        // Monitor probe — best-effort. `cluster_health` already swallows
+        // monitor errors and returns an empty `members` list.
+        let health = self.cluster_health(&service).await;
+        let live: HashMap<String, (String, i32)> = if health.monitor_error.is_some() {
+            HashMap::new()
+        } else {
+            health
+                .members
+                .into_iter()
+                .map(|m| (m.nodename, (m.reported_state, m.health)))
+                .collect()
+        };
 
         for member in members.iter_mut() {
             if member.is_monitor() {
                 continue;
             }
-            if let Some(state) = live.get(&member.container_name) {
-                member.live_state = Some(state.clone());
-            }
+            let row = live
+                .get(&member.container_name)
+                .or_else(|| live.get(&format!("node-{}", member.ordinal)));
+            member.live_state = live_member_state(
+                member.node_id.is_some_and(|id| lost_nodes.contains(&id)),
+                row.map(|(state, health)| (state.as_str(), *health)),
+            );
         }
 
         Ok(members)
@@ -1309,7 +1298,7 @@ impl ExternalServiceManager {
     ) {
         self.discard_member_container(plan).await;
         if let Err(e) = self
-            .drop_node_from_monitor(plan.service_id, &plan.container_name)
+            .drop_node_from_monitor(plan.service_id, &plan.container_name, MonitorDrop::Force)
             .await
         {
             warn!(
@@ -1613,7 +1602,8 @@ impl ExternalServiceManager {
         // initialize_cluster comment). If the monitor is unreachable we
         // allow the delete, since the operator likely needs an escape
         // hatch in that exact scenario.
-        if self.member_is_live_primary(&service, &member).await? {
+        let standing = self.member_standing(&service, &member).await?;
+        if standing.live_primary {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: "Cannot remove the current primary. \
@@ -1626,7 +1616,9 @@ impl ExternalServiceManager {
 
         // Quorum check: pg_auto_failover needs at least 2 data members
         // (one primary + one replica) to keep HA. Removing this member
-        // must not leave fewer than 2.
+        // must not leave fewer than 2. A lost member provides none of that
+        // any more, so its removal is never refused for it: it is what lets
+        // the remaining members elect a primary (F-ha-11).
         let all_members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
@@ -1635,7 +1627,7 @@ impl ExternalServiceManager {
             .iter()
             .filter(|m| !is_role_monitor(&m.role))
             .count();
-        if data_member_count <= 2 {
+        if data_member_count <= 2 && !standing.lost {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
@@ -1667,32 +1659,18 @@ impl ExternalServiceManager {
         // exactly. Older clusters that registered as `node-{ordinal}`
         // need the legacy name for backwards compatibility — try the
         // container name first, fall back to `node-N`.
+        // A lost member cannot confirm a drop, which a plain drop waits
+        // for and then leaves it listed: it is dropped with `--force`.
         let primary_name = member.container_name.clone();
         let legacy_name = format!("node-{}", member.ordinal);
-        let drop_result = self.drop_node_from_monitor(service_id, &primary_name).await;
-        let drop_result = match drop_result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                debug!(
-                    service_id,
-                    member_id,
-                    primary_name = %primary_name,
-                    error = %e,
-                    "drop_node by container name failed; trying legacy node-N alias"
-                );
-                self.drop_node_from_monitor(service_id, &legacy_name).await
-            }
+        let first_mode = if standing.lost {
+            MonitorDrop::Force
+        } else {
+            MonitorDrop::Graceful
         };
-        if let Err(e) = drop_result {
-            warn!(
-                service_id,
-                member_id,
-                primary_name = %primary_name,
-                legacy_name = %legacy_name,
-                error = %e,
-                "Failed to drop node from pg_auto_failover monitor; cluster may need manual `pg_autoctl drop node` after cleanup"
-            );
-        }
+        let drop_result = self
+            .drop_member_from_monitor(service_id, &primary_name, &legacy_name, first_mode)
+            .await;
 
         // 2. Stop and remove the container.
         if let Some(node_id) = member.node_id {
@@ -1771,6 +1749,37 @@ impl ExternalServiceManager {
                 container = %member.container_name,
                 "No local Docker daemon in this process; skipping local container/volume cleanup"
             );
+        }
+
+        // A graceful drop that failed (the member did not confirm in time):
+        // its container is gone now, so nothing can confirm it any more.
+        if let Err(e) = drop_result {
+            warn!(
+                service_id,
+                member_id,
+                error = %e,
+                "The member did not confirm its drop from the pg_auto_failover monitor; \
+                 forcing it now that its container is gone"
+            );
+            if let Err(e) = self
+                .drop_member_from_monitor(
+                    service_id,
+                    &primary_name,
+                    &legacy_name,
+                    MonitorDrop::Force,
+                )
+                .await
+            {
+                warn!(
+                    service_id,
+                    member_id,
+                    primary_name = %primary_name,
+                    legacy_name = %legacy_name,
+                    error = %e,
+                    "Failed to drop node from pg_auto_failover monitor; cluster may need \
+                     manual `pg_autoctl drop node --force` after cleanup"
+                );
+            }
         }
 
         // 3. Delete the service_members row.
@@ -1965,16 +1974,45 @@ impl ExternalServiceManager {
     /// Run a command inside a locally-managed container. Mirrors the
     /// agent's `service_exec` for the control-plane half of bipartite
     /// cluster operations. Returns `(exit_code, stdout, stderr)`.
+    /// Drop a member from the monitor under its container name, or under
+    /// the legacy `node-N` name older clusters registered it with.
+    async fn drop_member_from_monitor(
+        &self,
+        service_id: i32,
+        container_name: &str,
+        legacy_name: &str,
+        mode: MonitorDrop,
+    ) -> Result<(), ExternalServiceError> {
+        match self
+            .drop_node_from_monitor(service_id, container_name, mode)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                debug!(
+                    service_id,
+                    container_name,
+                    error = %e,
+                    "drop_node by container name failed; trying legacy node-N alias"
+                );
+                self.drop_node_from_monitor(service_id, legacy_name, mode)
+                    .await
+            }
+        }
+    }
+
     /// Run `pg_autoctl drop node --name <node_name>` inside the cluster's
-    /// monitor container. Returns `Ok(())` on success or any explainable
+    /// monitor container, with `--force` for [`MonitorDrop::Force`] (a
+    /// member that cannot confirm the drop: its container or host is gone). Returns `Ok(())` on success or any explainable
     /// failure (monitor missing, container gone, exec error) — the caller
     /// is expected to log loudly and proceed with row + container cleanup
     /// regardless. The monitor row is the source of truth for
     /// pg_auto_failover; leaving an orphan there blocks FSM transitions.
-    async fn drop_node_from_monitor(
+    pub(super) async fn drop_node_from_monitor(
         &self,
         service_id: i32,
         node_name: &str,
+        mode: MonitorDrop,
     ) -> Result<(), ExternalServiceError> {
         let monitor = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
@@ -1992,21 +2030,8 @@ impl ExternalServiceManager {
         // The monitor container's pg_autoctl runs out of
         // `/var/lib/postgresql/monitor` (see `monitor_command` in
         // `postgres_cluster.rs`), NOT the `/var/lib/postgresql/pgdata`
-        // path the data nodes use. Using the wrong --pgdata makes
-        // pg_autoctl fail with "Expected configuration file does not
-        // exist", which is what the original "harmless orphan" comment
-        // missed.
-        let cmd = vec![
-            "pg_autoctl".to_string(),
-            "drop".to_string(),
-            "node".to_string(),
-            "--formation".to_string(),
-            "default".to_string(),
-            "--name".to_string(),
-            node_name.to_string(),
-            "--pgdata".to_string(),
-            "/var/lib/postgresql/monitor".to_string(),
-        ];
+        // path the data nodes use.
+        let cmd = drop_node_command(node_name, mode);
 
         let (exit_code, stdout, stderr) = if let Some(node_id) = monitor.node_id {
             let client = self.get_remote_client(node_id).await?;
@@ -2053,11 +2078,35 @@ impl ExternalServiceManager {
 
         info!(
             service_id,
-            node_name, "Dropped node from pg_auto_failover monitor"
+            node_name,
+            forced = mode == MonitorDrop::Force,
+            "Dropped node from pg_auto_failover monitor"
         );
         Ok(())
     }
 }
+
+/// The `live_state` the API reports for a data member (F-ui-4): `lost` on a
+/// node Temps has given up, `unreachable` while the monitor's health checks
+/// of it fail (a dead primary keeps reporting `primary` there), otherwise
+/// the state the monitor last heard, and `None` when the monitor does not
+/// list it (or could not be read).
+pub(crate) fn live_member_state(node_lost: bool, monitor: Option<(&str, i32)>) -> Option<String> {
+    if node_lost {
+        return Some(MEMBER_LIVE_STATE_LOST.to_string());
+    }
+    let (state, health) = monitor?;
+    Some(if health == 0 {
+        MEMBER_LIVE_STATE_UNREACHABLE.to_string()
+    } else {
+        state.to_string()
+    })
+}
+
+/// `live_state` of a member lost with its node.
+pub const MEMBER_LIVE_STATE_LOST: &str = "lost";
+/// `live_state` of a member the monitor's health checks cannot reach.
+pub const MEMBER_LIVE_STATE_UNREACHABLE: &str = "unreachable";
 
 /// Lets the metrics scraper reach HA clusters: `temps-metrics` cannot depend
 /// on this crate, so the capability is injected at startup.
