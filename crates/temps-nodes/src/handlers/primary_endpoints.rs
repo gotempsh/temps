@@ -8,10 +8,10 @@
 //! Node-authenticated (the node's bearer token, as on the heartbeat). The
 //! answer is the workers' view of the control plane's in-memory table, which
 //! the role reconcilers keep current: no database read beyond the token
-//! and policy-mode checks. A worker calls it only while its forwarder
-//! listens, saying whether every cluster's port is bound, so each call also
-//! records whether it serves the endpoints: apps get the endpoint in their
-//! variables only while every worker does
+//! and policy-mode checks. A worker calls it only while its forwarder runs,
+//! naming the ports it listens on, so each call also records which
+//! endpoints it serves: apps get a cluster's endpoint in their variables
+//! only while every worker listens on its port
 //! ([`PrimaryEndpointTable::served_everywhere`]). A worker that enforces
 //! network policy gets no endpoints, since a connection forwarded from its
 //! host would bypass the policy of the app that opened it. Not audited: it
@@ -106,11 +106,30 @@ impl From<PrimaryEndpoint> for PrimaryEndpointResponse {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, IntoParams)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 pub struct PrimaryEndpointsQuery {
-    /// Whether the worker listens on every endpoint it was given. A worker
-    /// that does not say so is not counted as serving them.
-    pub all_listening: Option<bool>,
+    /// The endpoint ports the worker listens on now, comma-separated. A
+    /// cluster whose port is not listed is not served by this worker.
+    pub listening: Option<String>,
+}
+
+/// The ports in a `listening` query value.
+fn listening_ports(node_id: i32, value: Option<&str>) -> Result<Vec<u16>, Problem> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .filter(|port| !port.is_empty())
+        .map(|port| {
+            port.parse::<u16>().map_err(|_| {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Listening Ports")
+                    .with_detail(format!(
+                        "node {node_id} reported '{port}' among its listening ports, which is \
+                         not a port number"
+                    ))
+            })
+        })
+        .collect()
 }
 
 pub fn configure_routes() -> Router<Arc<PrimaryEndpointsAppState>> {
@@ -128,6 +147,7 @@ pub fn configure_routes() -> Router<Arc<PrimaryEndpointsAppState>> {
     params(("node_id" = i32, Path, description = "Node ID"), PrimaryEndpointsQuery),
     responses(
         (status = 200, description = "Every cluster's endpoint port and current primary", body = PrimaryEndpointsResponse),
+        (status = 400, description = "A listening port is not a port number"),
         (status = 401, description = "Missing or invalid node token"),
         (status = 404, description = "Node not found")
     ),
@@ -164,11 +184,8 @@ pub async fn list_primary_endpoints(
             pending: Vec::new(),
         }));
     }
-    if query.all_listening == Some(true) {
-        state.table.worker_serves(node_id);
-    } else {
-        state.table.worker_stops_serving(node_id);
-    }
+    let listening = listening_ports(node_id, query.listening.as_deref())?;
+    state.table.worker_serves(node_id, listening);
     Ok(Json(PrimaryEndpointsResponse::from(state.table.workers())))
 }
 
@@ -244,7 +261,7 @@ mod tests {
     }
 
     async fn get(app: Router, node_id: i32, token: Option<&str>) -> (StatusCode, Vec<u8>) {
-        get_query(app, node_id, token, "?all_listening=true").await
+        get_query(app, node_id, token, "?listening=6040").await
     }
 
     async fn get_query(
@@ -295,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn a_read_marks_the_worker_as_serving_the_endpoints() {
         let table = Arc::new(PrimaryEndpointTable::new());
-        assert!(!table.served_everywhere(&[3]));
+        assert!(!table.served_everywhere(&[3], 6040));
         let (status, _) = get(
             app_with(vec![vec![node(3, "worker-3", TOKEN)]], "off", table.clone()),
             3,
@@ -303,25 +320,44 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(table.served_everywhere(&[3]));
-        assert!(!table.served_everywhere(&[3, 4]));
+        assert!(table.served_everywhere(&[3], 6040));
+        assert!(!table.served_everywhere(&[3, 4], 6040));
     }
 
-    /// A port another process holds leaves a cluster unserved on the
-    /// worker: apps must not be given the endpoint until it listens.
+    /// A port another process holds, or a cluster the worker was not told
+    /// about yet: not listed, so apps are not given that endpoint.
     #[tokio::test]
-    async fn a_worker_that_does_not_listen_on_every_port_stops_counting_as_serving() {
+    async fn a_worker_serves_only_the_ports_it_listens_on() {
         let table = Arc::new(PrimaryEndpointTable::new());
-        table.worker_serves(3);
+        table.worker_serves(3, [6040, 6050]);
         let (status, _) = get_query(
             app_with(vec![vec![node(3, "worker-3", TOKEN)]], "off", table.clone()),
             3,
             Some(TOKEN),
-            "?all_listening=false",
+            "?listening=6050",
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!table.served_everywhere(&[3]));
+        assert!(!table.served_everywhere(&[3], 6040));
+        assert!(table.served_everywhere(&[3], 6050));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_listening_port_is_a_bad_request() {
+        let (status, body) = get_query(
+            app_with(
+                vec![vec![node(3, "worker-3", TOKEN)]],
+                "off",
+                Arc::new(PrimaryEndpointTable::new()),
+            ),
+            3,
+            Some(TOKEN),
+            "?listening=6040,http",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(problem["detail"].as_str().unwrap().contains("'http'"));
     }
 
     /// A connection the worker's forwarder opens from its host would bypass
@@ -330,7 +366,7 @@ mod tests {
     #[tokio::test]
     async fn a_worker_enforcing_network_policy_gets_no_endpoints() {
         let table = Arc::new(PrimaryEndpointTable::new());
-        table.worker_serves(3);
+        table.worker_serves(3, [6040]);
         let (status, body) = get(
             app_with(
                 vec![vec![node(3, "worker-3", TOKEN)]],
@@ -345,7 +381,7 @@ mod tests {
         let wire: WorkerEndpoints = serde_json::from_slice(&body).unwrap();
         assert!(wire.loaded);
         assert!(wire.endpoints.is_empty(), "{wire:?}");
-        assert!(!table.served_everywhere(&[3]));
+        assert!(!table.served_everywhere(&[3], 6040));
     }
 
     #[tokio::test]
@@ -358,7 +394,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(!table.served_everywhere(&[3]));
+        assert!(!table.served_everywhere(&[3], 6040));
     }
 
     #[tokio::test]

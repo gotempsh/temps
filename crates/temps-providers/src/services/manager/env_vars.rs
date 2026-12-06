@@ -116,7 +116,13 @@ impl ExternalServiceManager {
             members.iter().map(|m| (m.role.as_str(), m.port)),
         );
         let endpoint_port = match cluster_port {
-            Some(port) if self.primary_endpoint_served_everywhere(&members).await => Some(port),
+            Some(port)
+                if self
+                    .primary_endpoint_served_everywhere(&members, port)
+                    .await =>
+            {
+                Some(port)
+            }
             Some(_) | None => None,
         };
 
@@ -157,12 +163,16 @@ impl ExternalServiceManager {
     }
 
     /// Whether every node that runs apps serves the PostgreSQL HA primary
-    /// endpoint of the cluster of `members` now: the control plane (when it
-    /// runs apps) and every active or draining worker, which must also be
-    /// able to reach the members the control plane runs. A database error
+    /// endpoint of the cluster of `members` on `port` now: the control plane
+    /// (when it runs apps) and every active or draining worker listen on it,
+    /// and the workers can reach the members the control plane runs. A database error
     /// answers `false`, so apps get the members' addresses, which work
     /// everywhere.
-    async fn primary_endpoint_served_everywhere(&self, members: &[ServiceMemberInfo]) -> bool {
+    async fn primary_endpoint_served_everywhere(
+        &self,
+        members: &[ServiceMemberInfo],
+        port: u16,
+    ) -> bool {
         use sea_orm::QuerySelect;
         use temps_entities::nodes;
         let workers = nodes::Entity::find()
@@ -181,7 +191,7 @@ impl ExternalServiceManager {
                             .iter()
                             .map(|m| (m.role.as_str(), m.node_id, m.hostname.as_deref())),
                     );
-                reachable && self.primary_endpoints.served_everywhere(&workers)
+                reachable && self.primary_endpoints.served_everywhere(&workers, port)
             }
             Err(error) => {
                 warn!(
@@ -1653,7 +1663,7 @@ mod tests {
             println!("Docker not available, skipping test");
             return;
         };
-        manager.primary_endpoints.worker_serves(3);
+        manager.primary_endpoints.worker_serves(3, [6040]);
 
         let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Deployment).await;
         assert_eq!(
@@ -1686,7 +1696,7 @@ mod tests {
             println!("Docker not available, skipping test");
             return;
         };
-        manager.primary_endpoints.worker_serves(3);
+        manager.primary_endpoints.worker_serves(3, [6040]);
 
         let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
         assert_eq!(
@@ -1715,7 +1725,7 @@ mod tests {
             println!("Docker not available, skipping test");
             return;
         };
-        manager.primary_endpoints.worker_serves(3);
+        manager.primary_endpoints.worker_serves(3, [6040]);
 
         let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
         assert!(

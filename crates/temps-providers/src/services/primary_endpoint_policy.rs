@@ -145,18 +145,19 @@ mod tests {
         slot.publish(temps_network::primary_endpoint::EndpointState::Served(
             "172.18.0.1".parse().unwrap(),
         ));
+        slot.set_listening([6040]);
         table.serve_control_plane(slot);
         let forwarder = table.control_plane();
         assert_eq!(forwarder.borrow().len(), 1);
-        assert!(table.served_everywhere(&[]));
+        assert!(table.served_everywhere(&[], 6040));
 
         follow_control_plane_policy(Arc::new(db(vec![settings("enforce")])), table.clone()).await;
         assert!(forwarder.borrow().is_empty());
-        assert!(!table.served_everywhere(&[]));
+        assert!(!table.served_everywhere(&[], 6040));
 
         table.set_control_plane_policy_enforced(false);
         assert_eq!(forwarder.borrow().len(), 1);
-        assert!(table.served_everywhere(&[]));
+        assert!(table.served_everywhere(&[], 6040));
     }
 
     #[tokio::test]
@@ -170,7 +171,8 @@ mod tests {
         slot.publish(temps_network::primary_endpoint::EndpointState::Served(
             "172.18.0.1".parse().unwrap(),
         ));
+        slot.set_listening([6040]);
         table.serve_control_plane(slot);
-        assert!(!table.served_everywhere(&[]));
+        assert!(!table.served_everywhere(&[], 6040));
     }
 }

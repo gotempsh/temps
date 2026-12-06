@@ -261,6 +261,42 @@ async fn a_port_in_use_is_retried_and_does_not_block_other_clusters() {
     assert_eq!(greeting(&mut stream).await, "node-1");
 }
 
+/// The node reports the ports it actually listens on: a cluster whose port
+/// another process holds is not among them, so its apps are not given the
+/// endpoint while the others are.
+#[tokio::test]
+async fn the_node_publishes_only_the_ports_it_listens_on() {
+    let (a, _a) = member("node-1").await;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = taken.local_addr().unwrap().port();
+    let free = free_port();
+    let (_table, endpoints) = watch::channel(vec![
+        PrimaryEndpoint {
+            service_id: 1,
+            listen_port: busy_port,
+            upstream: Some(a.clone()),
+        },
+        PrimaryEndpoint {
+            service_id: 2,
+            listen_port: free,
+            upstream: Some(a),
+        },
+    ]);
+    let slot = NodeEndpointSlot::new();
+    slot.publish(EndpointState::Served(loopback()));
+    let task = tokio::spawn(manage(loopback(), endpoints, quick(), Some(slot.clone())));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slot.listening_ports() != vec![free] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the free port is reported within 5s");
+    assert!(slot.listens_on(free));
+    assert!(!slot.listens_on(busy_port));
+    task.abort();
+}
+
 #[test]
 fn the_table_publishes_each_view_and_wakes_readers_only_on_change() {
     let table = PrimaryEndpointTable::new();
@@ -343,26 +379,32 @@ fn workers_keep_their_targets_until_the_control_plane_has_loaded_each_cluster() 
 }
 
 #[test]
-fn the_endpoint_is_served_everywhere_only_when_every_app_node_serves_it() {
+fn the_endpoint_is_served_everywhere_only_when_every_app_node_listens_on_its_port() {
     let table = PrimaryEndpointTable::new();
     // A control plane that runs no apps and no workers: nothing is missing.
-    assert!(table.served_everywhere(&[]));
+    assert!(table.served_everywhere(&[], 6040));
 
     // Worker 7 has not read the endpoints: it does not serve them (an older
     // agent, Docker in a VM, or still starting).
-    assert!(!table.served_everywhere(&[7]));
-    table.worker_serves(7);
-    assert!(table.served_everywhere(&[7]));
-    assert!(!table.served_everywhere(&[7, 8]));
+    assert!(!table.served_everywhere(&[7], 6040));
+    table.worker_serves(7, [6040]);
+    assert!(table.served_everywhere(&[7], 6040));
+    assert!(!table.served_everywhere(&[7, 8], 6040));
+    // A cluster the worker was not told about yet, or whose port another
+    // process holds there: not listened on, so not served.
+    assert!(!table.served_everywhere(&[7], 6050));
 
-    // The control plane runs apps: only once its own forwarder listens.
+    // The control plane runs apps: only once its own forwarder listens on
+    // the port.
     let slot = NodeEndpointSlot::new();
     table.serve_control_plane(slot.clone());
-    assert!(!table.served_everywhere(&[7]), "still starting");
-    slot.publish(EndpointState::NotServed);
-    assert!(!table.served_everywhere(&[7]), "Docker in a VM");
+    assert!(!table.served_everywhere(&[7], 6040), "still starting");
     slot.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
-    assert!(table.served_everywhere(&[7]));
+    assert!(!table.served_everywhere(&[7], 6040), "not listening yet");
+    slot.set_listening([6040]);
+    assert!(table.served_everywhere(&[7], 6040));
+    slot.publish(EndpointState::NotServed);
+    assert!(!table.served_everywhere(&[7], 6040), "Docker in a VM");
 }
 
 #[test]

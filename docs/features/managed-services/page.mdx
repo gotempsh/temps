@@ -655,7 +655,8 @@ of these holds, until it no longer does and the app is redeployed:
 - a node enforces network policy (its mode is `enforce`): a
   connection the endpoint forwards from the host would not be checked against
   the app's policy, so such a node serves no endpoints;
-- another process holds a cluster's endpoint port on a node;
+- another process holds a cluster's endpoint port on a node (only that
+  cluster's apps are affected; each node reports the ports it listens on);
 - the cluster has members on the control plane that workers cannot reach,
   because its members address each other by overlay name.
 

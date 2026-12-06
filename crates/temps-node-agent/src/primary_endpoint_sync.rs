@@ -151,18 +151,23 @@ fn endpoints_url(control_plane_url: &str, node_id: i32) -> String {
     )
 }
 
-/// Read the endpoints, telling the control plane whether this node listens
-/// on every one it was given (`all_listening`): only then may apps be given
-/// them.
+/// Read the endpoints, telling the control plane which ports this node
+/// listens on: apps are given a cluster's endpoint only while every node
+/// listens on its port.
 async fn fetch(
     http: &reqwest::Client,
     url: &str,
     token: &str,
-    all_listening: bool,
+    listening: &[u16],
 ) -> Result<WorkerEndpoints, PrimaryEndpointSyncError> {
+    let listening = listening
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let response = http
         .get(url)
-        .query(&[("all_listening", all_listening)])
+        .query(&[("listening", listening)])
         .bearer_auth(token)
         .send()
         .await
@@ -206,7 +211,7 @@ async fn poll(
     let mut last_error: Option<PrimaryEndpointSyncError> = None;
     let mut backoff = timing.interval;
     while !endpoints.is_closed() {
-        let wait = match fetch(&http, &url, &token, slot.serves_all()).await {
+        let wait = match fetch(&http, &url, &token, &slot.listening_ports()).await {
             Ok(answer) => {
                 endpoints.send_if_modified(|known| {
                     let Some(current) = merge(known, answer) else {
@@ -461,24 +466,25 @@ mod tests {
         );
     }
 
-    /// A port another process holds on this node: the control plane hears
-    /// it on the next read, and stops giving apps the endpoint.
+    /// The control plane hears which ports this node listens on with every
+    /// read: a cluster whose port another process holds, or that the node
+    /// has not bound yet, is left out.
     #[tokio::test]
-    async fn each_read_says_whether_every_endpoint_listens() {
+    async fn each_read_names_the_ports_this_node_listens_on() {
         let (base, answer) = control_plane().await;
         let http = reqwest::Client::new();
         let url = endpoints_url(&base, 3);
         let slot = serving_slot();
-        fetch(&http, &url, "t0ken", slot.serves_all())
+        fetch(&http, &url, "t0ken", &slot.listening_ports())
             .await
             .unwrap();
-        slot.set_all_listening(false);
-        fetch(&http, &url, "t0ken", slot.serves_all())
+        slot.set_listening([6040, 6050]);
+        fetch(&http, &url, "t0ken", &slot.listening_ports())
             .await
             .unwrap();
         assert_eq!(
             *answer.1.lock().unwrap(),
-            ["all_listening=true", "all_listening=false"]
+            ["listening=", "listening=6040%2C6050"]
         );
     }
 
@@ -490,11 +496,11 @@ mod tests {
 
         answer.set(StatusCode::NOT_FOUND, serde_json::json!({}));
         assert_eq!(
-            fetch(&http, &url, "t0ken", true).await,
+            fetch(&http, &url, "t0ken", &[]).await,
             Err(PrimaryEndpointSyncError::NotServed { url: url.clone() })
         );
         assert_eq!(
-            fetch(&http, &url, "wrong", true).await,
+            fetch(&http, &url, "wrong", &[]).await,
             Err(PrimaryEndpointSyncError::Status {
                 url: url.clone(),
                 status: 401
@@ -502,11 +508,11 @@ mod tests {
         );
         answer.set(StatusCode::OK, serde_json::json!({"nope": 1}));
         assert!(matches!(
-            fetch(&http, &url, "t0ken", true).await,
+            fetch(&http, &url, "t0ken", &[]).await,
             Err(PrimaryEndpointSyncError::Decode { .. })
         ));
         let unreachable = endpoints_url("http://127.0.0.1:1", 3);
-        let error = fetch(&http, &unreachable, "t0ken", true).await.unwrap_err();
+        let error = fetch(&http, &unreachable, "t0ken", &[]).await.unwrap_err();
         assert!(error.to_string().contains("127.0.0.1:1"), "{error}");
     }
 }

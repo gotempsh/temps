@@ -114,9 +114,9 @@ pub struct PrimaryEndpointTable {
     workers: watch::Sender<Vec<PrimaryEndpoint>>,
     /// The control plane's own endpoint, when it runs apps.
     control_plane_slot: Mutex<Option<NodeEndpointSlot>>,
-    /// When each worker last read the endpoints. A worker reads them only
-    /// while it serves them.
-    serving_workers: Mutex<HashMap<i32, Instant>>,
+    /// When each worker last read the endpoints, and the ports it listened
+    /// on then. A worker reads them only while its forwarder runs.
+    serving_workers: Mutex<HashMap<i32, (Instant, BTreeSet<u16>)>>,
     /// The control plane enforces network policy: its endpoints are closed,
     /// since a connection forwarded from the host would bypass the policy
     /// of the app that opened it.
@@ -256,28 +256,30 @@ impl PrimaryEndpointTable {
             .unwrap_or_else(PoisonError::into_inner) = Some(slot);
     }
 
-    /// Worker `node_id` read the endpoints, which it does only while it
-    /// serves them.
-    pub fn worker_serves(&self, node_id: i32) {
+    /// Worker `node_id` read the endpoints, listening on `ports`. A worker
+    /// reads them only while its forwarder runs.
+    pub fn worker_serves(&self, node_id: i32, ports: impl IntoIterator<Item = u16>) {
         self.serving_workers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(node_id, Instant::now());
+            .insert(node_id, (Instant::now(), ports.into_iter().collect()));
     }
 
-    /// Whether every node that runs apps serves the endpoints now: the
-    /// control plane, if it runs apps, and each of `workers`. Apps get the
-    /// endpoint in their variables only then, since a node that does not
-    /// serve it (Docker in a VM, an agent older than the endpoints, a node
-    /// still starting) gives its containers no name for it.
-    pub fn served_everywhere(&self, workers: &[i32]) -> bool {
+    /// Whether the endpoint on `port` is served now by every node that runs
+    /// apps: the control plane, if it runs apps, and each of `workers`, all
+    /// listening on that port. Apps get the endpoint in their variables only
+    /// then, since a node that does not listen on it (Docker in a VM, an
+    /// agent older than the endpoints, a node still starting or not yet told
+    /// about the cluster, a port another process holds, network policy
+    /// enforced) gives its containers no endpoint to reach.
+    pub fn served_everywhere(&self, workers: &[i32], port: u16) -> bool {
         let control_plane = self
             .control_plane_slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_none_or(|slot| {
-                slot.serves_all() && !self.control_plane_enforced.load(Ordering::Acquire)
+                slot.listens_on(port) && !self.control_plane_enforced.load(Ordering::Acquire)
             });
         if !control_plane {
             return false;
@@ -287,9 +289,9 @@ impl PrimaryEndpointTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         workers.iter().all(|node_id| {
-            serving
-                .get(node_id)
-                .is_some_and(|seen| seen.elapsed() <= WORKER_SERVING_FRESHNESS)
+            serving.get(node_id).is_some_and(|(seen, ports)| {
+                seen.elapsed() <= WORKER_SERVING_FRESHNESS && ports.contains(&port)
+            })
         })
     }
 
@@ -349,17 +351,17 @@ pub enum EndpointState {
 #[derive(Debug, Clone)]
 pub struct NodeEndpointSlot {
     state: watch::Sender<EndpointState>,
-    /// Every cluster's listener is bound. A port another process holds
-    /// leaves that cluster's endpoint unserved here, so apps must not be
-    /// given it until it is.
-    all_listening: Arc<AtomicBool>,
+    /// The ports the forwarder listens on now. A cluster whose port another
+    /// process holds, or that the node was not told about yet, is not
+    /// among them, so apps must not be given its endpoint.
+    listening: Arc<Mutex<BTreeSet<u16>>>,
 }
 
 impl Default for NodeEndpointSlot {
     fn default() -> Self {
         Self {
             state: watch::Sender::new(EndpointState::Pending),
-            all_listening: Arc::new(AtomicBool::new(true)),
+            listening: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 }
@@ -381,14 +383,31 @@ impl NodeEndpointSlot {
         *self.state.borrow()
     }
 
-    /// Whether this node serves every cluster's endpoint: it listens, and
-    /// no cluster's port failed to bind.
-    pub fn serves_all(&self) -> bool {
-        self.current().is_some() && self.all_listening.load(Ordering::Acquire)
+    /// The ports this node's forwarder listens on now.
+    pub fn listening_ports(&self) -> Vec<u16> {
+        self.listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
     }
 
-    pub fn set_all_listening(&self, all_listening: bool) {
-        self.all_listening.store(all_listening, Ordering::Release);
+    /// Whether this node serves the endpoint on `port` now.
+    pub fn listens_on(&self, port: u16) -> bool {
+        self.current().is_some()
+            && self
+                .listening
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&port)
+    }
+
+    pub fn set_listening(&self, ports: impl IntoIterator<Item = u16>) {
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ports.into_iter().collect();
     }
 
     /// The address the forwarder listens on, if it does.
@@ -653,7 +672,7 @@ async fn manage(
         reconcile_listeners(listen, &wanted, &mut listeners, &mut bind_failures, &limits);
         let retry = !bind_failures.is_empty();
         if let Some(slot) = &slot {
-            slot.set_all_listening(!retry);
+            slot.set_listening(listeners.values().map(|listener| listener.port));
         }
         tokio::select! {
             changed = endpoints.changed() => {
