@@ -100,6 +100,9 @@ pub struct NodeRuntime {
     /// This node's cluster DNS resolver (ADR-024), read at each create;
     /// `None` keeps the template's (the runtime's default).
     cluster_dns: Option<temps_workload::ResolverSource>,
+    /// This node's own host entries for deployments (the PostgreSQL HA
+    /// primary endpoint), read at each create.
+    node_hosts: Option<temps_workload::HostsSource>,
 }
 
 /// Answers this node's current private address.
@@ -185,6 +188,7 @@ impl NodeRuntime {
             reports_changed: Arc::new(tokio::sync::Notify::new()),
             publish_host_ip: None,
             cluster_dns: None,
+            node_hosts: None,
         })
     }
 
@@ -199,6 +203,12 @@ impl NodeRuntime {
     /// does for the containers it starts, so `*.temps.local` resolves.
     pub fn with_cluster_dns(mut self, resolvers: temps_workload::ResolverSource) -> Self {
         self.cluster_dns = Some(resolvers);
+        self
+    }
+
+    /// Give deployments this node's own host entries.
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
         self
     }
 
@@ -644,6 +654,11 @@ impl NodeRuntime {
         let mut attach = instance.template.attachments.clone();
         if let Some(dns) = &self.cluster_dns {
             dns.apply(&mut attach.network);
+        }
+        if let Some(hosts) = &self.node_hosts {
+            hosts
+                .apply(instance.template.security, &mut attach.network)
+                .await;
         }
         let mut spec = instance
             .template

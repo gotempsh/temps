@@ -90,8 +90,11 @@ impl TempsPlugin for ProvidersPlugin {
                 encryption_service.clone(),
             ));
             context.register_service(worker_credentials.clone());
-            let external_service_manager =
-                Arc::new(external_service_manager.with_worker_credentials(worker_credentials));
+            let external_service_manager = Arc::new(
+                external_service_manager
+                    .with_worker_credentials(worker_credentials)
+                    .with_primary_endpoints(register_primary_endpoints(context)),
+            );
             context.register_service(external_service_manager.clone());
             let workflow_journal: Arc<dyn temps_core::workflow_journal::ManagedWorkflowJournal> =
                 Arc::new(crate::workflow_journal::PostgresWorkflowJournal::new(
@@ -361,6 +364,42 @@ impl TempsPlugin for ProvidersPlugin {
                      are refused (no scoped credential can be minted)"
                 ),
             }
+
+            // The control plane's own PostgreSQL HA primary endpoints, for
+            // the apps it runs. The deployer registers the slot only where
+            // local workloads run; without it no app here could use them.
+            if let Some(slot) =
+                context.get_service::<temps_network::primary_endpoint::NodeEndpointSlot>()
+            {
+                let table = context
+                    .require_service::<temps_network::primary_endpoint::PrimaryEndpointTable>();
+                // Apps get the endpoint in their variables only once this
+                // forwarder listens (and every worker's does), and never
+                // while this node enforces network policy.
+                table.serve_control_plane(slot.as_ref().clone());
+                crate::services::primary_endpoint_policy::follow_control_plane_policy(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    table.clone(),
+                )
+                .await;
+                match context.require_service::<temps_core::DockerHandle>().get() {
+                    Some(docker) => {
+                        temps_network::primary_endpoint::spawn_node_endpoints(
+                            docker.clone(),
+                            temps_core::NETWORK_NAME.clone(),
+                            slot.as_ref().clone(),
+                            table.control_plane(),
+                        );
+                    }
+                    None => {
+                        slot.publish(temps_network::primary_endpoint::EndpointState::NotServed);
+                        tracing::debug!(
+                            "No Docker daemon on this control plane; it serves no PostgreSQL HA \
+                             primary endpoints"
+                        );
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -497,6 +536,17 @@ impl TempsPlugin for ProvidersPlugin {
             ],
         ))
     }
+}
+
+/// The process's table of cluster primaries: each cluster's role reconciler
+/// records its primary there, and the control plane's forwarder and the
+/// node API (for workers) read it.
+fn register_primary_endpoints(
+    context: &ServiceRegistrationContext,
+) -> Arc<temps_network::primary_endpoint::PrimaryEndpointTable> {
+    let table = Arc::new(temps_network::primary_endpoint::PrimaryEndpointTable::new());
+    context.register_service(table.clone());
+    table
 }
 
 #[cfg(test)]

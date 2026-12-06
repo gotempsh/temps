@@ -173,6 +173,9 @@ pub struct ComposeHostState {
     data_dir: PathBuf,
     host_bind_address: crate::network_sync::SharedBindAddress,
     prepared: tokio::sync::Mutex<HashMap<(String, String), PreparedGeneration>>,
+    /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
+    /// primary endpoint).
+    node_hosts: Option<temps_workload::HostsSource>,
 }
 
 impl ComposeHostState {
@@ -186,7 +189,14 @@ impl ComposeHostState {
             data_dir,
             host_bind_address,
             prepared: tokio::sync::Mutex::new(HashMap::new()),
+            node_hosts: None,
         }
+    }
+
+    /// Give the services of every stack this node's host entries.
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
+        self
     }
 
     fn stacks_dir(&self, project: &str) -> PathBuf {
@@ -262,7 +272,10 @@ impl ComposeHostState {
                 "this agent has no Docker connection, so it cannot run Compose stacks".into(),
             )
         })?;
-        let executor = ComposeExecutor::new(docker, self.data_dir.clone());
+        let mut executor = ComposeExecutor::new(docker, self.data_dir.clone());
+        if let Some(hosts) = &self.node_hosts {
+            executor = executor.with_node_hosts(hosts.clone());
+        }
         // Lifecycle commands publish nothing, so a public bind address (a
         // node not on its mesh yet) leaves them on the loopback default;
         // prepare refuses that address before it gets here.
