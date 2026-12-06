@@ -85,6 +85,11 @@ pub struct AgentPolicySource {
     /// What this node says about recording outbound connections, on every
     /// report. See [`egress_recording_capability`].
     egress_recording: EgressRecordingCapability,
+    /// This node's PostgreSQL HA primary endpoints, told each mode read
+    /// whether the node enforces: the forwarder's host-side connections
+    /// bypass the policy, so it closes while the node enforces, even if
+    /// the control plane cannot be reached to say so.
+    node_endpoint: Option<temps_network::primary_endpoint::NodeEndpointSlot>,
 }
 
 /// Whether this agent can record the outbound connections of sandboxes that
@@ -126,7 +131,18 @@ impl AgentPolicySource {
             cached: Mutex::new(None),
             guard: None,
             egress_recording: egress_recording_capability(),
+            node_endpoint: None,
         }
+    }
+
+    /// Tell `slot` whether this node enforces network policy after each
+    /// mode read.
+    pub fn with_node_endpoint(
+        mut self,
+        slot: temps_network::primary_endpoint::NodeEndpointSlot,
+    ) -> Self {
+        self.node_endpoint = Some(slot);
+        self
     }
 
     /// Keep the last policy in `path`, and use it when the control plane
@@ -217,9 +233,10 @@ pub fn policy_url(control_plane_url: &str, node_id: i32) -> String {
     )
 }
 
-#[async_trait]
-impl PolicySource for AgentPolicySource {
-    async fn mode(&self) -> Result<NodeMode, EnforcerError> {
+impl AgentPolicySource {
+    /// The node's mode from the control plane, or the cached policy's
+    /// while it cannot be reached before the first answer.
+    async fn read_mode(&self) -> Result<NodeMode, EnforcerError> {
         let held_snapshot = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             let digest = self.last_digest.lock().unwrap_or_else(|e| e.into_inner());
@@ -275,6 +292,17 @@ impl PolicySource for AgentPolicySource {
         self.last_records
             .store(records, std::sync::atomic::Ordering::Relaxed);
         Ok(policy.mode)
+    }
+}
+
+#[async_trait]
+impl PolicySource for AgentPolicySource {
+    async fn mode(&self) -> Result<NodeMode, EnforcerError> {
+        let mode = self.read_mode().await;
+        if let (Some(slot), Ok(mode)) = (&self.node_endpoint, &mode) {
+            slot.set_policy_enforced(*mode == NodeMode::Enforce);
+        }
+        mode
     }
 
     async fn off_recording_snapshot(&self) -> Result<Option<PolicySnapshot>, EnforcerError> {
@@ -384,6 +412,10 @@ fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> 
 }
 
 /// Starts this worker's enforcer on the local Docker daemon.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a separate handle the agent owns and the enforcer shares"
+)]
 pub fn spawn_worker_enforcer(
     http: reqwest::Client,
     control_plane_url: &str,
@@ -392,6 +424,7 @@ pub fn spawn_worker_enforcer(
     docker: Docker,
     dns: temps_node_dns::DnsPolicySlot,
     data_dir: &std::path::Path,
+    node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 ) -> Result<tokio::task::JoinHandle<()>, EnforcerError> {
     let node = format!("node-{node_id}");
     let table = TableName::new(format!("temps_netpol_node{node_id}")).map_err(|source| {
@@ -413,7 +446,8 @@ pub fn spawn_worker_enforcer(
         Arc::new(DockerInstanceSource::new(node.clone(), docker.clone())),
         Arc::new({
             let source = AgentPolicySource::new(http, control_plane_url, node_id, token, backend)
-                .with_cache(data_dir.join(POLICY_CACHE_FILE));
+                .with_cache(data_dir.join(POLICY_CACHE_FILE))
+                .with_node_endpoint(node_endpoint);
             if boot_guard_supported() {
                 source.with_boot_guard(BootGuard::new(data_dir, docker.clone()))
             } else {
@@ -668,6 +702,29 @@ mod tests {
             1,
             "observations are reported in off"
         );
+    }
+
+    /// Each mode read tells the node's primary endpoints whether the node
+    /// enforces, so the forwarder closes without waiting for the control
+    /// plane's endpoint answer.
+    #[tokio::test]
+    async fn each_mode_read_tells_the_primary_endpoints_whether_the_node_enforces() {
+        let (addr, server) = scripted_control_plane(vec![
+            r#"{"mode":"enforce"}"#.into(),
+            r#"{"mode":"enforce"}"#.into(),
+            r#"{"mode":"off"}"#.into(),
+        ])
+        .await;
+        let slot = temps_network::primary_endpoint::NodeEndpointSlot::new();
+        let source = source(addr).with_node_endpoint(slot.clone());
+        assert!(!slot.policy_enforced());
+        assert_eq!(source.mode().await.unwrap(), NodeMode::Enforce);
+        assert!(slot.policy_enforced());
+        assert_eq!(source.mode().await.unwrap(), NodeMode::Enforce);
+        assert!(slot.policy_enforced(), "an unchanged answer keeps it");
+        assert_eq!(source.mode().await.unwrap(), NodeMode::Off);
+        assert!(!slot.policy_enforced());
+        server.await.unwrap();
     }
 
     /// An older control plane answers `off` with the mode alone: the

@@ -180,12 +180,8 @@ impl PrimaryEndpointTable {
     /// A cluster's reconciler started: until its monitor answers, workers
     /// keep the endpoint they have for it.
     pub fn expect(&self, service_id: i32) {
-        let known = self
-            .clusters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&service_id);
-        if !known {
+        let clusters = self.clusters.lock().unwrap_or_else(PoisonError::into_inner);
+        if !clusters.contains_key(&service_id) {
             self.pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -232,8 +228,11 @@ impl PrimaryEndpointTable {
         self.control_plane.subscribe()
     }
 
-    /// The workers' view now.
+    /// The workers' view now. Read under the lock [`Self::set`] holds, so a
+    /// cluster leaving `pending` is in `endpoints` of the same answer: a
+    /// worker keeps its target only for a cluster that is pending.
     pub fn workers(&self) -> WorkerEndpoints {
+        let _clusters = self.clusters.lock().unwrap_or_else(PoisonError::into_inner);
         WorkerEndpoints {
             loaded: self.loaded.load(Ordering::Acquire),
             endpoints: self.workers.borrow().clone(),
@@ -355,6 +354,11 @@ pub struct NodeEndpointSlot {
     /// process holds, or that the node was not told about yet, is not
     /// among them, so apps must not be given its endpoint.
     listening: Arc<Mutex<BTreeSet<u16>>>,
+    /// Whether this node enforces network policy now. A connection the
+    /// forwarder opens from the host would not be checked against the app's
+    /// policy, so while this holds the forwarder serves nothing, whatever
+    /// endpoints it was last given.
+    policy_enforced: watch::Sender<bool>,
 }
 
 impl Default for NodeEndpointSlot {
@@ -362,6 +366,7 @@ impl Default for NodeEndpointSlot {
         Self {
             state: watch::Sender::new(EndpointState::Pending),
             listening: Arc::new(Mutex::new(BTreeSet::new())),
+            policy_enforced: watch::Sender::new(false),
         }
     }
 }
@@ -381,6 +386,21 @@ impl NodeEndpointSlot {
 
     pub fn state(&self) -> EndpointState {
         *self.state.borrow()
+    }
+
+    /// Record whether this node enforces network policy: while it does,
+    /// the forwarder closes every endpoint and the connections through it.
+    pub fn set_policy_enforced(&self, enforced: bool) {
+        self.policy_enforced.send_if_modified(|current| {
+            let changed = *current != enforced;
+            *current = enforced;
+            changed
+        });
+    }
+
+    /// Whether this node enforces network policy, as last recorded.
+    pub fn policy_enforced(&self) -> bool {
+        *self.policy_enforced.borrow()
     }
 
     /// The ports this node's forwarder listens on now.
@@ -667,8 +687,13 @@ async fn manage(
     });
     let mut listeners: HashMap<i32, Listener> = HashMap::new();
     let mut bind_failures: HashMap<i32, String> = HashMap::new();
+    let mut enforced = slot.as_ref().map(|slot| slot.policy_enforced.subscribe());
     loop {
-        let wanted = endpoints.borrow_and_update().clone();
+        let given = endpoints.borrow_and_update().clone();
+        let policy_enforced = enforced
+            .as_mut()
+            .is_some_and(|enforced| *enforced.borrow_and_update());
+        let wanted = if policy_enforced { Vec::new() } else { given };
         reconcile_listeners(listen, &wanted, &mut listeners, &mut bind_failures, &limits);
         let retry = !bind_failures.is_empty();
         if let Some(slot) = &slot {
@@ -681,6 +706,12 @@ async fn manage(
                     return;
                 }
             }
+            Some(Ok(())) = async {
+                match enforced.as_mut() {
+                    Some(enforced) => Some(enforced.changed().await),
+                    None => None,
+                }
+            } => {}
             () = tokio::time::sleep(BIND_RETRY), if retry => {}
         }
     }

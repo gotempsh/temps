@@ -297,6 +297,44 @@ async fn the_node_publishes_only_the_ports_it_listens_on() {
     task.abort();
 }
 
+/// A node that starts enforcing network policy closes its endpoints and
+/// the connections through them at once, even with the targets it was last
+/// given (the control plane may be unreachable), and serves them again when
+/// it stops.
+#[tokio::test]
+async fn enforcing_network_policy_closes_the_endpoints_whatever_the_node_was_given() {
+    let (a, _a) = member("node-1").await;
+    let port = free_port();
+    let (_table, endpoints) = watch::channel(vec![endpoint(port, Some(&a))]);
+    let slot = NodeEndpointSlot::new();
+    slot.publish(EndpointState::Served(loopback()));
+    let task = tokio::spawn(manage(loopback(), endpoints, quick(), Some(slot.clone())));
+    let mut open = connect(port).await;
+    assert_eq!(greeting(&mut open).await, "node-1");
+
+    slot.set_policy_enforced(true);
+    assert!(closed_within(&mut open, Duration::from_secs(2)).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !slot.listening_ports().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the port is no longer reported within 5s");
+    assert!(
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err(),
+        "nothing listens while the node enforces"
+    );
+
+    slot.set_policy_enforced(false);
+    let mut again = connect(port).await;
+    assert_eq!(greeting(&mut again).await, "node-1");
+    assert!(slot.listens_on(port));
+    task.abort();
+}
+
 #[test]
 fn the_table_publishes_each_view_and_wakes_readers_only_on_change() {
     let table = PrimaryEndpointTable::new();

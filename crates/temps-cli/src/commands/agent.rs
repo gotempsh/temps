@@ -424,6 +424,7 @@ impl AgentCommand {
                         docker.clone(),
                         dns_policy.clone(),
                         &agent_data_dir(),
+                        node_endpoint.clone(),
                     ) {
                         tracing::warn!(error = %e, "network policy enforcer could not start");
                     }
