@@ -45,6 +45,7 @@ import {
   buildUpdateParameters,
   envOverridesUnavailableReason,
   formatParameterValue,
+  refreshParameterInputs,
 } from './edit-service-payload'
 
 const CUSTOM_IMAGE_VALUE = '__custom__'
@@ -251,9 +252,18 @@ export function EditServiceForm({
     return loaded
   }, [parameters, currentParameters])
 
+  // Like the env editor: a refetch (the page polls a running cluster)
+  // refreshes only the fields the user has not edited.
   useEffect(() => {
     if (Array.isArray(parameters)) {
-      form.setValue('parameters', loadedParameters)
+      form.setValue(
+        'parameters',
+        refreshParameterInputs(
+          loadedParameters,
+          form.getValues('parameters') ?? {},
+          (name) => form.getFieldState(`parameters.${name}`).isDirty
+        )
+      )
     }
   }, [parameters, loadedParameters, form])
 

@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
 
@@ -610,6 +611,7 @@ impl ImageBuilder for DockerRuntime {
 
         let labels = image_labels(&request);
         let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -621,7 +623,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -852,6 +854,7 @@ impl ImageBuilder for DockerRuntime {
         let labels = image_labels(&request);
 
         let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -863,7 +866,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
-            extrahosts: build_extra_hosts(&docker, &request.image_name).await,
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -1454,9 +1457,33 @@ mod tests;
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
 
-/// The build's extra hosts, or none on a daemon that cannot resolve the host
-/// gateway: BuildKit fails the whole build there.
-async fn build_extra_hosts(docker: &Docker, image_name: &str) -> Option<String> {
+/// Whether a build's arguments name this node's PostgreSQL HA primary
+/// endpoint. A build cannot resolve that name: the build API takes a single
+/// extra host and it is [`BUILD_EXTRA_HOSTS`], which a Dockerfile may use
+/// in ways the arguments do not show. The arguments keep the name rather
+/// than a node's address, so an image that bakes a value in stays valid on
+/// every node.
+pub(super) fn names_node_endpoint(build_args: &HashMap<String, String>) -> bool {
+    build_args
+        .values()
+        .any(|value| value.contains(NODE_ENDPOINT_HOST))
+}
+
+/// The build's extra host (`host.docker.internal`), or none on a daemon that
+/// cannot resolve the host gateway: BuildKit fails the whole build there.
+async fn build_extra_hosts(
+    docker: &Docker,
+    image_name: &str,
+    build_args: &HashMap<String, String>,
+) -> Option<String> {
+    if names_node_endpoint(build_args) {
+        info!(
+            image = %image_name,
+            "This build's arguments name {NODE_ENDPOINT_HOST}, which a build step cannot \
+             resolve: a step that connects to the database at build time reaches it through \
+             the members POSTGRES_URL lists after the endpoint"
+        );
+    }
     if temps_workload_docker::host_gateway_resolves(docker).await {
         return Some(BUILD_EXTRA_HOSTS.to_string());
     }

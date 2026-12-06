@@ -22,6 +22,7 @@ pub mod compose_handlers;
 pub mod connectors;
 mod control_plane_answer;
 pub mod dns_report;
+pub mod dns_standby;
 pub mod edge;
 pub mod edge_cache;
 mod exec_timeout;
@@ -32,6 +33,7 @@ pub mod internal_proxy;
 pub mod internal_redirect;
 pub mod internal_routing;
 pub mod labels;
+pub mod lifecycle_fence;
 pub mod mac_worker;
 pub mod mesh_listener;
 pub mod netpol_guard;
@@ -42,6 +44,7 @@ mod output_buffer;
 pub mod overlay_addresses;
 mod overlay_driver;
 pub mod plugin_build_handler;
+pub mod primary_endpoint_sync;
 pub mod private_check;
 pub mod public_ingress;
 pub mod public_ingress_manager;
@@ -784,6 +787,12 @@ pub struct ServiceStatus {
     pub container_id: Option<String>,
     pub running: bool,
     pub health: Option<String>,
+    /// Docker's lifecycle state (`running`, `restarting`, `exited`, ...),
+    /// `None` when the container does not exist. Docker reports a container
+    /// it is restarting as running, so callers that must tell the two apart
+    /// read this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -929,6 +938,7 @@ mod tests {
             container_id: None,
             running: false,
             health: None,
+            state: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());

@@ -12,6 +12,7 @@ mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
+mod cluster_superuser;
 mod crud;
 mod env_overrides;
 mod env_vars;
@@ -25,6 +26,7 @@ mod lifecycle;
 pub mod link_env_aliases;
 mod managed_s3;
 mod member_addresses;
+mod member_watch;
 mod networking;
 mod persistence;
 mod project_links;
@@ -44,11 +46,20 @@ pub use healthcheck::{
     ServiceHealthcheckUpdate,
 };
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
+pub use member_watch::{
+    abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
+    ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
+    MemberRestartOutcome, MemberWatchDecision, RestartGate, MEMBER_EXITED_STATUS,
+    MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
+    MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
+};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
-pub use s3_reach::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
+pub use s3_reach::{
+    BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
+};
 pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

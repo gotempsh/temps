@@ -51,7 +51,7 @@ impl From<RestoreError> for Problem {
             RestoreError::BackupDeleting { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup deletion in progress")
                 .with_detail(error.to_string()),
-            RestoreError::BackupNotRestorable { .. } => problemdetails::new(StatusCode::CONFLICT)
+            RestoreError::BackupNotRestorable { .. } | RestoreError::BackupIncomplete { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup Not Restorable")
                 .with_detail(error.to_string()),
             RestoreError::CrossServiceRestoreNotConfirmed { .. } => {
@@ -1200,6 +1200,8 @@ mod tests {
                 healthcheck_start_period_secs: None,
                 healthcheck_timeout_secs: None,
                 healthcheck_retries: None,
+                claim_token: None,
+                claim_heartbeat_at: None,
             }
         }
 

@@ -47,7 +47,11 @@ const PLACEMENT = {
       status: 'active',
       allowed: true,
       eligible: true,
+      running_sandboxes: 2,
+      stopped_sandboxes: 0,
+      hosted_sandboxes: 2,
       live_sandboxes: 2,
+      takes_unrequested_sandboxes: true,
     },
   ],
 }

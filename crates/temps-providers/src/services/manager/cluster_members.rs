@@ -5,7 +5,7 @@
 //! promoting members.
 
 use super::cluster_provisioning::{
-    cluster_member_fqdn, control_plane_address_for_members, select_member_addressing,
+    cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
 use crate::externalsvc::{
@@ -315,6 +315,13 @@ impl ExternalServiceManager {
         if service.topology != "cluster" {
             return Ok(members);
         }
+
+        // A row says `running` until the health monitor next sees otherwise;
+        // a control-plane member's container is cheap to read here, so the
+        // list never shows one as running while it is not (a member whose
+        // container could not start at boot used to read `running` until
+        // someone started it by hand).
+        self.overlay_local_member_states(&mut members).await;
 
         // Monitor probe — best-effort. `cluster_health` already swallows
         // monitor errors and returns an empty `members` list, so we just
@@ -853,17 +860,16 @@ impl ExternalServiceManager {
             existing_members.iter().any(|m| m.node_id.is_some()) || node_id.is_some();
         let has_any_local =
             existing_members.iter().any(|m| m.node_id.is_none()) || node_id.is_none();
-        let control_plane_address: Option<std::net::IpAddr> = if !(has_any_remote && has_any_local)
-        {
-            None
-        } else {
-            // As at creation: over the overlay a host address is only a fallback.
-            control_plane_address_for_members(
-                &service.name,
-                self.control_plane_member_address(&service.name).await,
+        // As at creation: members on overlay names never dial a host address.
+        let control_plane_address: Option<std::net::IpAddr> =
+            if control_plane_members_publish_on_host_address(
+                has_any_remote && has_any_local,
                 use_overlay_names,
-            )?
-        };
+            ) {
+                Some(self.control_plane_member_address(&service.name).await?)
+            } else {
+                None
+            };
 
         // A worker member must be able to reach every control-plane member
         // (the monitor to register, a local primary to replicate from). A
@@ -1445,6 +1451,75 @@ impl ExternalServiceManager {
         })
     }
 
+    /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
+    /// member restart holds it ([`cluster_claim_is_held`]), else fence any
+    /// stale claim and record `member` as [`MEMBER_REMOVING_STATUS`]. The member restart claims the
+    /// cluster under the same lock, so either it sees the member being
+    /// removed, or the removal sees it busy.
+    pub(super) async fn hold_member_for_removal(
+        &self,
+        service_id: i32,
+        member: &service_members::Model,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = self.db.begin().await?;
+        let held: Result<(), ExternalServiceError> = async {
+            let service = external_services::Entity::find_by_id(service_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+            if cluster_claim_is_held(
+                &service.status,
+                cluster_claim_refreshed_at(&service),
+                Utc::now(),
+            ) {
+                return Err(ExternalServiceError::ClusterBusy {
+                    service_id,
+                    action: "remove a member from",
+                });
+            }
+            // A stale claim's holder may only have stalled, with this
+            // member in a list it read before. Replacing the token fences
+            // it: its next refresh, made before it acts on any member,
+            // finds the claim gone. Stale recovery still finishes or
+            // returns the claim.
+            if matches!(
+                service.status.as_str(),
+                "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
+            ) {
+                external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::ClaimToken,
+                        sea_orm::sea_query::Expr::value(Some(uuid::Uuid::new_v4())),
+                    )
+                    .filter(external_services::Column::Id.eq(service_id))
+                    .exec(&txn)
+                    .await?;
+            }
+            service_members::Entity::update_many()
+                .col_expr(
+                    service_members::Column::Status,
+                    sea_orm::sea_query::Expr::value(MEMBER_REMOVING_STATUS),
+                )
+                .col_expr(
+                    service_members::Column::UpdatedAt,
+                    sea_orm::sea_query::Expr::value(Utc::now()),
+                )
+                .filter(service_members::Column::Id.eq(member.id))
+                .exec(&txn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match held {
+            Ok(()) => {
+                txn.commit().await?;
+                Ok(())
+            }
+            Err(error) => Err(rollback_before_error(txn, error).await),
+        }
+    }
+
     /// Remove a single member from a running cluster.
     ///
     /// Safety guarantees (this function refuses to proceed unless they hold):
@@ -1569,6 +1644,13 @@ impl ExternalServiceManager {
                 ),
             });
         }
+
+        // Mark the member as being removed, unless a Stop, Start or member
+        // restart holds the cluster: the health monitor's restart re-reads
+        // each member's row under its claim and starts only `exited` ones,
+        // so a container this removal fails to delete is never started
+        // again by name after its row is gone.
+        self.hold_member_for_removal(service_id, &member).await?;
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat

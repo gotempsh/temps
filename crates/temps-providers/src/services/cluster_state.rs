@@ -370,6 +370,27 @@ pub(super) struct ClusterLifecycleReport {
     pub(super) done: Vec<String>,
     pub(super) failures: Vec<String>,
     pub(super) not_attempted: Vec<String>,
+    /// Ids of the members in `failures`.
+    pub(super) failed_member_ids: Vec<i32>,
+}
+
+impl ClusterLifecycleReport {
+    /// What the action did before it stopped, for an error that ends it
+    /// early: the members done, then those it attempted that failed, with
+    /// why (a container that changed but whose row could not be written
+    /// is one of them). "none" when it acted on no member.
+    pub(super) fn progress(&self) -> String {
+        match (self.done.is_empty(), self.failures.is_empty()) {
+            (true, true) => "none".to_string(),
+            (false, true) => self.done.join(", "),
+            (true, false) => format!("none done; failed: {}", self.failures.join(", ")),
+            (false, false) => format!(
+                "{}; failed: {}",
+                self.done.join(", "),
+                self.failures.join(", ")
+            ),
+        }
+    }
 }
 
 /// The members a cluster Stop/Start acts on, in the order it acts on them.
@@ -417,7 +438,7 @@ pub(super) fn cluster_lifecycle_order<'a>(
     };
     let mut ordered: Vec<_> = members
         .iter()
-        .filter(|member| action == ClusterLifecycleAction::Stop || member.status != "failed")
+        .filter(|member| action == ClusterLifecycleAction::Stop || !member_is_never_started(member))
         .collect();
     ordered.sort_by_key(|m| (tier(m), m.ordinal));
     ordered
@@ -429,8 +450,61 @@ pub(super) fn cluster_lifecycle_order<'a>(
 /// claim whose process died gets this old.
 pub(super) const CLUSTER_CLAIM_STALE_AFTER: chrono::Duration = chrono::Duration::minutes(15);
 
-/// Whether `action` may claim a cluster whose status is `status`, last
-/// changed at `updated_at`.
+/// When the claim on cluster `service` was last refreshed: its
+/// `claim_heartbeat_at`, or `updated_at` for a claim taken by a binary
+/// older than that column. Never `updated_at` otherwise: health results and
+/// settings saves stamp it too, which would make an abandoned claim look
+/// alive.
+pub fn cluster_claim_refreshed_at(service: &external_services::Model) -> chrono::DateTime<Utc> {
+    service.claim_heartbeat_at.unwrap_or(service.updated_at)
+}
+
+/// Rows whose claim is `token` (`None`: no token, as left by a binary
+/// older than the column). Every claim and takeover writes a fresh token,
+/// so a holder's write filtered by its own token matches nothing once
+/// another action took the cluster over.
+pub(super) fn cluster_claim_token_is(token: Option<uuid::Uuid>) -> sea_orm::Condition {
+    let column = external_services::Column::ClaimToken;
+    sea_orm::Condition::all().add(match token {
+        Some(token) => column.eq(token),
+        None => column.is_null(),
+    })
+}
+
+/// Rows whose claim was last refreshed before `cutoff`, judged as
+/// [`cluster_claim_refreshed_at`] does.
+pub(super) fn cluster_claim_refreshed_before(cutoff: chrono::DateTime<Utc>) -> sea_orm::Condition {
+    use external_services::Column;
+    sea_orm::Condition::any()
+        .add(
+            sea_orm::Condition::all()
+                .add(Column::ClaimHeartbeatAt.is_not_null())
+                .add(Column::ClaimHeartbeatAt.lt(cutoff)),
+        )
+        .add(
+            sea_orm::Condition::all()
+                .add(Column::ClaimHeartbeatAt.is_null())
+                .add(Column::UpdatedAt.lt(cutoff)),
+        )
+}
+
+/// Whether a cluster whose status is `status`, its claim last refreshed at
+/// `refreshed_at` (see [`cluster_claim_refreshed_at`]), is held by a Stop,
+/// a Start or a member restart (see `MEMBER_RESTART_CLAIM_STATUS`) that is
+/// still making progress.
+pub(super) fn cluster_claim_is_held(
+    status: &str,
+    refreshed_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    matches!(
+        status,
+        "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
+    ) && now - refreshed_at < CLUSTER_CLAIM_STALE_AFTER
+}
+
+/// Whether `action` may claim a cluster whose status is `status`, its
+/// claim last refreshed at `updated_at` (see [`cluster_claim_refreshed_at`]).
 pub(super) fn cluster_claim_decision(
     service_id: i32,
     status: &str,
@@ -449,7 +523,9 @@ pub(super) fn cluster_claim_decision(
         ("failed", ClusterLifecycleAction::Start) => Err(not_settled(
             "Its provisioning failed; use Retry to provision it again instead of starting it",
         )),
-        ("stopping" | "starting", _) if now - updated_at < CLUSTER_CLAIM_STALE_AFTER => {
+        // `restarting`: the health monitor holds it while starting members
+        // that exited on their own (see `MEMBER_RESTART_CLAIM_STATUS`).
+        (status, _) if cluster_claim_is_held(status, updated_at, now) => {
             Err(ExternalServiceError::ClusterBusy {
                 service_id,
                 action: action.verb(),
@@ -505,20 +581,27 @@ pub(super) fn cluster_lifecycle_failure(
 /// died has no meaningful "before", and its members may be running.
 pub(super) fn cluster_status_before_claim(previous: &str) -> &str {
     match previous {
-        "stopping" | "starting" => "running",
+        "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS => "running",
         other => other,
     }
 }
 
+/// Whether a cluster Start skips `member` and a Stop leaves its row as it
+/// is: one whose provisioning failed (Retry provisions it), and one being
+/// removed (`MEMBER_REMOVING_STATUS`), whose removal may have been
+/// interrupted. Stopping either's leftover container does not make it
+/// startable; removing it again does.
+pub(super) fn member_is_never_started(member: &service_members::Model) -> bool {
+    matches!(member.status.as_str(), "failed" | MEMBER_REMOVING_STATUS)
+}
+
 /// The status to record for `member` once `action` succeeded on it, or
-/// `None` to keep its row as is. A member whose provisioning failed stays
-/// `failed`: stopping its leftover container does not make it startable,
-/// and the next Start must keep skipping it.
+/// `None` to keep its row as is: see [`member_is_never_started`].
 pub(super) fn recorded_member_status(
     member: &service_members::Model,
     action: ClusterLifecycleAction,
 ) -> Option<&'static str> {
-    (member.status != "failed").then(|| action.member_status())
+    (!member_is_never_started(member)).then(|| action.member_status())
 }
 
 /// Treat members a failed cluster left `pending` or `creating` as failed.
@@ -541,9 +624,19 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 
 /// Member states Stop/Start can act on. Anything else (`pending`,
 /// `creating`) is still being provisioned by a background task that would
-/// race the action.
+/// race the action. An `exited` member (its container stopped on its own
+/// or is missing, see `MEMBER_EXITED_STATUS`) is settled: Stop records it
+/// stopped (a missing container has nothing left to stop, see
+/// [`member_without_container_counts_as_stopped`]), Start starts it, or
+/// reports that its container does not exist. A member being removed is
+/// settled too: Stop stops what is left of it and Start skips it (see
+/// [`member_is_never_started`]), so a removal that was interrupted never
+/// blocks the cluster's Stop or Start.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
-    matches!(status, "running" | "stopped" | "failed")
+    matches!(
+        status,
+        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS | MEMBER_REMOVING_STATUS
+    )
 }
 
 /// What a remote member's observed container state already decides for
@@ -554,6 +647,16 @@ pub(super) fn cluster_member_is_settled(status: &str) -> bool {
 /// container" as plain errors, so the state is checked rather than the
 /// error: a retried Stop must pass members an earlier attempt already
 /// stopped instead of halting on them again.
+/// Whether a Stop may treat `member`'s missing container as stopped: a
+/// member whose provisioning failed may never have had one, a member being
+/// removed may have lost it already, and an `exited` one was found without
+/// it. None of them can be promoted, so passing it never risks the
+/// failover Stop's order avoids; halting on it would leave every later
+/// member running. Start still reports it.
+pub(super) fn member_without_container_counts_as_stopped(member: &service_members::Model) -> bool {
+    member_is_never_started(member) || member.status == MEMBER_EXITED_STATUS
+}
+
 pub(super) fn remote_member_outcome(
     member: &service_members::Model,
     action: ClusterLifecycleAction,
@@ -562,7 +665,8 @@ pub(super) fn remote_member_outcome(
     let exists = status.container_id.is_some();
     match action {
         ClusterLifecycleAction::Stop
-            if !status.running && (exists || member.status == "failed") =>
+            if !status.running
+                && (exists || member_without_container_counts_as_stopped(member)) =>
         {
             Some(Ok(()))
         }
@@ -1043,9 +1147,54 @@ mod tests {
         assert_eq!(cluster_status_before_claim("stopping"), "running");
     }
 
+    /// The health monitor's member-restart claim excludes an operator's Stop
+    /// or Start like theirs exclude each other, and is taken over the same
+    /// way once its process died.
+    #[test]
+    fn a_member_restart_claim_is_busy_until_stale() {
+        let now = Utc::now();
+        let fresh = now - chrono::Duration::minutes(1);
+        let stale = now - CLUSTER_CLAIM_STALE_AFTER - chrono::Duration::seconds(1);
+        for action in [ClusterLifecycleAction::Stop, ClusterLifecycleAction::Start] {
+            assert!(matches!(
+                cluster_claim_decision(7, MEMBER_RESTART_CLAIM_STATUS, fresh, now, action),
+                Err(ExternalServiceError::ClusterBusy { .. })
+            ));
+            assert!(
+                cluster_claim_decision(7, MEMBER_RESTART_CLAIM_STATUS, stale, now, action).is_ok()
+            );
+        }
+        assert_eq!(
+            cluster_status_before_claim(MEMBER_RESTART_CLAIM_STATUS),
+            "running"
+        );
+    }
+
     /// A cluster whose provisioning failed can still be stopped: members it
     /// left `pending`/`creating` are failed, not being provisioned, and keep
     /// that status.
+    /// A member whose container exited on its own must not block the
+    /// cluster's Stop or Start as if it were still being provisioned: Start
+    /// is how an operator brings it back.
+    #[test]
+    fn an_exited_member_is_settled_and_started_by_a_start() {
+        assert!(cluster_member_is_settled(MEMBER_EXITED_STATUS));
+        let members = vec![
+            cluster_member(0, "monitor", MEMBER_EXITED_STATUS),
+            cluster_member(1, "replica", "running"),
+        ];
+        let order = cluster_lifecycle_order(&members, None, ClusterLifecycleAction::Start);
+        assert_eq!(order[0].status, MEMBER_EXITED_STATUS);
+        assert_eq!(
+            recorded_member_status(&members[0], ClusterLifecycleAction::Start),
+            Some("running")
+        );
+        assert_eq!(
+            recorded_member_status(&members[0], ClusterLifecycleAction::Stop),
+            Some("stopped")
+        );
+    }
+
     #[test]
     fn members_of_a_failed_cluster_are_settled_as_failed() {
         let mut members = vec![
@@ -1098,9 +1247,52 @@ mod tests {
         .is_empty());
     }
 
+    /// Greptile on #2267: a member an interrupted removal left `removing`
+    /// is settled, so it never blocks the cluster's Stop or Start: Stop
+    /// stops what is left of it (a missing container included) and keeps
+    /// its row, Start skips it.
+    #[test]
+    fn a_member_being_removed_is_settled_stopped_and_never_started() {
+        let removing = cluster_member(2, "replica", MEMBER_REMOVING_STATUS);
+        assert!(cluster_member_is_settled(MEMBER_REMOVING_STATUS));
+        assert!(member_is_never_started(&removing));
+        assert!(member_without_container_counts_as_stopped(&removing));
+        for action in [ClusterLifecycleAction::Stop, ClusterLifecycleAction::Start] {
+            assert_eq!(recorded_member_status(&removing, action), None);
+        }
+        let members = std::slice::from_ref(&removing);
+        assert_eq!(
+            cluster_lifecycle_order(members, None, ClusterLifecycleAction::Stop).len(),
+            1
+        );
+        assert!(cluster_lifecycle_order(members, None, ClusterLifecycleAction::Start).is_empty());
+    }
+
     /// Greptile on #1366: a retried Stop/Start passes remote members an
     /// earlier attempt already handled, judged by the container's state
     /// because agents report "already stopped/started" as errors.
+    /// CodeRabbit on #2293: a member whose container changed but whose row
+    /// write failed counted only as a failure, and an error that ended the
+    /// action early reported "none", dropping it. Failures are reported too.
+    #[test]
+    fn progress_names_done_and_failed_members() {
+        let report = |done: &[&str], failures: &[&str]| ClusterLifecycleReport {
+            done: done.iter().map(|s| s.to_string()).collect(),
+            failures: failures.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(report(&[], &[]).progress(), "none");
+        assert_eq!(report(&["pg-0", "pg-1"], &[]).progress(), "pg-0, pg-1");
+        assert_eq!(
+            report(&[], &["'pg-0' (its row could not be updated)"]).progress(),
+            "none done; failed: 'pg-0' (its row could not be updated)"
+        );
+        assert_eq!(
+            report(&["pg-0"], &["'pg-1' (agent unreachable)"]).progress(),
+            "pg-0; failed: 'pg-1' (agent unreachable)"
+        );
+    }
+
     #[test]
     fn remote_member_outcome_is_judged_by_container_state() {
         use crate::remote_service_client::RemoteServiceStatus;
@@ -1109,9 +1301,11 @@ mod tests {
             container_id: exists.then(|| "abc123".to_string()),
             running,
             health: None,
+            state: None,
         };
         let healthy = cluster_member(2, "replica", "running");
         let failed = cluster_member(2, "replica", "failed");
+        let exited = cluster_member(2, "replica", MEMBER_EXITED_STATUS);
         let stop = ClusterLifecycleAction::Stop;
         let start = ClusterLifecycleAction::Start;
 
@@ -1133,12 +1327,24 @@ mod tests {
             remote_member_outcome(&healthy, start, &observed(true, false)),
             None
         );
-        // A missing container: fine to "stop" for a failed member only.
-        assert_eq!(
-            remote_member_outcome(&failed, stop, &observed(false, false)),
-            Some(Ok(()))
-        );
-        for (member, action) in [(&healthy, stop), (&healthy, start), (&failed, start)] {
+        // A missing container: fine to "stop" for a failed member, and for
+        // one recorded exited (CodeRabbit on #2267: halting on it left every
+        // later member running and the member stuck `exited`). Start still
+        // reports it.
+        for member in [&failed, &exited] {
+            assert_eq!(
+                remote_member_outcome(member, stop, &observed(false, false)),
+                Some(Ok(())),
+                "{}",
+                member.status
+            );
+        }
+        for (member, action) in [
+            (&healthy, stop),
+            (&healthy, start),
+            (&failed, start),
+            (&exited, start),
+        ] {
             let outcome = remote_member_outcome(member, action, &observed(false, false));
             assert!(
                 matches!(&outcome, Some(Err(reason)) if reason.contains("does not exist")),

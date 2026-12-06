@@ -224,7 +224,7 @@ impl AccessRule {
 /// escapes the next character. A comment containing spaces is therefore one
 /// argument, so text inside it can never pass for a separate `--comment`.
 /// `None` for an unterminated quote; such a line is never treated as ours.
-fn tokenize(line: &str) -> Option<Vec<String>> {
+pub(crate) fn tokenize(line: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -262,7 +262,7 @@ fn tokenize(line: &str) -> Option<Vec<String>> {
 }
 
 /// The rule's complete `--comment` values.
-fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
+pub(crate) fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
     tokens
         .windows(2)
         .filter(|pair| pair[0] == "--comment")
@@ -307,6 +307,15 @@ fn parse_rule(tokens: &[String], marker: &str) -> Option<AccessRule> {
         protocol: protocol?.to_string(),
         port,
     })
+}
+
+/// Whether `tokens` (one `-A INPUT` line) is a valid resolver-access ACCEPT
+/// rule of any owner, for the mesh rules' leading-block check
+/// ([`crate::mesh_host_access::iptables`]).
+pub(crate) fn is_resolver_accept(tokens: &[String]) -> bool {
+    ResolverAccessOwner::ALL
+        .iter()
+        .any(|owner| parse_rule(tokens, owner.marker()).is_some())
 }
 
 /// What one backend's `INPUT` chain needs.
@@ -363,16 +372,17 @@ fn plan(listing: &str, access: &ResolverAccess) -> Plan {
         .iter()
         .filter(|rule| rule.has_comment(|comment| comment == marker))
         .collect();
-    // The leading block ends at the first rule that is not a valid resolver
-    // ACCEPT rule of some owner: a rule that merely carries a Temps marker
-    // (edited to `-j DROP`, say) may block DNS, so nothing below it counts.
+    // The leading block ends at the first rule that is not a valid Temps
+    // ACCEPT rule (a resolver rule of some owner, or a mesh-access rule,
+    // which shares the top of the chain): a rule that merely carries a Temps
+    // marker (edited to `-j DROP`, say) may block DNS, so nothing below it
+    // counts.
     let leading: Vec<AccessRule> = rules
         .iter()
         .take_while(|rule| {
             rule.tokens.as_deref().is_some_and(|tokens| {
-                ResolverAccessOwner::ALL
-                    .iter()
-                    .any(|owner| parse_rule(tokens, owner.marker()).is_some())
+                is_resolver_accept(tokens)
+                    || crate::mesh_host_access::iptables::is_mesh_accept(tokens)
             })
         })
         .filter_map(|rule| parse_rule(rule.tokens.as_deref()?, marker))
@@ -517,7 +527,7 @@ async fn reconcile(access: &ResolverAccess) -> ResolverAccessReport {
 /// Apply one batch atomically. `-w` without a value waits for the xtables
 /// lock; the outer timeout bounds that wait.
 #[cfg(target_os = "linux")]
-async fn restore(backend: &'static str, batch: &str) -> Result<(), String> {
+pub(crate) async fn restore(backend: &'static str, batch: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let binary = format!("{backend}-restore");
     let run = async {
@@ -906,6 +916,21 @@ mod tests {
         ));
         assert!(!batch.contains("-D"), "{batch}");
         assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
+    }
+
+    /// The mesh-access rules (`crate::mesh_host_access`) share the top of
+    /// `INPUT`: inserted above ours, they do not push ours out of the
+    /// leading block, so the two never keep displacing each other.
+    #[test]
+    fn mesh_access_rules_ahead_are_part_of_the_leading_block() {
+        let mesh = "-A INPUT -s 10.201.0.0/16 -d 10.201.0.5/32 -i temps-wg0 -p udp -m udp --dport 4789 -m comment --comment temps-mesh-access-v1 -j ACCEPT";
+        assert_eq!(
+            plan(
+                &listing(&[mesh, OWNED_UDP, OWNED_TCP, OWNED_PROXY, UFW_HOOK]),
+                &access()
+            ),
+            Plan::Current
+        );
     }
 
     #[test]

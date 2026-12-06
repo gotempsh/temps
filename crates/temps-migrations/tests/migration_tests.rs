@@ -3394,10 +3394,17 @@ async fn test_dns_service_endpoints_migration() -> anyhow::Result<()> {
         "node_dns_state row should cascade-delete with its node"
     );
 
-    // ----- dns_generation singleton: seeded with current=0, then bumped
-    // once on purpose by m20261022_000001_dns_name_claims (it rewrites
-    // record owners, so resolvers must re-read the zone). Another migration
-    // that bumps the generation adds one here. -----
+    // ----- dns_generation singleton: seeded with current=0, then bumped on
+    // purpose by each migration listed in DNS_GENERATION_BUMPS:
+    // - m20261022_000001_dns_name_claims rewrites record owners, so
+    //   resolvers must re-read the zone;
+    // - m20261205_000001_refresh_worker_dns_for_scoped_names makes every
+    //   worker refresh its internal names once on upgrade.
+    // A new migration that bumps the generation adds itself to the list. -----
+    const DNS_GENERATION_BUMPS: &[&str] = &[
+        "m20261022_000001_dns_name_claims",
+        "m20261205_000001_refresh_worker_dns_for_scoped_names",
+    ];
     let g_row = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -3409,8 +3416,9 @@ async fn test_dns_service_endpoints_migration() -> anyhow::Result<()> {
     let g_current: i64 = g_row.try_get("", "current")?;
     assert_eq!(g_id, 1);
     assert_eq!(
-        g_current, 1,
-        "dns_generation is seeded at 0 and bumped once by the DNS name claims migration"
+        g_current,
+        DNS_GENERATION_BUMPS.len() as i64,
+        "dns_generation is seeded at 0 and bumped once by each of {DNS_GENERATION_BUMPS:?}"
     );
 
     // ----- dns_generation singleton CHECK rejects id != 1 -----
@@ -12022,5 +12030,134 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     }
     // And up again, with the rows that exist by now.
     Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+/// The type and nullability of `external_services.<column>`.
+async fn external_services_column(
+    db: &DatabaseConnection,
+    column: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT data_type, is_nullable FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'external_services' \
+               AND column_name = $1",
+            [column.into()],
+        ))
+        .await?;
+    Ok(match row {
+        Some(row) => Some((
+            row.try_get("", "data_type")?,
+            row.try_get("", "is_nullable")?,
+        )),
+        None => None,
+    })
+}
+
+/// A cluster claim gets its own token and heartbeat. Both are nullable, so
+/// a claim left by an older binary (status only) reads as having neither
+/// and is aged by `updated_at` as before. `down` drops both and keeps the
+/// service.
+#[tokio::test]
+async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261205_000002_add_external_services_claim_token";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping external_services claim token migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(external_services_column(&db, "claim_token")
+        .await?
+        .is_none());
+    assert!(external_services_column(&db, "claim_heartbeat_at")
+        .await?
+        .is_none());
+    // A cluster an older binary left holding a member restart claim.
+    db.execute_unprepared(
+        "INSERT INTO external_services \
+         (id, name, service_type, status, topology, created_at, updated_at) \
+         VALUES (7201, 'ha-existing', 'postgres', 'restarting', 'cluster', now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(
+        external_services_column(&db, "claim_token").await?,
+        Some(("uuid".to_string(), "YES".to_string()))
+    );
+    assert_eq!(
+        external_services_column(&db, "claim_heartbeat_at").await?,
+        Some(("timestamp with time zone".to_string(), "YES".to_string()))
+    );
+    let existing = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM external_services \
+             WHERE id = 7201 AND status = 'restarting' \
+               AND claim_token IS NULL AND claim_heartbeat_at IS NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(
+        existing.try_get::<i32>("", "count")?,
+        1,
+        "an existing claim has no token or heartbeat"
+    );
+    db.execute_unprepared(
+        "UPDATE external_services SET claim_token = gen_random_uuid(), \
+         claim_heartbeat_at = now() WHERE id = 7201",
+    )
+    .await?;
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(external_services_column(&db, "claim_token")
+        .await?
+        .is_none());
+    assert!(external_services_column(&db, "claim_heartbeat_at")
+        .await?
+        .is_none());
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*)::int AS count FROM external_services WHERE id = 7201".to_string(),
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(kept.try_get::<i32>("", "count")?, 1);
     Ok(())
 }

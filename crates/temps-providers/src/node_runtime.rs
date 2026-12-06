@@ -206,10 +206,11 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         &self,
         request: PostgresClusterWalgBackupRequest,
         docker: Arc<Docker>,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PostgresWalgBackupResult, NodeServiceError> {
         Ok(
             externalsvc::postgres_cluster_walg_backup::cluster_walg_base_backup_on_node(
-                request, docker,
+                request, docker, cancel,
             )
             .await,
         )

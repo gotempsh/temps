@@ -624,6 +624,10 @@ async fn run(
     // Started after first successful bootstrap. Held here (not dropped)
     // so the resolver tasks stay alive for the lifetime of the agent.
     let mut _resolver_handle: Option<DnsResolverHandle> = None;
+    // The node's standby resolver, which answers containers' DNS while this
+    // agent is down. Armed once the resolver above answers; dropped with
+    // this loop, which is what hands DNS to it.
+    let dns_standby = crate::dns_standby::start_link(&config.dns_data_dir, dns_policy.clone());
 
     // The inputs of the last container route sweep, which a stranded
     // container scan repeats for the containers it started.
@@ -640,6 +644,7 @@ async fn run(
         dns_health: &dns_health,
         dns_policy: &dns_policy,
         agent_dns: &agent_dns,
+        dns_standby: &dns_standby,
     };
 
     let mesh_url = format!(
@@ -821,6 +826,9 @@ async fn run(
                     .map(|alloc| alloc.compute_cidr.clone());
                 if !on_mesh {
                     publish_mesh_address(&mesh_address, None);
+                    // Take back what was opened for the mesh in the host
+                    // firewall; a no-op once done.
+                    temps_network::mesh_host_access::ensure(None).await;
                 }
                 if let Some(wire) = &payload.wireguard {
                     let compute_pool = payload
@@ -1617,9 +1625,21 @@ async fn reconcile_mesh(
     // The lockdown comes before the interface: the tunnel must never exist
     // as an open way into this host. Checked every tick so a flushed
     // ruleset is repaired.
-    temps_network::mesh::ensure_lockdown(&mesh_lockdown(config, cidr, wire.hub, vxlan_port))
+    let lockdown = mesh_lockdown(config, cidr, wire.hub, vxlan_port);
+    temps_network::mesh::ensure_lockdown(&lockdown)
         .await
         .map_err(|e| SyncError::Mesh(format!("mesh firewall: {e}")))?;
+    // What the lockdown admits must get through the host firewall too (ufw,
+    // firewalld): VXLAN, and the agent API from the control plane. Best
+    // effort and throttled; a failure is logged with the rules to add.
+    match temps_network::mesh_host_access::MeshHostAccess::new(address, &lockdown) {
+        Ok(access) => temps_network::mesh_host_access::ensure(Some(&access)).await,
+        Err(error) => warn!(
+            error = %error,
+            %address,
+            "cannot describe the WireGuard mesh paths for the host firewall"
+        ),
+    }
 
     let mtu = match state.mtu {
         Some(mtu) => mtu,
@@ -2119,6 +2139,28 @@ pub enum MeshBootstrapError {
     Task(#[from] tokio::task::JoinError),
 }
 
+/// For `temps doctor mesh`'s VXLAN probe: per overlay peer's underlay (its
+/// mesh address, on the mesh), the first address of its overlay subnet,
+/// where its bridge sits. Empty unless this node runs a VXLAN overlay of its
+/// own to route the probe through.
+fn overlay_gateways(
+    snapshot: &WirePeerListResponse,
+    transport: &temps_network::Transport,
+) -> std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr> {
+    if !matches!(transport, temps_network::Transport::Vxlan { .. }) || snapshot.alloc.is_none() {
+        return std::collections::HashMap::new();
+    }
+    snapshot
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let underlay = std::net::Ipv4Addr::from_str(&peer.underlay_address).ok()?;
+            let gateway = Ipv4Net::from_str(&peer.compute_cidr).ok()?.hosts().next()?;
+            Some((underlay, gateway))
+        })
+        .collect()
+}
+
 /// This node's end of the mesh as its last network snapshot describes it,
 /// for `temps doctor mesh`. `Ok(None)` when the cluster's mesh is off.
 pub fn mesh_doctor_expectations(
@@ -2135,7 +2177,9 @@ pub fn mesh_doctor_expectations(
             path.display()
         )
     })?;
-    let vxlan_port = vxlan_port_of(&snapshot.transport().map_err(|e| e.to_string())?);
+    let transport = snapshot.transport().map_err(|e| e.to_string())?;
+    let vxlan_port = vxlan_port_of(&transport);
+    let gateways = overlay_gateways(&snapshot, &transport);
     let Some(wire) = snapshot.wireguard else {
         return Ok(None);
     };
@@ -2153,6 +2197,7 @@ pub fn mesh_doctor_expectations(
                     public_key: parsed.public_key,
                     endpoint: parsed.endpoint,
                     address: parsed.address,
+                    relayed: parsed.relayed,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -2168,9 +2213,35 @@ pub fn mesh_doctor_expectations(
             .endpoint
             .as_deref()
             .and_then(|endpoint| temps_network::mesh::parse_endpoint(endpoint).ok()),
+        probe_targets: worker_probe_targets(&gateways, &peers),
         peers,
         lockdown: mesh_lockdown(config, cidr, wire.hub, vxlan_port),
     }))
+}
+
+/// Each overlay peer's VXLAN path, named after its mesh peer (or by address
+/// when it is reached through the hub, whose entry carries no names). Only
+/// the control plane calls agent APIs, so a worker probes none.
+fn worker_probe_targets(
+    gateways: &std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr>,
+    peers: &[temps_network::mesh_doctor::ExpectedPeer],
+) -> Vec<temps_network::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = gateways
+        .iter()
+        .map(
+            |(address, gateway)| temps_network::mesh_doctor::ProbeTarget {
+                name: peers
+                    .iter()
+                    .find(|peer| peer.address == *address)
+                    .map_or_else(|| format!("node at {address}"), |peer| peer.name.clone()),
+                address: *address,
+                overlay_gateway: Some(*gateway),
+                agent_api: None,
+            },
+        )
+        .collect();
+    targets.sort_by_key(|target| target.address);
+    targets
 }
 
 /// Where containers on this node call `<environment>.<project>.temps.local`,
@@ -2303,6 +2374,7 @@ struct SharedSlots<'a> {
     dns_health: &'a SharedDnsHealth,
     dns_policy: &'a DnsPolicySlot,
     agent_dns: &'a crate::dns_report::SharedAgentDns,
+    dns_standby: &'a temps_node_dns::standby::StandbyLink,
 }
 
 async fn apply(
@@ -2645,9 +2717,12 @@ async fn reconcile_resolver(
         dns_health,
         dns_policy,
         agent_dns,
+        dns_standby,
         ..
     } = *slots;
     if !cluster_dns_enabled {
+        // No resolver, so no standby either.
+        dns_standby.retire();
         if let Some(handle) = resolver.take() {
             info!(
                 "cluster DNS resolver disabled (AppSettings.cluster_dns.enabled=false from \
@@ -2672,6 +2747,12 @@ async fn reconcile_resolver(
             // timeout per lookup.
             let answering = resolver_answers(bridge_address).await;
             publish_resolver_address(overlay_bridge_address, answering.then_some(bridge_address));
+            // The standby answers whenever this resolver does not.
+            if answering {
+                dns_standby.arm(handle.standby_config(), handle.liveness());
+            } else {
+                dns_standby.detach();
+            }
             let probe_error = (!answering).then(|| {
                 format!(
                     "resolver on {bridge_address}:53 is running but did not answer its readiness probe"
@@ -2730,7 +2811,13 @@ async fn reconcile_resolver(
             // resolver actually answers, never merely because it started.
             if resolver_answers(bridge_address).await {
                 publish_resolver_address(overlay_bridge_address, Some(bridge_address));
+                // Only now does a standby that answered while the agent was
+                // down stand back; a first start launches one.
+                if let Some(handle) = resolver.as_ref() {
+                    dns_standby.arm(handle.standby_config(), handle.liveness());
+                }
             } else {
+                dns_standby.detach();
                 publish_resolver_address(overlay_bridge_address, None);
                 start_error = Some(format!(
                     "resolver on {bridge_address}:53 started but did not answer its readiness probe"
@@ -2755,6 +2842,8 @@ async fn reconcile_resolver(
             if let Ok(mut slot) = overlay_bridge_address.write() {
                 *slot = None;
             }
+            // The standby, if one was ever armed, answers meanwhile.
+            dns_standby.detach();
             start_error = Some(e.to_string());
         }
     }
@@ -2772,9 +2861,12 @@ async fn reconcile_resolver(
     publish_dns_health(dns_health, running, status.as_ref(), start_error);
 }
 
-/// Whether the resolver on `bridge_address` answers its readiness marker.
+/// Whether this agent's own resolver on `bridge_address` answers its
+/// readiness marker. Not the node's standby, which may share the address:
+/// handing DNS back to the agent on the standby's answer would leave the
+/// address silent if the agent's resolver does not answer.
 async fn resolver_answers(bridge_address: IpAddr) -> bool {
-    temps_node_dns::probe::probe_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
+    temps_node_dns::probe::probe_agent_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
 }
 
 /// Set (or clear) the resolver address handed to new containers.

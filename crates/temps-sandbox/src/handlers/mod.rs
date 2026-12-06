@@ -190,6 +190,7 @@ pub struct SandboxAppState {
         placement::NodeEvictionIncompleteProblem,
         placement::EvictionFailedSandbox,
         crate::services::placement::PlacementNode,
+        crate::services::placement::AutomaticPlacement,
         image_preparation::PrepareSandboxImagesBody,
         image_preparation::PrepareSandboxImagesResponse,
         image_preparation::UpdateHostImagePreparationBody,

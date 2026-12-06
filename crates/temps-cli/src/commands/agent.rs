@@ -190,6 +190,10 @@ pub enum AgentSubcommand {
     /// `TEMPS_DATA_DIR`: what a Mac worker's edge container runs (ADR-123)
     #[command(hide = true)]
     Edge(super::agent_edge::AgentEdgeCommand),
+    /// Run the node's standby DNS resolver, which answers containers while
+    /// the agent is down. The agent starts it.
+    #[command(hide = true)]
+    DnsStandby(super::agent_dns_standby::AgentDnsStandbyCommand),
 }
 
 impl AgentCommand {
@@ -199,6 +203,7 @@ impl AgentCommand {
             Some(AgentSubcommand::Ingress(command)) => return command.execute(),
             Some(AgentSubcommand::Labels(command)) => return command.execute(),
             Some(AgentSubcommand::Edge(command)) => return command.execute(),
+            Some(AgentSubcommand::DnsStandby(command)) => return command.execute(),
             None => {}
         }
         // A Mac worker (ADR 090): pin the Docker app `temps join` recorded
@@ -329,6 +334,9 @@ impl AgentCommand {
                     temps_node_agent::network_sync::initial_bind_address(Some(&host_bind_address)),
                 ));
 
+            // Where this node's PostgreSQL HA primary endpoints listen once
+            // the agent serves them; app containers get the name from it.
+            let node_endpoint = temps_network::primary_endpoint::NodeEndpointSlot::new();
             let mut runtime_builder = temps_deployer::docker::DockerRuntime::new(
                 Arc::new(docker.clone()),
                 true,
@@ -336,7 +344,10 @@ impl AgentCommand {
             )
             .with_host_bind_slot(host_bind_slot.clone())
             .with_docker_socket_grant(docker_socket_grant.clone())
-            .with_overlay_dns_slot(overlay_bridge_address.clone());
+            .with_overlay_dns_slot(overlay_bridge_address.clone())
+            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
+                node_endpoint.clone(),
+            ));
             match overlay_network {
                 Some(name) if name.is_empty() => {}
                 Some(name) => {
@@ -413,6 +424,7 @@ impl AgentCommand {
                         docker.clone(),
                         dns_policy.clone(),
                         &agent_data_dir(),
+                        node_endpoint.clone(),
                     ) {
                         tracing::warn!(error = %e, "network policy enforcer could not start");
                     }
@@ -538,6 +550,7 @@ impl AgentCommand {
                     overlay_peers,
                     host_bind_address: host_bind_slot,
                     dns_policy,
+                    node_endpoint,
                 },
                 docker_socket_grant,
                 temps_node_agent::server::AgentServerOptions {

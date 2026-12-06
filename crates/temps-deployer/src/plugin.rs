@@ -90,6 +90,8 @@ async fn reconcile_control_plane_overlay(
             .map_err(temps_network::control_plane::ControlPlaneSetupError::from)?
             .is_none()
     {
+        // Mesh off: take back what was opened for it in the host firewall.
+        temps_network::mesh_host_access::ensure(None).await;
         return Ok(None);
     }
 
@@ -548,23 +550,14 @@ impl TempsPlugin for DeployerPlugin {
             );
             // Set before the extra networks, which leave the overlay out of
             // their list.
+            let docker_runtime = node_hosts_for(context, docker_runtime, local_workloads_enabled);
             let mut docker_runtime =
                 join_overlay_when_local(docker_runtime, local_workloads_enabled)
                     .with_extra_networks(server_config.docker_extra_networks.clone())
                     .with_docker_socket_grant(docker_socket_grant.clone())
                     .with_scratch_dir(config_service.data_dir().join(crate::SCRATCH_DIR_NAME));
             if let Some(limits) = build_limits {
-                docker_runtime = docker_runtime.with_build_limits(
-                    limits.max_concurrent,
-                    crate::docker::BuildResourceLimits::from_settings(&limits),
-                );
-                tracing::info!(
-                    "DockerRuntime: build concurrency={}, per-build cpu={} cores, mem={} MB \
-                     (0 = legacy 50%-of-host heuristic)",
-                    limits.max_concurrent,
-                    limits.cpu_limit_cores,
-                    limits.memory_limit_mb
-                );
+                docker_runtime = with_build_limits(docker_runtime, &limits);
             }
             // Saving new limits in the console takes effect on the running
             // gate; this also covers settings that could not be read above
@@ -797,6 +790,43 @@ fn join_overlay_when_local(runtime: DockerRuntime, local_workloads_enabled: bool
     } else {
         runtime
     }
+}
+
+/// Apply the build limits read from the settings at startup.
+fn with_build_limits(
+    runtime: DockerRuntime,
+    limits: &temps_config::BuildLimitsSettings,
+) -> DockerRuntime {
+    tracing::info!(
+        "DockerRuntime: build concurrency={}, per-build cpu={} cores, mem={} MB \
+         (0 = legacy 50%-of-host heuristic)",
+        limits.max_concurrent,
+        limits.cpu_limit_cores,
+        limits.memory_limit_mb
+    );
+    runtime.with_build_limits(
+        limits.max_concurrent,
+        crate::docker::BuildResourceLimits::from_settings(limits),
+    )
+}
+
+/// Give new app containers this node's PostgreSQL HA primary endpoint name,
+/// where local workloads run: the providers plugin runs the forwarder and
+/// fills the registered slot once it listens, and the workload plane maps
+/// the name from the registered source as this runtime does.
+fn node_hosts_for(
+    context: &ServiceRegistrationContext,
+    runtime: crate::docker::DockerRuntime,
+    local_workloads_enabled: bool,
+) -> crate::docker::DockerRuntime {
+    if !local_workloads_enabled {
+        return runtime;
+    }
+    let slot = temps_network::primary_endpoint::NodeEndpointSlot::new();
+    let hosts = crate::docker::node_endpoint_hosts(slot.clone());
+    context.register_service(Arc::new(slot));
+    context.register_service(Arc::new(hosts.clone()));
+    runtime.with_node_hosts(hosts)
 }
 
 #[cfg(test)]

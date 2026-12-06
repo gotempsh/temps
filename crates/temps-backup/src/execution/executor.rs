@@ -1006,6 +1006,95 @@ pub(super) mod tests {
         }
     }
 
+    /// An engine that starts work somewhere else, guards it with a
+    /// [`StopOnDrop`](crate::execution::stop_on_drop::StopOnDrop) as the
+    /// cluster engine does for a worker's backup, and never ends on its own.
+    struct RemoteWorkEngine {
+        started: AtomicUsize,
+        stopped: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BackupEngine for RemoteWorkEngine {
+        fn engine(&self) -> &'static str {
+            "remote-work"
+        }
+
+        async fn run(&self, _ctx: &BackupContext) -> Result<BackupOutcome, BackupError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let stopped = Arc::clone(&self.stopped);
+            let _stop =
+                crate::execution::stop_on_drop::StopOnDrop::arm("remote work", async move {
+                    stopped.fetch_add(1, Ordering::SeqCst);
+                });
+            // Deliberately ignores its cancel token: only the executor's
+            // race ends it, by dropping this future.
+            std::future::pending().await
+        }
+    }
+
+    async fn settled(counter: &AtomicUsize, expected: usize) -> usize {
+        for _ in 0..100 {
+            if counter.load(Ordering::SeqCst) == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        counter.load(Ordering::SeqCst)
+    }
+
+    /// The reported gap: the executor drops an engine's future when the
+    /// cancel wins its race, so a stop written after an `.await` in the
+    /// engine never ran. A guard's stop runs anyway.
+    #[tokio::test]
+    async fn a_backup_cancelled_by_the_executor_stops_the_work_it_started() {
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RemoteWorkEngine {
+            started: AtomicUsize::new(0),
+            stopped: Arc::clone(&stopped),
+        });
+        let trait_engine: Arc<dyn BackupEngine> = engine.clone();
+        let ctx = retry_context();
+        let cancel = ctx.cancel.clone();
+        let running = tokio::spawn(async move {
+            run_with_retries(&trait_engine, &ctx, Duration::from_secs(3600)).await
+        });
+        while engine.started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        let ended = running.await.expect("the executor task panicked");
+        assert!(matches!(ended, Err(BackupError::Cancelled)), "{ended:?}");
+        assert_eq!(
+            settled(&stopped, 1).await,
+            1,
+            "the cancelled work was not stopped"
+        );
+    }
+
+    /// Out of time is the same race: every attempt the deadline ended had
+    /// its work stopped before the next started.
+    #[tokio::test(start_paused = true)]
+    async fn a_backup_out_of_time_stops_the_work_of_every_attempt() {
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RemoteWorkEngine {
+            started: AtomicUsize::new(0),
+            stopped: Arc::clone(&stopped),
+        });
+        let trait_engine: Arc<dyn BackupEngine> = engine.clone();
+
+        let ended =
+            run_with_retries(&trait_engine, &retry_context(), Duration::from_secs(60)).await;
+
+        assert!(
+            matches!(ended, Err(BackupError::Timeout { .. })),
+            "{ended:?}"
+        );
+        let started = engine.started.load(Ordering::SeqCst);
+        assert!(started > 0);
+        assert_eq!(settled(&stopped, started).await, started);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn transient_service_outages_retry_with_exponential_backoff() {
         let engine = Arc::new(FlakyEngine {

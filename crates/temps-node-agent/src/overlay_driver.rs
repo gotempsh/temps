@@ -325,6 +325,7 @@ mod tests {
                 required: vec!["shop-db".to_string()],
                 optional: Vec::new(),
                 dns: Some(vec!["10.237.1.1".to_string()]),
+                hosts: Vec::new(),
             },
             volumes: vec!["data:/data".to_string()],
         }

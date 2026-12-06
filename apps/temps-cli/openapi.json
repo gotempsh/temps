@@ -8896,6 +8896,26 @@
         ],
         "type": "object"
       },
+      "AutomaticPlacement": {
+        "description": "Whether a sandbox created without a node could be placed right now, and\nwhy not. Shown on the placement settings so an allow-list that leaves\nautomatic placement nowhere to go (only dedicated workers, say) is caught\nwhen it is saved rather than on the next create.",
+        "properties": {
+          "available": {
+            "description": "A create that names no node would find a node.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why it would not, phrased as the create would fail; `null` when\n`available`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "type": "object"
+      },
       "AvailableAiProviderDto": {
         "properties": {
           "auth_source": {
@@ -60707,6 +60727,12 @@
             "description": "Can take a new sandbox right now (allowed and active).",
             "type": "boolean"
           },
+          "hosted_sandboxes": {
+            "description": "Every sandbox the node holds that is not destroyed: running, stopped\nand starting.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "id": {
             "description": "Node id; `0` for the control plane.",
             "format": "int32",
@@ -60716,7 +60742,8 @@
             "type": "boolean"
           },
           "live_sandboxes": {
-            "description": "Sandboxes currently hosted on the node (not destroyed).",
+            "deprecated": true,
+            "description": "Deprecated: the same number as `hosted_sandboxes`. It counts stopped\nsandboxes too, which the name did not say; read `running_sandboxes`\nand `stopped_sandboxes` instead.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -60731,9 +60758,31 @@
               "null"
             ]
           },
+          "running_sandboxes": {
+            "description": "Sandboxes on the node whose compute is running.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "starting_sandboxes": {
+            "description": "Sandboxes on the node still being created: the image is being pulled\nor the container started. Their rows already say `running`, so they\nare counted here instead of in `running_sandboxes`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "status": {
             "description": "Node status (`active`, `offline`, `draining`, …). Always `active`\nfor the control plane.",
             "type": "string"
+          },
+          "stopped_sandboxes": {
+            "description": "Sandboxes on the node that are stopped: they keep their files and\nplacement and can be resumed, but use no CPU or memory.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "takes_unrequested_sandboxes": {
+            "description": "Whether the node would take a sandbox created without a node, were it\nallowed: `false` for a dedicated worker, a control plane that runs no\nworkloads, and a node that cannot take sandboxes right now (offline,\nbuild-only, being evicted). Lets a client tell, before saving an\nallow-list, whether sandboxes created without a node would fail.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -60743,6 +60792,9 @@
           "status",
           "allowed",
           "eligible",
+          "running_sandboxes",
+          "stopped_sandboxes",
+          "hosted_sandboxes",
           "live_sandboxes"
         ],
         "type": "object"
@@ -61985,6 +62037,90 @@
         "required": [
           "address",
           "kind"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointResponse": {
+        "description": "One cluster's stable primary endpoint as a worker serves it.",
+        "properties": {
+          "listen_port": {
+            "description": "The fixed port the endpoint listens on, on every node.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "upstream": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PrimaryUpstreamResponse",
+                "description": "`null` while the cluster has no writable primary."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "listen_port"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointsResponse": {
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/PrimaryEndpointResponse"
+            },
+            "type": "array"
+          },
+          "loaded": {
+            "description": "`false` until the control plane has started every cluster's\nreconciler since it started: the worker changes nothing meanwhile.",
+            "type": "boolean"
+          },
+          "pending": {
+            "description": "Clusters whose primary is not known yet: the worker keeps the\nendpoint it has for each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "loaded",
+          "endpoints",
+          "pending"
+        ],
+        "type": "object"
+      },
+      "PrimaryUpstreamResponse": {
+        "description": "Where one cluster's connections go from a worker.",
+        "properties": {
+          "host": {
+            "description": "The address a worker dials: the member's node address.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The primary member's container name.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The member's published port.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "member",
+          "host",
+          "port"
         ],
         "type": "object"
       },
@@ -73503,6 +73639,10 @@
               "null"
             ]
           },
+          "automatic_placement": {
+            "$ref": "#/components/schemas/AutomaticPlacement",
+            "description": "Whether a sandbox created without a node can be placed under this\nallow-list. `available: false` with a reason when, for example, every\nallowed node is a dedicated worker that only takes sandboxes that\nrequest it: such a save is kept, since creates that name a node still\nwork, but every create without one fails."
+          },
           "nodes": {
             "description": "Every node (control plane first) with its placement state.",
             "items": {
@@ -73512,7 +73652,8 @@
           }
         },
         "required": [
-          "nodes"
+          "nodes",
+          "automatic_placement"
         ],
         "type": "object"
       },
@@ -139221,6 +139362,65 @@
           }
         },
         "summary": "`PUT /internal/nodes/{node_id}/network/wireguard/handshakes`",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/postgres/primary-endpoints": {
+      "get": {
+        "operationId": "list_primary_endpoints",
+        "parameters": [
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The endpoint ports the worker listens on now, comma-separated. A\ncluster whose port is not listed is not served by this worker.",
+            "in": "query",
+            "name": "listening",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrimaryEndpointsResponse"
+                }
+              }
+            },
+            "description": "Every cluster's endpoint port and current primary"
+          },
+          "400": {
+            "description": "A listening port is not a port number"
+          },
+          "401": {
+            "description": "Missing or invalid node token"
+          },
+          "404": {
+            "description": "Node not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Where this worker's PostgreSQL HA primary endpoints forward to",
         "tags": [
           "Nodes"
         ]
