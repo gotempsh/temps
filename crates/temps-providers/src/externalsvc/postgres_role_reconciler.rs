@@ -368,16 +368,39 @@ struct MemberDialHosts {
     /// From the control plane: the worker's data address, or loopback for a
     /// member on the control plane.
     control_plane: String,
-    /// From a worker: the worker's data address, or the control plane's
-    /// cross-host member address. `None` when the control plane has none, so
-    /// no worker can reach its members.
+    /// From a worker: the worker's data address, or the address a
+    /// control-plane member is published on beyond loopback. `None` when it
+    /// is published on loopback only, so no worker can reach it.
     workers: Option<String>,
+}
+
+/// The address a control-plane member's port is published on beyond
+/// loopback, if any. A member of a cluster whose members address each other
+/// by host address advertises that address (an IP) as its hostname and is
+/// published there; one addressed by overlay name (a `*.temps.local` name)
+/// or on a single host is published on loopback only, and its overlay
+/// address routes only between workloads, never from a host.
+fn control_plane_member_published_address(hostname: Option<&str>) -> Option<&str> {
+    hostname.filter(|host| host.parse::<std::net::IpAddr>().is_ok())
+}
+
+/// Whether workers can reach every data member the control plane runs, by
+/// each member's `(role, node_id, hostname)`. Apps on workers can use the
+/// cluster's primary endpoint only then: a worker's endpoint dials the
+/// member from the host.
+pub(crate) fn workers_reach_control_plane_members<'a>(
+    members: impl IntoIterator<Item = (&'a str, Option<i32>, Option<&'a str>)>,
+) -> bool {
+    members.into_iter().all(|(role, node_id, hostname)| {
+        super::ClusterRole::from_str(role).ok() == Some(super::ClusterRole::Monitor)
+            || node_id.filter(|id| *id != 0).is_some()
+            || control_plane_member_published_address(hostname).is_some()
+    })
 }
 
 fn member_dial_hosts(
     member: &service_members::Model,
     data_address_by_node: &HashMap<i32, String>,
-    control_plane_address: Option<&str>,
 ) -> Option<MemberDialHosts> {
     match member.node_id.filter(|id| *id != 0) {
         Some(node_id) => {
@@ -389,7 +412,8 @@ fn member_dial_hosts(
         }
         None => Some(MemberDialHosts {
             control_plane: crate::services::LOCAL_CLUSTER_HOST.to_string(),
-            workers: control_plane_address.map(str::to_string),
+            workers: control_plane_member_published_address(member.hostname.as_deref())
+                .map(str::to_string),
         }),
     }
 }
@@ -405,13 +429,12 @@ fn cluster_primary(
     monitor_nodes: &[MonitorNode],
     members: &[service_members::Model],
     data_address_by_node: &HashMap<i32, String>,
-    control_plane_address: Option<&str>,
 ) -> ClusterPrimary {
     let primary = writable_primary(monitor_nodes)
         .and_then(|node| member_for_monitor_node(node, members, data_address_by_node))
         .and_then(|member| {
             let port = member.port.and_then(|p| u16::try_from(p).ok())?;
-            let hosts = member_dial_hosts(member, data_address_by_node, control_plane_address)?;
+            let hosts = member_dial_hosts(member, data_address_by_node)?;
             Some((member, port, hosts))
         });
     let upstream = |host: String, member: &service_members::Model, port: u16| Upstream {
@@ -471,33 +494,9 @@ async fn publish_primary_endpoint(
             }
         }
     };
-    let control_plane_address = if members
-        .iter()
-        .any(|m| m.node_id.filter(|id| *id != 0).is_none())
-    {
-        match crate::services::load_control_plane_member_address(db).await {
-            Ok(Ok(address)) => Some(address.ip.to_string()),
-            Ok(Err(reason)) => {
-                debug!(service_id, reason = %reason, "Workers cannot reach this cluster's control-plane members");
-                None
-            }
-            Err(error) => {
-                warn!(service_id, error = %error, "Could not read the control-plane address; primary endpoints keep their last target");
-                return;
-            }
-        }
-    } else {
-        None
-    };
     endpoints.set(
         service_id,
-        cluster_primary(
-            listen_port,
-            monitor_nodes,
-            members,
-            &data_address_by_node,
-            control_plane_address.as_deref(),
-        ),
+        cluster_primary(listen_port, monitor_nodes, members, &data_address_by_node),
     );
 }
 
@@ -1383,7 +1382,7 @@ mod tests {
             node(3, "10.0.0.3", 6043, "secondary"),
         ];
         assert_eq!(
-            cluster_primary(6040, &before, &members, &addresses, Some("10.0.0.1")),
+            cluster_primary(6040, &before, &members, &addresses),
             ClusterPrimary {
                 listen_port: 6040,
                 control_plane: upstream(1, "127.0.0.1", 6041),
@@ -1399,7 +1398,7 @@ mod tests {
             node(3, "10.0.0.3", 6043, "secondary"),
         ];
         assert_eq!(
-            cluster_primary(6040, &after, &members, &addresses, Some("10.0.0.1")),
+            cluster_primary(6040, &after, &members, &addresses),
             ClusterPrimary {
                 listen_port: 6040,
                 control_plane: upstream(2, "10.0.0.2", 6042),
@@ -1418,30 +1417,57 @@ mod tests {
         draining.goal_state = "draining".to_string();
         let mut promoting = node(2, "10.0.0.2", 6042, "secondary");
         promoting.goal_state = "prepare_promotion".to_string();
-        let primary = cluster_primary(
-            6040,
-            &[draining, promoting],
-            &members,
-            &addresses,
-            Some("10.0.0.1"),
-        );
+        let primary = cluster_primary(6040, &[draining, promoting], &members, &addresses);
         assert_eq!(primary.control_plane, None);
         assert_eq!(primary.workers, None);
         assert_eq!(primary.listen_port, 6040);
     }
 
+    /// A cluster whose members address each other by overlay name publishes
+    /// its control-plane members on loopback only, and their overlay
+    /// addresses route only between workloads: no worker can dial them.
     #[test]
     fn workers_get_no_upstream_for_a_control_plane_member_they_cannot_reach() {
-        let (members, addresses) = spanning_cluster();
+        let (mut members, addresses) = spanning_cluster();
+        members[1].hostname = Some("orders-1.orders.temps.local".to_string());
+        members[1].compute_ip = Some("10.201.1.5".to_string());
         let primary = cluster_primary(
             6040,
-            &[node(1, "10.0.0.1", 6041, "primary")],
+            &[node(1, "orders-1.orders.temps.local", 6041, "primary")],
             &members,
             &addresses,
-            None,
         );
         assert_eq!(primary.control_plane, upstream(1, "127.0.0.1", 6041));
         assert_eq!(primary.workers, None);
+        assert!(!workers_reach_control_plane_members(
+            members
+                .iter()
+                .map(|m| (m.role.as_str(), m.node_id, m.hostname.as_deref()))
+        ));
+    }
+
+    #[test]
+    fn workers_reach_control_plane_members_published_on_a_host_address() {
+        let (members, _) = spanning_cluster();
+        assert!(workers_reach_control_plane_members(
+            members
+                .iter()
+                .map(|m| (m.role.as_str(), m.node_id, m.hostname.as_deref()))
+        ));
+        assert!(
+            workers_reach_control_plane_members([("monitor", None, Some("orders-monitor"))]),
+            "the monitor is never dialed by an endpoint"
+        );
+        assert!(!workers_reach_control_plane_members([(
+            "replica",
+            None,
+            Some("postgres-orders-node-1")
+        )]));
+        assert!(!workers_reach_control_plane_members([(
+            "replica",
+            Some(0),
+            None
+        )]));
     }
 
     /// Members that all listen on 5432 (one host, container names): the
@@ -1479,7 +1505,6 @@ mod tests {
             ],
             &members,
             &HashMap::new(),
-            None,
         );
         assert_eq!(primary.control_plane, upstream(2, "127.0.0.1", 5432));
     }
@@ -1492,7 +1517,6 @@ mod tests {
             &[node(9, "10.0.0.9", 6049, "primary")],
             &members,
             &addresses,
-            Some("10.0.0.1"),
         );
         assert_eq!(primary.control_plane, None);
         let unknown_worker = cluster_primary(
@@ -1500,7 +1524,6 @@ mod tests {
             &[node(2, "10.0.0.2", 6042, "primary")],
             &members,
             &HashMap::new(),
-            Some("10.0.0.1"),
         );
         assert_eq!(
             unknown_worker.control_plane, None,

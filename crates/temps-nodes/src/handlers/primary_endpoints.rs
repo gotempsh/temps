@@ -8,16 +8,20 @@
 //! Node-authenticated (the node's bearer token, as on the heartbeat). The
 //! answer is the workers' view of the control plane's in-memory table, which
 //! the role reconcilers keep current: no database read beyond the token
-//! check. A worker calls it only while it serves the endpoints, so each call
-//! also records that it does: apps get the endpoint in their variables only
-//! while every worker does ([`PrimaryEndpointTable::served_everywhere`]).
-//! Not audited: it changes nothing but that in-memory mark. It carries
-//! member addresses and ports, never credentials.
+//! and policy-mode checks. A worker calls it only while its forwarder
+//! listens, saying whether every cluster's port is bound, so each call also
+//! records whether it serves the endpoints: apps get the endpoint in their
+//! variables only while every worker does
+//! ([`PrimaryEndpointTable::served_everywhere`]). A worker that enforces
+//! network policy gets no endpoints, since a connection forwarded from its
+//! host would bypass the policy of the app that opened it. Not audited: it
+//! changes nothing but that in-memory mark. It carries member addresses and
+//! ports, never credentials.
 
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
@@ -30,7 +34,7 @@ use temps_network::primary_endpoint::{
     PrimaryEndpoint, PrimaryEndpointTable, Upstream, WorkerEndpoints,
 };
 use tracing::warn;
-use utoipa::{OpenApi, ToSchema};
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::handlers::nodes::extract_bearer_token;
 use crate::services::NodeService;
@@ -102,6 +106,13 @@ impl From<PrimaryEndpoint> for PrimaryEndpointResponse {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, IntoParams)]
+pub struct PrimaryEndpointsQuery {
+    /// Whether the worker listens on every endpoint it was given. A worker
+    /// that does not say so is not counted as serving them.
+    pub all_listening: Option<bool>,
+}
+
 pub fn configure_routes() -> Router<Arc<PrimaryEndpointsAppState>> {
     Router::new().route(
         "/internal/nodes/{node_id}/postgres/primary-endpoints",
@@ -114,7 +125,7 @@ pub fn configure_routes() -> Router<Arc<PrimaryEndpointsAppState>> {
     tag = "Nodes",
     get,
     path = "/internal/nodes/{node_id}/postgres/primary-endpoints",
-    params(("node_id" = i32, Path, description = "Node ID")),
+    params(("node_id" = i32, Path, description = "Node ID"), PrimaryEndpointsQuery),
     responses(
         (status = 200, description = "Every cluster's endpoint port and current primary", body = PrimaryEndpointsResponse),
         (status = 401, description = "Missing or invalid node token"),
@@ -125,6 +136,7 @@ pub fn configure_routes() -> Router<Arc<PrimaryEndpointsAppState>> {
 pub async fn list_primary_endpoints(
     State(state): State<Arc<PrimaryEndpointsAppState>>,
     Path(node_id): Path<i32>,
+    Query(query): Query<PrimaryEndpointsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
     let token = extract_bearer_token(&headers)?;
@@ -139,7 +151,24 @@ pub async fn list_primary_endpoints(
             .with_title("Invalid Token")
             .with_detail(format!("Invalid authentication token for node {node_id}")));
     }
-    state.table.worker_serves(node_id);
+    let enforced = state
+        .node_service
+        .enforces_network_policy(node_id)
+        .await
+        .map_err(Problem::from)?;
+    if enforced {
+        state.table.worker_stops_serving(node_id);
+        return Ok(Json(PrimaryEndpointsResponse {
+            loaded: true,
+            endpoints: Vec::new(),
+            pending: Vec::new(),
+        }));
+    }
+    if query.all_listening == Some(true) {
+        state.table.worker_serves(node_id);
+    } else {
+        state.table.worker_stops_serving(node_id);
+    }
     Ok(Json(PrimaryEndpointsResponse::from(state.table.workers())))
 }
 
@@ -173,15 +202,32 @@ mod tests {
         }
     }
 
+    fn mode(node_id: i32, mode: &str) -> temps_entities::node_network_policy_modes::Model {
+        temps_entities::node_network_policy_modes::Model {
+            id: node_id,
+            name: format!("worker-{node_id}"),
+            role: "worker".to_string(),
+            status: "active".to_string(),
+            network_policy_mode: mode.to_string(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
     fn app(nodes: Vec<Vec<temps_entities::nodes::Model>>) -> Router {
-        app_with(nodes, Arc::new(PrimaryEndpointTable::new()))
+        app_with(nodes, "off", Arc::new(PrimaryEndpointTable::new()))
     }
 
     fn app_with(
         nodes: Vec<Vec<temps_entities::nodes::Model>>,
+        policy_mode: &str,
         table: Arc<PrimaryEndpointTable>,
     ) -> Router {
-        let db = Arc::new(mock_db().append_query_results(nodes).into_connection());
+        let db = Arc::new(
+            mock_db()
+                .append_query_results(nodes)
+                .append_query_results([vec![mode(3, policy_mode)]])
+                .into_connection(),
+        );
         table.mark_loaded();
         table.set(
             7,
@@ -198,8 +244,17 @@ mod tests {
     }
 
     async fn get(app: Router, node_id: i32, token: Option<&str>) -> (StatusCode, Vec<u8>) {
+        get_query(app, node_id, token, "?all_listening=true").await
+    }
+
+    async fn get_query(
+        app: Router,
+        node_id: i32,
+        token: Option<&str>,
+        query: &str,
+    ) -> (StatusCode, Vec<u8>) {
         let mut request = Request::get(format!(
-            "/internal/nodes/{node_id}/postgres/primary-endpoints"
+            "/internal/nodes/{node_id}/postgres/primary-endpoints{query}"
         ));
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
@@ -242,7 +297,7 @@ mod tests {
         let table = Arc::new(PrimaryEndpointTable::new());
         assert!(!table.served_everywhere(&[3]));
         let (status, _) = get(
-            app_with(vec![vec![node(3, "worker-3", TOKEN)]], table.clone()),
+            app_with(vec![vec![node(3, "worker-3", TOKEN)]], "off", table.clone()),
             3,
             Some(TOKEN),
         )
@@ -252,11 +307,52 @@ mod tests {
         assert!(!table.served_everywhere(&[3, 4]));
     }
 
+    /// A port another process holds leaves a cluster unserved on the
+    /// worker: apps must not be given the endpoint until it listens.
+    #[tokio::test]
+    async fn a_worker_that_does_not_listen_on_every_port_stops_counting_as_serving() {
+        let table = Arc::new(PrimaryEndpointTable::new());
+        table.worker_serves(3);
+        let (status, _) = get_query(
+            app_with(vec![vec![node(3, "worker-3", TOKEN)]], "off", table.clone()),
+            3,
+            Some(TOKEN),
+            "?all_listening=false",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!table.served_everywhere(&[3]));
+    }
+
+    /// A connection the worker's forwarder opens from its host would bypass
+    /// the network policy of the app that opened it: a worker enforcing
+    /// policy serves no endpoints, and apps keep the members' addresses.
+    #[tokio::test]
+    async fn a_worker_enforcing_network_policy_gets_no_endpoints() {
+        let table = Arc::new(PrimaryEndpointTable::new());
+        table.worker_serves(3);
+        let (status, body) = get(
+            app_with(
+                vec![vec![node(3, "worker-3", TOKEN)]],
+                "enforce",
+                table.clone(),
+            ),
+            3,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let wire: WorkerEndpoints = serde_json::from_slice(&body).unwrap();
+        assert!(wire.loaded);
+        assert!(wire.endpoints.is_empty(), "{wire:?}");
+        assert!(!table.served_everywhere(&[3]));
+    }
+
     #[tokio::test]
     async fn a_rejected_read_marks_nothing() {
         let table = Arc::new(PrimaryEndpointTable::new());
         let (status, _) = get(
-            app_with(vec![vec![node(3, "worker-3", TOKEN)]], table.clone()),
+            app_with(vec![vec![node(3, "worker-3", TOKEN)]], "off", table.clone()),
             3,
             Some("node-4-token"),
         )

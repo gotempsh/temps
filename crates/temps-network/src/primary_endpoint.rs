@@ -117,6 +117,10 @@ pub struct PrimaryEndpointTable {
     /// When each worker last read the endpoints. A worker reads them only
     /// while it serves them.
     serving_workers: Mutex<HashMap<i32, Instant>>,
+    /// The control plane enforces network policy: its endpoints are closed,
+    /// since a connection forwarded from the host would bypass the policy
+    /// of the app that opened it.
+    control_plane_enforced: AtomicBool,
 }
 
 /// What a worker reads: the endpoints, and which clusters it must leave as
@@ -150,7 +154,27 @@ impl PrimaryEndpointTable {
             workers: watch::Sender::new(Vec::new()),
             control_plane_slot: Mutex::new(None),
             serving_workers: Mutex::new(HashMap::new()),
+            control_plane_enforced: AtomicBool::new(false),
         }
+    }
+
+    /// The control plane's network policy mode changed. While it enforces
+    /// policy its endpoints serve nothing (their connections are closed),
+    /// and apps get the members' addresses, which the policy governs.
+    pub fn set_control_plane_policy_enforced(&self, enforced: bool) {
+        if self.control_plane_enforced.swap(enforced, Ordering::AcqRel) != enforced {
+            let clusters = self.clusters.lock().unwrap_or_else(PoisonError::into_inner);
+            self.publish(&clusters);
+        }
+    }
+
+    /// Worker `node_id` does not serve the endpoints now (it enforces
+    /// network policy, or a port failed to bind).
+    pub fn worker_stops_serving(&self, node_id: i32) {
+        self.serving_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&node_id);
     }
 
     /// A cluster's reconciler started: until its monitor answers, workers
@@ -252,7 +276,9 @@ impl PrimaryEndpointTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .is_none_or(|slot| slot.current().is_some());
+            .is_none_or(|slot| {
+                slot.serves_all() && !self.control_plane_enforced.load(Ordering::Acquire)
+            });
         if !control_plane {
             return false;
         }
@@ -278,7 +304,11 @@ impl PrimaryEndpointTable {
                 })
                 .collect::<Vec<_>>()
         };
-        let control_plane = view(|c| &c.control_plane);
+        let control_plane = if self.control_plane_enforced.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            view(|c| &c.control_plane)
+        };
         let workers = view(|c| &c.workers);
         self.control_plane.send_if_modified(|current| {
             let changed = *current != control_plane;
@@ -317,11 +347,20 @@ pub enum EndpointState {
 /// starting waits for it ([`Self::settled`]), so it never misses the name
 /// its variables use.
 #[derive(Debug, Clone)]
-pub struct NodeEndpointSlot(watch::Sender<EndpointState>);
+pub struct NodeEndpointSlot {
+    state: watch::Sender<EndpointState>,
+    /// Every cluster's listener is bound. A port another process holds
+    /// leaves that cluster's endpoint unserved here, so apps must not be
+    /// given it until it is.
+    all_listening: Arc<AtomicBool>,
+}
 
 impl Default for NodeEndpointSlot {
     fn default() -> Self {
-        Self(watch::Sender::new(EndpointState::Pending))
+        Self {
+            state: watch::Sender::new(EndpointState::Pending),
+            all_listening: Arc::new(AtomicBool::new(true)),
+        }
     }
 }
 
@@ -335,11 +374,21 @@ impl NodeEndpointSlot {
     }
 
     pub fn publish(&self, state: EndpointState) {
-        self.0.send_replace(state);
+        self.state.send_replace(state);
     }
 
     pub fn state(&self) -> EndpointState {
-        *self.0.borrow()
+        *self.state.borrow()
+    }
+
+    /// Whether this node serves every cluster's endpoint: it listens, and
+    /// no cluster's port failed to bind.
+    pub fn serves_all(&self) -> bool {
+        self.current().is_some() && self.all_listening.load(Ordering::Acquire)
+    }
+
+    pub fn set_all_listening(&self, all_listening: bool) {
+        self.all_listening.store(all_listening, Ordering::Release);
     }
 
     /// The address the forwarder listens on, if it does.
@@ -353,7 +402,7 @@ impl NodeEndpointSlot {
     /// The state once the node knows whether it serves the endpoints, or
     /// `Pending` after `max_wait`.
     pub async fn settled(&self, max_wait: Duration) -> EndpointState {
-        let mut receiver = self.0.subscribe();
+        let mut receiver = self.state.subscribe();
         let settled = tokio::time::timeout(
             max_wait,
             receiver.wait_for(|state| *state != EndpointState::Pending),
@@ -505,8 +554,8 @@ pub fn spawn_node_endpoints(
             "Serving PostgreSQL HA primary endpoints on this node"
         );
         slot.publish(EndpointState::Served(listen));
-        let _clear = ClearSlotOnDrop(slot);
-        manage(listen, endpoints, ForwarderSettings::default()).await;
+        let _clear = ClearSlotOnDrop(slot.clone());
+        manage(listen, endpoints, ForwarderSettings::default(), Some(slot)).await;
     })
 }
 
@@ -553,7 +602,7 @@ impl PrimaryEndpointServer {
         settings: ForwarderSettings,
     ) -> Self {
         Self {
-            task: tokio::spawn(manage(listen, endpoints, settings)),
+            task: tokio::spawn(manage(listen, endpoints, settings, None)),
         }
     }
 }
@@ -590,6 +639,7 @@ async fn manage(
     listen: IpAddr,
     mut endpoints: watch::Receiver<Vec<PrimaryEndpoint>>,
     settings: ForwarderSettings,
+    slot: Option<NodeEndpointSlot>,
 ) {
     let limits = Arc::new(Limits {
         settings,
@@ -602,6 +652,9 @@ async fn manage(
         let wanted = endpoints.borrow_and_update().clone();
         reconcile_listeners(listen, &wanted, &mut listeners, &mut bind_failures, &limits);
         let retry = !bind_failures.is_empty();
+        if let Some(slot) = &slot {
+            slot.set_all_listening(!retry);
+        }
         tokio::select! {
             changed = endpoints.changed() => {
                 if changed.is_err() {

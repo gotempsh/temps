@@ -20,6 +20,7 @@ use temps_entities::{
 
 mod lookups;
 mod overlay_join;
+mod policy_mode;
 mod service_access;
 
 pub use lookups::NodeContainerRecord;

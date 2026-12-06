@@ -371,7 +371,7 @@ async fn an_app_on_the_stable_endpoint_writes_to_the_new_primary_after_a_switcho
                 {
                     feeder_table.set(
                         7,
-                        cluster_primary(endpoint_port, &nodes, &rows, &HashMap::new(), None),
+                        cluster_primary(endpoint_port, &nodes, &rows, &HashMap::new()),
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;

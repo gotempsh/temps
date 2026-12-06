@@ -96,7 +96,7 @@ pub fn start(config: &AgentConfig, docker: Arc<bollard::Docker>, slot: NodeEndpo
     let served = slot.clone();
     tokio::spawn(async move {
         if serves_endpoints(&served).await {
-            poll(http, url, token, endpoints, SyncTiming::default()).await;
+            poll(http, url, token, endpoints, served, SyncTiming::default()).await;
         }
     });
     temps_network::primary_endpoint::spawn_node_endpoints(
@@ -151,13 +151,18 @@ fn endpoints_url(control_plane_url: &str, node_id: i32) -> String {
     )
 }
 
+/// Read the endpoints, telling the control plane whether this node listens
+/// on every one it was given (`all_listening`): only then may apps be given
+/// them.
 async fn fetch(
     http: &reqwest::Client,
     url: &str,
     token: &str,
+    all_listening: bool,
 ) -> Result<WorkerEndpoints, PrimaryEndpointSyncError> {
     let response = http
         .get(url)
+        .query(&[("all_listening", all_listening)])
         .bearer_auth(token)
         .send()
         .await
@@ -195,12 +200,13 @@ async fn poll(
     url: String,
     token: String,
     endpoints: watch::Sender<Vec<PrimaryEndpoint>>,
+    slot: NodeEndpointSlot,
     timing: SyncTiming,
 ) {
     let mut last_error: Option<PrimaryEndpointSyncError> = None;
     let mut backoff = timing.interval;
     while !endpoints.is_closed() {
-        let wait = match fetch(&http, &url, &token).await {
+        let wait = match fetch(&http, &url, &token, slot.serves_all()).await {
             Ok(answer) => {
                 endpoints.send_if_modified(|known| {
                     let Some(current) = merge(known, answer) else {
@@ -257,9 +263,10 @@ mod tests {
     use std::sync::Mutex;
     use temps_network::primary_endpoint::Upstream;
 
-    /// What the fake control plane answers next.
+    /// What the fake control plane answers next, and the query strings it
+    /// was sent.
     #[derive(Clone)]
-    struct Answer(Arc<Mutex<(StatusCode, String)>>);
+    struct Answer(Arc<Mutex<(StatusCode, String)>>, Arc<Mutex<Vec<String>>>);
 
     impl Answer {
         fn set(&self, status: StatusCode, body: serde_json::Value) {
@@ -267,7 +274,16 @@ mod tests {
         }
     }
 
-    async fn respond(State(answer): State<Answer>, headers: HeaderMap) -> (StatusCode, String) {
+    async fn respond(
+        State(answer): State<Answer>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> (StatusCode, String) {
+        answer
+            .1
+            .lock()
+            .unwrap()
+            .push(uri.query().unwrap_or_default().to_string());
         if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer t0ken") {
             return (StatusCode::UNAUTHORIZED, String::new());
         }
@@ -275,10 +291,13 @@ mod tests {
     }
 
     async fn control_plane() -> (String, Answer) {
-        let answer = Answer(Arc::new(Mutex::new((
-            StatusCode::OK,
-            r#"{"loaded":true,"endpoints":[],"pending":[]}"#.to_string(),
-        ))));
+        let answer = Answer(
+            Arc::new(Mutex::new((
+                StatusCode::OK,
+                r#"{"loaded":true,"endpoints":[],"pending":[]}"#.to_string(),
+            ))),
+            Arc::new(Mutex::new(Vec::new())),
+        );
         let app = Router::new()
             .route(
                 "/api/internal/nodes/{node_id}/postgres/primary-endpoints",
@@ -289,6 +308,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{address}"), answer)
+    }
+
+    fn serving_slot() -> NodeEndpointSlot {
+        let slot = NodeEndpointSlot::new();
+        slot.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
+        slot
     }
 
     fn quick() -> SyncTiming {
@@ -325,6 +350,7 @@ mod tests {
             endpoints_url(&format!("{base}/"), 3),
             "t0ken".to_string(),
             endpoints,
+            serving_slot(),
             quick(),
         ));
 
@@ -435,6 +461,27 @@ mod tests {
         );
     }
 
+    /// A port another process holds on this node: the control plane hears
+    /// it on the next read, and stops giving apps the endpoint.
+    #[tokio::test]
+    async fn each_read_says_whether_every_endpoint_listens() {
+        let (base, answer) = control_plane().await;
+        let http = reqwest::Client::new();
+        let url = endpoints_url(&base, 3);
+        let slot = serving_slot();
+        fetch(&http, &url, "t0ken", slot.serves_all())
+            .await
+            .unwrap();
+        slot.set_all_listening(false);
+        fetch(&http, &url, "t0ken", slot.serves_all())
+            .await
+            .unwrap();
+        assert_eq!(
+            *answer.1.lock().unwrap(),
+            ["all_listening=true", "all_listening=false"]
+        );
+    }
+
     #[tokio::test]
     async fn every_failure_says_what_and_where() {
         let (base, answer) = control_plane().await;
@@ -443,11 +490,11 @@ mod tests {
 
         answer.set(StatusCode::NOT_FOUND, serde_json::json!({}));
         assert_eq!(
-            fetch(&http, &url, "t0ken").await,
+            fetch(&http, &url, "t0ken", true).await,
             Err(PrimaryEndpointSyncError::NotServed { url: url.clone() })
         );
         assert_eq!(
-            fetch(&http, &url, "wrong").await,
+            fetch(&http, &url, "wrong", true).await,
             Err(PrimaryEndpointSyncError::Status {
                 url: url.clone(),
                 status: 401
@@ -455,11 +502,11 @@ mod tests {
         );
         answer.set(StatusCode::OK, serde_json::json!({"nope": 1}));
         assert!(matches!(
-            fetch(&http, &url, "t0ken").await,
+            fetch(&http, &url, "t0ken", true).await,
             Err(PrimaryEndpointSyncError::Decode { .. })
         ));
         let unreachable = endpoints_url("http://127.0.0.1:1", 3);
-        let error = fetch(&http, &unreachable, "t0ken").await.unwrap_err();
+        let error = fetch(&http, &unreachable, "t0ken", true).await.unwrap_err();
         assert!(error.to_string().contains("127.0.0.1:1"), "{error}");
     }
 }

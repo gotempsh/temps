@@ -647,9 +647,17 @@ writable primary. App containers, Compose services included, reach it as
 cluster DNS.
 
 Apps get the endpoint in their variables only while every node that runs apps
-serves it. If one does not (see below), or a worker runs an agent older than the
-endpoint, every app gets the members' addresses instead, as before, until that
-node serves it and the app is redeployed.
+serves it. Every app gets the members' addresses instead, as before, while any
+of these holds, until it no longer does and the app is redeployed:
+
+- a node cannot serve it (see below), or a worker runs an agent older than the
+  endpoint;
+- a node enforces network policy (its mode is `enforce`): a
+  connection the endpoint forwards from the host would not be checked against
+  the app's policy, so such a node serves no endpoints;
+- another process holds a cluster's endpoint port on a node;
+- the cluster has members on the control plane that workers cannot reach,
+  because its members address each other by overlay name.
 
 - **A switchover or failover reaches a running app without a redeploy.** The
   control plane reads the monitor every 5 seconds and workers pick the change up

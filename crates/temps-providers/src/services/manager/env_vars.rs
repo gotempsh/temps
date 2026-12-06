@@ -116,7 +116,7 @@ impl ExternalServiceManager {
             members.iter().map(|m| (m.role.as_str(), m.port)),
         );
         let endpoint_port = match cluster_port {
-            Some(port) if self.primary_endpoint_served_everywhere().await => Some(port),
+            Some(port) if self.primary_endpoint_served_everywhere(&members).await => Some(port),
             Some(_) | None => None,
         };
 
@@ -157,10 +157,12 @@ impl ExternalServiceManager {
     }
 
     /// Whether every node that runs apps serves the PostgreSQL HA primary
-    /// endpoints now: the control plane (when it runs apps) and every active
-    /// or draining worker. A database error answers `false`, so apps get the
-    /// members' addresses, which work everywhere.
-    async fn primary_endpoint_served_everywhere(&self) -> bool {
+    /// endpoint of the cluster of `members` now: the control plane (when it
+    /// runs apps) and every active or draining worker, which must also be
+    /// able to reach the members the control plane runs. A database error
+    /// answers `false`, so apps get the members' addresses, which work
+    /// everywhere.
+    async fn primary_endpoint_served_everywhere(&self, members: &[ServiceMemberInfo]) -> bool {
         use sea_orm::QuerySelect;
         use temps_entities::nodes;
         let workers = nodes::Entity::find()
@@ -172,7 +174,15 @@ impl ExternalServiceManager {
             .all(self.db.as_ref())
             .await;
         match workers {
-            Ok(workers) => self.primary_endpoints.served_everywhere(&workers),
+            Ok(workers) => {
+                let reachable = workers.is_empty()
+                    || crate::externalsvc::postgres_role_reconciler::workers_reach_control_plane_members(
+                        members
+                            .iter()
+                            .map(|m| (m.role.as_str(), m.node_id, m.hostname.as_deref())),
+                    );
+                reachable && self.primary_endpoints.served_everywhere(&workers)
+            }
             Err(error) => {
                 warn!(
                     error = %error,
@@ -1589,16 +1599,25 @@ mod tests {
         assert_eq!(deployment, 2, "a deployment also probes the cluster health");
     }
 
-    /// The members of a cluster with a monitor port, and the worker node ids
-    /// the database lists as running apps.
+    /// The members of a cluster with a monitor port, its data members on
+    /// worker 3, and the worker node ids the database lists as running apps.
     fn endpoint_cluster_db(workers: &[i32]) -> Arc<sea_orm::DatabaseConnection> {
+        let on_worker = |ordinal| {
+            let mut member = cluster_member(ordinal, "replica", "running");
+            member.node_id = Some(3);
+            member
+        };
+        endpoint_cluster_db_with(vec![on_worker(1), on_worker(2)], workers)
+    }
+
+    fn endpoint_cluster_db_with(
+        data_members: Vec<temps_entities::service_members::Model>,
+        workers: &[i32],
+    ) -> Arc<sea_orm::DatabaseConnection> {
         let mut monitor = cluster_member(0, "monitor", "running");
         monitor.port = Some(6040);
-        let members = vec![
-            monitor,
-            cluster_member(1, "replica", "running"),
-            cluster_member(2, "replica", "running"),
-        ];
+        let mut members = vec![monitor];
+        members.extend(data_members);
         let worker_rows: Vec<std::collections::BTreeMap<&str, sea_orm::Value>> = workers
             .iter()
             .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::Int(Some(*id)))]))
@@ -1678,6 +1697,31 @@ mod tests {
             !vars["POSTGRES_URL"].contains("temps-node.internal"),
             "{}",
             vars["POSTGRES_URL"]
+        );
+    }
+
+    /// Control-plane members addressed by overlay name are published on
+    /// loopback only, so a worker's endpoint cannot dial them: with workers
+    /// running apps, every app keeps the members' addresses.
+    #[tokio::test]
+    async fn control_plane_members_workers_cannot_reach_keep_apps_on_member_addresses() {
+        let overlay = |ordinal| {
+            let mut member = cluster_member(ordinal, "replica", "running");
+            member.hostname = Some(format!("ha-{ordinal}.ha.temps.local"));
+            member
+        };
+        let db = endpoint_cluster_db_with(vec![overlay(1), overlay(2)], &[3]);
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        manager.primary_endpoints.worker_serves(3);
+
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
+        assert!(
+            !vars["POSTGRES_PRIMARY_URL"].contains("temps-node.internal"),
+            "{}",
+            vars["POSTGRES_PRIMARY_URL"]
         );
     }
 

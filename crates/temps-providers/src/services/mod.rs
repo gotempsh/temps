@@ -21,6 +21,7 @@ mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
 mod manager;
+pub(crate) mod primary_endpoint_policy;
 pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,

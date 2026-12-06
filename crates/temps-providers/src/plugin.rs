@@ -374,8 +374,14 @@ impl TempsPlugin for ProvidersPlugin {
                 let table = context
                     .require_service::<temps_network::primary_endpoint::PrimaryEndpointTable>();
                 // Apps get the endpoint in their variables only once this
-                // forwarder listens (and every worker's does).
+                // forwarder listens (and every worker's does), and never
+                // while this node enforces network policy.
                 table.serve_control_plane(slot.as_ref().clone());
+                crate::services::primary_endpoint_policy::follow_control_plane_policy(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    table.clone(),
+                )
+                .await;
                 match context.require_service::<temps_core::DockerHandle>().get() {
                     Some(docker) => {
                         temps_network::primary_endpoint::spawn_node_endpoints(
