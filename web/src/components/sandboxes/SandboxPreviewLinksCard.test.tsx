@@ -97,7 +97,7 @@ test('a collaborator with write access is not sent to settings only the creator 
   const api = mockApi({})
   const view = renderCard({ shared: true, hasPassword: false })
 
-  expect(view.getByText(/creator has not set a preview password/)).toBeTruthy()
+  expect(view.getByText(/not behind a password/)).toBeTruthy()
   expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
   api.restore()
 })

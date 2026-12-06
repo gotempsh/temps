@@ -34,20 +34,23 @@ function renderStatus(props: {
   )
 }
 
-test('a collaborator sees that a password is set without its hint', () => {
+test('a collaborator sees that the preview is behind a password without its hint', () => {
   const api = mockApi({})
   const view = renderStatus({ shared: true, hasPassword: true })
-  expect(view.getByText(/A preview password is set/)).toBeTruthy()
+  expect(view.getByText(/This preview is behind a password/)).toBeTruthy()
   expect(view.queryByText(/No password set/)).toBeNull()
   expect(view.queryByText(/ends in/)).toBeNull()
   api.restore()
 })
 
-test('a collaborator is told when no password is set and who can set one', () => {
+// The creator may have stored a password and switched to another access
+// mode; the collaborator cannot tell, so the card must not say there is none.
+test('without password access a collaborator is not told that no password exists', () => {
   const api = mockApi({})
   const view = renderStatus({ shared: true, hasPassword: false })
-  expect(view.getByText(/No preview password is set/)).toBeTruthy()
-  expect(view.getByText(/creator can see its hint or change/)).toBeTruthy()
+  expect(view.getByText(/not behind a password right now/)).toBeTruthy()
+  expect(view.queryByText(/No password set|No preview password/)).toBeNull()
+  expect(view.getByText(/creator can see the password/)).toBeTruthy()
   api.restore()
 })
 

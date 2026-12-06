@@ -60,7 +60,10 @@ describe('previewLinkBlockedReason', () => {
       shared: true,
       hasPassword: false,
     })
-    expect(reason).toContain('creator has not set a preview password')
+    expect(reason).toContain('not behind a password')
+    // It never claims the creator has no password: one may be stored while
+    // another access mode is on.
+    expect(reason).not.toContain('has not set')
     // With a password set, a collaborator who may write can create links.
     expect(previewLinkBlockedReason({ ...ok, shared: true })).toBeNull()
   })

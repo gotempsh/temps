@@ -80,7 +80,9 @@ export function previewLinkBlockedReason(options: {
     return 'Your project role lets you open this preview but not share it. Creating a link needs write access (Deployer or above); ask the workspace creator or a project admin.'
   }
   if (!options.hasPassword && options.shared) {
-    return "This workspace's creator has not set a preview password, and share links are minted against it. Ask them to set one."
+    // A collaborator never sees the hint, so all they can know is whether the
+    // preview is behind a password now; a stored one may just be switched off.
+    return "This workspace's preview is not behind a password, and share links only work while it is. Ask its creator to turn on password access."
   }
   if (!options.hasPassword) {
     return 'Set a preview password first. Share links are minted against it, and without one the preview has nothing to gate.'
