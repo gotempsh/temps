@@ -190,10 +190,12 @@ into one colour.
   after a failed renewal stays reachable with a warning. A certificate
   Temps does not serve is not judged: a tunnel host, an address behind a CDN
   or a reverse proxy in front, a private address. Nor is a generated host
-  that visitors open over plain HTTP: on an install that links its apps
-  over plain HTTP, one whose environment never redirects to HTTPS, or one
-  that inherits the proxy's default and has no certificate stored (with
-  one stored the proxy sends visitors on to HTTPS, and it is judged). An
+  that visitors open over plain HTTP: one whose environment never
+  redirects to HTTPS, or, on an install whose console URL is plain HTTP,
+  one that inherits the proxy's default and has no certificate stored (with
+  one stored the proxy sends visitors on to HTTPS, and it is judged). With
+  no console URL set the proxy sends every app on to HTTPS, so its
+  generated hosts are judged like any HTTPS address. An
   address behind a sign-in that this Temps serves is judged like a public
   one. When what is stored cannot be read, the address is one Temps cannot
   tell about, neither broken nor recovered.

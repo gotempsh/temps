@@ -375,20 +375,30 @@ pub fn generated_hosts_use_https(external_url: Option<&str>) -> bool {
 }
 
 /// How an environment's generated hosts are opened, from how their links
-/// are built ([`generated_hosts_use_https`]) and what the environment says
-/// about redirecting plain HTTP (`environments.force_https`).
+/// are built ([`generated_hosts_use_https`]) and from the proxy's rule for
+/// a visitor who arrives over plain HTTP: what the environment says
+/// (`environments.force_https`), and when it says nothing, the proxy's
+/// default. That default sends every app on to HTTPS unless the console URL
+/// says the install is plain HTTP (`ConfigService::url_scheme_of`, the same
+/// function the proxy asks), and on a plain-HTTP install only a host with a
+/// certificate stored.
 ///
 /// The proxy can also be started with its redirect off for every host,
-/// which is not known here: on such an install a generated host with a
-/// stored certificate is judged by it, although it opens over plain HTTP
-/// too.
+/// which is not known here: on such an install a generated host is still
+/// judged as the proxy's default would serve it, although it opens over
+/// plain HTTP too. An install with a proxy in front that ends TLS says so
+/// in its settings, and nothing of it is judged.
 pub fn generated_hosts(external_url: Option<&str>, force_https: Option<bool>) -> GeneratedHosts {
-    if generated_hosts_use_https(external_url) || force_https == Some(true) {
-        GeneratedHosts::Https
-    } else if force_https == Some(false) {
-        GeneratedHosts::PlainHttp
-    } else {
-        GeneratedHosts::HttpsWhenStored
+    if generated_hosts_use_https(external_url) {
+        return GeneratedHosts::Https;
+    }
+    match force_https {
+        Some(true) => GeneratedHosts::Https,
+        Some(false) => GeneratedHosts::PlainHttp,
+        None if temps_config::ConfigService::url_scheme_of(external_url) == "https" => {
+            GeneratedHosts::Https
+        }
+        None => GeneratedHosts::HttpsWhenStored,
     }
 }
 
@@ -1101,7 +1111,14 @@ mod tests {
             generated_hosts(plain, None),
             GeneratedHosts::HttpsWhenStored
         );
-        assert_eq!(generated_hosts(None, None), GeneratedHosts::HttpsWhenStored);
+        // With no console URL the proxy sends every app on to HTTPS, stored
+        // certificate or not, unless the environment says never to.
+        assert_eq!(generated_hosts(None, None), GeneratedHosts::Https);
+        assert_eq!(generated_hosts(Some("  "), None), GeneratedHosts::Https);
+        assert_eq!(
+            generated_hosts(None, Some(false)),
+            GeneratedHosts::PlainHttp
+        );
         assert_eq!(
             generated_hosts(plain, Some(false)),
             GeneratedHosts::PlainHttp
