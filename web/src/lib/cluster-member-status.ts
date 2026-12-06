@@ -123,6 +123,11 @@ function isPrimaryState(state: string | null | undefined): boolean {
   return state === 'primary' || state === 'single'
 }
 
+/** States in which pg_auto_failover lets a node take writes. */
+function isWritableState(state: string | null | undefined): boolean {
+  return isPrimaryState(state) || state === 'wait_primary'
+}
+
 const STALE_REPORT_SECONDS = 30
 
 /** The monitor heard from this node recently and its check passes. */
@@ -135,26 +140,68 @@ function isFreshRow(entry: ClusterMemberHealthResponse): boolean {
 
 /**
  * The node the monitor now treats as the primary in place of `entry`: a
- * stale row still claiming `primary` (pg_auto_failover keeps a lost node's
- * last report) while exactly one other, fresh row is a writer. Mirrors the
- * server's removal gate, so a former primary is removable exactly when the
- * server allows it.
+ * stale row still claiming a writable state (pg_auto_failover keeps a lost
+ * node's last report) while exactly one other, fresh row is a writer.
+ * Mirrors the server's removal gate, so a former primary is removable
+ * exactly when the server allows it.
  */
 function replacingPrimary(
   entry: ClusterMemberHealthResponse,
   report: ClusterHealthReportResponse
 ): string | undefined {
-  if (!isPrimaryState(entry.reported_state) || isFreshRow(entry)) {
+  if (!isWritableState(entry.reported_state) || isFreshRow(entry)) {
     return undefined
   }
   const writers = report.members.filter(
     (candidate) =>
       candidate.nodename !== entry.nodename &&
       isFreshRow(candidate) &&
-      (isPrimaryState(candidate.reported_state) ||
-        candidate.reported_state === 'wait_primary')
+      isWritableState(candidate.reported_state)
   )
   return writers.length === 1 ? writers[0].nodename : undefined
+}
+
+type NodeState = { id: number; status: string }
+type QuorumMember = Pick<
+  ServiceMemberInfo,
+  'id' | 'role' | 'status' | 'node_id'
+>
+
+/**
+ * Whether `member` runs on a node the server counts as lost: one that is
+ * offline, or no longer exists. The server decides from the node, not from
+ * the member's `unreachable` mark (which lags a returning node by a health
+ * tick); without the node list (still loading, or no access to it) the
+ * mark is the best signal.
+ */
+export function memberOnLostNode(
+  member: QuorumMember,
+  nodes: ReadonlyArray<NodeState> | undefined
+): boolean {
+  if (member.node_id == null) return false
+  if (!nodes) return member.status === 'unreachable'
+  const node = nodes.find((candidate) => candidate.id === member.node_id)
+  return !node || node.status === 'offline'
+}
+
+/**
+ * Whether removing `member` would leave the cluster without HA, as the
+ * server decides it: two data members are needed, members already being
+ * removed do not count, and a member on a lost node, which protects
+ * nothing, may go as long as one data member stays.
+ */
+export function memberRemovalBreaksQuorum(
+  member: QuorumMember,
+  members: ReadonlyArray<QuorumMember>,
+  nodes: ReadonlyArray<NodeState> | undefined
+): boolean {
+  if (member.role === 'monitor') return false
+  const remaining = members.filter(
+    (candidate) =>
+      candidate.role !== 'monitor' &&
+      (candidate.id === member.id || candidate.status !== 'removing')
+  ).length
+  return memberOnLostNode(member, nodes) ? remaining < 2 : remaining <= 2
 }
 
 function roleFromState(state: string): MemberBadge {

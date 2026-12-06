@@ -928,6 +928,90 @@ mod docker {
     }
 
     /// The member row of cluster `service_id`'s only member.
+    async fn member_at(
+        manager: &ExternalServiceManager,
+        service_id: i32,
+        ordinal: i32,
+    ) -> service_members::Model {
+        service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Ordinal.eq(ordinal))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the member")
+    }
+
+    /// CodeRabbit on #2287: two removals that both counted the data members
+    /// before either held the cluster could both pass the quorum check, and
+    /// two lost members could leave the cluster with none. The count is
+    /// taken under the row lock and skips members already being removed.
+    #[tokio::test]
+    async fn concurrent_member_removals_cannot_both_pass_the_quorum_check() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("quorum-lost");
+        let lost = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("monitor", "running"),
+                ("replica", "unreachable"),
+                ("replica", "unreachable"),
+            ],
+        )
+        .await;
+        let (first, second) = (
+            member_at(&manager, lost, 1).await,
+            member_at(&manager, lost, 2).await,
+        );
+        manager
+            .hold_member_for_removal(lost, &first, true)
+            .await
+            .expect("a lost member of two may go");
+        let refused = manager.hold_member_for_removal(lost, &second, true).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                    if reason.contains("1 data member(s) not already being removed")
+            ),
+            "the last data member stays: {refused:?}"
+        );
+        assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
+        manager
+            .hold_member_for_removal(lost, &first, true)
+            .await
+            .expect("a retried removal of the same member still counts it");
+
+        let name = unique("quorum-live");
+        let live = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("replica", "running"),
+                ("replica", "running"),
+                ("replica", "running"),
+            ],
+        )
+        .await;
+        manager
+            .hold_member_for_removal(live, &member_at(&manager, live, 0).await, false)
+            .await
+            .expect("one of three may go");
+        let refused = manager
+            .hold_member_for_removal(live, &member_at(&manager, live, 1).await, false)
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::ParameterValidationFailed { .. })
+            ),
+            "a second removal would leave one: {refused:?}"
+        );
+    }
+
     async fn only_member(
         manager: &ExternalServiceManager,
         service_id: i32,
@@ -1290,19 +1374,31 @@ mod docker {
         let (manager, _test_db) = setup_test_manager_or_skip!();
         let mut containers = containers_for(&manager);
         let name = unique("removing");
-        let service_id =
-            insert_cluster_at_auth_version(&manager, &name, None, &[("replica", "exited")]).await;
+        // Two more data members, so removing one keeps quorum.
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("replica", "exited"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+            ],
+        )
+        .await;
         let container = format!("postgres-{name}-0");
         exited_container(&mut containers, &container).await;
         let service = manager.get_service(service_id).await.unwrap();
-        let member = only_member(&manager, service_id).await;
+        let member = member_at(&manager, service_id, 0).await;
 
         let claim = manager
             .claim_running_cluster_for_member_restart(service_id)
             .await
             .unwrap()
             .expect("claim");
-        let refused = manager.hold_member_for_removal(service_id, &member).await;
+        let refused = manager
+            .hold_member_for_removal(service_id, &member, false)
+            .await;
         assert!(
             matches!(
                 refused,
@@ -1311,13 +1407,13 @@ mod docker {
             "{refused:?}"
         );
         assert_eq!(
-            member_status(&manager, service_id).await,
+            member_at(&manager, service_id, 0).await.status,
             MEMBER_EXITED_STATUS
         );
         assert!(manager.release_member_restart_claim(&claim).await.unwrap());
 
         manager
-            .hold_member_for_removal(service_id, &member)
+            .hold_member_for_removal(service_id, &member, false)
             .await
             .expect("removal may begin on a running cluster");
         let mut claim = manager

@@ -13,9 +13,9 @@
 //! - A standalone service raises `external_service_down` scoped to the
 //!   service (and its first linked project, as the health monitor does), so
 //!   it shows on the service and closes like any other down alarm.
-//! - A cluster member raises a warning `node_failover` alarm for its node:
-//!   the cluster itself keeps serving from its promoted standby, and the
-//!   alarm closes with the node's outage, whether the node returns or is
+//! - A cluster member raises a warning `node_failover` alarm for its node,
+//!   pointing at the cluster's health for whether another member took over.
+//!   The alarm closes with the node's outage, whether the node returns or is
 //!   removed.
 
 use std::sync::Arc;
@@ -46,9 +46,10 @@ pub(super) fn lost_service_alarm(
                 "{} service '{}' (id {}) runs on node '{}' (id {}), which has sent no heartbeat \
                  past the failover grace period. Its data cannot be reached, and deploys of the \
                  projects linked to it fail with this reason until the node is back. If the node \
-                 is gone for good: restore the service from a backup onto another node and link \
-                 the projects to it, then delete this service (the lost node is skipped and its \
-                 container recorded as orphaned) and remove the node.",
+                 is gone for good: restore the service from a backup onto another node, unlink \
+                 this service from its projects and link them to the new one, then delete this \
+                 service (the lost node is skipped and its container recorded as orphaned) and \
+                 remove the node.",
                 service.service_type, service.service_name, service.service_id, node_name, node_id
             ),
             metadata: Some(serde_json::json!({
@@ -73,10 +74,11 @@ pub(super) fn lost_service_alarm(
             ),
             message: format!(
                 "Member '{}' of cluster service '{}' (id {}) runs on node '{}' (id {}), which has \
-                 sent no heartbeat past the failover grace period. The cluster keeps serving from \
-                 the primary pg_auto_failover elects, with one standby fewer. If the node is gone \
-                 for good, remove the member (allowed once the monitor reports another primary), \
-                 add a replica on a healthy node, then remove the node.",
+                 sent no heartbeat past the failover grace period, so the member is unreachable. \
+                 Check the cluster's health to see whether pg_auto_failover promoted another \
+                 member and the cluster is still serving. If the node is gone for good, remove \
+                 the member (allowed once the monitor reports another primary), add a replica on \
+                 a healthy node, then remove the node.",
                 container, service.service_name, service.service_id, node_name, node_id
             ),
             metadata: Some(serde_json::json!({
@@ -240,6 +242,11 @@ mod tests {
             "{}",
             alarm.message
         );
+        assert!(
+            alarm.message.contains("unlink this service"),
+            "a linked service cannot be deleted before it is unlinked: {}",
+            alarm.message
+        );
     }
 
     /// A member's alarm is bound to its node, so it closes with the outage.
@@ -258,6 +265,26 @@ mod tests {
         assert_eq!(metadata["node_id"], 4);
         assert_eq!(metadata["member"], "orders-ha-2");
         assert!(alarm.title.contains("orders-ha-2"), "{}", alarm.title);
+        assert!(
+            !alarm.message.contains("keeps serving"),
+            "the alarm cannot know the cluster still serves: {}",
+            alarm.message
+        );
+        assert!(
+            alarm.message.contains("cluster's health"),
+            "{}",
+            alarm.message
+        );
+    }
+
+    /// The restore waits for a heartbeat as recent as the one that keeps a
+    /// node from counting as stale; the two windows must not drift apart.
+    #[test]
+    fn the_restore_heartbeat_window_is_the_node_staleness_window() {
+        assert_eq!(
+            temps_providers::LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+            crate::services::node_service::NODE_HEARTBEAT_STALE_SECS
+        );
     }
 
     /// An open alarm, stored as [`lost_service_alarm`] builds it.

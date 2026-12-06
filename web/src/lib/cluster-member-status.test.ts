@@ -11,6 +11,8 @@ import type {
 import {
   clusterDownMembers,
   describeClusterMember,
+  memberOnLostNode,
+  memberRemovalBreaksQuorum,
 } from './cluster-member-status'
 
 const monitor = {
@@ -306,4 +308,71 @@ test('a running cluster with an exited member names it as down', () => {
   expect(
     clusterDownMembers('stopped', [{ ...monitor, status: 'exited' }])
   ).toBeUndefined()
+})
+
+// CodeRabbit on #2287: the server treats a stale `wait_primary` row as a
+// superseded writer too; the console showed it as a replica.
+test('a stale wait_primary the monitor replaced is a former primary', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'wait_primary',
+        goal_state: 'demoted',
+        health: 0,
+        seconds_since_report: 600,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+    ]),
+  }
+  const former = describeClusterMember(dataNode(1, 'unreachable'), health)
+  expect(former.role.label).toBe('former primary')
+  expect(former.isPrimary).toBe(false)
+  expect(former.confirmedNotPrimary).toBe(true)
+})
+
+const onNode = (id: number, nodeId: number, status = 'running') => ({
+  id,
+  role: 'replica',
+  status,
+  node_id: nodeId,
+})
+
+// CodeRabbit on #2287: the server judges a lost member by its node, not by
+// the member's `unreachable` mark, which lags.
+test('a member is lost when its node is offline or gone, whatever its mark', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  expect(memberOnLostNode(onNode(1, 4), nodes)).toBe(true)
+  expect(memberOnLostNode(onNode(1, 9), nodes)).toBe(true)
+  expect(memberOnLostNode(onNode(1, 5, 'unreachable'), nodes)).toBe(false)
+  // Without the node list, the member's mark is all there is.
+  expect(memberOnLostNode(onNode(1, 4), undefined)).toBe(false)
+  expect(memberOnLostNode(onNode(1, 4, 'unreachable'), undefined)).toBe(true)
+  expect(memberOnLostNode({ ...onNode(1, 4), node_id: null }, nodes)).toBe(
+    false
+  )
+})
+
+test('removing a member keeps two data members, or one when its node is lost', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const live = onNode(2, 5)
+  const monitorMember = { id: 3, role: 'monitor', status: 'running' }
+  const pair = [lost, live, monitorMember]
+  expect(memberRemovalBreaksQuorum(lost, pair, nodes)).toBe(false)
+  expect(memberRemovalBreaksQuorum(live, pair, nodes)).toBe(true)
+  expect(memberRemovalBreaksQuorum(monitorMember, pair, nodes)).toBe(false)
+  // A member already being removed does not count toward what is left.
+  expect(
+    memberRemovalBreaksQuorum(
+      lost,
+      [lost, { ...live, status: 'removing' }],
+      nodes
+    )
+  ).toBe(true)
 })

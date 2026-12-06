@@ -645,36 +645,51 @@ impl ExternalServiceHealthMonitor {
                 .ok()
         });
 
-        // Partial update, not `service.clone().into()`: that stamps every
+        // Partial update, not a full-model save: that would stamp every
         // column from this cycle's snapshot, including
-        // `continuous_archive_s3_source_id`/`continuous_archive_pinned_at`.
-        // Since those can be written concurrently (by this same tick's own
+        // `continuous_archive_s3_source_id`/`continuous_archive_pinned_at`,
+        // which can be written concurrently (by this same tick's own
         // binlog-archive step below, by a backup run's pin, or by a
-        // deliberate repoint), a full-model save here would silently revert
-        // a pin set after this cycle's snapshot was fetched but before this
-        // update runs.
-        let mut active = external_services::ActiveModel {
-            id: Set(service.id),
-            ..Default::default()
+        // deliberate repoint). Written only if the failure counter is still
+        // the one this cycle read (see [`write_health_result`]).
+        let recorded = match write_health_result(
+            self.db.as_ref(),
+            service.id,
+            was_failing,
+            &HealthResult {
+                status: status.as_str().to_string(),
+                error_message: error_message.clone(),
+                consecutive_failures: now_failing,
+                metadata: merged_metadata,
+                checked_at: now,
+            },
+        )
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                debug!(
+                    service_id = service.id,
+                    was_failing,
+                    "Health counter changed since this cycle read the service (a lost-node \
+                     restore or a reset); its result is dropped and the next probe decides"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to update health_status on service {}: {}",
+                    service.id, e
+                );
+                true
+            }
         };
-        active.health_status = Set(Some(status.as_str().to_string()));
-        active.last_health_check_at = Set(Some(now));
-        active.last_health_error = Set(error_message.clone());
-        active.consecutive_health_failures = Set(now_failing);
-        if let Some(metadata) = merged_metadata {
-            active.health_metadata = Set(Some(metadata));
-        }
-        if let Err(e) = active.update(self.db.as_ref()).await {
-            warn!(
-                "Failed to update health_status on service {}: {}",
-                service.id, e
-            );
-        }
 
         // 3. Fire alerts on state transitions
         //    - Down for the Nth consecutive time → alert
         //    - Just recovered from N+ failures → recovery notice
-        if matches!(status, HealthProbeStatus::Down)
+        if recorded
+            && matches!(status, HealthProbeStatus::Down)
             && now_failing == CONSECUTIVE_FAILURES_BEFORE_ALERT
         {
             self.send_down_alert(service, error_message.as_deref())
@@ -1649,6 +1664,67 @@ fn busiest_member(members: &[PolledContainerStats]) -> Option<BusiestMemberCpu> 
             })
         })
         .max_by(|a, b| a.utilization_percent.total_cmp(&b.utilization_percent))
+}
+
+/// One probe's verdict for a service, as [`write_health_result`] stores it.
+pub(crate) struct HealthResult {
+    pub status: String,
+    pub error_message: Option<String>,
+    pub consecutive_failures: i32,
+    /// Merged `health_metadata`; `None` leaves the stored value alone.
+    pub metadata: Option<serde_json::Value>,
+    pub checked_at: chrono::DateTime<Utc>,
+}
+
+/// Store `result` on service `service_id` if its failure counter is still
+/// `read_failures`, the value the probe's cycle read. Returns whether it
+/// was stored.
+///
+/// The counter decides the down alert and its recovery, so a cycle that
+/// read the service before another writer changed the counter must not
+/// overwrite it from its snapshot. A lost-node restore raises it to the
+/// alert threshold so the next healthy probe closes the lost-node alarm; a
+/// stale cycle writing `1` over that would leave the alarm open for good.
+pub(crate) async fn write_health_result(
+    db: &DatabaseConnection,
+    service_id: i32,
+    read_failures: i32,
+    result: &HealthResult,
+) -> Result<bool, sea_orm::DbErr> {
+    use sea_orm::sea_query::Expr;
+    let mut update = external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::HealthStatus,
+            Expr::value(Some(result.status.clone())),
+        )
+        .col_expr(
+            external_services::Column::LastHealthCheckAt,
+            Expr::value(Some(result.checked_at)),
+        )
+        .col_expr(
+            external_services::Column::LastHealthError,
+            Expr::value(result.error_message.clone()),
+        )
+        .col_expr(
+            external_services::Column::ConsecutiveHealthFailures,
+            Expr::value(result.consecutive_failures),
+        )
+        .col_expr(
+            external_services::Column::UpdatedAt,
+            Expr::value(result.checked_at),
+        );
+    if let Some(metadata) = &result.metadata {
+        update = update.col_expr(
+            external_services::Column::HealthMetadata,
+            Expr::value(Some(metadata.clone())),
+        );
+    }
+    let written = update
+        .filter(external_services::Column::Id.eq(service_id))
+        .filter(external_services::Column::ConsecutiveHealthFailures.eq(read_failures))
+        .exec(db)
+        .await?;
+    Ok(written.rows_affected > 0)
 }
 
 /// Clear service `service_id`'s health verdict and failure count.

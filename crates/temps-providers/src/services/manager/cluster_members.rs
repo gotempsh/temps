@@ -1461,14 +1461,22 @@ impl ExternalServiceManager {
     }
 
     /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
-    /// member restart holds it ([`cluster_claim_is_held`]), else record
-    /// `member` as [`MEMBER_REMOVING_STATUS`]. The member restart claims the
-    /// cluster under the same lock, so either it sees the member being
-    /// removed, or the removal sees it busy.
+    /// member restart holds it ([`cluster_claim_is_held`]), or when removing
+    /// `member` would break quorum ([`member_removal_breaks_quorum`]; a
+    /// `member_lost` one is on an offline node), else record `member` as
+    /// [`MEMBER_REMOVING_STATUS`]. The member restart claims the cluster
+    /// under the same lock, so either it sees the member being removed, or
+    /// the removal sees it busy.
+    ///
+    /// pg_auto_failover needs two data members (a primary and a standby)
+    /// for HA. Members already being removed do not count, and the count is
+    /// taken under the lock, so two concurrent removals are serialized: the
+    /// second sees the first's mark and is refused if too few would remain.
     pub(super) async fn hold_member_for_removal(
         &self,
         service_id: i32,
         member: &service_members::Model,
+        member_lost: bool,
     ) -> Result<(), ExternalServiceError> {
         let txn = self.db.begin().await?;
         let held: Result<(), ExternalServiceError> = async {
@@ -1481,6 +1489,27 @@ impl ExternalServiceManager {
                 return Err(ExternalServiceError::ClusterBusy {
                     service_id,
                     action: "remove a member from",
+                });
+            }
+            let data_members = service_members::Entity::find()
+                .filter(service_members::Column::ServiceId.eq(service_id))
+                .all(&txn)
+                .await?
+                .iter()
+                .filter(|m| {
+                    !is_role_monitor(&m.role)
+                        && (m.id == member.id || m.status != MEMBER_REMOVING_STATUS)
+                })
+                .count();
+            if member_removal_breaks_quorum(data_members, member_lost) {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason: format!(
+                        "Refusing to remove member: cluster has only {data_members} data \
+                         member(s) not already being removed; removing this one would drop \
+                         the cluster below the 2-member quorum required for HA. Add a \
+                         replica first, then remove."
+                    ),
                 });
             }
             service_members::Entity::update_many()
@@ -1620,36 +1649,14 @@ impl ExternalServiceManager {
         // which lags a returning node by up to one health tick.
         let member_lost = lost_node.is_some();
 
-        // Quorum check: pg_auto_failover needs at least 2 data members
-        // (one primary + one replica) to keep HA. Removing this member
-        // must not leave fewer than 2 — unless it is on a lost node, where
-        // it already protects nothing.
-        let all_members = service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .all(self.db.as_ref())
-            .await?;
-        let data_member_count = all_members
-            .iter()
-            .filter(|m| !is_role_monitor(&m.role))
-            .count();
-        if member_removal_breaks_quorum(data_member_count, member_lost) {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "Refusing to remove member: cluster has only {} data member(s); \
-                     removing this one would drop the cluster below the 2-member \
-                     quorum required for HA. Add a replica first, then remove.",
-                    data_member_count
-                ),
-            });
-        }
-
         // Mark the member as being removed, unless a Stop, Start or member
         // restart holds the cluster: the health monitor's restart re-reads
         // each member's row under its claim and starts only `exited` ones,
         // so a container this removal fails to delete is never started
-        // again by name after its row is gone.
-        self.hold_member_for_removal(service_id, &member).await?;
+        // again by name after its row is gone. The quorum check runs under
+        // the same lock, so concurrent removals cannot both pass it.
+        self.hold_member_for_removal(service_id, &member, member_lost)
+            .await?;
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat

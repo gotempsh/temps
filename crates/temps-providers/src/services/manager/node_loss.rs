@@ -39,6 +39,12 @@ const SERVING_SERVICE_STATUSES: [&str; 3] = ["running", "starting", "restarting"
 /// `nodes.status` of a node with no recent heartbeat.
 const NODE_STATUS_OFFLINE: &str = "offline";
 
+/// How recent a node's last heartbeat must be for its lost services to be
+/// restored: the window after which a node counts as stale
+/// (`temps_nodes::NODE_HEARTBEAT_STALE_SECS`, asserted equal in
+/// `temps-deployments`).
+pub const LOST_NODE_RECOVERY_HEARTBEAT_SECS: i64 = 90;
+
 /// A managed service affected by a lost (or recovered) node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceOnLostNode {
@@ -99,6 +105,10 @@ pub struct ServiceDeletion {
     /// Containers on offline nodes that were not removed (the service and
     /// its records are gone either way).
     pub orphaned_containers: Vec<OrphanedServiceContainer>,
+    /// Projects whose storage credentials on the service were not revoked
+    /// because its node was offline. They are valid only against the
+    /// orphaned container left there, and go with it.
+    pub unrevoked_credential_project_ids: Vec<i32>,
 }
 
 /// What removing a cluster member left behind.
@@ -150,6 +160,37 @@ impl ExternalServiceManager {
                 }),
             },
         )
+    }
+
+    /// Which of `node_ids` are lost (see [`Self::lost_node`]), in one query.
+    pub(super) async fn lost_nodes(
+        &self,
+        node_ids: impl IntoIterator<Item = i32>,
+    ) -> Result<HashMap<i32, LostNode>, ExternalServiceError> {
+        let ids: std::collections::BTreeSet<i32> = node_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let found: HashMap<i32, nodes::Model> = nodes::Entity::find()
+            .filter(nodes::Column::Id.is_in(ids.iter().copied()))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|node| (node.id, node))
+            .collect();
+        Ok(ids
+            .into_iter()
+            .filter_map(|node_id| {
+                let lost = match found.get(&node_id) {
+                    Some(node) => lost_node_of(node)?,
+                    None => LostNode {
+                        node_id,
+                        node_name: format!("node-{node_id}"),
+                    },
+                };
+                Some((node_id, lost))
+            })
+            .collect())
     }
 
     /// Refuse to use a standalone service whose node is offline, naming the
@@ -311,16 +352,25 @@ impl ExternalServiceManager {
     /// restore can therefore never close the alarm of a service that did not
     /// come back, and nothing is left half done if a later step fails.
     ///
-    /// Only rows still marked lost on nodes no longer offline change.
+    /// Only rows still marked lost change, and only on a node that has
+    /// heartbeated since its outage: not offline, its failover stamp
+    /// cleared (only a heartbeat clears it), and a heartbeat within
+    /// [`LOST_NODE_RECOVERY_HEARTBEAT_SECS`]. A status change alone (an
+    /// operator draining an offline node) restores nothing.
     pub async fn restore_services_on_recovered_nodes(
         &self,
     ) -> Result<RestoredLostServices, ExternalServiceError> {
+        let now = Utc::now();
         let online_nodes = sea_orm::sea_query::Query::select()
             .column(nodes::Column::Id)
             .from(nodes::Entity)
             .and_where(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
+            .and_where(nodes::Column::FailoverAt.is_null())
+            .and_where(
+                nodes::Column::LastHeartbeat
+                    .gte(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)),
+            )
             .to_owned();
-        let now = Utc::now();
         let txn = self.db.begin().await?;
         let services = external_services::Entity::update_many()
             .col_expr(external_services::Column::Status, Expr::value("running"))
@@ -617,10 +667,10 @@ mod tests {
         assert_eq!(logged_sql(db).len(), 2, "only the two lookups run");
     }
 
-    /// Both updates run in one transaction, only for rows on nodes back
-    /// online, and the failure counter is raised to the alert threshold (not
-    /// reset) so the health monitor's next probe closes the alarm only if
-    /// the service is really back.
+    /// Both updates run in one transaction, only for rows on nodes that
+    /// heartbeated since their outage, and the failure counter is raised to
+    /// the alert threshold (not reset) so the health monitor's next probe
+    /// closes the alarm only if the service is really back.
     #[tokio::test]
     async fn a_recovered_node_puts_its_services_and_members_back_to_running() {
         let db = Arc::new(
@@ -662,7 +712,9 @@ mod tests {
             updates[0].contains("UPDATE \"external_services\"")
                 && updates[0].contains("GREATEST(\"consecutive_health_failures\"")
                 && updates[0].contains("\"status\" <>")
-                && updates[0].contains("offline"),
+                && updates[0].contains("offline")
+                && updates[0].contains("\"failover_at\" IS NULL")
+                && updates[0].contains("\"last_heartbeat\" >="),
             "{}",
             updates[0]
         );
@@ -826,6 +878,117 @@ mod tests {
         assert!(row.is_none(), "the service is gone");
     }
 
+    /// CodeRabbit on #2287: deleting a linked S3 service on an offline node
+    /// first revoked each link's credentials through that node's agent,
+    /// failed, and could never succeed. Its credentials exist only in the
+    /// container left on the node, so they are recorded with it instead.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_linked_storage_service_on_a_lost_node_is_deleted_without_its_agent() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{preset::Preset, projects};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "lost-worker", "offline").await;
+        let parameters = serde_json::json!({
+            "backend": "garage",
+            "container_name": "assets-container",
+        });
+        let service = external_services::ActiveModel {
+            name: Set("assets".to_string()),
+            service_type: Set("s3".to_string()),
+            status: Set(SERVICE_STATUS_UNAVAILABLE.to_string()),
+            topology: Set("standalone".to_string()),
+            node_id: Set(Some(node.id)),
+            config: Set(Some(
+                manager
+                    .encryption_service
+                    .encrypt_string(&parameters.to_string())
+                    .expect("encrypt parameters"),
+            )),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert service");
+        let project = projects::ActiveModel {
+            name: Set("storefront".to_string()),
+            preset: Set(Preset::Static),
+            slug: Set(format!("storefront-{}", Utc::now().timestamp_millis())),
+            directory: Set(".".to_string()),
+            main_branch: Set("main".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let mut linked: project_services::ActiveModel = link(service.id, project.id).into();
+        linked.id = sea_orm::ActiveValue::NotSet;
+        linked.insert(db.as_ref()).await.expect("link");
+
+        let started = std::time::Instant::now();
+        let deletion = manager
+            .delete_service_and_links(service.id, &[project.id])
+            .await
+            .expect("deleting a linked service on a lost node succeeds");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "no agent call is waited for: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(deletion.unrevoked_credential_project_ids, vec![project.id]);
+        assert_eq!(
+            deletion
+                .orphaned_containers
+                .iter()
+                .map(|c| c.container_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["assets-container"]
+        );
+        assert!(external_services::Entity::find_by_id(service.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .is_none());
+    }
+
+    /// CodeRabbit on #2287: the node lookup ran after the deletion was
+    /// committed, so a failed lookup returned an error for a service that
+    /// was already gone, skipping its cleanup and audit with no way to
+    /// retry. Every node is resolved first: a failed lookup leaves the
+    /// service in place.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_failed_node_lookup_leaves_the_service_to_delete_again() {
+        use sea_orm::ConnectionTrait;
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "lost-worker", "offline").await;
+        let service =
+            insert_worker_service(&manager, db.as_ref(), "orders-db", node.id, "standalone").await;
+        // Make every read of the nodes table fail, in this test's schema.
+        db.execute_unprepared("ALTER TABLE nodes RENAME TO nodes_unreadable")
+            .await
+            .expect("hide the nodes table");
+
+        manager
+            .delete_service(service.id)
+            .await
+            .expect_err("the node lookup fails");
+        let row = external_services::Entity::find_by_id(service.id)
+            .one(db.as_ref())
+            .await
+            .expect("query");
+        assert!(
+            row.is_some(),
+            "the service stays, so deleting it again can finish"
+        );
+    }
+
     /// The marking and restoring SQL against a real database, end to end:
     /// failover marks, a deploy is refused naming the node, the node's
     /// heartbeat restores.
@@ -907,8 +1070,29 @@ mod tests {
             0
         );
 
+        // CodeRabbit on #2287: an operator draining the offline node changes
+        // its status without a heartbeat. Its failover stamp stays and its
+        // last heartbeat is old, so nothing is restored.
+        let mut drained: nodes::ActiveModel = node.clone().into();
+        drained.status = Set("draining".to_string());
+        drained.failover_at = Set(Some(Utc::now()));
+        drained.last_heartbeat = Set(Some(Utc::now() - chrono::Duration::minutes(30)));
+        drained.update(db.as_ref()).await.expect("node drained");
+        assert_eq!(
+            manager
+                .restore_services_on_recovered_nodes()
+                .await
+                .expect("restore")
+                .total(),
+            0,
+            "a drained node that never heartbeated keeps its services lost"
+        );
+
+        // A heartbeat clears the failover stamp and refreshes the node.
         let mut back: nodes::ActiveModel = node.into();
         back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(Utc::now()));
         back.update(db.as_ref()).await.expect("node back");
         let restored = manager
             .restore_services_on_recovered_nodes()

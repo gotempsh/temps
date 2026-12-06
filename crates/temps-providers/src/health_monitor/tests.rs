@@ -686,3 +686,63 @@ fn binlog_uploads_treat_an_unset_path_style_as_every_other_client_does() {
     let creds = s3_credentials_from_source(&encryption, &source).unwrap();
     assert!(!creds.force_path_style);
 }
+
+fn probe_result(consecutive_failures: i32) -> HealthResult {
+    HealthResult {
+        status: HealthProbeStatus::Down.as_str().to_string(),
+        error_message: Some("connection refused".to_string()),
+        consecutive_failures,
+        metadata: None,
+        checked_at: Utc::now(),
+    }
+}
+
+/// CodeRabbit on #2287: a cycle that read a lost service with counter 0,
+/// then wrote after a restore raised it to the alert threshold, put `1`
+/// back, so the next healthy probe never closed the lost-node alarm. The
+/// write lands only while the counter is still the one the cycle read.
+#[tokio::test]
+async fn a_health_result_is_dropped_when_the_counter_changed_since_it_was_read() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .into_connection(),
+    );
+    let stored = write_health_result(db.as_ref(), 7, 0, &probe_result(1))
+        .await
+        .expect("write runs");
+    assert!(!stored, "the restore's counter is kept");
+
+    let log = Arc::try_unwrap(db)
+        .expect("only this test holds the database")
+        .into_transaction_log();
+    let sql = log[0]
+        .statements()
+        .iter()
+        .map(|stmt| format!("{} {:?}", stmt.sql, stmt.values))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let filter = sql.split("WHERE").nth(1).unwrap_or_default();
+    assert!(
+        filter.contains("\"consecutive_health_failures\" = $"),
+        "compare-and-set on the counter read: {sql}"
+    );
+}
+
+#[tokio::test]
+async fn a_health_result_is_stored_when_the_counter_is_unchanged() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        .into_connection();
+    assert!(write_health_result(&db, 7, 2, &probe_result(3))
+        .await
+        .expect("write runs"));
+}

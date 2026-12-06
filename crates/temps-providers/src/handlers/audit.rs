@@ -135,6 +135,15 @@ pub struct ExternalServiceDeletedAudit {
     /// if it still exists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub orphaned_containers: Vec<String>,
+    /// Projects whose storage credentials on the service were not revoked
+    /// because its node was offline; they work only against the orphaned
+    /// container.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unrevoked_credential_project_ids: Vec<i32>,
+    /// Why the service was deleted when no one asked for it: set when a
+    /// failed create rolled it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -1268,14 +1268,48 @@ impl ExternalServiceManager {
         // access. Checked again under the row lock below.
         Self::refuse_active_restore(self.db.as_ref(), &service.name, service_id).await?;
 
+        // Every node the deletion touches is resolved first, so a failed
+        // lookup leaves the service intact and the delete retryable.
+        let members = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?;
+        let lost_nodes = self
+            .lost_nodes(
+                service
+                    .node_id
+                    .into_iter()
+                    .chain(members.iter().filter_map(|member| member.node_id)),
+            )
+            .await?;
+        let service_node_lost = service
+            .node_id
+            .and_then(|node_id| lost_nodes.get(&node_id).cloned());
+
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
         // removed. Revocation is not undone when a later step fails, but it
         // is not lost either: a project still linked gets credentials again
         // the next time its environments resolve their runtime variables
         // (its next deployment), and deleting again revokes and finishes.
+        //
+        // On an offline node the agent cannot revoke anything. The
+        // credentials exist only in the service's container there, which is
+        // recorded as orphaned below, so they are left with it.
+        let revocation_skipped = match &service_node_lost {
+            Some(_) if !linked_projects.is_empty() => {
+                self.managed_s3_revocation_needs_agent(&service).await?
+            }
+            _ => false,
+        };
         let mut revoked = Vec::new();
         for link in &linked_projects {
+            if revocation_skipped {
+                deletion
+                    .unrevoked_credential_project_ids
+                    .push(link.project_id);
+                continue;
+            }
             if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
                 return Err(ExternalServiceError::InternalError {
                     reason: partial_revocation_reason(
@@ -1289,11 +1323,21 @@ impl ExternalServiceManager {
             revoked.push(link.project_id);
         }
 
-        // Load cluster members BEFORE deleting DB records (needed for container cleanup)
-        let members = service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .all(self.db.as_ref())
-            .await?;
+        if let Some(lost) = &service_node_lost {
+            if !deletion.unrevoked_credential_project_ids.is_empty() {
+                warn!(
+                    service_id,
+                    node_id = lost.node_id,
+                    node_name = %lost.node_name,
+                    projects = ?deletion.unrevoked_credential_project_ids,
+                    "Node is offline; the linked projects' storage credentials were not revoked \
+                     and stay valid only against the service's orphaned container there"
+                );
+            }
+        }
+
+        // Cluster members were loaded above, before any record is deleted
+        // (needed for container cleanup).
         let is_cluster = !members.is_empty();
 
         // Fetch parameters BEFORE deleting the DB row -- they're needed below to
@@ -1464,7 +1508,7 @@ impl ExternalServiceManager {
                 if let Some(node_id) = member.node_id {
                     // An offline node's agent would only time out: record
                     // the member's container as left on it instead.
-                    if let Some(lost) = self.lost_node(node_id).await? {
+                    if let Some(lost) = lost_nodes.get(&node_id).cloned() {
                         warn!(
                             service_id,
                             member_id = member.id,
@@ -1566,10 +1610,7 @@ impl ExternalServiceManager {
                     container,
                     "Deregistered imported service; its container and volumes belong to the operator and were left in place"
                 );
-            } else if let Some(lost) = match service.node_id {
-                Some(node_id) => self.lost_node(node_id).await?,
-                None => None,
-            } {
+            } else if let Some(lost) = service_node_lost {
                 // The node is offline: its agent would only time out after
                 // the record is already gone. Record what is left there.
                 let container_name = expected_remote_container_name(

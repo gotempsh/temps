@@ -9,9 +9,11 @@ import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
   clusterDownMembers,
   describeClusterMember,
+  memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
+  adminListNodesOptions,
   deleteServiceMutation,
   getClusterHealthOptions,
   getClusterHealthQueryKey,
@@ -294,6 +296,15 @@ export function ServiceDetail() {
   // health panel below, so it is fetched once.
   const isPostgresCluster =
     isPostgres && service?.service?.topology === 'cluster'
+  // Whether a member's node is lost decides how many data members its
+  // removal must leave, as on the server. Without access to the node list
+  // the member's own `unreachable` mark stands in.
+  const { data: nodeList } = useQuery({
+    ...adminListNodesOptions(),
+    enabled: !!id && isPostgresCluster,
+    retry: false,
+    refetchInterval: 15000,
+  })
   const clusterHealthQuery = useQuery({
     ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
     enabled: !!id && isPostgresCluster,
@@ -1183,8 +1194,9 @@ export function ServiceDetail() {
                 {service.service.error_message ??
                   `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
                 Deploys of linked projects fail until it is back. If it is gone
-                for good, restore a backup onto another node, link the projects
-                to it, then delete this service.
+                for good, restore a backup onto another node, unlink this
+                service from its projects and link them to the new one, then
+                delete this service.
               </Callout>
             )}
 
@@ -1295,18 +1307,13 @@ export function ServiceDetail() {
                         // The backend rejects removal of monitor + current
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
-                        // 400. Quorum check uses the wire-side member list:
-                        // 2 data members minimum to keep HA.
-                        const dataMembers = (
-                          service.service.members ?? []
-                        ).filter((m) => m.role !== 'monitor')
-                        // A member whose node is lost protects nothing, so
-                        // removing it only needs one data member left.
-                        const wouldBreakQuorum =
-                          member.role !== 'monitor' &&
-                          (member.status === 'unreachable'
-                            ? dataMembers.length < 2
-                            : dataMembers.length <= 2)
+                        // 400. A member whose node is lost protects nothing,
+                        // so removing it only needs one data member left.
+                        const wouldBreakQuorum = memberRemovalBreaksQuorum(
+                          member,
+                          service.service.members ?? [],
+                          nodeList?.nodes
+                        )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
