@@ -1050,9 +1050,20 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
         "a failed marking must leave the pass incomplete"
     );
 
-    // Nothing serving on the node: the pass stays complete.
+    // Nothing serving on the node (both guarded updates touch no row and
+    // nothing is lost): the pass stays complete.
     let empty = manager(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+                sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+            ])
             .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
             .append_query_results([Vec::<temps_entities::service_members::Model>::new()]),
     );

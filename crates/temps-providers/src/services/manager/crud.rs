@@ -1355,6 +1355,26 @@ impl ExternalServiceManager {
             .then(|| imported_container_name(&parameters))
             .flatten();
 
+        // What a standalone service leaves on its lost node, named before
+        // anything is deleted so a failure here leaves the delete retryable.
+        let lost_container = match &service_node_lost {
+            Some(lost) if !is_cluster && imported_container.is_none() => {
+                let (container_name, legacy_container_name) = expected_remote_container_name(
+                    service_id,
+                    &service.name,
+                    service_type_enum,
+                    &parameters,
+                )?;
+                Some(OrphanedServiceContainer {
+                    node_id: lost.node_id,
+                    node_name: lost.node_name.clone(),
+                    container_name,
+                    legacy_container_name,
+                })
+            }
+            _ => None,
+        };
+
         // Delete from database first
         self.db
             .transaction::<_, (), ExternalServiceError>(|txn| {
@@ -1522,6 +1542,7 @@ impl ExternalServiceManager {
                             node_id,
                             node_name: lost.node_name,
                             container_name: member.container_name.clone(),
+                            legacy_container_name: None,
                         });
                         continue;
                     }
@@ -1594,11 +1615,7 @@ impl ExternalServiceManager {
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,
-                    reason: format!(
-                        "Service deleted from database but {} container(s) failed to remove: {}",
-                        errors.len(),
-                        errors.join("; ")
-                    ),
+                    reason: cleanup_failure_reason(&errors, &deletion),
                 });
             }
         } else {
@@ -1610,28 +1627,18 @@ impl ExternalServiceManager {
                     container,
                     "Deregistered imported service; its container and volumes belong to the operator and were left in place"
                 );
-            } else if let Some(lost) = service_node_lost {
+            } else if let Some(orphan) = lost_container {
                 // The node is offline: its agent would only time out after
                 // the record is already gone. Record what is left there.
-                let container_name = expected_remote_container_name(
-                    service_id,
-                    &service.name,
-                    service_type_enum,
-                    &parameters,
-                )?;
                 warn!(
                     service_id,
-                    node_id = lost.node_id,
-                    node_name = %lost.node_name,
-                    container = %container_name,
+                    node_id = orphan.node_id,
+                    node_name = %orphan.node_name,
+                    container = %orphan,
                     "Node is offline; deleted the service without removing its container, \
                      recording it as orphaned"
                 );
-                deletion.orphaned_containers.push(OrphanedServiceContainer {
-                    node_id: lost.node_id,
-                    node_name: lost.node_name,
-                    container_name,
-                });
+                deletion.orphaned_containers.push(orphan);
             } else if let Some(node_id) = service.node_id {
                 let client = self.get_remote_client(node_id).await?;
                 let container_name = self
@@ -1900,6 +1907,30 @@ fn partial_revocation_reason(
     format!(
         "Could not revoke the storage credentials of project {failed_project} on service {service_id}, so the service and its links were not deleted. {affected}; revoked credentials come back on a project's next deployment. Make sure the service is running and reachable, then delete again: {error}"
     )
+}
+
+/// Why a deletion whose records are gone failed to remove some
+/// containers. It names what was left on offline nodes as well: the error
+/// replaces the [`ServiceDeletion`] that would have carried them, and a
+/// retry cannot find the deleted service again.
+fn cleanup_failure_reason(errors: &[String], deletion: &ServiceDeletion) -> String {
+    let mut reason = format!(
+        "Service deleted from database but {} container(s) failed to remove: {}",
+        errors.len(),
+        errors.join("; ")
+    );
+    if !deletion.orphaned_containers.is_empty() {
+        let orphaned: Vec<String> = deletion
+            .orphaned_containers
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        reason.push_str(&format!(
+            "; also left on offline nodes (remove them there if those hosts return): {}",
+            orphaned.join("; ")
+        ));
+    }
+    reason
 }
 
 #[cfg(test)]

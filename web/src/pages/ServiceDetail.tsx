@@ -11,6 +11,7 @@ import {
   describeClusterMember,
   memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
+import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
   adminListNodesOptions,
@@ -694,8 +695,15 @@ export function ServiceDetail() {
     )
   }
 
+  const deletionPlan = serviceDeletionPlan(
+    service?.service.status ?? '',
+    linkedProjectsResponse?.length ?? 0
+  )
   const handleDelete = () => {
-    deleteService.mutate({ path: { id: parseInt(id!) } })
+    deleteService.mutate({
+      path: { id: parseInt(id!) },
+      ...(deletionPlan.unlink ? { query: { unlink: true } } : {}),
+    })
   }
 
   if (isLoading) {
@@ -1194,9 +1202,9 @@ export function ServiceDetail() {
                 {service.service.error_message ??
                   `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
                 Deploys of linked projects fail until it is back. If it is gone
-                for good, restore a backup onto another node, unlink this
-                service from its projects and link them to the new one, then
-                delete this service.
+                for good, restore a backup onto another node, delete this
+                service (deleting it also unlinks it from its projects), then
+                link the projects to the restored service.
               </Callout>
             )}
 
@@ -2082,7 +2090,7 @@ export function ServiceDetail() {
         resourceType="service"
         resourceName={service.service.name}
         requireTypedName
-        consequences="All data associated with this service will be permanently removed."
+        consequences={deletionPlan.consequences}
         isPending={deleteService.isPending}
         onConfirm={handleDelete}
       />

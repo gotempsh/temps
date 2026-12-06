@@ -375,8 +375,10 @@ pub enum ExternalServiceError {
     #[error(
         "Service '{service_name}' (id {service_id}) runs on node '{node_name}' (id {node_id}), \
          which is offline (no heartbeat), so its data cannot be reached. Bring the node back, \
-         or unlink the service from the project (and restore it from a backup onto another \
-         node if you still need the data), then deploy again"
+         or, if it is gone for good, restore the service from a backup onto another node, \
+         delete this one together with its project links (unlink=true; its container on the \
+         lost node is recorded as orphaned), link the project to the restored service, then \
+         deploy again"
     )]
     ServiceNodeLost {
         service_id: i32,

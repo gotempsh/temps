@@ -252,6 +252,14 @@ impl ExternalServiceManager {
             return Ok(false);
         }
         let health = self.cluster_health(service).await;
+        Ok(Self::member_is_primary_in(&health, member))
+    }
+
+    /// [`Self::member_is_live_primary`] for an already-fetched report.
+    fn member_is_primary_in(
+        health: &ClusterHealthReport,
+        member: &temps_entities::service_members::Model,
+    ) -> bool {
         if health.monitor_error.is_some() {
             // Monitor is unreachable. Fall back to the persisted role label
             // so we still refuse to delete the node that was last known to
@@ -260,12 +268,9 @@ impl ExternalServiceManager {
             // and can silently delete the writable node. The operator
             // override path is to first manually flip the role column or
             // run `pg_autoctl perform failover` once the monitor recovers.
-            return Ok(is_role_primary(&member.role));
+            return is_role_primary(&member.role);
         }
-        Ok(Self::primary_member_from_health(
-            &health,
-            &member.container_name,
-        ))
+        Self::primary_member_from_health(health, &monitor_names(member))
     }
 
     /// Pure decision backing `member_is_live_primary`'s live-monitor
@@ -291,13 +296,28 @@ impl ExternalServiceManager {
     /// and another node is the sole healthy writer ([`primary_superseded`]),
     /// it can be removed. A node whose row is fresh, or with no other
     /// trustworthy primary, stays protected.
-    fn primary_member_from_health(health: &ClusterHealthReport, container_name: &str) -> bool {
-        health
-            .members
-            .iter()
-            .find(|h| h.nodename == container_name)
-            .is_some_and(|h| live_state_is_writable_primary(Some(&h.reported_state)))
-            && !primary_superseded(health, container_name)
+    ///
+    /// `names` are every name the monitor may know the member by (see
+    /// [`monitor_names`]): a legacy cluster registered `node-{ordinal}`.
+    fn primary_member_from_health(health: &ClusterHealthReport, names: &[String]) -> bool {
+        names.iter().any(|name| {
+            health
+                .members
+                .iter()
+                .find(|h| &h.nodename == name)
+                .is_some_and(|h| live_state_is_writable_primary(Some(&h.reported_state)))
+                && !primary_superseded(health, name)
+        })
+    }
+
+    /// Whether the monitor confirms that a member other than the one known
+    /// by `names` is now the primary: the sole healthy, recently reporting
+    /// writer. `false` while the monitor cannot be read or the report is
+    /// ambiguous, so nothing that depends on it is granted on the stored
+    /// role alone (every data member is stored as `replica`).
+    fn primary_confirmed_elsewhere(health: &ClusterHealthReport, names: &[String]) -> bool {
+        healthy_writable_primary_nodename(health)
+            .is_some_and(|primary| !names.iter().any(|name| name == primary))
     }
 
     /// Same shape as `get_service_members`, but for cluster topologies
@@ -1399,7 +1419,10 @@ impl ExternalServiceManager {
     /// Mark the member as failed and stash the error message so the UI
     /// can render it. Best-effort: a DB write failure here is logged but
     /// can't be recovered from.
-    async fn fail_member(&self, member_id: i32, error_message: String) {
+    ///
+    /// A member being removed keeps that status: a provisioning task that
+    /// fails late must not hand a reserved member back to the quorum count.
+    pub(super) async fn fail_member(&self, member_id: i32, error_message: String) {
         warn!(
             member_id,
             error = %error_message,
@@ -1417,6 +1440,7 @@ impl ExternalServiceManager {
             )
             .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
             .filter(service_members::Column::Id.eq(member_id))
+            .filter(service_members::Column::Status.ne(MEMBER_REMOVING_STATUS))
             .exec(self.db.as_ref())
             .await;
         if let Err(e) = result {
@@ -1462,21 +1486,25 @@ impl ExternalServiceManager {
 
     /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
     /// member restart holds it ([`cluster_claim_is_held`]), or when removing
-    /// `member` would break quorum ([`member_removal_breaks_quorum`]; a
-    /// `member_lost` one is on an offline node), else fence any stale claim
-    /// and record `member` as [`MEMBER_REMOVING_STATUS`]. The member restart
-    /// claims the cluster under the same lock, so either it sees the member
-    /// being removed, or the removal sees it busy.
+    /// `member` would break quorum ([`member_removal_breaks_quorum`]), else
+    /// fence any stale claim and record `member` as
+    /// [`MEMBER_REMOVING_STATUS`]. The member restart claims the cluster
+    /// under the same lock, so either it sees the member being removed, or
+    /// the removal sees it busy.
     ///
     /// pg_auto_failover needs two data members (a primary and a standby)
     /// for HA. Members already being removed do not count, and the count is
     /// taken under the lock, so two concurrent removals are serialized: the
     /// second sees the first's mark and is refused if too few would remain.
+    /// `lost_and_replaced` (its node is offline and the monitor confirms
+    /// another primary) lowers the floor to one remaining data member. A
+    /// member already being removed was admitted before: a retry finishes
+    /// it without being admitted again, even if its node has come back.
     pub(super) async fn hold_member_for_removal(
         &self,
         service_id: i32,
         member: &service_members::Model,
-        member_lost: bool,
+        lost_and_replaced: bool,
     ) -> Result<(), ExternalServiceError> {
         let txn = self.db.begin().await?;
         let held: Result<(), ExternalServiceError> = async {
@@ -1495,17 +1523,21 @@ impl ExternalServiceManager {
                     action: "remove a member from",
                 });
             }
-            let data_members = service_members::Entity::find()
+            let members = service_members::Entity::find()
                 .filter(service_members::Column::ServiceId.eq(service_id))
                 .all(&txn)
-                .await?
+                .await?;
+            let already_admitted = members
+                .iter()
+                .any(|m| m.id == member.id && m.status == MEMBER_REMOVING_STATUS);
+            let data_members = members
                 .iter()
                 .filter(|m| {
                     !is_role_monitor(&m.role)
                         && (m.id == member.id || m.status != MEMBER_REMOVING_STATUS)
                 })
                 .count();
-            if member_removal_breaks_quorum(data_members, member_lost) {
+            if !already_admitted && member_removal_breaks_quorum(data_members, lost_and_replaced) {
                 return Err(ExternalServiceError::ParameterValidationFailed {
                     service_id,
                     reason: format!(
@@ -1650,7 +1682,8 @@ impl ExternalServiceManager {
         // the monitor has replaced is not blocked (see
         // `primary_member_from_health`). If the monitor is unreachable the
         // stored role decides.
-        if self.member_is_live_primary(&service, &member).await? {
+        let health = self.cluster_health(&service).await;
+        if Self::member_is_primary_in(&health, &member) {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: "Cannot remove the current primary. \
@@ -1668,8 +1701,14 @@ impl ExternalServiceManager {
             None => None,
         };
         // Judged by the node now, not by the member's `unreachable` mark,
-        // which lags a returning node by up to one health tick.
-        let member_lost = lost_node.is_some();
+        // which lags a returning node by up to one health tick. A lost
+        // member protects nothing, so it may go with one data member left,
+        // but only once the monitor confirms another member is the primary:
+        // with the monitor unreadable the stored role (`replica` for every
+        // data member) cannot tell, and the lost member may be the last
+        // primary.
+        let lost_and_replaced = lost_node.is_some()
+            && Self::primary_confirmed_elsewhere(&health, &monitor_names(&member));
 
         // Mark the member as being removed, unless a Stop, Start or member
         // restart holds the cluster: the health monitor's restart re-reads
@@ -1677,7 +1716,7 @@ impl ExternalServiceManager {
         // so a container this removal fails to delete is never started
         // again by name after its row is gone. The quorum check runs under
         // the same lock, so concurrent removals cannot both pass it.
-        self.hold_member_for_removal(service_id, &member, member_lost)
+        self.hold_member_for_removal(service_id, &member, lost_and_replaced)
             .await?;
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
@@ -1736,6 +1775,7 @@ impl ExternalServiceManager {
                 node_id: lost.node_id,
                 node_name: lost.node_name,
                 container_name: member.container_name.clone(),
+                legacy_container_name: None,
             });
         } else if let Some(node_id) = member.node_id {
             // Remote: dispatch to the worker's agent.
@@ -2176,6 +2216,16 @@ where
             other => return other,
         }
     }
+}
+
+/// Every name the pg_auto_failover monitor may know `member` by: its
+/// container name, and `node-{ordinal}`, which clusters created before
+/// members were named after their containers registered.
+fn monitor_names(member: &service_members::Model) -> [String; 2] {
+    [
+        member.container_name.clone(),
+        format!("node-{}", member.ordinal),
+    ]
 }
 
 #[cfg(test)]

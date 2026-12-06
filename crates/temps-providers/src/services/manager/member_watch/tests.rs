@@ -981,6 +981,15 @@ mod docker {
             .hold_member_for_removal(lost, &first, true)
             .await
             .expect("a lost member of two may go");
+        // A provisioning task failing late must not hand the reserved
+        // member back to the count.
+        manager
+            .fail_member(first.id, "late provisioning failure".to_string())
+            .await;
+        assert_eq!(
+            member_at(&manager, lost, 1).await.status,
+            MEMBER_REMOVING_STATUS
+        );
         let refused = manager.hold_member_for_removal(lost, &second, true).await;
         assert!(
             matches!(
@@ -992,9 +1001,9 @@ mod docker {
         );
         assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
         manager
-            .hold_member_for_removal(lost, &first, true)
+            .hold_member_for_removal(lost, &first, false)
             .await
-            .expect("a retried removal of the same member still counts it");
+            .expect("a retried removal finishes, even once its node is back");
 
         let name = unique("quorum-live");
         let live = insert_cluster_at_auth_version(

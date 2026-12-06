@@ -4434,6 +4434,7 @@ mod tests {
                 node_id: 4,
                 node_name: "worker-4".to_string(),
                 container_name: "s3-assets".to_string(),
+                legacy_container_name: None,
             }],
             unrevoked_credential_project_ids: vec![3],
         };
