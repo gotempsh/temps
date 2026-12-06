@@ -16,14 +16,44 @@ impl GitProviderManager {
         tag: Option<String>,
         commit: String,
     ) -> Result<(), GitProviderManagerError> {
-        self.handle_push_event_with_commits(owner, repo, branch, tag, commit, Vec::new())
+        self.push_to_repository_projects(None, owner, repo, branch, tag, commit, Vec::new())
             .await
     }
 
-    /// [`Self::handle_push_event`], carrying the commits the webhook listed
-    /// so error tracking can resolve issues a message names ("Fixes APP-12").
-    pub async fn handle_push_event_with_commits(
+    /// [`Self::handle_push_event`] for a delivery authenticated by the git
+    /// connection `connection_id` (a GitHub App installation), carrying the
+    /// commits it listed so error tracking can resolve issues a message names
+    /// ("Fixes APP-12").
+    ///
+    /// Every project on the repository is told about the push, as before, but
+    /// only projects on `connection_id` receive the commit messages: a project
+    /// on another host with the same owner and repository name never has its
+    /// issues resolved by commits this connection vouches for.
+    pub async fn handle_connection_push_event(
         &self,
+        connection_id: i32,
+        owner: String,
+        repo: String,
+        branch: Option<String>,
+        tag: Option<String>,
+        commit: String,
+        commits: Vec<temps_core::PushedCommit>,
+    ) -> Result<(), GitProviderManagerError> {
+        self.push_to_repository_projects(
+            Some(connection_id),
+            owner,
+            repo,
+            branch,
+            tag,
+            commit,
+            commits,
+        )
+        .await
+    }
+
+    async fn push_to_repository_projects(
+        &self,
+        commits_connection_id: Option<i32>,
         owner: String,
         repo: String,
         branch: Option<String>,
@@ -62,9 +92,26 @@ impl GitProviderManager {
                 GitProviderManagerError::DatabaseError(e)
             })?;
 
-        self.queue_push_event_for_projects(branch, tag, commit, matching_projects, commits)
-            .await
-            .map(|_| ())
+        let (connected, others): (Vec<_>, Vec<_>) =
+            matching_projects.into_iter().partition(|project| {
+                commits_connection_id
+                    .is_some_and(|id| project.git_provider_connection_id == Some(id))
+            });
+        if !connected.is_empty() {
+            self.queue_push_event_for_projects(
+                branch.clone(),
+                tag.clone(),
+                commit.clone(),
+                connected,
+                commits,
+            )
+            .await?;
+        }
+        if !others.is_empty() {
+            self.queue_push_event_for_projects(branch, tag, commit, others, Vec::new())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Handle an authenticated push event for a pre-authorized set of projects.
@@ -813,6 +860,57 @@ mod tests {
             }
             other => panic!("expected a GitPushEvent job, got {other:?}"),
         }
+    }
+
+    /// A GitHub App push is announced to every project on the repository,
+    /// but only projects on the installation's connection get its commit
+    /// messages: a same-named repository on another host never has an issue
+    /// resolved by a commit this connection vouches for.
+    #[tokio::test]
+    async fn an_app_push_gives_commit_messages_only_to_its_connections_projects() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let mut connected = github_repo_project(1, None);
+        connected.git_provider_connection_id = Some(7);
+        let mut elsewhere = github_repo_project(2, None);
+        elsewhere.git_provider_connection_id = Some(9);
+        let mut unconnected = github_repo_project(3, None);
+        unconnected.git_provider_connection_id = None;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![connected, elsewhere, unconnected]])
+                .into_connection(),
+        );
+        let queue = Arc::new(RecordingJobQueue::default());
+        let commits = vec![temps_core::PushedCommit {
+            sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            message: "Fixes WEB-12".to_string(),
+        }];
+        manager(db, queue.clone())
+            .handle_connection_push_event(
+                7,
+                "example-owner".into(),
+                "example-repository".into(),
+                Some("main".into()),
+                None,
+                "0123456789abcdef0123456789abcdef01234567".into(),
+                commits.clone(),
+            )
+            .await
+            .unwrap();
+
+        let mut pushed: Vec<(i32, usize)> = queue
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| match job {
+                Job::GitPushEvent(job) => (job.project_id, job.commits.len()),
+                other => panic!("expected a GitPushEvent job, got {other:?}"),
+            })
+            .collect();
+        pushed.sort();
+        assert_eq!(pushed, vec![(1, 1), (2, 0), (3, 0)]);
     }
 
     #[tokio::test]

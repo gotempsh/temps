@@ -617,7 +617,8 @@ async fn handle_push_event(
     );
     if let Err(e) = state
         .git_provider_manager
-        .handle_push_event_with_commits(
+        .handle_connection_push_event(
+            installation.connection_id,
             repo_owner,
             repo_name,
             branch,
