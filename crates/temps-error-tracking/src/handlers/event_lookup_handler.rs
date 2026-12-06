@@ -273,9 +273,18 @@ mod tests {
             )
         };
 
-        lookup(RECENT)
+        let recent = lookup(RECENT)
             .await
-            .expect("an event of last week is found");
+            .expect("an event of last week is found")
+            .0;
+        assert_eq!(
+            recent
+                .event
+                .data
+                .as_ref()
+                .and_then(|d| d.pointer("/sentry/event_id")),
+            Some(&serde_json::json!(RECENT))
+        );
         let old = lookup(OLD)
             .await
             .expect_err("an event older than the window is not read");
