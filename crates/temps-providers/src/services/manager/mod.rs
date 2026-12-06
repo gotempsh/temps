@@ -12,6 +12,7 @@ mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
+mod cluster_superuser;
 mod crud;
 mod env_overrides;
 mod env_vars;
