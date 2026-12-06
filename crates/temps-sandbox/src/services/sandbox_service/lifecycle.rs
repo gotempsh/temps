@@ -338,6 +338,12 @@ impl SandboxService {
                 ),
             });
         }
+        // A stopped sandbox can be resized, and the stopped-sandbox retention
+        // destroys stopped sandboxes while holding this lock: holding it for
+        // the whole resize keeps the retention from deleting the VM's files
+        // mid-resize, and the activity the resize records afterwards takes
+        // the sandbox out of the retention's reach.
+        let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         ensure_not_agent_run(&row)?;
         if row.backend.as_deref() != Some("firecracker") {

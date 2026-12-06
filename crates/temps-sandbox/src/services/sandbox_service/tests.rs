@@ -1253,6 +1253,37 @@ async fn extend_timeout_pushes_the_deadline_forward_and_records_an_event() {
     assert!(statements.contains("timeout_extended"), "log: {statements}");
 }
 
+/// Retention destroys a stopped sandbox under its start lock; a resize,
+/// which a stopped Firecracker sandbox accepts, waits for that lock instead
+/// of growing a disk the retention is deleting.
+#[tokio::test]
+async fn resize_sandbox_waits_for_the_sandbox_start_lock() {
+    let row = agent_run_row(None);
+    let (service, _db) = preview_test_service(vec![vec![row]]);
+
+    let held = service.lock_start("sbx_deadbeef01234567").await;
+    let resizing = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .resize_sandbox("sbx_deadbeef01234567", 1, 2048)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !resizing.is_finished(),
+        "a resize must wait while the sandbox's start lock is held"
+    );
+    drop(held);
+    // What the resize then answers does not matter here, only that it
+    // proceeds once the lock is released.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), resizing)
+        .await
+        .expect("the resize proceeds once the lock is released")
+        .expect("the resize task must not panic");
+}
+
 /// Retention destroys a sandbox under its start lock; an extension waits
 /// for that lock instead of succeeding on a sandbox about to be removed.
 #[tokio::test]
