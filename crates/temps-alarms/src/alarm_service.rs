@@ -1002,30 +1002,36 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
-    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
-    /// service `service_id` whose `metadata.reason` is `reason`, whichever
-    /// project they were scoped to. For a condition raised by another
-    /// component and ended by the service's own recovery: the project a
-    /// service's alarms are scoped to can change while the alarm is open (a
-    /// link removed), and an operator acknowledging it does not end the
-    /// condition. Returns the IDs this call closed.
-    pub async fn resolve_service_alarms_with_reason(
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// about service `service_id`, whichever project it was scoped to: the
+    /// project a service's alarms are scoped to can change while one is open
+    /// (a link removed or added), and an acknowledgement does not end the
+    /// condition. Also matches the alarms of a deleted service, whose
+    /// `service_id` the foreign key cleared, by the `metadata.service_id`
+    /// they were raised with. Returns the IDs this call closed.
+    pub async fn resolve_service_alarms(
         &self,
         service_id: i32,
         alarm_type: AlarmType,
-        reason: &str,
     ) -> Result<Vec<i32>, AlarmError> {
         let open = alarms::Entity::find()
-            .filter(alarms::Column::ServiceId.eq(service_id))
+            .filter(
+                Condition::any()
+                    .add(alarms::Column::ServiceId.eq(service_id))
+                    .add(
+                        Condition::all()
+                            .add(alarms::Column::ServiceId.is_null())
+                            .add(sea_orm::sea_query::Expr::cust_with_values(
+                                "metadata->>'service_id' = $1",
+                                [service_id.to_string()],
+                            )),
+                    ),
+            )
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
                 AlarmStatus::Acknowledged.as_str(),
             ]))
-            .filter(sea_orm::sea_query::Expr::cust_with_values(
-                "metadata->>'reason' = $1",
-                [reason.to_string()],
-            ))
             .all(self.db.as_ref())
             .await?;
         self.resolve_firing_alarms(open, alarm_type).await
@@ -2762,10 +2768,11 @@ mod tests {
         );
     }
 
-    /// A lost-node alarm closes on the service's recovery whichever project
-    /// it was scoped to and even once acknowledged.
+    /// A service's down alarms close on its recovery whichever project they
+    /// were scoped to and even once acknowledged, and a deleted service's
+    /// by the ID its alarms recorded.
     #[tokio::test]
-    async fn test_resolve_service_alarms_with_reason_ignores_project_and_acknowledgement() {
+    async fn test_resolve_service_alarms_ignores_project_and_acknowledgement() {
         let mut alarm = sample_alarm(12, "external_service_down", "critical", "acknowledged");
         alarm.service_id = Some(7);
         let db = Arc::new(
@@ -2782,7 +2789,7 @@ mod tests {
         );
 
         let resolved = service
-            .resolve_service_alarms_with_reason(7, AlarmType::ExternalServiceDown, "node_lost")
+            .resolve_service_alarms(7, AlarmType::ExternalServiceDown)
             .await
             .expect("resolve succeeds");
 
@@ -2797,12 +2804,13 @@ mod tests {
         let values = format!("{:?}", statement.values);
         for expected in [
             r#""alarms"."service_id" = "#,
+            r#""alarms"."service_id" IS NULL"#,
+            "metadata->>'service_id' = ",
             r#""alarms"."alarm_type" = "#,
-            "metadata->>'reason' = ",
         ] {
             assert!(select.contains(expected), "{expected} not in: {select}");
         }
-        for expected in ["node_lost", "acknowledged", "firing"] {
+        for expected in ["acknowledged", "firing", "String(Some(\"7\"))"] {
             assert!(values.contains(expected), "{expected} not in: {values}");
         }
         assert!(

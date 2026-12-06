@@ -1931,6 +1931,12 @@ async fn delete_and_reconcile(
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    // Its down alarms (a lost-node one tells the operator to delete it)
+    // describe a service that no longer exists, and no probe will close
+    // them now. Only after the deletion succeeded; a failure is logged.
+    if let Some(monitor) = app_state.health_monitor.as_ref() {
+        monitor.resolve_deleted_service_alarms(id).await;
+    }
 
     // As after an unlink: the projects' application networks lose the service.
     // Every project is reconciled even when an earlier one fails: the service

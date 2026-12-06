@@ -486,7 +486,20 @@ impl ExternalServiceHealthMonitor {
     ) -> Result<(), HealthMonitorError> {
         let lock = self.check_locks.for_service(service.id).await;
         let _held = lock.lock().await;
-        self.check_service_locked(service).await
+        // Decide on the row as it is now, not on the cycle's snapshot: while
+        // this check waited for the lock, a restore or another check may have
+        // changed the status the lifecycle branch is chosen from.
+        let Some(service) = external_services::Entity::find_by_id(service.id)
+            .one(self.db.as_ref())
+            .await?
+        else {
+            debug!(
+                service_id = service.id,
+                "Service deleted before its health check"
+            );
+            return Ok(());
+        };
+        self.check_service_locked(&service).await
     }
 
     /// [`Self::check_service`], with the service's check lock held.
@@ -1433,6 +1446,7 @@ impl ExternalServiceHealthMonitor {
             title,
             message,
             metadata: Some(serde_json::json!({
+                "service_id": service.id,
                 "service_name": service.name,
                 "service_type": service.service_type,
             })),
@@ -1454,52 +1468,55 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
-    /// Close the service's down alarms: the ones scoped like the health
-    /// monitor raises them, and the lost-node one whichever project it was
-    /// scoped to and even once acknowledged (a link can change, and an
-    /// acknowledgement does not end the outage). `false` when either could
-    /// not be closed, so the recovery marker stays and the next probe
-    /// retries.
+    /// Close every open down alarm of the service, whichever project it
+    /// was scoped to and even once acknowledged: the lowest linked project
+    /// the monitor scopes new alarms to can differ from the one an older
+    /// alarm (or a lost-node alarm raised before a link changed) was raised
+    /// under, and an acknowledgement does not end the outage. `false` when
+    /// they could not be closed, so the recovery marker stays and the next
+    /// probe retries.
     async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
-        if let Err(e) = self
+        match self
             .alarm_service
-            .resolve_service_alarms_with_reason(
-                service.id,
-                AlarmType::ExternalServiceDown,
-                crate::services::LOST_NODE_ALARM_REASON,
-            )
+            .resolve_service_alarms(service.id, AlarmType::ExternalServiceDown)
             .await
         {
-            error!(
-                "Failed to resolve the lost-node alarm of recovered service {}: {}",
-                service.id, e
-            );
-            return false;
+            Ok(_) => {
+                info!(
+                    "Service {} ({}) recovered — resolved its down alarm(s)",
+                    service.id, service.name
+                );
+                true
+            }
+            Err(e) => {
+                error!(
+                    "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
+                    service.id, e
+                );
+                false
+            }
         }
-        let project_id = self.resolve_project_id(service.id).await;
-        if let Err(e) = self
+    }
+
+    /// Close the open down alarms of a service that was just deleted: they
+    /// describe a service that no longer exists (a lost-node alarm tells the
+    /// operator to delete it), and with the row gone no probe will ever
+    /// close them. Matched by the service ID the alarms recorded. Returns
+    /// whether they were closed; a failure is logged and the deletion stands.
+    pub async fn resolve_deleted_service_alarms(&self, service_id: i32) -> bool {
+        match self
             .alarm_service
-            .resolve_alarms_by_scope(
-                project_id,
-                None,
-                None,
-                None,
-                Some(service.id),
-                AlarmType::ExternalServiceDown,
-            )
+            .resolve_service_alarms(service_id, AlarmType::ExternalServiceDown)
             .await
         {
-            error!(
-                "Failed to resolve down-alert alarm(s) for recovered service {}: {}",
-                service.id, e
-            );
-            false
-        } else {
-            info!(
-                "Service {} ({}) recovered — resolved its down alarm(s)",
-                service.id, service.name
-            );
-            true
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    service_id,
+                    "Failed to resolve the down alarms of deleted service: {}", e
+                );
+                false
+            }
         }
     }
 

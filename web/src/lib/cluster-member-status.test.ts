@@ -398,6 +398,20 @@ test('removing a member keeps two data members, or one when its node is lost', (
   ).toBe(true)
 })
 
+// CodeRabbit on #2287: the server finishes a removal it admitted before
+// without counting again, so the console keeps offering the retry.
+test('a member already being removed can always be removed again', () => {
+  const nodes = [{ id: 5, status: 'active' }]
+  const removing = onNode(1, 5, 'removing')
+  const members = [removing, onNode(2, 5, 'removing'), onNode(3, 5)]
+  expect(memberRemovalBreaksQuorum(removing, members, nodes, undefined)).toBe(
+    false
+  )
+  expect(memberRemovalBreaksQuorum(members[2], members, nodes, undefined)).toBe(
+    true
+  )
+})
+
 // CodeRabbit on #2287: the server lowers the floor for a lost member only
 // once a readable monitor confirms another tracked data member as the sole
 // writer; the console must not offer a removal the server refuses.

@@ -211,7 +211,8 @@ export function memberOnLostNode(
  * may go as long as one data member stays, but only once the monitor
  * (`report`) confirms that another data member, not itself being removed,
  * is the sole writer: with the monitor unreadable, or no such writer, the
- * usual floor applies.
+ * usual floor applies. A member already being removed was admitted before,
+ * so retrying its removal is never refused, as on the server.
  */
 export function memberRemovalBreaksQuorum(
   member: RemovalMember,
@@ -219,7 +220,7 @@ export function memberRemovalBreaksQuorum(
   nodes: ReadonlyArray<NodeState> | undefined,
   report: ClusterHealthReportResponse | undefined
 ): boolean {
-  if (member.role === 'monitor') return false
+  if (member.role === 'monitor' || member.status === 'removing') return false
   const counted = members.filter(
     (candidate) =>
       candidate.role !== 'monitor' &&

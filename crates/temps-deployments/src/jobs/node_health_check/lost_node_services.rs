@@ -84,6 +84,7 @@ fn standalone_alarm(
             service.service_type, service.service_name, service.service_id, node_name, node_id
         ),
         metadata: Some(serde_json::json!({
+            "service_id": service.service_id,
             "service_name": service.service_name,
             "service_type": service.service_type,
             "node_id": node_id,
@@ -211,11 +212,12 @@ pub(super) fn lost_service_alarm_is_open(
 pub(super) async fn mark_lost_node_services(
     node_id: i32,
     node_name: &str,
+    observed_heartbeat: Option<chrono::DateTime<chrono::Utc>>,
     services: &ExternalServiceManager,
     alarm_service: Option<&Arc<AlarmService>>,
 ) -> bool {
     let lost = match services
-        .mark_services_on_lost_node(node_id, node_name)
+        .mark_services_on_lost_node(node_id, node_name, observed_heartbeat)
         .await
     {
         Ok(lost) => lost,

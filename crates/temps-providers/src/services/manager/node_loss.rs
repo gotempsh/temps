@@ -235,13 +235,36 @@ impl ExternalServiceManager {
     /// retried after a failed alarm, or after a failed lookup below, still
     /// sees them; the caller raises an alarm only for those without an open
     /// one.
+    ///
+    /// `observed_heartbeat` is the node's last heartbeat when the failover
+    /// judged it lost. The node row is locked and checked first: if the node
+    /// is no longer offline, or has heartbeated since (the failover ran while
+    /// it came back), nothing is marked and nothing is returned. A node whose
+    /// row is gone is lost.
     pub async fn mark_services_on_lost_node(
         &self,
         node_id: i32,
         node_name: &str,
+        observed_heartbeat: Option<chrono::DateTime<Utc>>,
     ) -> Result<Vec<ServiceOnLostNode>, ExternalServiceError> {
         let now = Utc::now();
         let txn = self.db.begin().await?;
+        let current = nodes::Entity::find_by_id(node_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        if let Some(current) = current.filter(|current| {
+            current.status != NODE_STATUS_OFFLINE || current.last_heartbeat != observed_heartbeat
+        }) {
+            txn.commit().await?;
+            info!(
+                node_id,
+                node_name,
+                status = %current.status,
+                "Node came back before its services were marked lost; leaving them as they are"
+            );
+            return Ok(Vec::new());
+        }
         let marked_services = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
@@ -343,9 +366,12 @@ impl ExternalServiceManager {
     /// Put services and members marked lost back to `running` once their
     /// node sends heartbeats again, in one transaction.
     ///
-    /// Alarms are not touched here: the service's failure counter is raised
-    /// to at least the alert threshold, so the health monitor's next probe
-    /// decides. A healthy probe is a recovery and closes the service's down
+    /// Alarms are not touched here. A service with an open down alarm (the
+    /// lost-node one, or an earlier one) has its failure counter raised to
+    /// at least the alert threshold, so the health monitor's next probe
+    /// decides. One without (its lost-node alarm was never recorded) starts
+    /// counting from zero, so a service that did not come back still reaches
+    /// the threshold and raises a down alarm. A healthy probe is a recovery and closes the service's down
     /// alarm (the lost-node one included); a failing one keeps it open. A
     /// restore can therefore never close the alarm of a service that did not
     /// come back, and nothing is left half done if a later step fails.
@@ -388,8 +414,17 @@ impl ExternalServiceManager {
             .col_expr(
                 external_services::Column::ConsecutiveHealthFailures,
                 Expr::cust_with_values(
-                    "GREATEST(\"consecutive_health_failures\", $1)",
-                    [crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT],
+                    "CASE WHEN EXISTS (SELECT 1 FROM \"alarms\" \
+                       WHERE \"alarms\".\"service_id\" = \"external_services\".\"id\" \
+                       AND \"alarms\".\"alarm_type\" = $1 \
+                       AND \"alarms\".\"status\" IN ('firing', 'acknowledged')) \
+                     THEN GREATEST(\"consecutive_health_failures\", $2) ELSE 0 END",
+                    [
+                        sea_orm::Value::from("external_service_down"),
+                        sea_orm::Value::from(
+                            crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT,
+                        ),
+                    ],
                 ),
             )
             .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
@@ -551,8 +586,10 @@ mod tests {
         let mut member = cluster_member(2, "replica", MEMBER_STATUS_UNREACHABLE);
         member.service_id = 12;
         member.node_id = Some(4);
+        let lost = node(4, NODE_STATUS_OFFLINE);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![lost.clone()]])
                 .append_exec_results([exec(1), exec(1)])
                 .append_query_results([vec![standalone]])
                 .append_query_results([vec![member]])
@@ -566,7 +603,7 @@ mod tests {
         };
 
         let affected = manager
-            .mark_services_on_lost_node(4, "worker-4")
+            .mark_services_on_lost_node(4, "worker-4", lost.last_heartbeat)
             .await
             .expect("marking succeeds");
 
@@ -586,10 +623,16 @@ mod tests {
         assert_eq!(sql.len(), 3, "one transaction, then two lookups: {sql:?}");
         let txn: Vec<&str> = sql[0].lines().collect();
         assert!(
-            txn.len() == 6 && txn[0].starts_with("BEGIN") && txn[5].starts_with("COMMIT"),
+            txn.len() == 7 && txn[0].starts_with("BEGIN") && txn[6].starts_with("COMMIT"),
             "{}",
             sql[0]
         );
+        assert!(
+            txn[1].contains("FROM \"nodes\"") && txn[1].contains("FOR UPDATE"),
+            "the outage is checked first, under the node's row lock: {}",
+            txn[1]
+        );
+        let txn = &txn[1..];
         assert!(
             txn[1].contains("UPDATE \"external_services\"")
                 && txn[1].contains(SERVICE_STATUS_UNAVAILABLE)
@@ -624,8 +667,10 @@ mod tests {
         let mut member = cluster_member(2, "replica", MEMBER_STATUS_UNREACHABLE);
         member.service_id = 12;
         member.node_id = Some(4);
+        let lost = node(4, NODE_STATUS_OFFLINE);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![lost.clone()]])
                 .append_exec_results([exec(0), exec(1)])
                 .append_query_results([Vec::<external_services::Model>::new()])
                 .append_query_results([vec![member]])
@@ -637,7 +682,7 @@ mod tests {
             return;
         };
         manager
-            .mark_services_on_lost_node(4, "worker-4")
+            .mark_services_on_lost_node(4, "worker-4", lost.last_heartbeat)
             .await
             .expect_err("the cluster lookup fails");
         drop(manager);
@@ -662,8 +707,10 @@ mod tests {
         let mut member = cluster_member(2, "replica", MEMBER_STATUS_UNREACHABLE);
         member.service_id = 12;
         member.node_id = Some(4);
+        let lost = node(4, NODE_STATUS_OFFLINE);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![lost.clone()]])
                 .append_exec_results([exec(0), exec(0)])
                 .append_query_results([vec![worker_service(11, 4, SERVICE_STATUS_UNAVAILABLE)]])
                 .append_query_results([vec![member]])
@@ -676,7 +723,7 @@ mod tests {
             return;
         };
         let affected = manager
-            .mark_services_on_lost_node(4, "worker-4")
+            .mark_services_on_lost_node(4, "worker-4", lost.last_heartbeat)
             .await
             .expect("marking succeeds");
         assert_eq!(affected.len(), 2, "{affected:?}");
@@ -686,8 +733,10 @@ mod tests {
     /// A node with nothing on it costs one transaction and no lookups.
     #[tokio::test]
     async fn a_node_without_services_changes_nothing() {
+        let lost = node(4, NODE_STATUS_OFFLINE);
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![lost.clone()]])
                 .append_exec_results([exec(0), exec(0)])
                 .append_query_results([Vec::<external_services::Model>::new()])
                 .append_query_results([Vec::<service_members::Model>::new()])
@@ -698,12 +747,50 @@ mod tests {
             return;
         };
         let affected = manager
-            .mark_services_on_lost_node(4, "worker-4")
+            .mark_services_on_lost_node(4, "worker-4", lost.last_heartbeat)
             .await
             .expect("marking succeeds");
         assert!(affected.is_empty());
         drop(manager);
         assert_eq!(logged_sql(db).len(), 1, "only the transaction runs");
+    }
+
+    /// CodeRabbit on #2287: the failover judged the node lost before it
+    /// moved the node's workloads; a node that came back meanwhile (no
+    /// longer offline, or a newer heartbeat) has nothing marked.
+    #[tokio::test]
+    async fn a_node_that_came_back_during_the_failover_is_not_marked() {
+        let observed = node(4, NODE_STATUS_OFFLINE);
+        let mut heartbeated = observed.clone();
+        heartbeated.last_heartbeat = observed
+            .last_heartbeat
+            .map(|at| at + chrono::Duration::seconds(30))
+            .or(Some(Utc::now()));
+        for current in [node(4, "active"), heartbeated] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![current]])
+                    .into_connection(),
+            );
+            let Some(manager) = mock_manager(db.clone()) else {
+                println!("Docker client configuration unavailable, skipping");
+                return;
+            };
+            let affected = manager
+                .mark_services_on_lost_node(4, "worker-4", observed.last_heartbeat)
+                .await
+                .expect("checking succeeds");
+            assert!(affected.is_empty());
+            drop(manager);
+            let sql = logged_sql(db);
+            assert_eq!(sql.len(), 1, "{sql:?}");
+            assert!(
+                !sql[0].contains("UPDATE \"external_services\"")
+                    && !sql[0].contains("UPDATE \"service_members\""),
+                "nothing is marked: {}",
+                sql[0]
+            );
+        }
     }
 
     /// Both updates run in one transaction, only for rows on nodes that
@@ -767,6 +854,8 @@ mod tests {
         assert!(
             updates[0].contains("UPDATE \"external_services\"")
                 && updates[0].contains("GREATEST(\"consecutive_health_failures\"")
+                && updates[0].contains("EXISTS (SELECT 1 FROM \"alarms\"")
+                && updates[0].contains("ELSE 0 END")
                 && updates[0].contains("\"node_id\" IN ($"),
             "{}",
             updates[0]
@@ -1052,6 +1141,69 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #2287: a restore raises the failure counter to the
+    /// alert threshold only for a service with an open down alarm, which
+    /// its next healthy probe then closes. One whose lost-node alarm was
+    /// never recorded starts from zero, so if it did not come back its
+    /// probes reach the threshold and raise a down alarm (the monitor fires
+    /// on exactly the threshold).
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_restore_keeps_the_alert_threshold_only_for_an_open_alarm() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "returning-worker", "offline").await;
+        let mut alarmed = Vec::new();
+        for name in ["alarmed-db", "unalarmed-db"] {
+            let service =
+                insert_worker_service(&manager, db.as_ref(), name, node.id, "standalone").await;
+            let mut lost: external_services::ActiveModel = service.into();
+            lost.status = Set(SERVICE_STATUS_UNAVAILABLE.to_string());
+            lost.consecutive_health_failures = Set(5);
+            alarmed.push(lost.update(db.as_ref()).await.expect("mark lost"));
+        }
+        let now = Utc::now();
+        temps_entities::alarms::ActiveModel {
+            service_id: Set(Some(alarmed[0].id)),
+            alarm_type: Set("external_service_down".to_string()),
+            severity: Set("critical".to_string()),
+            status: Set("acknowledged".to_string()),
+            title: Set("Service 'alarmed-db' unavailable".to_string()),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert alarm");
+        let mut back: nodes::ActiveModel = node.into();
+        back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(now));
+        back.update(db.as_ref()).await.expect("node back");
+
+        let restored = manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore");
+        assert_eq!(restored.services, 2);
+        let failures = |id: i32| {
+            let db = db.clone();
+            async move {
+                external_services::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("service")
+                    .consecutive_health_failures
+            }
+        };
+        assert_eq!(failures(alarmed[0].id).await, 5, "kept, never lowered");
+        assert_eq!(failures(alarmed[1].id).await, 0, "counts afresh");
+    }
+
     /// The marking and restoring SQL against a real database, end to end:
     /// failover marks, a deploy is refused naming the node, the node's
     /// heartbeat restores.
@@ -1088,7 +1240,7 @@ mod tests {
         stop.update(db.as_ref()).await.expect("stop");
 
         let affected = manager
-            .mark_services_on_lost_node(node.id, &node.name)
+            .mark_services_on_lost_node(node.id, &node.name, node.last_heartbeat)
             .await
             .expect("mark");
         assert_eq!(affected.len(), 2, "{affected:?}");
@@ -1122,7 +1274,7 @@ mod tests {
             .expect("member");
         assert_eq!(member_row.status, MEMBER_STATUS_UNREACHABLE);
         let again = manager
-            .mark_services_on_lost_node(node.id, &node.name)
+            .mark_services_on_lost_node(node.id, &node.name, node.last_heartbeat)
             .await
             .expect("mark again");
         assert_eq!(
@@ -1188,10 +1340,10 @@ mod tests {
             .expect("service");
         assert_eq!(reloaded.status, "running");
         assert_eq!(reloaded.error_message, None);
-        assert!(
-            reloaded.consecutive_health_failures
-                >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT,
-            "the next healthy probe is a recovery that closes the alarm"
+        assert_eq!(
+            reloaded.consecutive_health_failures, 0,
+            "no down alarm is open, so its probes count afresh (see \
+             a_restore_keeps_the_alert_threshold_only_for_an_open_alarm)"
         );
         let member_row = service_members::Entity::find_by_id(member.id)
             .one(db.as_ref())

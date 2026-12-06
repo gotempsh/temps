@@ -22,8 +22,17 @@ test('a lost service is deleted with every link, whatever the console read', () 
 test('a lost service does not promise to erase what stays on its node', () => {
   const plan = serviceDeletionPlan('unavailable')
   expect(plan.consequences).not.toContain('permanently removed')
-  expect(plan.consequences).toContain('stay on the lost node')
+  expect(plan.consequences).toContain('stay there')
   expect(plan.consequences).toContain('orphaned')
+})
+
+// Greptile on #2287: the server deletes the container if the node is back
+// when the request arrives, so the confirmation must not promise it stays.
+test('a lost service says what happens if its node is back by then', () => {
+  expect(serviceDeletionPlan('unavailable').consequences).toContain(
+    'If the node is back by the time you confirm, the container and its ' +
+      'data are deleted'
+  )
 })
 
 test('any other service is deleted as before', () => {

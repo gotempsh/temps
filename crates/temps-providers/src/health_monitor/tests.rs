@@ -786,3 +786,139 @@ async fn the_failure_count_is_read_fresh_and_a_deleted_service_has_none() {
     );
     assert_eq!(current_health_failures(&db, 7).await.expect("read"), None);
 }
+
+struct NoNotifications;
+
+#[async_trait::async_trait]
+impl temps_core::notifications::NotificationService for NoNotifications {
+    async fn send_notification(
+        &self,
+        _notification: temps_core::notifications::NotificationData,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        Ok(())
+    }
+    async fn send_email(
+        &self,
+        _message: temps_core::notifications::EmailMessage,
+    ) -> Result<(), temps_core::notifications::NotificationError> {
+        Ok(())
+    }
+    async fn is_configured(&self) -> Result<bool, temps_core::notifications::NotificationError> {
+        Ok(false)
+    }
+}
+
+struct NoQueue;
+
+#[async_trait::async_trait]
+impl temps_core::JobQueue for NoQueue {
+    async fn send(&self, _job: temps_core::Job) -> Result<(), temps_core::QueueError> {
+        Ok(())
+    }
+    fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+        unimplemented!("not needed for these tests")
+    }
+}
+
+/// A monitor over `db` that never reaches Docker.
+fn monitor_over(db: Arc<sea_orm::DatabaseConnection>) -> ExternalServiceHealthMonitor {
+    let encryption = Arc::new(EncryptionService::new_from_password("health-monitor-test"));
+    let docker = Arc::new(temps_core::DockerHandle::disabled(
+        "control-plane",
+        "health monitor test",
+    ));
+    let manager = Arc::new(ExternalServiceManager::new_with_handle(
+        db.clone(),
+        encryption.clone(),
+        docker.clone(),
+        false,
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    ));
+    let alarms = Arc::new(AlarmService::new(
+        db.clone(),
+        Arc::new(NoNotifications),
+        Arc::new(NoQueue),
+    ));
+    ExternalServiceHealthMonitor::new(
+        db,
+        manager,
+        alarms,
+        ExternalServiceHealthConfig::default(),
+        docker,
+        encryption,
+    )
+}
+
+/// CodeRabbit on #2287: the cycle's snapshot is read before the check waits
+/// for the service's lock. The check decides on the row read under the
+/// lock: a service restored or stopped meanwhile is not recorded `Down`
+/// from its old status.
+#[tokio::test]
+async fn a_check_decides_on_the_row_read_under_its_lock() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut stopped = running_service();
+    stopped.status = "stopped".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stopped]])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    let mut snapshot = running_service();
+    snapshot.status = "unavailable".to_string();
+
+    monitor
+        .check_service(&snapshot)
+        .await
+        .expect("the check runs");
+
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert_eq!(log.len(), 1, "only the reload: {log:?}");
+    assert!(
+        !format!("{log:?}").contains("INSERT"),
+        "no Down result was recorded from the snapshot: {log:?}"
+    );
+}
+
+/// A service deleted before its check got the lock is not checked.
+#[tokio::test]
+async fn a_service_deleted_before_its_check_is_skipped() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<external_services::Model>::new()])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db);
+    monitor
+        .check_service(&running_service())
+        .await
+        .expect("nothing to check");
+}
+
+/// CodeRabbit on #2287: a deleted service's down alarms (a lost-node one
+/// tells the operator to delete it) are closed after the deletion, matched
+/// by the service ID they recorded.
+#[tokio::test]
+async fn a_deleted_service_has_its_down_alarms_closed() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db.clone());
+    assert!(monitor.resolve_deleted_service_alarms(7).await);
+    drop(monitor);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    let sql = format!("{log:?}");
+    assert!(
+        sql.contains("metadata->>'service_id'") && sql.contains("external_service_down"),
+        "{sql}"
+    );
+}

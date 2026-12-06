@@ -1050,10 +1050,12 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
         "a failed marking must leave the pass incomplete"
     );
 
-    // Nothing serving on the node (both guarded updates touch no row and
-    // nothing is lost): the pass stays complete.
+    // Nothing serving on the node (still offline with the heartbeat the
+    // failover saw; both guarded updates touch no row and nothing is lost):
+    // the pass stays complete.
     let empty = manager(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node.clone()]])
             .append_exec_results([
                 sea_orm::MockExecResult {
                     last_insert_id: 0,

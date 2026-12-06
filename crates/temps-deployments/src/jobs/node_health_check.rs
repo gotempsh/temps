@@ -791,6 +791,7 @@ async fn settle_failover_pass(
         if !lost_node_services::mark_lost_node_services(
             node.id,
             &node.name,
+            node.last_heartbeat,
             services,
             alarm_service,
         )
