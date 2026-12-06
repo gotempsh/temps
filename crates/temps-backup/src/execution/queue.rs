@@ -126,14 +126,19 @@ SELECT id FROM backups
         source: e,
     })?;
 
+    // A run with none live (cancelled before its fan-out created any, or
+    // after the last one ended) is closed here, or it never would be. A run
+    // with live children is closed by the last `cancel_backup` below; closing
+    // it again here could fail after every child was already failed, and the
+    // caller would then never signal the engines to stop.
+    if rows.is_empty() {
+        finish_schedule_run_if_done(db, schedule_run_id).await?;
+        return Ok(0);
+    }
     let mut cancelled: u64 = 0;
     for row in rows {
         cancelled += cancel_backup(db, row.id, reason).await?;
     }
-    // Each child cancelled above closes the run when it is the last live
-    // one. A run with none live (cancelled before its fan-out created any,
-    // or after the last one ended) is closed here, or it never would be.
-    finish_schedule_run_if_done(db, schedule_run_id).await?;
     Ok(cancelled)
 }
 
@@ -369,8 +374,7 @@ mod tests {
             ]])
             // Per child: the backup update, then the schedule-run close.
             .append_query_results([transitioned(7), transitioned(9)])
-            // The run's own close, after its children.
-            .append_exec_results([exec(0), exec(1), exec(0)])
+            .append_exec_results([exec(0), exec(1)])
             .into_connection();
 
         let cancelled = cancel_schedule_run(&db, 55, "schedule run cancelled")
@@ -379,7 +383,15 @@ mod tests {
 
         assert_eq!(cancelled, 2);
         let statements = statements(&db.into_transaction_log());
-        assert_eq!(statements.len(), 6, "{statements:?}");
+        // The last child's own close ends the run: no extra close follows,
+        // so a failure there cannot stop the caller signalling the engines.
+        assert_eq!(statements.len(), 5, "{statements:?}");
+        assert!(
+            !statements
+                .iter()
+                .any(|(sql, _)| sql.contains("WHERE sr.id = $1")),
+            "{statements:?}"
+        );
         assert!(statements[0].0.contains("SELECT id FROM backups"));
         assert_eq!(statements[0].1, Some(Values(vec![SValue::from(55i64)])));
         let cancelled_ids: Vec<_> = statements

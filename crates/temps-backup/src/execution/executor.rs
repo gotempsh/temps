@@ -497,7 +497,7 @@ SELECT (SELECT COUNT(*) FROM failed_backups)  AS backups,
                     }
                 }
                 Err(BackupError::Cancelled) => {
-                    executor.finalize_cancelled(backup_id).await;
+                    executor.finalize_cancelled(backup_id, &params.engine).await;
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -525,7 +525,7 @@ SELECT (SELECT COUNT(*) FROM failed_backups)  AS backups,
             biased;
             _ = cancel.cancelled() => {
                 info!(backup_id, "BackupExecutor: backup cancelled while waiting for a slot");
-                self.finalize_cancelled(backup_id).await;
+                self.finalize_cancelled(backup_id, engine_key).await;
                 return None;
             }
             acquired = Arc::clone(&self.inner.semaphore).acquire_owned() => acquired,
@@ -583,13 +583,17 @@ UPDATE external_service_backups
     /// recorded). An engine also stops as cancelled on its own (its copy-out
     /// or its container was interrupted): without this the row stayed
     /// `running` with no end time until the next restart. The schedule run is
-    /// closed either way.
-    async fn finalize_cancelled(&self, backup_id: i32) {
+    /// closed either way. Only the call that ends the backup announces it,
+    /// so subscribers that saw it start also see it fail, exactly once.
+    async fn finalize_cancelled(&self, backup_id: i32, engine_key: &str) {
         match self.mark_backup_failed(backup_id, CANCELLED_REASON).await {
-            Ok(true) => info!(
-                backup_id,
-                "BackupExecutor: backup stopped as cancelled; recorded it as failed and ended"
-            ),
+            Ok(true) => {
+                info!(
+                    backup_id,
+                    "BackupExecutor: backup stopped as cancelled; recorded it as failed and ended"
+                );
+                self.announce_failure(backup_id, engine_key, CANCELLED_REASON);
+            }
             Ok(false) => {}
             Err(error) => error!(
                 backup_id,
@@ -1999,6 +2003,58 @@ pub(super) mod tests {
             .position(|s| s.sql.contains("UPDATE schedule_runs"))
             .unwrap_or_else(|| panic!("the schedule run is closed: {statements:?}"));
         assert!(failed < closed, "the run closes after its backup ended");
+    }
+
+    /// The backup announced as started must also be announced as failed
+    /// when cancellation is what ends it, and only by the call that ends it.
+    #[tokio::test]
+    async fn a_cancellation_that_ends_the_backup_announces_its_failure_once() {
+        for (still_live, announced) in [(true, true), (false, false)] {
+            let failed_rows = if still_live {
+                vec![std::collections::BTreeMap::from([("id", SValue::from(42))])]
+            } else {
+                Vec::new()
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([failed_rows])
+                    .append_exec_results([MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let queue = Arc::new(CapturingQueue::default());
+            let executor = BackupExecutorBuilder::new(db)
+                .with_event_publisher(queue.clone())
+                .build();
+
+            executor.finalize_cancelled(42, "postgres_walg").await;
+
+            let published = tokio::time::timeout(Duration::from_millis(500), async {
+                while queue.0.lock().expect("captured jobs lock").is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(published, announced, "still live: {still_live}");
+            if announced {
+                let jobs = queue.0.lock().expect("captured jobs lock");
+                assert_eq!(jobs.len(), 1, "{jobs:?}");
+                assert!(
+                    matches!(
+                        &jobs[0],
+                        Job::BackupFailed(job)
+                            if job.backup_id == 42
+                                && job.engine == "postgres_walg"
+                                && job.error_message == CANCELLED_REASON
+                    ),
+                    "{:?}",
+                    jobs[0],
+                );
+            }
+        }
     }
 
     /// A cleanup that panics as well still ends in a recorded failure.
