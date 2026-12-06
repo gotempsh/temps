@@ -2097,3 +2097,91 @@ async fn a_restore_container_joins_its_network_before_it_starts() {
         "attached while created, routes awaited once running"
     );
 }
+
+/// A restore whose container could not join its network leaves that
+/// container created but never started. Removing the service (what a failed
+/// restore does) must remove it and its volume all the same: Docker answers
+/// "already stopped" to the stop that comes first.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_container_that_never_started_is_removed_with_its_volume() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-gone-{}", &suffix[..8]), docker.clone());
+    let network = Arc::new(RecordingRestoreNetwork {
+        refuse: Some("the overlay network is not set up on this host".to_string()),
+        ..Default::default()
+    });
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let created = service
+        .with_restore_network(
+            Some(network as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.init(config),
+        )
+        .await;
+    assert!(created.is_err(), "the attach was refused");
+    let container = service.get_container_name();
+    let state = docker
+        .inspect_container(&container, None::<InspectContainerOptions>)
+        .await
+        .ok()
+        .and_then(|c| c.state)
+        .and_then(|s| s.status)
+        .map(|s| s.to_string());
+    let removed = service.remove().await;
+    let container_left = docker
+        .inspect_container(&container, None::<InspectContainerOptions>)
+        .await
+        .is_ok();
+    let [volume] = postgres_volume_names(&service.name);
+    let volume_left = docker.inspect_volume(&volume).await.is_ok();
+    if container_left || volume_left {
+        let _ = docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let _ = docker
+            .remove_volume(
+                &volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+    }
+
+    assert_eq!(state.as_deref(), Some("created"), "it never started");
+    removed.expect("removing a container that never started succeeds");
+    assert!(!container_left, "the container {container} was left behind");
+    assert!(!volume_left, "the volume {volume} was left behind");
+}
