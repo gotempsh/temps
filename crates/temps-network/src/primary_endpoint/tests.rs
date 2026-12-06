@@ -285,7 +285,10 @@ fn the_table_publishes_each_view_and_wakes_readers_only_on_change() {
             upstream: Some(primary("127.0.0.1")),
         }]
     );
-    assert_eq!(table.workers()[0].upstream, Some(primary("10.0.0.2")));
+    assert_eq!(
+        table.workers().endpoints[0].upstream,
+        Some(primary("10.0.0.2"))
+    );
 
     table.set(3, cluster);
     assert!(
@@ -296,7 +299,82 @@ fn the_table_publishes_each_view_and_wakes_readers_only_on_change() {
     table.remove(3);
     assert!(control_plane.has_changed().unwrap());
     assert!(control_plane.borrow_and_update().is_empty());
-    assert!(table.workers().is_empty());
+    assert!(table.workers().endpoints.is_empty());
+}
+
+#[test]
+fn workers_keep_their_targets_until_the_control_plane_has_loaded_each_cluster() {
+    let table = PrimaryEndpointTable::new();
+    // Just restarted: nothing is loaded, so a worker changes nothing.
+    assert!(!table.workers().loaded);
+
+    // Cluster 3's reconciler started; its monitor has not answered.
+    table.expect(3);
+    table.mark_loaded();
+    let view = table.workers();
+    assert!(view.loaded);
+    assert!(view.endpoints.is_empty());
+    assert_eq!(
+        view.pending,
+        vec![3],
+        "an unanswered cluster is not a deleted one"
+    );
+
+    // Its monitor answers: it is known, no longer pending.
+    table.set(
+        3,
+        ClusterPrimary {
+            listen_port: 6040,
+            control_plane: None,
+            workers: None,
+        },
+    );
+    let view = table.workers();
+    assert!(view.pending.is_empty());
+    assert_eq!(view.endpoints.len(), 1);
+
+    // A cluster already known is not made pending again by a restarted
+    // reconciler, and a removed one is neither known nor pending.
+    table.expect(3);
+    assert!(table.workers().pending.is_empty());
+    table.expect(4);
+    table.remove(4);
+    assert!(table.workers().pending.is_empty());
+}
+
+#[test]
+fn the_endpoint_is_served_everywhere_only_when_every_app_node_serves_it() {
+    let table = PrimaryEndpointTable::new();
+    // A control plane that runs no apps and no workers: nothing is missing.
+    assert!(table.served_everywhere(&[]));
+
+    // Worker 7 has not read the endpoints: it does not serve them (an older
+    // agent, Docker in a VM, or still starting).
+    assert!(!table.served_everywhere(&[7]));
+    table.worker_serves(7);
+    assert!(table.served_everywhere(&[7]));
+    assert!(!table.served_everywhere(&[7, 8]));
+
+    // The control plane runs apps: only once its own forwarder listens.
+    let slot = NodeEndpointSlot::new();
+    table.serve_control_plane(slot.clone());
+    assert!(!table.served_everywhere(&[7]), "still starting");
+    slot.publish(EndpointState::NotServed);
+    assert!(!table.served_everywhere(&[7]), "Docker in a VM");
+    slot.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
+    assert!(table.served_everywhere(&[7]));
+}
+
+#[test]
+fn the_wire_form_of_the_workers_view_round_trips() {
+    let table = PrimaryEndpointTable::new();
+    table.expect(5);
+    table.mark_loaded();
+    let json = serde_json::to_string(&table.workers()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WorkerEndpoints>(&json).unwrap(),
+        table.workers()
+    );
 }
 
 #[test]
@@ -349,8 +427,8 @@ fn a_gateway_inside_a_docker_vm_is_not_served() {
     assert!(error.to_string().contains("192.0.2.1"), "{error}");
 }
 
-#[test]
-fn the_hosts_entry_names_the_endpoint_host() {
+#[tokio::test]
+async fn the_hosts_entry_names_the_endpoint_host() {
     assert_eq!(
         extra_host("172.18.0.1".parse().unwrap()),
         "temps-node.internal:172.18.0.1"
@@ -360,10 +438,33 @@ fn the_hosts_entry_names_the_endpoint_host() {
         "temps-node.internal:[fd00::1]"
     );
     let slot = NodeEndpointSlot::new();
-    assert_eq!(slot.extra_host(), None);
-    slot.publish(Some("172.18.0.1".parse().unwrap()));
+    slot.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
     assert_eq!(
-        slot.extra_host().as_deref(),
+        slot.extra_host().await.as_deref(),
         Some("temps-node.internal:172.18.0.1")
     );
+    slot.publish(EndpointState::NotServed);
+    assert_eq!(slot.extra_host().await, None);
+}
+
+#[tokio::test]
+async fn a_container_created_while_the_node_starts_waits_for_the_endpoint() {
+    let slot = NodeEndpointSlot::new();
+    let publisher = slot.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        publisher.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
+    });
+    assert_eq!(
+        slot.extra_host().await.as_deref(),
+        Some("temps-node.internal:172.18.0.1"),
+        "a container created before the gateway is known still gets the name"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_never_settles_gives_no_entry_after_the_wait() {
+    let slot = NodeEndpointSlot::new();
+    assert_eq!(slot.settled(SLOT_SETTLE_WAIT).await, EndpointState::Pending);
+    assert_eq!(slot.extra_host().await, None);
 }

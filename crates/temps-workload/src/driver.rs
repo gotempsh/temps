@@ -229,24 +229,31 @@ impl fmt::Debug for ResolverSource {
 }
 
 /// Answers the node-local host entries a new instance should get, read at
-/// each create: the name of this node's PostgreSQL HA primary endpoint once
-/// it listens, nothing before.
+/// each create: the name of this node's PostgreSQL HA primary endpoint where
+/// the node serves it. Asynchronous so a create on a node that is still
+/// starting can wait (bounded) to learn whether it does.
 #[derive(Clone)]
-pub struct HostsSource(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
+pub struct HostsSource(
+    std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<String>> + Send + Sync>,
+);
 
 impl HostsSource {
-    pub fn new(hosts: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(hosts))
+    pub fn new<F, Fut>(hosts: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<String>> + Send + 'static,
+    {
+        Self(std::sync::Arc::new(move || Box::pin(hosts())))
     }
 
-    pub fn hosts(&self) -> Vec<String> {
-        (self.0)()
+    pub async fn hosts(&self) -> Vec<String> {
+        (self.0)().await
     }
 
     /// Add this node's entries to `network.hosts`, keeping any the template
     /// carries.
-    pub fn apply(&self, network: &mut NetworkAttachment) {
-        for entry in self.hosts() {
+    pub async fn apply(&self, network: &mut NetworkAttachment) {
+        for entry in self.hosts().await {
             if !network.hosts.contains(&entry) {
                 network.hosts.push(entry);
             }
@@ -256,7 +263,7 @@ impl HostsSource {
 
 impl fmt::Debug for HostsSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("HostsSource").field(&self.hosts()).finish()
+        f.write_str("HostsSource(..)")
     }
 }
 

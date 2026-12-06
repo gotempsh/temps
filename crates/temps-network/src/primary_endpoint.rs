@@ -20,8 +20,10 @@
 //!
 //! Where Docker runs in a VM (Docker Desktop, Colima) the gateway is not an
 //! address of this host and the endpoints are not served: the node says so
-//! once in its log, maps no name, and apps reach the members through the
-//! hosts `POSTGRES_URL` lists after the endpoint.
+//! once in its log and maps no name. The control plane names the endpoint
+//! in apps' variables only while every node that runs apps serves it
+//! ([`PrimaryEndpointTable::served_everywhere`]); otherwise the variables
+//! name the members, as they did before the endpoint existed.
 //!
 //! When the primary moves, or none is writable (a switchover or failover in
 //! progress), the forwarder closes every connection it holds to the previous
@@ -35,11 +37,11 @@
 //! connection over the bound is closed at once (and counted in the log)
 //! rather than queued. Nothing here is on the HTTP request path.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -49,14 +51,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 /// The host name apps use for their node's primary endpoints. The node's
-/// container runtime maps it to the node's app-network gateway (or, where
-/// Docker runs in a VM, to the Docker host gateway) in every app container's
-/// `/etc/hosts`. `.internal` is reserved for private use, so it never
-/// resolves anywhere else.
+/// container runtime maps it to the node's app-network gateway in every app
+/// container's `/etc/hosts`. `.internal` is reserved for private use, so it
+/// never resolves anywhere else.
 pub const NODE_ENDPOINT_HOST: &str = "temps-node.internal";
 
 /// How long between attempts to bind a port that was taken or unavailable.
 const BIND_RETRY: Duration = Duration::from_secs(10);
+
+/// How long after its last read a worker still counts as serving the
+/// endpoints. Workers read every 2 s once they serve them.
+pub const WORKER_SERVING_FRESHNESS: Duration = Duration::from_secs(30);
 
 /// Where one cluster's connections go: the member that is the writable
 /// primary, at an address this node can dial.
@@ -98,8 +103,35 @@ pub struct ClusterPrimary {
 /// channel) and by workers (a snapshot, through the node API).
 pub struct PrimaryEndpointTable {
     clusters: Mutex<BTreeMap<i32, ClusterPrimary>>,
+    /// Clusters whose reconciler runs but whose monitor has not answered
+    /// yet: workers keep what they last had for them.
+    pending: Mutex<BTreeSet<i32>>,
+    /// Set once the reconcilers of every cluster that existed at startup
+    /// were started: before that, a cluster missing from the table may only
+    /// not be loaded yet, so workers change nothing.
+    loaded: AtomicBool,
     control_plane: watch::Sender<Vec<PrimaryEndpoint>>,
     workers: watch::Sender<Vec<PrimaryEndpoint>>,
+    /// The control plane's own endpoint, when it runs apps.
+    control_plane_slot: Mutex<Option<NodeEndpointSlot>>,
+    /// When each worker last read the endpoints. A worker reads them only
+    /// while it serves them.
+    serving_workers: Mutex<HashMap<i32, Instant>>,
+}
+
+/// What a worker reads: the endpoints, and which clusters it must leave as
+/// they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerEndpoints {
+    /// `false` until the control plane has started every cluster's
+    /// reconciler since it started: the worker changes nothing meanwhile.
+    pub loaded: bool,
+    pub endpoints: Vec<PrimaryEndpoint>,
+    /// Clusters whose primary is not known yet (their monitor has not
+    /// answered since the control plane started): the worker keeps the
+    /// endpoint it has for each.
+    #[serde(default)]
+    pub pending: Vec<i32>,
 }
 
 impl Default for PrimaryEndpointTable {
@@ -112,15 +144,45 @@ impl PrimaryEndpointTable {
     pub fn new() -> Self {
         Self {
             clusters: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(BTreeSet::new()),
+            loaded: AtomicBool::new(false),
             control_plane: watch::Sender::new(Vec::new()),
             workers: watch::Sender::new(Vec::new()),
+            control_plane_slot: Mutex::new(None),
+            serving_workers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A cluster's reconciler started: until its monitor answers, workers
+    /// keep the endpoint they have for it.
+    pub fn expect(&self, service_id: i32) {
+        let known = self
+            .clusters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&service_id);
+        if !known {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(service_id);
+        }
+    }
+
+    /// Every cluster that existed at startup has its reconciler: a cluster
+    /// that is neither in the table nor pending is gone.
+    pub fn mark_loaded(&self) {
+        self.loaded.store(true, Ordering::Release);
     }
 
     /// Record what the monitor last reported for `service_id`. Readers are
     /// woken only when something changed.
     pub fn set(&self, service_id: i32, cluster: ClusterPrimary) {
         let mut clusters = self.clusters.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&service_id);
         if clusters.get(&service_id) == Some(&cluster) {
             return;
         }
@@ -132,6 +194,10 @@ impl PrimaryEndpointTable {
     /// stops listening on every node and its connections are closed.
     pub fn remove(&self, service_id: i32) {
         let mut clusters = self.clusters.lock().unwrap_or_else(PoisonError::into_inner);
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&service_id);
         if clusters.remove(&service_id).is_some() {
             self.publish(&clusters);
         }
@@ -143,8 +209,62 @@ impl PrimaryEndpointTable {
     }
 
     /// The workers' view now.
-    pub fn workers(&self) -> Vec<PrimaryEndpoint> {
-        self.workers.borrow().clone()
+    pub fn workers(&self) -> WorkerEndpoints {
+        WorkerEndpoints {
+            loaded: self.loaded.load(Ordering::Acquire),
+            endpoints: self.workers.borrow().clone(),
+            pending: self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// The control plane runs apps, and serves the endpoints for them
+    /// through `slot`.
+    pub fn serve_control_plane(&self, slot: NodeEndpointSlot) {
+        *self
+            .control_plane_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(slot);
+    }
+
+    /// Worker `node_id` read the endpoints, which it does only while it
+    /// serves them.
+    pub fn worker_serves(&self, node_id: i32) {
+        self.serving_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node_id, Instant::now());
+    }
+
+    /// Whether every node that runs apps serves the endpoints now: the
+    /// control plane, if it runs apps, and each of `workers`. Apps get the
+    /// endpoint in their variables only then, since a node that does not
+    /// serve it (Docker in a VM, an agent older than the endpoints, a node
+    /// still starting) gives its containers no name for it.
+    pub fn served_everywhere(&self, workers: &[i32]) -> bool {
+        let control_plane = self
+            .control_plane_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|slot| slot.current().is_some());
+        if !control_plane {
+            return false;
+        }
+        let serving = self
+            .serving_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        workers.iter().all(|node_id| {
+            serving
+                .get(node_id)
+                .is_some_and(|seen| seen.elapsed() <= WORKER_SERVING_FRESHNESS)
+        })
     }
 
     fn publish(&self, clusters: &BTreeMap<i32, ClusterPrimary>) {
@@ -181,30 +301,78 @@ pub fn extra_host(address: IpAddr) -> String {
     }
 }
 
-/// Where this node's forwarder listens, published once it does, for the
-/// container runtime to map [`NODE_ENDPOINT_HOST`]. Empty until then, and on
-/// a node that cannot serve the endpoints: containers created meanwhile get
-/// no mapping, and their `POSTGRES_URL` falls through to the members it also
-/// lists.
-#[derive(Debug, Clone, Default)]
-pub struct NodeEndpointSlot(Arc<RwLock<Option<IpAddr>>>);
+/// Whether this node serves the primary endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointState {
+    /// The node is still finding its app network's gateway.
+    Pending,
+    /// The forwarder listens on this address.
+    Served(IpAddr),
+    /// The node cannot serve them (Docker in a VM), or stopped.
+    NotServed,
+}
+
+/// Where this node's forwarder listens, for the container runtime to map
+/// [`NODE_ENDPOINT_HOST`]. A container created while the node is still
+/// starting waits for it ([`Self::settled`]), so it never misses the name
+/// its variables use.
+#[derive(Debug, Clone)]
+pub struct NodeEndpointSlot(watch::Sender<EndpointState>);
+
+impl Default for NodeEndpointSlot {
+    fn default() -> Self {
+        Self(watch::Sender::new(EndpointState::Pending))
+    }
+}
+
+/// How long a container create waits for a starting node to find out
+/// whether it serves the endpoints.
+pub const SLOT_SETTLE_WAIT: Duration = Duration::from_secs(10);
 
 impl NodeEndpointSlot {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn publish(&self, address: Option<IpAddr>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = address;
+    pub fn publish(&self, state: EndpointState) {
+        self.0.send_replace(state);
     }
 
+    pub fn state(&self) -> EndpointState {
+        *self.0.borrow()
+    }
+
+    /// The address the forwarder listens on, if it does.
     pub fn current(&self) -> Option<IpAddr> {
-        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+        match self.state() {
+            EndpointState::Served(address) => Some(address),
+            EndpointState::Pending | EndpointState::NotServed => None,
+        }
     }
 
-    /// The `ExtraHosts` entry new app containers get, if the forwarder runs.
-    pub fn extra_host(&self) -> Option<String> {
-        self.current().map(extra_host)
+    /// The state once the node knows whether it serves the endpoints, or
+    /// `Pending` after `max_wait`.
+    pub async fn settled(&self, max_wait: Duration) -> EndpointState {
+        let mut receiver = self.0.subscribe();
+        let settled = tokio::time::timeout(
+            max_wait,
+            receiver.wait_for(|state| *state != EndpointState::Pending),
+        )
+        .await;
+        match settled {
+            Ok(Ok(state)) => *state,
+            Ok(Err(_)) | Err(_) => self.state(),
+        }
+    }
+
+    /// The `ExtraHosts` entry a new app container gets: waits up to
+    /// [`SLOT_SETTLE_WAIT`] for a starting node, and is `None` where the
+    /// node does not serve the endpoints.
+    pub async fn extra_host(&self) -> Option<String> {
+        match self.settled(SLOT_SETTLE_WAIT).await {
+            EndpointState::Served(address) => Some(extra_host(address)),
+            EndpointState::Pending | EndpointState::NotServed => None,
+        }
     }
 }
 
@@ -308,10 +476,10 @@ pub fn spawn_node_endpoints(
                 Err(error @ PrimaryEndpointError::GatewayNotLocal { .. }) => {
                     warn!(
                         error = %error,
-                        "PostgreSQL HA primary endpoints are not served on this node: \
-                         POSTGRES_PRIMARY_URL does not resolve in apps here, and POSTGRES_URL \
-                         reaches the cluster members directly"
+                        "PostgreSQL HA primary endpoints are not served on this node, so apps' \
+                         POSTGRES_PRIMARY_URL and POSTGRES_URL name the cluster members directly"
                     );
+                    slot.publish(EndpointState::NotServed);
                     return;
                 }
                 Err(error) => {
@@ -336,7 +504,7 @@ pub fn spawn_node_endpoints(
             hosts_entry = %extra_host(listen),
             "Serving PostgreSQL HA primary endpoints on this node"
         );
-        slot.publish(Some(listen));
+        slot.publish(EndpointState::Served(listen));
         let _clear = ClearSlotOnDrop(slot);
         manage(listen, endpoints, ForwarderSettings::default()).await;
     })
@@ -346,7 +514,7 @@ struct ClearSlotOnDrop(NodeEndpointSlot);
 
 impl Drop for ClearSlotOnDrop {
     fn drop(&mut self) {
-        self.0.publish(None);
+        self.0.publish(EndpointState::NotServed);
     }
 }
 

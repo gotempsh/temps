@@ -454,7 +454,15 @@ impl ComposeExecutor {
     /// top-level `networks:` block exists — Compose's merge behavior for
     /// per-service `networks:` lists across `-f` files is easy to get subtly
     /// wrong, so this stays maximally explicit.
-    pub(super) fn generate_network_override(&self, compose_content: &str) -> String {
+    ///
+    /// Each attached service also gets `node_hosts` as `extra_hosts` (the
+    /// node's PostgreSQL HA primary endpoint name, which its variables may
+    /// use); Compose appends them to any the service declares.
+    pub(super) fn generate_network_override(
+        &self,
+        compose_content: &str,
+        node_hosts: &[String],
+    ) -> String {
         let services = self.parse_service_names_yaml(compose_content);
         if services.is_empty() {
             return String::new();
@@ -491,6 +499,12 @@ impl ComposeExecutor {
                 Value::String("networks".to_string()),
                 Self::service_networks_override(&parsed, service, network_name),
             );
+            if !node_hosts.is_empty() {
+                service_map.insert(
+                    Value::String("extra_hosts".to_string()),
+                    Value::Sequence(node_hosts.iter().cloned().map(Value::String).collect()),
+                );
+            }
             services_map.insert(Value::String(service.clone()), Value::Mapping(service_map));
         }
 

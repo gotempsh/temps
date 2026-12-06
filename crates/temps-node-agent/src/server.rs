@@ -99,11 +99,16 @@ pub fn build_router(
         config.sandbox_work_root(),
     ));
     let runtime_docker = docker.clone();
-    let compose_state = Arc::new(crate::compose_handlers::ComposeHostState::new(
-        docker.clone(),
-        config.compose_data_dir(),
-        network.host_bind_address.clone(),
-    ));
+    let compose_state = Arc::new(
+        crate::compose_handlers::ComposeHostState::new(
+            docker.clone(),
+            config.compose_data_dir(),
+            network.host_bind_address.clone(),
+        )
+        .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
+            network.node_endpoint.clone(),
+        )),
+    );
     // Tests build the router outside a runtime.
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let compose_state = compose_state.clone();

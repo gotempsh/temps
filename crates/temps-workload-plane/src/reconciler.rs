@@ -1380,7 +1380,7 @@ impl WorkloadPlane {
             &handle.name,
         );
         let security = template.security;
-        let attach = self.local_attachments(&template.attachments);
+        let attach = self.local_attachments(&template.attachments).await;
         let mut instance_spec = template.into_spec(prepared.local_ref.clone(), resolved.env);
         instance_spec.secret_files = resolved.secret_files;
         let created = match driver.create(&instance_spec, &attach).await {

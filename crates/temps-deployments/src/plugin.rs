@@ -689,12 +689,14 @@ impl TempsPlugin for DeploymentsPlugin {
             // compose executor as "nothing Compose-managed to sweep" and
             // skips it, rather than needing an `Option` threaded through.
             if let Some(docker) = docker_handle.cloned() {
-                deployment_service.set_compose_executor(Arc::new(
-                    temps_deployer::compose::ComposeExecutor::new(
-                        docker,
-                        config_service.data_dir(),
-                    ),
-                ));
+                let mut executor = temps_deployer::compose::ComposeExecutor::new(
+                    docker,
+                    config_service.data_dir(),
+                );
+                if let Some(hosts) = context.get_service::<temps_workload::HostsSource>() {
+                    executor = executor.with_node_hosts(hosts.as_ref().clone());
+                }
+                deployment_service.set_compose_executor(Arc::new(executor));
             } else {
                 tracing::info!(
                     "local workloads are disabled for this process; Compose-managed \

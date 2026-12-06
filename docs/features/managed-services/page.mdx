@@ -642,8 +642,14 @@ primary. Each node (the control plane and every worker) therefore runs a small
 forwarder per cluster: it listens on one fixed port for that cluster (the
 cluster's monitor port, `6040` above) on the node's app-network gateway, and
 passes every connection, TLS included, to the member the monitor reports as the
-writable primary. App containers reach it as `temps-node.internal`, which Temps
-maps in their `/etc/hosts`; it does not need cluster DNS.
+writable primary. App containers, Compose services included, reach it as
+`temps-node.internal`, which Temps maps in their `/etc/hosts`; it does not need
+cluster DNS.
+
+Apps get the endpoint in their variables only while every node that runs apps
+serves it. If one does not (see below), or a worker runs an agent older than the
+endpoint, every app gets the members' addresses instead, as before, until that
+node serves it and the app is redeployed.
 
 - **A switchover or failover reaches a running app without a redeploy.** The
   control plane reads the monitor every 5 seconds and workers pick the change up
@@ -654,8 +660,9 @@ maps in their `/etc/hosts`; it does not need cluster DNS.
   `25006`. A new connection made mid-switchover waits up to 5 seconds for the new
   primary.
 - **Members added, removed or moved** are followed the same way.
-- **When the control plane is unreachable**, every endpoint keeps forwarding to
-  the last primary it was told about.
+- **When the control plane is unreachable or restarting**, every endpoint keeps
+  forwarding to the last primary it was told about, until the control plane has
+  heard from that cluster's monitor again.
 
 What your app should do:
 
@@ -669,9 +676,8 @@ What your app should do:
 <Warning>
   The endpoint is not served where Docker runs in a VM (Docker Desktop, Colima),
   whose network gateway is not an address of the host. The node logs it once at
-  startup. There `POSTGRES_PRIMARY_URL` does not resolve and `POSTGRES_URL`
-  reaches the members directly, following a failover only when the app
-  reconnects.
+  startup, and apps get the members' addresses, which follow a switchover only
+  when the app is redeployed.
 
   On a host whose firewall drops inbound traffic from containers, allow TCP to
   the cluster's endpoint port from the `temps-app-network` subnet on its

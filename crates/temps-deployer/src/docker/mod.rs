@@ -54,7 +54,10 @@ pub use temps_node_dns::host_dns::dns_with_fallback;
 pub fn node_endpoint_hosts(
     slot: temps_network::primary_endpoint::NodeEndpointSlot,
 ) -> temps_workload::HostsSource {
-    temps_workload::HostsSource::new(move || slot.extra_host().into_iter().collect())
+    temps_workload::HostsSource::new(move || {
+        let slot = slot.clone();
+        async move { slot.extra_host().await.into_iter().collect() }
+    })
 }
 
 /// The one bind a project granted host Docker access receives, or `None`.

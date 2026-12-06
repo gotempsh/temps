@@ -4,14 +4,20 @@
 //! This worker's PostgreSQL HA primary endpoints
 //! ([`temps_network::primary_endpoint`]).
 //!
-//! Polls the control plane every [`SyncTiming::interval`] for where each
-//! cluster's endpoint forwards to, and runs the forwarder on this node's app
-//! network with what it last heard. A control plane that cannot be reached
-//! changes nothing: the endpoints keep forwarding to the last primary they
-//! were given, which is still right unless the cluster fails over while the
-//! control plane is down (apps' `POSTGRES_URL` also lists the members for
-//! that case). A control plane that predates the endpoints answers 404 and
-//! is asked again only every [`SyncTiming::unsupported_retry`].
+//! Runs the forwarder on this node's app network and, once it listens,
+//! polls the control plane every [`SyncTiming::interval`] for where each
+//! cluster's endpoint forwards to. Polling is also how the control plane
+//! learns that this node serves the endpoints: a node that cannot (Docker in
+//! a VM) never polls, so apps keep member addresses in their variables.
+//!
+//! A control plane that cannot be reached changes nothing: the endpoints
+//! keep forwarding to the last primary they were given, which is still right
+//! unless the cluster fails over while the control plane is down (apps'
+//! `POSTGRES_URL` also lists the members for that case). Nor does one that
+//! has just restarted: until it has loaded every cluster it says so, and a
+//! cluster whose monitor has not answered it yet keeps its last target. A
+//! control plane that predates the endpoints answers 404 and is asked again
+//! only every [`SyncTiming::unsupported_retry`].
 //!
 //! Load: one small GET per interval; the answer is the control plane's
 //! in-memory table.
@@ -19,8 +25,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
-use temps_network::primary_endpoint::{NodeEndpointSlot, PrimaryEndpoint};
+use temps_network::primary_endpoint::{
+    EndpointState, NodeEndpointSlot, PrimaryEndpoint, WorkerEndpoints,
+};
 use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -66,11 +73,6 @@ pub enum PrimaryEndpointSyncError {
     Decode { url: String, reason: String },
 }
 
-#[derive(Deserialize)]
-struct PrimaryEndpointsResponse {
-    endpoints: Vec<PrimaryEndpoint>,
-}
-
 /// Start syncing this node's endpoints and serving them on the app network.
 pub fn start(config: &AgentConfig, docker: Arc<bollard::Docker>, slot: NodeEndpointSlot) {
     let http = match crate::control_plane_client_builder(config)
@@ -90,19 +92,56 @@ pub fn start(config: &AgentConfig, docker: Arc<bollard::Docker>, slot: NodeEndpo
     };
     let url = endpoints_url(&config.control_plane_url, config.node_id);
     let (endpoints, receiver) = watch::channel(Vec::new());
-    tokio::spawn(poll(
-        http,
-        url,
-        config.token.clone(),
-        endpoints,
-        SyncTiming::default(),
-    ));
+    let token = config.token.clone();
+    let served = slot.clone();
+    tokio::spawn(async move {
+        if serves_endpoints(&served).await {
+            poll(http, url, token, endpoints, SyncTiming::default()).await;
+        }
+    });
     temps_network::primary_endpoint::spawn_node_endpoints(
         docker,
         temps_core::NETWORK_NAME.clone(),
         slot,
         receiver,
     );
+}
+
+/// Wait until this node knows whether it serves the endpoints.
+async fn serves_endpoints(slot: &NodeEndpointSlot) -> bool {
+    loop {
+        match slot.settled(Duration::from_secs(60)).await {
+            EndpointState::Served(_) => return true,
+            EndpointState::NotServed => return false,
+            EndpointState::Pending => continue,
+        }
+    }
+}
+
+/// The endpoints to serve after `answer`, or `None` to keep `known`: a
+/// control plane that has not loaded every cluster yet changes nothing, and
+/// a cluster it has not heard from yet keeps the target this node has.
+fn merge(known: &[PrimaryEndpoint], answer: WorkerEndpoints) -> Option<Vec<PrimaryEndpoint>> {
+    if !answer.loaded {
+        return None;
+    }
+    let mut next = answer.endpoints;
+    for service_id in answer.pending {
+        if next
+            .iter()
+            .any(|endpoint| endpoint.service_id == service_id)
+        {
+            continue;
+        }
+        if let Some(endpoint) = known
+            .iter()
+            .find(|endpoint| endpoint.service_id == service_id)
+        {
+            next.push(endpoint.clone());
+        }
+    }
+    next.sort_by_key(|endpoint| endpoint.service_id);
+    Some(next)
 }
 
 fn endpoints_url(control_plane_url: &str, node_id: i32) -> String {
@@ -116,7 +155,7 @@ async fn fetch(
     http: &reqwest::Client,
     url: &str,
     token: &str,
-) -> Result<Vec<PrimaryEndpoint>, PrimaryEndpointSyncError> {
+) -> Result<WorkerEndpoints, PrimaryEndpointSyncError> {
     let response = http
         .get(url)
         .bearer_auth(token)
@@ -141,9 +180,8 @@ async fn fetch(
         }
     }
     response
-        .json::<PrimaryEndpointsResponse>()
+        .json::<WorkerEndpoints>()
         .await
-        .map(|body| body.endpoints)
         .map_err(|error| PrimaryEndpointSyncError::Decode {
             url: url.to_string(),
             reason: error.to_string(),
@@ -163,8 +201,11 @@ async fn poll(
     let mut backoff = timing.interval;
     while !endpoints.is_closed() {
         let wait = match fetch(&http, &url, &token).await {
-            Ok(current) => {
+            Ok(answer) => {
                 endpoints.send_if_modified(|known| {
+                    let Some(current) = merge(known, answer) else {
+                        return false;
+                    };
                     let changed = *known != current;
                     if changed {
                         debug!(
@@ -236,7 +277,7 @@ mod tests {
     async fn control_plane() -> (String, Answer) {
         let answer = Answer(Arc::new(Mutex::new((
             StatusCode::OK,
-            r#"{"endpoints":[]}"#.to_string(),
+            r#"{"loaded":true,"endpoints":[],"pending":[]}"#.to_string(),
         ))));
         let app = Router::new()
             .route(
@@ -259,7 +300,7 @@ mod tests {
     }
 
     fn body(member: &str) -> serde_json::Value {
-        serde_json::json!({"endpoints": [{
+        serde_json::json!({"loaded": true, "pending": [], "endpoints": [{
             "service_id": 7,
             "listen_port": 6040,
             "upstream": {"member": member, "host": "10.0.0.2", "port": 6042}
@@ -316,8 +357,29 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!receiver.has_changed().unwrap());
 
+        // The control plane restarted and has not loaded its clusters: the
+        // empty table it holds must not close the endpoint.
+        answer.set(
+            StatusCode::OK,
+            serde_json::json!({"loaded": false, "endpoints": [], "pending": []}),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!receiver.has_changed().unwrap());
+
+        // Loaded, but this cluster's monitor has not answered yet: kept.
+        answer.set(
+            StatusCode::OK,
+            serde_json::json!({"loaded": true, "endpoints": [], "pending": [7]}),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), second);
+
         // Recovery: the cluster was removed meanwhile.
-        answer.set(StatusCode::OK, serde_json::json!({"endpoints": []}));
+        answer.set(
+            StatusCode::OK,
+            serde_json::json!({"loaded": true, "endpoints": [], "pending": []}),
+        );
         assert!(next(&mut receiver).await.is_empty());
 
         drop(receiver);
@@ -325,6 +387,52 @@ mod tests {
             .await
             .expect("the poller stops once nothing listens")
             .unwrap();
+    }
+
+    #[test]
+    fn a_pending_cluster_keeps_its_target_and_the_others_follow_the_answer() {
+        let endpoint = |service_id: i32, member: &str| PrimaryEndpoint {
+            service_id,
+            listen_port: 6000 + service_id as u16 * 10,
+            upstream: Some(Upstream {
+                member: member.into(),
+                host: "10.0.0.2".into(),
+                port: 6001,
+            }),
+        };
+        let known = vec![endpoint(3, "a-1"), endpoint(5, "b-1"), endpoint(9, "c-1")];
+        let answer = WorkerEndpoints {
+            loaded: true,
+            endpoints: vec![endpoint(3, "a-2")],
+            pending: vec![5, 6],
+        };
+        assert_eq!(
+            merge(&known, answer),
+            Some(vec![endpoint(3, "a-2"), endpoint(5, "b-1")]),
+            "3 moved, 5 is kept while pending, 6 is pending but was never known, 9 is gone"
+        );
+        let unloaded = WorkerEndpoints {
+            loaded: false,
+            endpoints: Vec::new(),
+            pending: Vec::new(),
+        };
+        assert_eq!(merge(&known, unloaded), None);
+    }
+
+    #[tokio::test]
+    async fn a_node_polls_only_once_it_serves_the_endpoints() {
+        let slot = NodeEndpointSlot::new();
+        let publisher = slot.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            publisher.publish(EndpointState::Served("172.18.0.1".parse().unwrap()));
+        });
+        assert!(serves_endpoints(&slot).await);
+        slot.publish(EndpointState::NotServed);
+        assert!(
+            !serves_endpoints(&slot).await,
+            "a node in a Docker VM never polls, so the control plane keeps member URLs"
+        );
     }
 
     #[tokio::test]

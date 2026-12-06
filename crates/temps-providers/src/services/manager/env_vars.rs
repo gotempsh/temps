@@ -109,9 +109,16 @@ impl ExternalServiceManager {
 
         // The stable primary endpoint follows the primary on every node, so
         // the app's variables name it whenever the cluster has one.
-        let endpoint_port = crate::externalsvc::postgres_role_reconciler::primary_endpoint_port(
+        // Only while every node that runs apps serves it: a node that does
+        // not (Docker in a VM, an older agent, a node still starting) gives
+        // its containers no name for it.
+        let cluster_port = crate::externalsvc::postgres_role_reconciler::primary_endpoint_port(
             members.iter().map(|m| (m.role.as_str(), m.port)),
         );
+        let endpoint_port = match cluster_port {
+            Some(port) if self.primary_endpoint_served_everywhere().await => Some(port),
+            Some(_) | None => None,
+        };
 
         // Without one, the single-host URL should name the writable member.
         // Only a deployment asks the monitor: previews and name listings must
@@ -119,8 +126,10 @@ impl ExternalServiceManager {
         let primary = if endpoint_port.is_none() && purpose == ClusterEnvPurpose::Deployment {
             warn!(
                 service_id = service.id,
-                "Cluster monitor has no port, so the cluster has no stable primary endpoint; \
-                 linked apps get the members' addresses and follow a switchover only on redeploy"
+                cluster_has_endpoint_port = cluster_port.is_some(),
+                "The cluster's stable primary endpoint is not served on every node that runs \
+                 apps (or the cluster has no monitor port); linked apps get the members' \
+                 addresses and follow a switchover only on redeploy"
             );
             let health = self.cluster_health(service).await;
             let primary = healthy_writable_primary_nodename(&health).map(str::to_string);
@@ -145,6 +154,34 @@ impl ExternalServiceManager {
             primary.as_deref(),
             endpoint_port,
         )))
+    }
+
+    /// Whether every node that runs apps serves the PostgreSQL HA primary
+    /// endpoints now: the control plane (when it runs apps) and every active
+    /// or draining worker. A database error answers `false`, so apps get the
+    /// members' addresses, which work everywhere.
+    async fn primary_endpoint_served_everywhere(&self) -> bool {
+        use sea_orm::QuerySelect;
+        use temps_entities::nodes;
+        let workers = nodes::Entity::find()
+            .select_only()
+            .column(nodes::Column::Id)
+            .filter(nodes::Column::Role.eq("worker"))
+            .filter(nodes::Column::Status.is_in(["active", "draining"]))
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await;
+        match workers {
+            Ok(workers) => self.primary_endpoints.served_everywhere(&workers),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "Could not list worker nodes to check the PostgreSQL HA primary endpoints; \
+                     linked apps get the cluster members' addresses"
+                );
+                false
+            }
+        }
     }
 
     pub async fn get_service_environment_variables(
@@ -1552,11 +1589,9 @@ mod tests {
         assert_eq!(deployment, 2, "a deployment also probes the cluster health");
     }
 
-    /// A cluster with a stable primary endpoint does not ask the monitor at
-    /// deploy time: the endpoint, not the deploy-time primary, is what the
-    /// app's variables name.
-    #[tokio::test]
-    async fn a_deployment_with_a_primary_endpoint_does_not_ask_the_monitor() {
+    /// The members of a cluster with a monitor port, and the worker node ids
+    /// the database lists as running apps.
+    fn endpoint_cluster_db(workers: &[i32]) -> Arc<sea_orm::DatabaseConnection> {
         let mut monitor = cluster_member(0, "monitor", "running");
         monitor.port = Some(6040);
         let members = vec![
@@ -1564,28 +1599,44 @@ mod tests {
             cluster_member(1, "replica", "running"),
             cluster_member(2, "replica", "running"),
         ];
-        let db = Arc::new(
+        let worker_rows: Vec<std::collections::BTreeMap<&str, sea_orm::Value>> = workers
+            .iter()
+            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::Int(Some(*id)))]))
+            .collect();
+        Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results(vec![members])
+                .append_query_results(vec![worker_rows])
                 .into_connection(),
-        );
+        )
+    }
+
+    async fn endpoint_cluster_vars(
+        manager: &ExternalServiceManager,
+        purpose: ClusterEnvPurpose,
+    ) -> HashMap<String, String> {
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+        manager
+            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), None, purpose)
+            .await
+            .unwrap()
+            .expect("a cluster yields variables")
+    }
+
+    /// A cluster with a stable primary endpoint that every node serves does
+    /// not ask the monitor at deploy time: the endpoint, not the deploy-time
+    /// primary, is what the app's variables name.
+    #[tokio::test]
+    async fn a_deployment_with_a_primary_endpoint_does_not_ask_the_monitor() {
+        let db = endpoint_cluster_db(&[3]);
         let Some(manager) = mock_manager(db.clone()) else {
             println!("Docker not available, skipping test");
             return;
         };
-        let mut service = encrypted_service_model(7, serde_json::json!({}));
-        service.topology = "cluster".to_string();
+        manager.primary_endpoints.worker_serves(3);
 
-        let vars = manager
-            .build_cluster_env_vars_for_resource(
-                &service,
-                &HashMap::new(),
-                None,
-                ClusterEnvPurpose::Deployment,
-            )
-            .await
-            .unwrap()
-            .expect("a cluster yields variables");
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Deployment).await;
         assert_eq!(
             vars["POSTGRES_PRIMARY_URL"],
             "postgresql://postgres:@temps-node.internal:6040/postgres"
@@ -1601,8 +1652,32 @@ mod tests {
         let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
         assert_eq!(
             db.into_transaction_log().len(),
-            1,
-            "only the members are loaded"
+            2,
+            "only the members and the worker nodes are loaded"
+        );
+    }
+
+    /// One worker that does not serve the endpoint (Docker in a VM, an agent
+    /// older than the endpoint) would give its app containers a name they
+    /// cannot resolve, so every app keeps the members' addresses.
+    #[tokio::test]
+    async fn a_worker_that_does_not_serve_the_endpoint_keeps_apps_on_member_addresses() {
+        let db = endpoint_cluster_db(&[3, 4]);
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        manager.primary_endpoints.worker_serves(3);
+
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
+        assert_eq!(
+            vars["POSTGRES_PRIMARY_URL"],
+            "postgresql://postgres:@postgres-ha-1:5432/postgres"
+        );
+        assert!(
+            !vars["POSTGRES_URL"].contains("temps-node.internal"),
+            "{}",
+            vars["POSTGRES_URL"]
         );
     }
 

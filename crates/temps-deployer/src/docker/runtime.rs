@@ -196,6 +196,15 @@ impl DockerRuntime {
         self
     }
 
+    /// This node's `/etc/hosts` entries for a new app container (its
+    /// PostgreSQL HA primary endpoint, where the node serves it).
+    pub(crate) async fn node_host_entries(&self) -> Vec<String> {
+        match &self.node_hosts {
+            Some(hosts) => hosts.hosts().await,
+            None => Vec::new(),
+        }
+    }
+
     /// Wire the agent's shared peer-list snapshot into the deployer.
     /// Used after `connect_network` to add per-peer routes inside the
     /// container's netns so cross-worker overlay traffic actually

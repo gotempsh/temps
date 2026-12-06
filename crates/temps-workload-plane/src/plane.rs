@@ -1413,7 +1413,7 @@ impl WorkloadPlane {
 
     /// The attachments for an instance created on the control plane: the
     /// template's, with the cluster resolver filled in when one is set.
-    pub(crate) fn local_attachments(
+    pub(crate) async fn local_attachments(
         &self,
         attachments: &temps_workload::Attachments,
     ) -> temps_workload::Attachments {
@@ -1422,7 +1422,7 @@ impl WorkloadPlane {
             dns.apply(&mut attachments.network);
         }
         if let Some(hosts) = &self.config.node_hosts {
-            hosts.apply(&mut attachments.network);
+            hosts.apply(&mut attachments.network).await;
         }
         attachments
     }

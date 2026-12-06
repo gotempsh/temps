@@ -373,6 +373,9 @@ impl TempsPlugin for ProvidersPlugin {
             {
                 let table = context
                     .require_service::<temps_network::primary_endpoint::PrimaryEndpointTable>();
+                // Apps get the endpoint in their variables only once this
+                // forwarder listens (and every worker's does).
+                table.serve_control_plane(slot.as_ref().clone());
                 match context.require_service::<temps_core::DockerHandle>().get() {
                     Some(docker) => {
                         temps_network::primary_endpoint::spawn_node_endpoints(
@@ -382,10 +385,13 @@ impl TempsPlugin for ProvidersPlugin {
                             table.control_plane(),
                         );
                     }
-                    None => tracing::debug!(
-                        "No Docker daemon on this control plane; it serves no PostgreSQL HA \
-                         primary endpoints"
-                    ),
+                    None => {
+                        slot.publish(temps_network::primary_endpoint::EndpointState::NotServed);
+                        tracing::debug!(
+                            "No Docker daemon on this control plane; it serves no PostgreSQL HA \
+                             primary endpoints"
+                        );
+                    }
                 }
             }
             Ok(())

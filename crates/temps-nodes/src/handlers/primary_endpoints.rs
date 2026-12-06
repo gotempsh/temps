@@ -8,8 +8,11 @@
 //! Node-authenticated (the node's bearer token, as on the heartbeat). The
 //! answer is the workers' view of the control plane's in-memory table, which
 //! the role reconcilers keep current: no database read beyond the token
-//! check. A read, so it is not audited. It carries member addresses and
-//! ports, never credentials.
+//! check. A worker calls it only while it serves the endpoints, so each call
+//! also records that it does: apps get the endpoint in their variables only
+//! while every worker does ([`PrimaryEndpointTable::served_everywhere`]).
+//! Not audited: it changes nothing but that in-memory mark. It carries
+//! member addresses and ports, never credentials.
 
 use std::sync::Arc;
 
@@ -23,7 +26,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_core::crypto::{constant_time_eq, sha256_hex};
 use temps_core::problemdetails::{self, Problem};
-use temps_network::primary_endpoint::{PrimaryEndpoint, PrimaryEndpointTable, Upstream};
+use temps_network::primary_endpoint::{
+    PrimaryEndpoint, PrimaryEndpointTable, Upstream, WorkerEndpoints,
+};
 use tracing::warn;
 use utoipa::{OpenApi, ToSchema};
 
@@ -58,7 +63,23 @@ pub struct PrimaryEndpointResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PrimaryEndpointsResponse {
+    /// `false` until the control plane has started every cluster's
+    /// reconciler since it started: the worker changes nothing meanwhile.
+    pub loaded: bool,
     pub endpoints: Vec<PrimaryEndpointResponse>,
+    /// Clusters whose primary is not known yet: the worker keeps the
+    /// endpoint it has for each.
+    pub pending: Vec<i32>,
+}
+
+impl From<WorkerEndpoints> for PrimaryEndpointsResponse {
+    fn from(view: WorkerEndpoints) -> Self {
+        Self {
+            loaded: view.loaded,
+            endpoints: view.endpoints.into_iter().map(Into::into).collect(),
+            pending: view.pending,
+        }
+    }
 }
 
 impl From<Upstream> for PrimaryUpstreamResponse {
@@ -118,9 +139,8 @@ pub async fn list_primary_endpoints(
             .with_title("Invalid Token")
             .with_detail(format!("Invalid authentication token for node {node_id}")));
     }
-    Ok(Json(PrimaryEndpointsResponse {
-        endpoints: state.table.workers().into_iter().map(Into::into).collect(),
-    }))
+    state.table.worker_serves(node_id);
+    Ok(Json(PrimaryEndpointsResponse::from(state.table.workers())))
 }
 
 #[derive(OpenApi)]
@@ -154,8 +174,15 @@ mod tests {
     }
 
     fn app(nodes: Vec<Vec<temps_entities::nodes::Model>>) -> Router {
+        app_with(nodes, Arc::new(PrimaryEndpointTable::new()))
+    }
+
+    fn app_with(
+        nodes: Vec<Vec<temps_entities::nodes::Model>>,
+        table: Arc<PrimaryEndpointTable>,
+    ) -> Router {
         let db = Arc::new(mock_db().append_query_results(nodes).into_connection());
-        let table = Arc::new(PrimaryEndpointTable::new());
+        table.mark_loaded();
         table.set(
             7,
             ClusterPrimary {
@@ -193,21 +220,49 @@ mod tests {
     async fn a_worker_gets_the_workers_view_in_the_agents_wire_form() {
         let (status, body) = get(app(vec![vec![node(3, "worker-3", TOKEN)]]), 3, Some(TOKEN)).await;
         assert_eq!(status, StatusCode::OK);
-        // The agent reads it as `temps_network`'s own types.
-        #[derive(Deserialize)]
-        struct Wire {
-            endpoints: Vec<PrimaryEndpoint>,
-        }
-        let wire: Wire = serde_json::from_slice(&body).unwrap();
+        // The agent reads it as `temps_network`'s own type.
+        let wire: WorkerEndpoints = serde_json::from_slice(&body).unwrap();
         assert_eq!(
-            wire.endpoints,
-            vec![PrimaryEndpoint {
-                service_id: 7,
-                listen_port: 6040,
-                upstream: Some(upstream("10.0.0.2")),
-            }],
+            wire,
+            WorkerEndpoints {
+                loaded: true,
+                endpoints: vec![PrimaryEndpoint {
+                    service_id: 7,
+                    listen_port: 6040,
+                    upstream: Some(upstream("10.0.0.2")),
+                }],
+                pending: Vec::new(),
+            },
             "the worker dials the member's node address, never the control plane's loopback"
         );
+    }
+
+    #[tokio::test]
+    async fn a_read_marks_the_worker_as_serving_the_endpoints() {
+        let table = Arc::new(PrimaryEndpointTable::new());
+        assert!(!table.served_everywhere(&[3]));
+        let (status, _) = get(
+            app_with(vec![vec![node(3, "worker-3", TOKEN)]], table.clone()),
+            3,
+            Some(TOKEN),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(table.served_everywhere(&[3]));
+        assert!(!table.served_everywhere(&[3, 4]));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_read_marks_nothing() {
+        let table = Arc::new(PrimaryEndpointTable::new());
+        let (status, _) = get(
+            app_with(vec![vec![node(3, "worker-3", TOKEN)]], table.clone()),
+            3,
+            Some("node-4-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!table.served_everywhere(&[3]));
     }
 
     #[tokio::test]

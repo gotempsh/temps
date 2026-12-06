@@ -41,6 +41,7 @@ impl ExternalServiceManager {
         };
         if candidates.is_empty() {
             debug!("No running cluster services found at startup");
+            self.primary_endpoints.mark_loaded();
         } else {
             info!(
                 count = candidates.len(),
@@ -49,6 +50,11 @@ impl ExternalServiceManager {
             for svc in &candidates {
                 self.spawn_role_reconciler(svc.id, svc.name.clone()).await;
             }
+            // Every cluster is now in the endpoint table or pending in it,
+            // so workers may drop one that is neither. Until then (and if
+            // the clusters could not be listed above) they keep the
+            // endpoints they had before this process started.
+            self.primary_endpoints.mark_loaded();
             // Upgrade clusters created before SCRAM auth (and re-converge
             // upgraded ones). Sequential and after the reconcilers are up:
             // a slow or unreachable member delays only this loop.
@@ -161,6 +167,7 @@ impl ExternalServiceManager {
         let shutdown = crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown::new();
         shutdowns.insert(service_id, shutdown.clone());
         drop(shutdowns);
+        primary_endpoints.expect(service_id);
 
         let db = self.db.clone();
         let encryption = self.encryption_service.clone();
