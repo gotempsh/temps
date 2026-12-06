@@ -739,6 +739,22 @@ fn writable_member(state: &str, candidates: &[&str]) -> Option<String> {
     })
 }
 
+/// Whether a monitor `state` read lists every one of `lost` and shows
+/// `survivor` at the failover's `report_lsn` step (reported or assigned),
+/// where it waits for every listed member's LSN.
+fn stalled_on_lost_members(state: &str, lost: &[&str], survivor: &str) -> bool {
+    let rows: Vec<Vec<&str>> = state
+        .lines()
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .filter(|cols| cols.len() >= 7)
+        .collect();
+    let listed = |name: &str| rows.iter().any(|cols| cols[0] == name);
+    let waiting = rows
+        .iter()
+        .any(|cols| cols[0] == survivor && (cols[5] == "report_lsn" || cols[6] == "report_lsn"));
+    lost.iter().all(|name| listed(name)) && waiting
+}
+
 /// Cut `container` off the test network, as its host disappearing does: the
 /// monitor and the other members stop reaching it and it stops reaching
 /// them.
@@ -806,14 +822,33 @@ async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
         eprintln!("failed over to {second} after {:?}", started.elapsed());
 
         // ---- The new primary's host disappears too ----
+        // The survivor reaches the failover's `report_lsn` step and waits
+        // there on the lost registrations, which never report theirs.
         lose_host(&fx, &second).await;
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let stuck = fx.state(&monitor).await;
-        eprintln!("60 s after losing {second} too:\n{stuck}");
-        assert_eq!(
-            writable_member(&stuck, &[&last]),
-            None,
-            "with both lost members still listed the last member is not promoted"
+        let lost_at = Instant::now();
+        let stuck = loop {
+            let state = fx.state(&monitor).await;
+            if stalled_on_lost_members(&state, &[&n1, &second], &last) {
+                break state;
+            }
+            assert!(
+                lost_at.elapsed() < Duration::from_secs(120),
+                "{last} never reached report_lsn with {n1} and {second} still listed:\n{state}"
+            );
+            assert_eq!(
+                writable_member(&state, &[&last]),
+                None,
+                "with both lost members still listed the last member is not promoted:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        eprintln!("{last} waits on the lost members:\n{stuck}");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let still = fx.state(&monitor).await;
+        assert!(
+            stalled_on_lost_members(&still, &[&n1, &second], &last)
+                && writable_member(&still, &[&last]).is_none(),
+            "{last} stays waiting, unpromoted, while the lost members are listed:\n{still}"
         );
 
         // ---- Temps drops the lost members, forced ----

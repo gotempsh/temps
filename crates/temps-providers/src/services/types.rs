@@ -629,8 +629,18 @@ impl ClusterHealthReport {
                 },
             };
         }
+        // A lost standby is not copying anything, whatever it last reported:
+        // `protection` already says to remove and replace it.
+        let row_lost = |m: &ClusterMemberHealth| {
+            crate::services::manager::monitor_lost_member(m)
+                || self
+                    .down_members
+                    .iter()
+                    .any(|down| down.lost && down.is_listed_as(&m.nodename))
+        };
         let cloning: Vec<String> = standbys
             .iter()
+            .filter(|m| !row_lost(m))
             .filter(|m| {
                 matches!(m.reported_state.as_str(), "wait_standby" | "catchingup")
                     || (m.reported_state == "init" && m.goal_state != "init")
@@ -1218,6 +1228,31 @@ mod tests {
             detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-1)"),
             "{detail}"
         );
+    }
+
+    /// A standby lost while it was still copying is not told it is still
+    /// copying: it is told to be removed and replaced.
+    #[test]
+    fn a_lost_standby_is_not_reported_as_still_copying() {
+        let mut silent = cluster_member_health("app-ha-2", "catchingup");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            cluster_member_health("app-ha-1", "wait_primary"),
+            silent,
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-2)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("still copying"), "{detail}");
+
+        // A standby that is copying and not lost keeps the advice.
+        report.members[1].health = 1;
+        report.members[1].seconds_since_report = 1;
+        assert!(report.protection().detail.contains("still copying"));
     }
 
     /// A stopped member the monitor has not heard from in a minute is lost,

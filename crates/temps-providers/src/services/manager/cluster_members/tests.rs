@@ -1410,3 +1410,33 @@ async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
         "{result:?}"
     );
 }
+
+/// After a graceful drop fails, a member is forced off the monitor only
+/// when nothing can serve under its registration any more: its container
+/// known gone, or its node lost. A container that could not be removed
+/// keeps its registration.
+#[test]
+fn a_failed_drop_is_forced_only_once_the_member_cannot_serve() {
+    use super::may_force_drop_after_failed_drop;
+    assert!(may_force_drop_after_failed_drop(true, false));
+    assert!(may_force_drop_after_failed_drop(false, true));
+    assert!(may_force_drop_after_failed_drop(true, true));
+    assert!(!may_force_drop_after_failed_drop(false, false));
+}
+
+/// A local container is gone when Docker removed it or has no such
+/// container; any other failure leaves it possibly running.
+#[test]
+fn a_local_container_is_gone_only_when_removed_or_missing() {
+    use super::local_container_gone;
+    let server_error = |status_code| -> Result<(), bollard::errors::Error> {
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        })
+    };
+    assert!(local_container_gone(&Ok::<(), bollard::errors::Error>(())));
+    assert!(local_container_gone(&server_error(404)));
+    assert!(!local_container_gone(&server_error(409)));
+    assert!(!local_container_gone(&server_error(500)));
+}

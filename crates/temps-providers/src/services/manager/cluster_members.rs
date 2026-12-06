@@ -8,6 +8,7 @@ use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
+use super::lost_members::quorum_left_by_removal;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -1300,9 +1301,15 @@ impl ExternalServiceManager {
         member_id: i32,
         reason: String,
     ) {
-        self.discard_member_container(plan).await;
+        // Forced only once its container is gone: a container still
+        // running could otherwise keep serving while the monitor forgets it.
+        let mode = if self.discard_member_container(plan).await {
+            MonitorDrop::Force
+        } else {
+            MonitorDrop::Graceful
+        };
         if let Err(e) = self
-            .drop_node_from_monitor(plan.service_id, &plan.container_name, MonitorDrop::Force)
+            .drop_node_from_monitor(plan.service_id, &plan.container_name, mode)
             .await
         {
             warn!(
@@ -1319,13 +1326,15 @@ impl ExternalServiceManager {
 
     /// Remove the container (and its data volume) that provisioning created
     /// for a member whose row is gone. Best effort, logged: there is no row
-    /// left to record a failure on.
-    async fn discard_member_container(&self, plan: &AddMemberPlan) {
+    /// left to record a failure on. Whether the container is known gone
+    /// (removed, or already absent).
+    async fn discard_member_container(&self, plan: &AddMemberPlan) -> bool {
         let service_id = plan.service_id;
         if let Some(node_id) = plan.spec.node_id {
-            match self.get_remote_client(node_id).await {
-                Ok(client) => {
-                    if let Err(e) = client.remove_service(&plan.container_name).await {
+            return match self.get_remote_client(node_id).await {
+                Ok(client) => match client.remove_service(&plan.container_name).await {
+                    Ok(_) => true,
+                    Err(e) => {
                         error!(
                             service_id,
                             node_id,
@@ -1333,22 +1342,25 @@ impl ExternalServiceManager {
                             error = %e,
                             "Failed to remove the container of a deleted cluster member on its worker"
                         );
+                        false
                     }
+                },
+                Err(e) => {
+                    error!(
+                        service_id,
+                        node_id,
+                        container = %plan.container_name,
+                        error = %e,
+                        "Could not reach the worker to remove the container of a deleted cluster member"
+                    );
+                    false
                 }
-                Err(e) => error!(
-                    service_id,
-                    node_id,
-                    container = %plan.container_name,
-                    error = %e,
-                    "Could not reach the worker to remove the container of a deleted cluster member"
-                ),
-            }
-            return;
+            };
         }
         let Some(docker) = self.docker.get() else {
-            return;
+            return false;
         };
-        if let Err(e) = docker
+        let removed = docker
             .remove_container(
                 &plan.container_name,
                 Some(bollard::query_parameters::RemoveContainerOptions {
@@ -1356,14 +1368,17 @@ impl ExternalServiceManager {
                     ..Default::default()
                 }),
             )
-            .await
-        {
-            error!(
-                service_id,
-                container = %plan.container_name,
-                error = %e,
-                "Failed to remove the container of a deleted cluster member"
-            );
+            .await;
+        let gone = local_container_gone(&removed);
+        if let Err(e) = removed {
+            if !gone {
+                error!(
+                    service_id,
+                    container = %plan.container_name,
+                    error = %e,
+                    "Failed to remove the container of a deleted cluster member"
+                );
+            }
         }
         let volume_name = format!("{}_data", plan.container_name);
         if let Err(e) = docker
@@ -1380,6 +1395,7 @@ impl ExternalServiceManager {
                 "Failed to remove the data volume of a deleted cluster member"
             );
         }
+        gone
     }
 
     /// Mark the member as failed and stash the error message so the UI
@@ -1606,7 +1622,15 @@ impl ExternalServiceManager {
         // initialize_cluster comment). If the monitor is unreachable we
         // allow the delete, since the operator likely needs an escape
         // hatch in that exact scenario.
-        let standing = self.member_standing(&service, &member).await?;
+        let all_members = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?;
+        let standings = self.cluster_standings(&service, &all_members).await?;
+        let standing = match standings.get(&member.id) {
+            Some(standing) => *standing,
+            None => self.member_standing(&service, &member).await?,
+        };
         if standing.live_primary {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
@@ -1620,25 +1644,24 @@ impl ExternalServiceManager {
 
         // Quorum check: pg_auto_failover needs at least 2 data members
         // (one primary + one replica) to keep HA. Removing this member
-        // must not leave fewer than 2. A lost member provides none of that
-        // any more, so its removal is never refused for it: it is what lets
-        // the remaining members elect a primary (F-ha-11).
-        let all_members = service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .all(self.db.as_ref())
-            .await?;
-        let data_member_count = all_members
+        // must not leave fewer than 2 that still count: a lost member, or
+        // one the monitor no longer lists, provides none of that, so it
+        // neither counts for the others nor is refused for itself. Removing
+        // a lost one is what lets the remaining members elect a primary
+        // (F-ha-11).
+        let others = standings
             .iter()
-            .filter(|m| !is_role_monitor(&m.role))
-            .count();
-        if data_member_count <= 2 && !standing.lost {
+            .filter(|(id, _)| **id != member.id)
+            .map(|(_, standing)| *standing);
+        if let Some(left) = quorum_left_by_removal(&standing, others) {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
-                    "Refusing to remove member: cluster has only {} data member(s); \
-                     removing this one would drop the cluster below the 2-member \
+                    "Refusing to remove member: only {} other data member(s) of the cluster \
+                     still protect it (lost members and members the monitor no longer lists do \
+                     not); removing this one would drop the cluster below the 2-member \
                      quorum required for HA. Add a replica first, then remove.",
-                    data_member_count
+                    left
                 ),
             });
         }
@@ -1676,7 +1699,8 @@ impl ExternalServiceManager {
             .drop_member_from_monitor(service_id, &primary_name, &legacy_name, first_mode)
             .await;
 
-        // 2. Stop and remove the container.
+        // 2. Stop and remove the container, noting whether it is known gone.
+        let mut container_gone = false;
         if let Some(node_id) = member.node_id {
             // Remote: dispatch to the worker's agent.
             match self.get_remote_client(node_id).await {
@@ -1693,6 +1717,8 @@ impl ExternalServiceManager {
                             error = %e,
                             "Failed to remove remote cluster member container; continuing with row + DNS cleanup"
                         );
+                    } else {
+                        container_gone = true;
                     }
                 }
                 Err(e) => {
@@ -1707,7 +1733,7 @@ impl ExternalServiceManager {
             }
         } else if let Some(docker) = self.docker.get() {
             // Local container.
-            if let Err(e) = docker
+            let removal = docker
                 .remove_container(
                     &member.container_name,
                     Some(bollard::query_parameters::RemoveContainerOptions {
@@ -1715,8 +1741,9 @@ impl ExternalServiceManager {
                         ..Default::default()
                     }),
                 )
-                .await
-            {
+                .await;
+            container_gone = local_container_gone(&removal);
+            if let (Err(e), false) = (removal, container_gone) {
                 warn!(
                     service_id,
                     member_id,
@@ -1756,33 +1783,48 @@ impl ExternalServiceManager {
         }
 
         // A graceful drop that failed (the member did not confirm in time):
-        // its container is gone now, so nothing can confirm it any more.
-        if let Err(e) = drop_result {
-            warn!(
-                service_id,
-                member_id,
-                error = %e,
-                "The member did not confirm its drop from the pg_auto_failover monitor; \
-                 forcing it now that its container is gone"
-            );
-            if let Err(e) = self
-                .drop_member_from_monitor(
-                    service_id,
-                    &primary_name,
-                    &legacy_name,
-                    MonitorDrop::Force,
-                )
-                .await
-            {
+        // once its container is gone, or its node lost, nothing can confirm
+        // it any more, so it is forced. With the container possibly still
+        // running, the registration stays rather than the monitor forgetting
+        // a member that may still serve.
+        if let Err(e) = &drop_result {
+            if !may_force_drop_after_failed_drop(container_gone, standing.lost) {
                 warn!(
                     service_id,
                     member_id,
-                    primary_name = %primary_name,
-                    legacy_name = %legacy_name,
+                    container = %member.container_name,
                     error = %e,
-                    "Failed to drop node from pg_auto_failover monitor; cluster may need \
-                     manual `pg_autoctl drop node --force` after cleanup"
+                    "The member did not confirm its drop from the pg_auto_failover monitor and \
+                     its container could not be confirmed removed; leaving it registered. \
+                     Remove the container, then run `pg_autoctl drop node --force` on the monitor"
                 );
+            } else {
+                warn!(
+                    service_id,
+                    member_id,
+                    error = %e,
+                    "The member did not confirm its drop from the pg_auto_failover monitor; \
+                     forcing it now that it can no longer confirm"
+                );
+                if let Err(e) = self
+                    .drop_member_from_monitor(
+                        service_id,
+                        &primary_name,
+                        &legacy_name,
+                        MonitorDrop::Force,
+                    )
+                    .await
+                {
+                    warn!(
+                        service_id,
+                        member_id,
+                        primary_name = %primary_name,
+                        legacy_name = %legacy_name,
+                        error = %e,
+                        "Failed to drop node from pg_auto_failover monitor; cluster may need \
+                         manual `pg_autoctl drop node --force` after cleanup"
+                    );
+                }
             }
         }
 
@@ -2133,6 +2175,26 @@ where
         // Listed under neither name: nothing is left to drop.
         (Ok(_), Ok(MonitorDropOutcome::Absent)) => Ok(()),
     }
+}
+
+/// Whether removing a local container left it gone: removed, or Docker
+/// reports no such container.
+fn local_container_gone<T>(removal: &Result<T, bollard::errors::Error>) -> bool {
+    match removal {
+        Ok(_) => true,
+        Err(bollard::errors::Error::DockerResponseServerError { status_code, .. }) => {
+            *status_code == 404
+        }
+        Err(_) => false,
+    }
+}
+
+/// After a graceful drop failed, whether a member may be dropped with
+/// `--force`: only once nothing can serve under its registration, its
+/// container known gone or its node lost. Otherwise the registration stays,
+/// so a container that is still running is never forgotten by the monitor.
+pub(super) fn may_force_drop_after_failed_drop(container_gone: bool, member_lost: bool) -> bool {
+    container_gone || member_lost
 }
 
 /// One data member's row as the monitor last recorded it.

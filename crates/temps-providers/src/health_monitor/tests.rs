@@ -698,12 +698,13 @@ fn lost_member() -> crate::services::LostClusterMember {
     }
 }
 
-/// A member dropped from the monitor raises a critical alarm on the service
-/// that names it, its node, and what restores the redundancy.
+/// A lost member raises a critical alarm on the service that names it, its
+/// node and what restores the redundancy, and claims no drop outcome: that
+/// is retried every check and reported in the health verdict.
 #[test]
-fn a_dropped_lost_member_raises_a_critical_service_alarm() {
+fn a_lost_member_raises_a_critical_service_alarm() {
     let service = running_service();
-    let request = member_lost_alarm(&service, Some(9), &lost_member(), None);
+    let request = member_lost_alarm(&service, Some(9), &lost_member());
 
     assert_eq!(request.alarm_type, AlarmType::ClusterMemberLost);
     assert_eq!(request.severity, AlarmSeverity::Critical);
@@ -720,47 +721,48 @@ fn a_dropped_lost_member_raises_a_critical_service_alarm() {
         "{}",
         request.message
     );
+    assert!(
+        !request.message.contains("dropped it"),
+        "{}",
+        request.message
+    );
+    assert!(
+        !request.message.contains("could not drop"),
+        "{}",
+        request.message
+    );
     let metadata = request.metadata.expect("the alarm carries its member");
     assert_eq!(metadata["member_id"], 12);
-    assert_eq!(metadata["dropped_from_monitor"], true);
 }
 
-/// A member that could not be dropped is still listed: the alarm says the
-/// drop failed and why, and that it is retried, rather than claiming the
-/// drop happened.
+/// A drop that failed this check degrades the verdict and says which member
+/// and why; a check with no failed drop leaves the verdict alone, so a drop
+/// that succeeds later clears it.
 #[test]
-fn a_lost_member_that_could_not_be_dropped_says_the_drop_failed() {
-    let service = running_service();
-    let request = member_lost_alarm(
-        &service,
-        None,
-        &lost_member(),
-        Some("monitor container is not running"),
-    );
+fn a_failed_drop_degrades_the_verdict_until_it_succeeds() {
+    let failed = [FailedDrop {
+        member: "postgres-orders-1".to_string(),
+        error: "pg_autoctl drop node did not finish within 30s".to_string(),
+    }];
+    let (status, message) = with_failed_drops(HealthProbeStatus::Operational, None, &failed);
+    assert_eq!(status, HealthProbeStatus::Degraded);
+    let message = message.expect("it explains itself");
+    assert!(message.contains("postgres-orders-1"), "{message}");
+    assert!(message.contains("did not finish within 30s"), "{message}");
 
-    assert_eq!(request.severity, AlarmSeverity::Critical);
-    assert!(
-        request.message.contains("could not drop it"),
-        "{}",
-        request.message
+    // Down stays down, and the probe's own message is kept.
+    let (status, message) = with_failed_drops(
+        HealthProbeStatus::Down,
+        Some("Cluster has no leader".to_string()),
+        &failed,
     );
-    assert!(
-        request.message.contains("monitor container is not running"),
-        "{}",
-        request.message
+    assert_eq!(status, HealthProbeStatus::Down);
+    assert!(message.is_some_and(|m| m.ends_with("Cluster has no leader")));
+
+    assert_eq!(
+        with_failed_drops(HealthProbeStatus::Operational, None, &[]),
+        (HealthProbeStatus::Operational, None)
     );
-    assert!(
-        request.message.contains("retries on every health check"),
-        "{}",
-        request.message
-    );
-    assert!(
-        !request.message.contains("Temps dropped it"),
-        "{}",
-        request.message
-    );
-    let metadata = request.metadata.expect("the alarm carries its member");
-    assert_eq!(metadata["dropped_from_monitor"], false);
 }
 
 /// A cluster that went down and is now failing over still has no writer:
@@ -786,4 +788,37 @@ fn a_failover_without_a_writer_does_not_end_the_outage() {
         HealthProbeStatus::Degraded,
         Some("Cluster is unprotected: node-2 (catchingup).")
     ));
+}
+
+/// The verdict is written only over the failure count the check read, so a
+/// slower check never overwrites a newer one (a recovery with a stale count
+/// would hide the next outage's alert).
+#[test]
+fn a_check_writes_its_verdict_only_over_the_count_it_read() {
+    use sea_orm::QueryTrait;
+    let sql = health_verdict_update(
+        42,
+        3,
+        HealthVerdict {
+            status: HealthProbeStatus::Degraded,
+            checked_at: Utc::now(),
+            error_message: Some("Failover in progress".to_string()),
+            consecutive_failures: 3,
+            metadata: None,
+        },
+    )
+    .build(sea_orm::DatabaseBackend::Postgres)
+    .to_string();
+    assert!(sql.starts_with("UPDATE \"external_services\""), "{sql}");
+    assert!(sql.contains("\"id\" = 42"), "{sql}");
+    assert!(
+        sql.contains("\"consecutive_health_failures\" = 3 AND")
+            || sql.ends_with("\"consecutive_health_failures\" = 3"),
+        "guarded by the count the check read: {sql}"
+    );
+    assert!(sql.contains("\"health_status\" = 'degraded'"), "{sql}");
+    assert!(
+        !sql.contains("health_metadata"),
+        "untouched without WAL data: {sql}"
+    );
 }

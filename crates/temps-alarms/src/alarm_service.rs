@@ -1118,6 +1118,31 @@ impl AlarmService {
         Ok(open > 0)
     }
 
+    /// Whether a firing or acknowledged cluster-member-lost alarm is open
+    /// for member `member_id` of service `service_id`, so a lost member is
+    /// alarmed once while it stays lost, and again after a failed write.
+    pub async fn has_open_cluster_member_alarm(
+        &self,
+        service_id: i32,
+        member_id: i32,
+    ) -> Result<bool, AlarmError> {
+        use sea_orm::PaginatorTrait;
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(AlarmType::ClusterMemberLost.as_str()))
+            .filter(alarms::Column::ServiceId.eq(service_id))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "metadata->>'member_id' = $1",
+                [member_id.to_string()],
+            ))
+            .count(self.db.as_ref())
+            .await?;
+        Ok(open > 0)
+    }
+
     /// Resolve one node's open alarms of `alarm_type`, leaving other nodes' alone.
     /// Acknowledged ones count: left open, one would outlive the outage it was about
     /// and stand in for the node's next one. Node alarms carry the node as
@@ -3835,6 +3860,39 @@ mod tests {
         let sql = format!("{log:?}");
         assert!(sql.contains("\"9\""), "{sql}");
         assert!(sql.contains("dns_sync_stale"), "{sql}");
+        assert!(sql.contains("acknowledged"), "{sql}");
+    }
+
+    /// The open-alarm lookup is bound to the service and the member.
+    #[tokio::test]
+    async fn an_open_cluster_member_alarm_is_found_for_that_member_only() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(0)),
+            }]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        assert!(!service
+            .has_open_cluster_member_alarm(31, 412)
+            .await
+            .unwrap());
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("cluster_member_lost"), "{sql}");
+        assert!(sql.contains("metadata->>'member_id'"), "{sql}");
+        assert!(sql.contains("\"412\""), "bound to this member: {sql}");
+        assert!(
+            sql.contains("Int(Some(31))"),
+            "bound to this service: {sql}"
+        );
         assert!(sql.contains("acknowledged"), "{sql}");
     }
 
