@@ -82,6 +82,23 @@ pub(crate) fn require_sandbox_write(
     sandbox_permission_guard(auth, Permission::SandboxesWrite, Permission::ProjectsWrite)
 }
 
+/// Who is calling, as the sandbox service sees it: a signed-in user, who
+/// reaches their own sandboxes and the workspaces shared with them through
+/// an explicit grant on the workspace's project (confined to the project of
+/// a project-scoped API key), or a deployment token, which reaches no
+/// sandbox. A principal without a user is treated like a deployment token.
+pub(crate) fn sandbox_caller(auth: &temps_auth::context::AuthContext) -> SandboxCaller {
+    match auth.user_id_opt() {
+        Some(user_id) if !auth.is_deployment_token() => SandboxCaller::User {
+            user_id,
+            credential_project: auth.project_id(),
+        },
+        _ => SandboxCaller::DeploymentToken {
+            project_id: auth.project_id(),
+        },
+    }
+}
+
 pub(crate) fn sandbox_permission_guard(
     auth: &temps_auth::context::AuthContext,
     primary: Permission,
@@ -108,7 +125,8 @@ use crate::services::exec::{ExecOptions, ExecResult};
 use crate::services::fs::StatInfo;
 use crate::services::job_tracker::{JobState, JobStatus};
 use crate::services::sandbox_service::{
-    CreateSandboxRequest, SandboxLifecycle, SandboxSource, SandboxSummary,
+    AccessibleSandbox, CreateSandboxRequest, SandboxAccess, SandboxAction, SandboxCaller,
+    SandboxLifecycle, SandboxSource, SandboxSummary,
 };
 
 // ── Error → Problem conversion ──────────────────────────────────────────────
@@ -119,6 +137,16 @@ impl From<SandboxError> for Problem {
             SandboxError::NotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Sandbox Not Found")
                 .with_detail(error.to_string()),
+            SandboxError::ActionNotGranted { .. } => problemdetails::new(StatusCode::FORBIDDEN)
+                .with_type("https://temps.sh/probs/sandbox-action-not-granted")
+                .with_title("Workspace Action Not Granted")
+                .with_detail(error.to_string()),
+            SandboxError::AccessCheckFailed { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_type("https://temps.sh/probs/project-access-check-failed")
+                    .with_title("Sandbox Access Check Failed")
+                    .with_detail(error.to_string())
+            }
             SandboxError::VmNotRunning { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_type("https://temps.sh/probs/sandbox-vm-not-running")
                 .with_title("Sandbox VM Not Running")
@@ -921,6 +949,36 @@ pub struct SandboxInner {
     /// out because the retention setting or its start could not be read; in
     /// that case `null` does not mean the sandbox is kept.
     pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The Temps user who created the sandbox (temps-native). A workspace
+    /// shared through its project shows its creator here, not the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<i32>,
+    /// How the caller reaches the sandbox (temps-native). Present on
+    /// `GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<SandboxAccessResponse>,
+}
+
+/// How the caller reaches a sandbox.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SandboxAccessResponse {
+    /// `false` for the sandbox's creator. `true` when the caller is someone
+    /// else who reaches this workspace through a team grant on its project.
+    pub shared: bool,
+    /// What the caller may do: `read` (see it, read files, logs and preview
+    /// links), `write` (write files, pause, resume, restart, extend, snapshot),
+    /// `exec` (run commands, open a terminal) and `manage` (destroy it).
+    /// The creator holds all four.
+    pub actions: Vec<SandboxAction>,
+}
+
+impl From<SandboxAccess> for SandboxAccessResponse {
+    fn from(access: SandboxAccess) -> Self {
+        Self {
+            shared: access.shared,
+            actions: access.allowed,
+        }
+    }
 }
 
 /// `@vercel/sandbox` wraps every single-sandbox response as
@@ -942,6 +1000,12 @@ impl SandboxResponse {
         template: String,
         parts: &crate::services::preview_urls::PreviewUrlParts,
     ) -> Self {
+        let mut s = s;
+        // The preview password hint is part of a credential the creator set;
+        // someone the workspace is shared with does not see it.
+        if s.access.as_ref().is_some_and(|access| access.shared) {
+            s.preview_password_hint = None;
+        }
         let created_ms = s.created_at.timestamp_millis();
         let expires_ms = s.expires_at.timestamp_millis();
         let timeout_ms = (expires_ms - created_ms).max(0) as u64;
@@ -992,6 +1056,8 @@ impl SandboxResponse {
                 egress_policy: s.egress_policy,
                 egress_recording: s.egress_recording,
                 retention_destroys_at: s.retention_destroys_at,
+                owner_user_id: s.owner_user_id,
+                access: s.access.map(SandboxAccessResponse::from),
             },
             routes,
         }
@@ -1340,6 +1406,22 @@ async fn build_response(
     SandboxResponse::with_template(summary, template, &parts)
 }
 
+/// [`build_response`] for a sandbox resolved for a caller, carrying how
+/// they reach it.
+async fn build_accessible_response(
+    state: &Arc<SandboxAppState>,
+    found: AccessibleSandbox,
+) -> SandboxResponse {
+    let parts = state.sandbox_service.preview_parts().await;
+    let template = parts.host_template(&found.row.public_id);
+    let mut summary = SandboxSummary::from(&found.row);
+    summary.access = Some(found.access);
+    let mut summary = [summary];
+    state.sandbox_service.fill_node_names(&mut summary).await;
+    let [summary] = summary;
+    SandboxResponse::with_template(summary, template, &parts)
+}
+
 /// Batched variant of `build_response` for list endpoints that return
 /// `SandboxSummary` already — computes preview parts once per page
 /// instead of per-row.
@@ -1494,7 +1576,7 @@ pub async fn list_sandboxes(
     let (items, total) = state
         .sandbox_service
         .list_for_user(
-            auth.user_id(),
+            sandbox_caller(&auth),
             Some(page),
             Some(page_size),
             lifecycle,
@@ -1563,7 +1645,7 @@ pub async fn list_events(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let rows = state
         .sandbox_service
-        .list_events(&id, auth.user_id(), q.limit.unwrap_or(100))
+        .list_events(&id, sandbox_caller(&auth), q.limit.unwrap_or(100))
         .await?;
     let events = rows
         .into_iter()
@@ -1770,11 +1852,11 @@ pub async fn get_sandbox(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
-    let row = state
+    let found = state
         .sandbox_service
-        .find_by_public_id(&id, auth.user_id())
+        .find_accessible(&id, sandbox_caller(&auth), SandboxAction::Read)
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(build_accessible_response(&state, found).await))
 }
 
 #[utoipa::path(
@@ -1797,7 +1879,7 @@ pub async fn stop_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .destroy_sandbox(&id, auth.user_id())
+        .destroy_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1822,7 +1904,7 @@ pub async fn destroy_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .destroy_sandbox(&id, auth.user_id())
+        .destroy_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1850,7 +1932,7 @@ pub async fn extend_timeout(
         .sandbox_service
         .extend_timeout(
             &id,
-            auth.user_id(),
+            sandbox_caller(&auth),
             body.resolve_secs().ok_or_else(|| {
                 Problem::from(SandboxError::Validation {
                     message: "either extra_secs or duration must be provided".to_string(),
@@ -1880,7 +1962,7 @@ pub async fn pause_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .pause_sandbox(&id, auth.user_id())
+        .pause_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(Json(build_response(&state, row).await))
 }
@@ -1904,7 +1986,7 @@ pub async fn resume_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .resume_sandbox(&id, auth.user_id())
+        .resume_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(Json(build_response(&state, row).await))
 }
@@ -1928,7 +2010,7 @@ pub async fn restart_sandbox(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     let row = state
         .sandbox_service
-        .restart_sandbox(&id, auth.user_id())
+        .restart_sandbox(&id, sandbox_caller(&auth))
         .await?;
     Ok(Json(build_response(&state, row).await))
 }
@@ -1988,7 +2070,7 @@ pub async fn exec(
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let result = state
         .sandbox_service
-        .exec(&id, auth.user_id(), body.into())
+        .exec(&id, sandbox_caller(&auth), body.into())
         .await?;
     Ok(Json(ExecResponse::from(result)))
 }
@@ -2013,7 +2095,7 @@ pub async fn exec_detached(
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let job_id = state
         .sandbox_service
-        .exec_detached(&id, auth.user_id(), body.into())
+        .exec_detached(&id, sandbox_caller(&auth), body.into())
         .await?;
     Ok((StatusCode::ACCEPTED, Json(ExecDetachedResponse { job_id })))
 }
@@ -2036,7 +2118,7 @@ pub async fn list_jobs(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let items = state
         .sandbox_service
-        .list_jobs(&id, auth.user_id())
+        .list_jobs(&id, sandbox_caller(&auth))
         .await?
         .into_iter()
         .map(JobSummaryResponse::from)
@@ -2062,7 +2144,7 @@ pub async fn job_status(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let state_snapshot = state
         .sandbox_service
-        .job_status(&id, auth.user_id(), &job_id)
+        .job_status(&id, sandbox_caller(&auth), &job_id)
         .await?;
     Ok(Json(JobStatusResponse::from(state_snapshot)))
 }
@@ -2095,7 +2177,7 @@ pub async fn job_logs(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let rx = state
         .sandbox_service
-        .subscribe_job_logs(&id, auth.user_id(), &job_id)
+        .subscribe_job_logs(&id, sandbox_caller(&auth), &job_id)
         .await?;
 
     // `BroadcastStream` maps `RecvError::Lagged` → an error yielded on the
@@ -2162,7 +2244,7 @@ pub async fn kill_job(
     let Json(body) = body.unwrap_or(Json(KillJobBody::default()));
     state
         .sandbox_service
-        .kill_job(&id, auth.user_id(), &job_id, body.force)
+        .kill_job(&id, sandbox_caller(&auth), &job_id, body.force)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2276,10 +2358,10 @@ fn split_cmd_display(s: &str) -> (String, Vec<String>) {
 async fn fetch_cmd_summary(
     state: &Arc<SandboxAppState>,
     sandbox_id: &str,
-    user_id: i32,
+    caller: SandboxCaller,
     cmd_id: &str,
 ) -> Result<crate::services::job_tracker::JobSummary, SandboxError> {
-    let summaries = state.sandbox_service.list_jobs(sandbox_id, user_id).await?;
+    let summaries = state.sandbox_service.list_jobs(sandbox_id, caller).await?;
     summaries
         .into_iter()
         .find(|s| s.id == cmd_id)
@@ -2317,13 +2399,13 @@ pub async fn cmd(
 
     let wait = body.wait;
     let options = body.into_exec_options();
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
     let cmd_id = state
         .sandbox_service
-        .exec_detached(&id, user_id, options)
+        .exec_detached(&id, caller, options)
         .await?;
-    let started = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+    let started = fetch_cmd_summary(&state, &id, caller, &cmd_id).await?;
 
     if !wait {
         let env = CmdResponse {
@@ -2366,7 +2448,7 @@ pub async fn cmd(
 
             let summaries = match state_for_poll
                 .sandbox_service
-                .list_jobs(&sandbox_id, user_id)
+                .list_jobs(&sandbox_id, caller)
                 .await
             {
                 Ok(s) => s,
@@ -2433,11 +2515,11 @@ pub async fn get_cmd(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
 
     let wait = matches!(q.wait.as_deref(), Some("true") | Some("1"));
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
     let mut delay_ms = 50u64;
     loop {
-        let summary = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+        let summary = fetch_cmd_summary(&state, &id, caller, &cmd_id).await?;
         if !wait || !matches!(summary.status, JobStatus::Running) {
             return Ok(Json(CmdResponse {
                 command: CmdInner::from_summary(id, summary),
@@ -2471,7 +2553,7 @@ pub async fn cmd_logs(
 
     let rx = state
         .sandbox_service
-        .subscribe_job_logs(&id, auth.user_id(), &cmd_id)
+        .subscribe_job_logs(&id, sandbox_caller(&auth), &cmd_id)
         .await?;
 
     let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
@@ -2548,15 +2630,15 @@ pub async fn cmd_kill(
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesExec, Permission::ProjectsWrite)?;
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
-    let user_id = auth.user_id();
+    let caller = sandbox_caller(&auth);
 
     // Snapshot before killing — `kill_job` removes the job from the
     // tracker, so we'd lose the summary otherwise.
-    let summary = fetch_cmd_summary(&state, &id, user_id, &cmd_id).await?;
+    let summary = fetch_cmd_summary(&state, &id, caller, &cmd_id).await?;
 
     state
         .sandbox_service
-        .kill_job(&id, user_id, &cmd_id, force)
+        .kill_job(&id, caller, &cmd_id, force)
         .await?;
 
     Ok(Json(CmdResponse {
@@ -2587,7 +2669,7 @@ pub async fn read_file(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let bytes = state
         .sandbox_service
-        .fs_read(&id, auth.user_id(), &q.path)
+        .fs_read(&id, sandbox_caller(&auth), &q.path)
         .await?;
     let size = bytes.len() as u64;
     Ok(Json(ReadFileResponse {
@@ -2653,12 +2735,12 @@ pub async fn write_file(
                 message: format!("failed to decode gzipped tar body: {}", e),
             })
         })?;
-        let user_id = auth.user_id();
+        let caller = sandbox_caller(&auth);
         for entry in entries {
             let abs_path = resolve_extract_path(&cwd, &entry.name);
             state
                 .sandbox_service
-                .fs_write(&id, user_id, &abs_path, &entry.content, entry.mode)
+                .fs_write(&id, caller, &abs_path, &entry.content, entry.mode)
                 .await?;
         }
         return Ok(StatusCode::OK);
@@ -2681,7 +2763,13 @@ pub async fn write_file(
         let mode = body_parsed.mode.unwrap_or(0o644);
         state
             .sandbox_service
-            .fs_write(&id, auth.user_id(), &body_parsed.path, &contents, mode)
+            .fs_write(
+                &id,
+                sandbox_caller(&auth),
+                &body_parsed.path,
+                &contents,
+                mode,
+            )
             .await?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -2866,7 +2954,7 @@ pub async fn write_files(
     }
     let written = state
         .sandbox_service
-        .fs_write_batch(&id, auth.user_id(), entries)
+        .fs_write_batch(&id, sandbox_caller(&auth), entries)
         .await?;
     Ok(Json(WriteFilesResponse { written }))
 }
@@ -2891,7 +2979,7 @@ pub async fn stat_path(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let info = state
         .sandbox_service
-        .fs_stat(&id, auth.user_id(), &q.path)
+        .fs_stat(&id, sandbox_caller(&auth), &q.path)
         .await?;
     Ok(Json(StatResponse::from(info)))
 }
@@ -2922,7 +3010,7 @@ pub async fn list_dir(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let listing = state
         .sandbox_service
-        .fs_list(&id, auth.user_id(), &q.path, q.page, q.page_size)
+        .fs_list(&id, sandbox_caller(&auth), &q.path, q.page, q.page_size)
         .await?;
     Ok(Json(DirectoryListingResponse::from(listing)))
 }
@@ -2947,7 +3035,7 @@ pub async fn mkdir(
     sandbox_permission_guard(&auth, Permission::SandboxesWrite, Permission::ProjectsWrite)?;
     state
         .sandbox_service
-        .fs_mkdir(&id, auth.user_id(), &body.path)
+        .fs_mkdir(&id, sandbox_caller(&auth), &body.path)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2975,7 +3063,7 @@ pub async fn domain(
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let url = state
         .sandbox_service
-        .domain(&id, auth.user_id(), q.port)
+        .domain(&id, sandbox_caller(&auth), q.port)
         .await?;
     Ok(Json(SandboxDomainResponse { url }))
 }
@@ -3209,7 +3297,7 @@ pub async fn create_preview_link(
         .sandbox_service
         .preview_share_link(
             &id,
-            auth.user_id(),
+            sandbox_caller(&auth),
             body.port,
             body.path.as_deref().unwrap_or("/"),
             ttl,
@@ -3673,6 +3761,8 @@ mod tests {
             egress_recording: false,
             retention_counted_from: None,
             retention_destroys_at: None,
+            owner_user_id: None,
+            access: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3712,6 +3802,8 @@ mod tests {
             egress_recording: false,
             retention_counted_from: None,
             retention_destroys_at: None,
+            owner_user_id: None,
+            access: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -4073,6 +4165,180 @@ mod tests {
             .oneshot(request()?)
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    /// A teams checker for the shared-workspace handler tests: project 3 has
+    /// grants, and user 2 holds a viewer's permissions there.
+    struct ViewerOnProjectThree;
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for ViewerOnProjectThree {
+        async fn user_can_access_project(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(project_id == 3 && user_id == 2)
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(match (project_id, user_id) {
+                (3, 2) => Some(vec!["projects:read".into(), "sandboxes:read".into()]),
+                (3, _) => Some(Vec::new()),
+                _ => None,
+            })
+        }
+    }
+
+    /// A workspace of user 1 attached to project 3, with a preview password.
+    fn shared_workspace_row(id: &str) -> temps_entities::sandboxes::Model {
+        let now = Utc::now();
+        temps_entities::sandboxes::Model {
+            id: 42,
+            node_id: None,
+            public_id: id.to_string(),
+            user_id: Some(test_user().id),
+            agent_run_id: None,
+            name: "shared-app".to_string(),
+            status: "running".to_string(),
+            image: None,
+            work_dir: "/workspace".to_string(),
+            timeout_secs: 3000,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: Some("hash".to_string()),
+            preview_password_hint: Some("abcd".to_string()),
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "workspace".to_string(),
+            project_id: Some(3),
+            source_repo_url: None,
+        }
+    }
+
+    /// [`sandbox_router`] whose service asks [`ViewerOnProjectThree`] about
+    /// shared workspaces, authenticated as `auth`.
+    fn shared_router(db: sea_orm::DatabaseConnection, auth: AuthContext) -> axum::Router {
+        let service = Arc::new(
+            crate::services::sandbox_service::tests::preview_test_service_with_db(Arc::new(db)),
+        );
+        service.set_project_access(Arc::new(ViewerOnProjectThree));
+        let image_preparation =
+            crate::services::sandbox_service::tests::image_preparation_for(&service);
+        let state = Arc::new(SandboxAppState {
+            sandbox_service: service,
+            snapshot_service: None,
+            project_access_checker: Some(Arc::new(ViewerOnProjectThree)),
+            audit_service: None,
+            sensitive_action_authorizer: Arc::new(AllowAll),
+            image_preparation,
+        });
+        crate::handlers::configure_routes()
+            .with_state(state)
+            .layer(axum::Extension(auth))
+    }
+
+    /// A project member reads someone else's workspace over HTTP, marked as
+    /// shared, but a viewer's grant does not let them run commands or
+    /// destroy it; a user without a grant and a deployment token get
+    /// nothing.
+    #[tokio::test]
+    async fn a_project_viewer_reads_a_shared_workspace_but_cannot_exec_or_destroy(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000b2";
+        let mut viewer = test_user();
+        viewer.id = 2;
+        let viewer_session = || AuthContext::new_session(viewer.clone(), Role::User);
+        let with_row = || {
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![shared_workspace_row(ID)]])
+                .into_connection()
+        };
+        let get = || {
+            axum::http::Request::builder()
+                .uri(format!("/v1/sandboxes/{ID}"))
+                .body(axum::body::Body::empty())
+        };
+
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(get()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["sandbox"]["owner_user_id"], test_user().id);
+        assert_eq!(body["sandbox"]["access"]["shared"], true);
+        assert_eq!(
+            body["sandbox"]["access"]["actions"],
+            serde_json::json!(["read"])
+        );
+        assert!(
+            body["sandbox"].get("preview_password_hint").is_none(),
+            "the creator's password hint is not shown to others: {body}"
+        );
+
+        let exec = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{ID}/exec"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"cmd":["ls"]}"#))?;
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(exec)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let problem: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/sandbox-action-not-granted"
+        );
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("sandboxes:exec")),
+            "{problem}"
+        );
+
+        let destroy = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sandboxes/{ID}/destroy"))
+            .body(axum::body::Body::empty())?;
+        let response = shared_router(with_row(), viewer_session())
+            .oneshot(destroy)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Someone without a grant on the project: not found, as for any
+        // sandbox that is not theirs.
+        let mut outsider = test_user();
+        outsider.id = 5;
+        let response = shared_router(with_row(), AuthContext::new_session(outsider, Role::User))
+            .oneshot(get()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // A deployment token of the workspace's own project.
+        let token = AuthContext::new_deployment_token(
+            3,
+            None,
+            None,
+            9,
+            "ci".into(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+        let response = shared_router(with_row(), token).oneshot(get()?).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         Ok(())
     }
 

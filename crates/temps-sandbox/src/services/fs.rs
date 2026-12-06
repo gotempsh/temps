@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use crate::error::SandboxError;
-use crate::services::sandbox_service::SandboxService;
+use crate::services::sandbox_service::{SandboxAction, SandboxCaller, SandboxService};
 
 /// Output of `stat`. Minimal on purpose — open-agents only checks
 /// existence + file vs. directory.
@@ -135,11 +135,13 @@ impl SandboxService {
     pub async fn fs_read(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
     ) -> Result<Vec<u8>, SandboxError> {
         validate_absolute(path, "read")?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Read)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -161,12 +163,14 @@ impl SandboxService {
     pub async fn fs_read_bounded(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
         max_bytes: u64,
     ) -> Result<Vec<u8>, SandboxError> {
         validate_absolute(path, "read")?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Read)
+            .await?;
         let handle = self.live_handle(&row).await?;
         self.touch(internal_id, row.timeout_secs).await;
         let bytes = self
@@ -184,13 +188,15 @@ impl SandboxService {
     pub async fn fs_write(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
         contents: &[u8],
         mode: u32,
     ) -> Result<(), SandboxError> {
         validate_absolute(path, "write")?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Write)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -208,11 +214,13 @@ impl SandboxService {
     pub async fn fs_stat(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
     ) -> Result<StatInfo, SandboxError> {
         validate_absolute(path, "stat")?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Read)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -291,14 +299,16 @@ impl SandboxService {
     pub async fn fs_list(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
         page: Option<usize>,
         page_size: Option<usize>,
     ) -> Result<DirListing, SandboxError> {
         validate_absolute(path, "list")?;
         let (page, page_size) = list_page_bounds(page, page_size);
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Read)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -354,7 +364,7 @@ impl SandboxService {
     pub async fn fs_write_batch(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         files: Vec<BatchWriteEntry>,
     ) -> Result<usize, SandboxError> {
         for entry in &files {
@@ -363,7 +373,9 @@ impl SandboxService {
         if files.is_empty() {
             return Ok(0);
         }
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Write)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -387,11 +399,13 @@ impl SandboxService {
     pub async fn fs_mkdir(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         path: &str,
     ) -> Result<(), SandboxError> {
         validate_absolute(path, "mkdir")?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Write)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
