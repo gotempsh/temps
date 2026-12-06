@@ -1668,6 +1668,23 @@ impl AlarmService {
             }
         }
 
+        // Each lost member of a cluster gets its own bucket: members lost in
+        // the same sweep are dropped from the monitor at once, and a later
+        // sweep no longer sees them, so a suppressed alarm would never fire.
+        if request.alarm_type == AlarmType::ClusterMemberLost {
+            let member_id = request
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("member_id"))
+                .and_then(|id| id.as_i64());
+            if let Some(id) = member_id {
+                query = query.filter(sea_orm::sea_query::Expr::cust_with_values(
+                    "metadata->>'member_id' = $1",
+                    [id.to_string()],
+                ));
+            }
+        }
+
         match request.deployment_id {
             Some(deployment_id) => {
                 query = query.filter(alarms::Column::DeploymentId.eq(deployment_id));
@@ -3709,6 +3726,45 @@ mod tests {
         let sql = format!("{log:?}");
         assert!(sql.contains("metadata->>'node_id'"), "{sql}");
         assert!(sql.contains("\"7\""), "bound to this node: {sql}");
+    }
+
+    /// Two members of one cluster lost in the same sweep each raise their
+    /// alarm: the cooldown is bound to the member, not just the service.
+    #[tokio::test]
+    async fn a_cluster_member_lost_cooldown_is_scoped_to_that_member() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(0)),
+            }]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let request = FireAlarmRequest {
+            project_id: None,
+            environment_id: None,
+            deployment_id: None,
+            container_id: None,
+            service_id: Some(31),
+            alarm_type: AlarmType::ClusterMemberLost,
+            severity: AlarmSeverity::Critical,
+            title: "Cluster member lost".to_string(),
+            message: "m".to_string(),
+            metadata: Some(serde_json::json!({"member_id": 412, "node_id": 5})),
+        };
+        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        drop(service);
+
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("metadata->>'member_id'"), "{sql}");
+        assert!(sql.contains("\"412\""), "bound to this member: {sql}");
+        assert!(sql.contains("cluster_member_lost"), "{sql}");
     }
 
     #[test]

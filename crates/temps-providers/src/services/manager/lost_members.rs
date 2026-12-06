@@ -133,12 +133,13 @@ pub(crate) fn standing_of(
     }
     let row = monitor_row(member, &health.members);
     let lost = node_lost || row.is_some_and(monitor_lost_member);
+    // A failed health check alone is not proof the member stopped being the
+    // writer: until it counts as lost, a member reporting a primary state
+    // keeps the primary's protection.
     MemberStanding {
         lost,
         live_primary: !lost
-            && row.is_some_and(|row| {
-                row.health != 0 && live_state_is_writable_primary(Some(&row.reported_state))
-            }),
+            && row.is_some_and(|row| live_state_is_writable_primary(Some(&row.reported_state))),
     }
 }
 
@@ -205,7 +206,9 @@ impl ExternalServiceManager {
     /// and replaced.
     ///
     /// Cost when nothing is lost: one members query and, when members run on
-    /// workers, one nodes query. The monitor is read only when a node is lost.
+    /// workers, one nodes query. The monitor is read only when a node is
+    /// lost, and the lost nodes are read again after it, so one that came
+    /// back meanwhile is left alone.
     pub async fn drop_lost_cluster_members(
         &self,
         service: &external_services::Model,
@@ -235,6 +238,12 @@ impl ExternalServiceManager {
                 ..LostMemberSweep::default()
             });
         }
+        // A node that came back while the monitor was read is not dropped:
+        // only nodes still lost after the read are.
+        let still_lost = self
+            .confirmed_lost_nodes(lost_nodes.iter().copied())
+            .await?;
+        let lost_nodes: HashSet<i32> = lost_nodes.intersection(&still_lost).copied().collect();
         let mut sweep = LostMemberSweep::default();
         for lost in members_to_drop(&members, &lost_nodes, &health.members) {
             match self
@@ -373,13 +382,14 @@ mod tests {
                 live_primary: false
             }
         );
-        // Just failing checks (a restart): still the primary, not lost.
+        // Just failing checks (a restart, a brief network fault): not lost,
+        // and still the primary, so its removal stays refused.
         let blip = report(vec![row("postgres-ha-1", 0, 10)], None);
         assert_eq!(
             standing_of(&member, false, &blip),
             MemberStanding {
                 lost: false,
-                live_primary: false
+                live_primary: true
             }
         );
     }

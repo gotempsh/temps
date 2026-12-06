@@ -648,37 +648,39 @@ async fn an_app_on_the_stable_endpoint_follows_an_added_member_after_another_is_
             )
             .await
             .expect("remove n2's container");
+        // As production removes a member: a graceful drop, which n2 never
+        // confirms with its container gone, then a forced one while the
+        // monitor still lists it. n2 must end up gone from the monitor, not
+        // merely assigned `dropped`.
+        use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
+        let listed = |state: &str| {
+            state
+                .lines()
+                .any(|line| line.split('|').next().map(str::trim) == Some(n2.as_str()))
+        };
         let (code, out) = fx
             .exec(
                 &monitor,
-                vec![
-                    "pg_autoctl".into(),
-                    "drop".into(),
-                    "node".into(),
-                    "--formation".into(),
-                    "default".into(),
-                    "--name".into(),
-                    n2.clone(),
-                    "--pgdata".into(),
-                    MONITOR_PGDATA.into(),
-                ],
+                drop_node_command(&n2, MonitorDrop::Graceful),
                 Some("postgres"),
             )
             .await;
-        // With its container gone n2 never confirms the drop, so pg_autoctl
-        // exits non-zero after its own wait, as it does in production (which
-        // treats the drop as best effort); what matters is the monitor's
-        // assignment.
-        let state = fx.state(&monitor).await;
-        let assigned = state
-            .lines()
-            .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
-            .find(|cols| cols.first() == Some(&n2.as_str()))
-            .and_then(|cols| cols.get(6).map(|state| state.to_string()));
-        assert!(
-            assigned.is_none() || assigned.as_deref() == Some("dropped"),
-            "the monitor still counts n2 (drop exited {code}: {out}):\n{state}"
-        );
+        let mut state = fx.state(&monitor).await;
+        if listed(&state) {
+            let (forced_code, forced_out) = fx
+                .exec(
+                    &monitor,
+                    drop_node_command(&n2, MonitorDrop::Force),
+                    Some("postgres"),
+                )
+                .await;
+            assert_eq!(
+                forced_code, 0,
+                "the forced drop of n2 failed (the graceful one exited {code}: {out}): {forced_out}"
+            );
+            state = fx.state(&monitor).await;
+        }
+        assert!(!listed(&state), "the monitor still lists n2:\n{state}");
         rows.lock().unwrap().retain(|row| row.container_name != n2);
         assert_eq!(
             app_write(endpoint_port, "between")
@@ -878,10 +880,19 @@ async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
             .await;
         // Cut off from the monitor and its standbys, its keeper stopped
         // Postgres during the partition, so the forced drop leaves no second
-        // writable primary behind when the host returns.
+        // writable primary behind when the host returns. Accepted: a standby
+        // answer, or psql's own "could not connect" (exit 2) because no
+        // server is running. Anything else (the exec failing, another
+        // error) proves nothing about n1 and fails the test.
+        let refused_connection = code == 2
+            && (out.contains("No such file or directory")
+                || out.contains("Connection refused")
+                || out.contains("could not connect")
+                || out.contains("the database system is shutting down"));
         assert!(
-            code != 0 || out.trim() == "t",
-            "the dropped old primary accepts writes after its host returned: {out}"
+            out.trim() == "t" || refused_connection,
+            "the dropped old primary must be a standby or not running after its host \
+             returned (exit {code}): {out}"
         );
         let after = fx.state(&monitor).await;
         assert_eq!(

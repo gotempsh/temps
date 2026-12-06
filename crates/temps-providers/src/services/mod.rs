@@ -17,6 +17,7 @@ use temps_entities::{external_services, nodes};
 use temps_core::EncryptionService;
 
 mod cluster_state;
+pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;

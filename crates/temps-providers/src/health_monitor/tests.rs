@@ -725,10 +725,11 @@ fn a_dropped_lost_member_raises_a_critical_service_alarm() {
     assert_eq!(metadata["dropped_from_monitor"], true);
 }
 
-/// A member that could not be dropped still blocks failover: the alarm says
-/// so and carries why, rather than claiming the drop happened.
+/// A member that could not be dropped is still listed: the alarm says the
+/// drop failed and why, and that it is retried, rather than claiming the
+/// drop happened.
 #[test]
-fn a_lost_member_that_could_not_be_dropped_says_failover_is_blocked() {
+fn a_lost_member_that_could_not_be_dropped_says_the_drop_failed() {
     let service = running_service();
     let request = member_lost_alarm(
         &service,
@@ -749,10 +750,40 @@ fn a_lost_member_that_could_not_be_dropped_says_failover_is_blocked() {
         request.message
     );
     assert!(
+        request.message.contains("retries on every health check"),
+        "{}",
+        request.message
+    );
+    assert!(
         !request.message.contains("Temps dropped it"),
         "{}",
         request.message
     );
     let metadata = request.metadata.expect("the alarm carries its member");
     assert_eq!(metadata["dropped_from_monitor"], false);
+}
+
+/// A cluster that went down and is now failing over still has no writer:
+/// that `degraded` verdict holds the outage and its alarm open. A real
+/// recovery, or a cluster degraded with a writer, ends it.
+#[test]
+fn a_failover_without_a_writer_does_not_end_the_outage() {
+    let failing_over = format!(
+        "{} Node states: node-2 (prepare_promotion).",
+        crate::services::FAILOVER_WITHOUT_WRITER
+    );
+    assert!(!ends_outage(
+        HealthProbeStatus::Degraded,
+        Some(&failing_over)
+    ));
+    // Still recognised once a lost member's note leads the message.
+    let wrapped = format!("Degraded: 1 of 2 data members lost (postgres-orders-1). {failing_over}");
+    assert!(!ends_outage(HealthProbeStatus::Degraded, Some(&wrapped)));
+    assert!(!ends_outage(HealthProbeStatus::Down, None));
+
+    assert!(ends_outage(HealthProbeStatus::Operational, None));
+    assert!(ends_outage(
+        HealthProbeStatus::Degraded,
+        Some("Cluster is unprotected: node-2 (catchingup).")
+    ));
 }

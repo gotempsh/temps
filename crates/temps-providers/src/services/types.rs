@@ -418,6 +418,16 @@ pub struct DownDataMember {
     /// Lost with its node (offline past the failover grace period): neither
     /// a Start nor waiting brings it back; it has to be removed and replaced.
     pub lost: bool,
+    /// Older clusters registered the member with the monitor as
+    /// `node-<ordinal>` rather than by its container name.
+    pub ordinal: i32,
+}
+
+impl DownDataMember {
+    /// Whether the monitor row named `nodename` is this member's.
+    pub fn is_listed_as(&self, nodename: &str) -> bool {
+        nodename == self.container_name || nodename == format!("node-{}", self.ordinal)
+    }
 }
 
 /// Whether a cluster could fail over if its primary failed right now.
@@ -475,7 +485,9 @@ impl ClusterHealthReport {
     }
 
     /// Data members lost with their node, or that the monitor has not heard
-    /// from in a minute while failing its checks, in a stable order.
+    /// from in a minute while failing its checks, in a stable order. Each
+    /// counts once, under its container name when Temps knows it, whatever
+    /// name the monitor lists it under.
     pub fn lost_member_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .down_members
@@ -484,10 +496,19 @@ impl ClusterHealthReport {
             .map(|m| m.container_name.clone())
             .collect();
         for member in &self.members {
-            if crate::services::manager::monitor_lost_member(member)
-                && !names.contains(&member.nodename)
-            {
-                names.push(member.nodename.clone());
+            if !crate::services::manager::monitor_lost_member(member) {
+                continue;
+            }
+            let name = self
+                .down_members
+                .iter()
+                .find(|down| down.is_listed_as(&member.nodename))
+                .map_or_else(
+                    || member.nodename.clone(),
+                    |down| down.container_name.clone(),
+                );
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         names
@@ -556,7 +577,12 @@ impl ClusterHealthReport {
         // cannot create one, so that case keeps the add-a-replica advice.
         // A lost member is reported by `protection` itself, with its own
         // remedy: starting the stopped members cannot bring it back.
-        let down: Vec<&DownDataMember> = self.down_members.iter().filter(|m| !m.lost).collect();
+        let lost = self.lost_member_names();
+        let down: Vec<&DownDataMember> = self
+            .down_members
+            .iter()
+            .filter(|m| !m.lost && !lost.contains(&m.container_name))
+            .collect();
         if self.configured_standbys > 0 && !down.is_empty() {
             let names = |failed: bool| {
                 down.iter()
@@ -1147,11 +1173,20 @@ mod tests {
         );
     }
 
+    /// The ordinal a test member name such as `app-ha-2` ends with.
+    fn ordinal_of(name: &str) -> i32 {
+        name.rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
     fn stopped(name: &str) -> DownDataMember {
         DownDataMember {
             container_name: name.to_string(),
             provisioning_failed: false,
             lost: false,
+            ordinal: ordinal_of(name),
         }
     }
 
@@ -1160,7 +1195,58 @@ mod tests {
             container_name: name.to_string(),
             provisioning_failed: false,
             lost: true,
+            ordinal: ordinal_of(name),
         }
+    }
+
+    /// A member lost with its node that the monitor also lists, silent,
+    /// under its legacy `node-N` name is one lost member, not two.
+    #[test]
+    fn a_lost_member_listed_under_its_legacy_name_counts_once() {
+        let mut silent = cluster_member_health("node-1", "primary");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            silent,
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        report.down_members = vec![lost("app-ha-1")];
+        assert_eq!(report.lost_member_names(), vec!["app-ha-1"]);
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-1)"),
+            "{detail}"
+        );
+    }
+
+    /// A stopped member the monitor has not heard from in a minute is lost,
+    /// even on a node Temps still has: it is told to be removed and
+    /// replaced, not to be started as well.
+    #[test]
+    fn a_stopped_member_silent_to_the_monitor_is_not_told_to_start() {
+        let mut silent = cluster_member_health("app-ha-3", "secondary");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            cluster_member_health("app-ha-1", "wait_primary"),
+            silent,
+        ]);
+        report.configured_standbys = 2;
+        report.down_members = vec![stopped("app-ha-2"), stopped("app-ha-3")];
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 3 data members lost (app-ha-3)"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Member(s) app-ha-2 are not running: start"),
+            "a stopped member that is not lost keeps its advice: {detail}"
+        );
+        assert!(
+            !detail.contains("app-ha-2, app-ha-3") && !detail.contains("Member(s) app-ha-3"),
+            "{detail}"
+        );
     }
 
     /// F-ha-12: with a member lost, the verdict says so first, even while a
@@ -1236,6 +1322,7 @@ mod tests {
                 container_name: "app-ha-3".to_string(),
                 provisioning_failed: true,
                 lost: false,
+                ordinal: 3,
             },
         ];
         let detail = report.protection().detail;

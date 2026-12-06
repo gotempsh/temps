@@ -622,14 +622,16 @@ impl ExternalServiceHealthMonitor {
 
         // 2. Update denormalized fields on external_services
         let was_failing = service.consecutive_health_failures;
-        let recovering = !matches!(status, HealthProbeStatus::Down)
-            && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
+        let ends_outage = ends_outage(status, error_message.as_deref());
+        let recovering = ends_outage && was_failing >= CONSECUTIVE_FAILURES_BEFORE_ALERT;
         let alarm_resolved = !recovering || self.send_recovered_alert(service).await;
         let now_failing = if matches!(status, HealthProbeStatus::Down) {
             was_failing + 1
-        } else if !alarm_resolved {
-            // Keep the recovery marker until resolution succeeds, so a
-            // transient database failure cannot strand the active alarm.
+        } else if !ends_outage || !alarm_resolved {
+            // Keep the count while a cluster is still without a writer, and
+            // the recovery marker until resolution succeeds, so neither a
+            // failover in flight nor a transient database failure can
+            // strand the active alarm.
             was_failing
         } else {
             0
@@ -1402,8 +1404,9 @@ impl ExternalServiceHealthMonitor {
     /// monitor, so the remaining members can elect a primary (F-ha-11), and
     /// raise an alarm for each (F-ha-12): the cluster now runs with fewer
     /// data members than configured. A member that could not be dropped
-    /// raises one too, as it still blocks every failover; the alarm cooldown
-    /// keeps the retry on every check from repeating it.
+    /// raises one too, as pg_auto_failover may wait for it before promoting
+    /// another member; the alarm cooldown keeps the retry on every check
+    /// from repeating it.
     async fn sweep_lost_members(&self, service: &external_services::Model) {
         match self.manager.drop_lost_cluster_members(service).await {
             Ok(sweep) => {
@@ -1440,11 +1443,18 @@ impl ExternalServiceHealthMonitor {
         let project_id = self.resolve_project_id(service.id).await;
         let request = member_lost_alarm(service, project_id, lost, drop_error);
         match self.alarm_service.fire_alarm(request).await {
-            Ok(_) => info!(
+            Ok(Some(alarm_id)) => info!(
+                service_id = service.id,
+                member = %lost.container_name,
+                alarm_id,
+                dropped = drop_error.is_none(),
+                "Raised the cluster-member-lost alarm"
+            ),
+            Ok(None) => debug!(
                 service_id = service.id,
                 member = %lost.container_name,
                 dropped = drop_error.is_none(),
-                "Raised the cluster-member-lost alarm"
+                "The cluster-member-lost alarm for this member is in its cooldown or silenced"
             ),
             Err(error) => error!(
                 service_id = service.id,
@@ -1834,6 +1844,15 @@ fn s3_credentials_from_source(
     })
 }
 
+/// Whether a check verdict ends an outage, resolving its down alarm. Not
+/// `down`, and not a cluster still without a writable primary while a member
+/// is failing over: its apps still cannot write, so the outage goes on.
+pub(crate) fn ends_outage(status: HealthProbeStatus, message: Option<&str>) -> bool {
+    !matches!(status, HealthProbeStatus::Down)
+        && !message
+            .is_some_and(|message| message.contains(crate::services::FAILOVER_WITHOUT_WRITER))
+}
+
 /// The alarm for a member of cluster `service` lost with its node: dropped
 /// from the monitor when `drop_error` is `None`, still in it otherwise.
 pub(crate) fn member_lost_alarm(
@@ -1849,9 +1868,10 @@ pub(crate) fn member_lost_alarm(
                  restore its redundancy."
             .to_string(),
         Some(error) => format!(
-            "Temps could not drop it from the cluster's failover monitor ({error}), so no other \
-             member can be promoted while it is listed. Temps retries on every health check; \
-             removing the member from the service retries the drop with --force."
+            "Temps could not drop it from the cluster's failover monitor ({error}); while it is \
+             listed, the monitor may wait for it before promoting another member. Temps retries \
+             on every health check; removing the member from the service retries the drop with \
+             --force."
         ),
     };
     FireAlarmRequest {

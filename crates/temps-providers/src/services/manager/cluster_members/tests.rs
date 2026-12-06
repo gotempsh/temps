@@ -1236,23 +1236,35 @@ async fn a_member_exec_gives_up_busy_and_never_retries_other_errors() {
 /// unreachable, never as primary.
 #[test]
 fn a_dead_member_is_never_reported_as_primary() {
-    use super::live_member_state;
+    use super::{live_member_state, MonitorView};
+    let view = |reported_state, health, seconds_since_report| {
+        Some(MonitorView {
+            reported_state,
+            health,
+            seconds_since_report,
+        })
+    };
     assert_eq!(
-        live_member_state(true, Some(("primary", 1))).as_deref(),
+        live_member_state(true, view("primary", 1, 0)).as_deref(),
         Some("lost"),
         "its node was given up"
     );
     assert_eq!(live_member_state(true, None).as_deref(), Some("lost"));
     assert_eq!(
-        live_member_state(false, Some(("primary", 0))).as_deref(),
+        live_member_state(false, view("primary", 0, 2)).as_deref(),
         Some("unreachable")
     );
     assert_eq!(
-        live_member_state(false, Some(("primary", 1))).as_deref(),
+        live_member_state(false, view("primary", 1, 2)).as_deref(),
         Some("primary")
     );
     assert_eq!(
-        live_member_state(false, Some(("secondary", -1))).as_deref(),
+        live_member_state(false, view("primary", 1, 30)).as_deref(),
+        Some("unreachable"),
+        "a keeper silent for 30s is not trusted to still be the primary"
+    );
+    assert_eq!(
+        live_member_state(false, view("secondary", -1, 0)).as_deref(),
         Some("secondary"),
         "not health-checked yet is not a failure"
     );
@@ -1331,4 +1343,70 @@ async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// A member registered under the legacy `node-N` name is dropped under it
+/// when its container name is not listed, and a failed drop is never
+/// reported as success because the other name happens to be absent.
+#[tokio::test]
+async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
+    use super::{drop_under_either_name, MonitorDropOutcome};
+    use std::sync::Mutex;
+
+    async fn run(
+        by_container: Result<MonitorDropOutcome, &'static str>,
+        by_legacy: Result<MonitorDropOutcome, &'static str>,
+    ) -> (Result<(), String>, Vec<String>) {
+        let tried = Mutex::new(Vec::new());
+        let result = drop_under_either_name("postgres-orders-2", "node-2", |name| {
+            tried.lock().unwrap().push(name.to_string());
+            let answer = if name == "node-2" {
+                by_legacy
+            } else {
+                by_container
+            };
+            async move {
+                answer.map_err(|reason| ExternalServiceError::InternalError {
+                    reason: reason.to_string(),
+                })
+            }
+        })
+        .await
+        .map_err(|e| e.to_string());
+        (result, tried.into_inner().unwrap())
+    }
+
+    use MonitorDropOutcome::{Absent, Dropped};
+    // Dropped under its container name: the legacy name is not tried.
+    let (result, tried) = run(Ok(Dropped), Ok(Absent)).await;
+    assert!(result.is_ok());
+    assert_eq!(tried, ["postgres-orders-2"]);
+
+    // Registered under the legacy name only: dropped under it.
+    let (result, tried) = run(Ok(Absent), Ok(Dropped)).await;
+    assert!(result.is_ok());
+    assert_eq!(tried, ["postgres-orders-2", "node-2"]);
+
+    // Listed under neither: nothing left to drop.
+    assert!(run(Ok(Absent), Ok(Absent)).await.0.is_ok());
+
+    // The container name's drop failed and the legacy name is absent: the
+    // failure is returned, not hidden.
+    let (result, _) = run(Err("drop node timed out"), Ok(Absent)).await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("drop node timed out")),
+        "{result:?}"
+    );
+    // A failure excused by the drop under the legacy name.
+    assert!(run(Err("drop node timed out"), Ok(Dropped)).await.0.is_ok());
+    // Absent under the container name, the legacy drop failing: its error.
+    let (result, _) = run(Ok(Absent), Err("monitor refused")).await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("monitor refused")),
+        "{result:?}"
+    );
 }

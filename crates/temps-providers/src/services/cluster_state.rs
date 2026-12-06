@@ -200,6 +200,12 @@ impl ClusterNodeState {
     }
 }
 
+/// Opens the verdict of a cluster with no writable primary that a reachable
+/// member is failing over: `degraded`, as it normally clears in seconds, but
+/// still no writer, so it neither ends an outage nor resolves its alarm.
+pub(crate) const FAILOVER_WITHOUT_WRITER: &str =
+    "Failover in progress — no node is accepting writes right now.";
+
 /// Turn the monitor's per-node states into a health verdict.
 ///
 /// Split out from `probe_cluster` so the classification is testable without a
@@ -237,9 +243,8 @@ pub(crate) fn classify_cluster_states(
         // go fix it" there would flap on every normal failover.
         let message = if failing_over {
             format!(
-                "Failover in progress — no node is accepting writes right now. \
-                 Node states: {}. This normally clears within seconds; if it \
-                 persists, promote a member explicitly.",
+                "{FAILOVER_WITHOUT_WRITER} Node states: {}. This normally clears within \
+                 seconds; if it persists, promote a member explicitly.",
                 listed(states)
             )
         } else {
@@ -1020,8 +1025,8 @@ mod tests {
 
             assert_eq!(status, HealthProbeStatus::Degraded);
             assert!(
-                msg.contains("Failover in progress"),
-                "{transient} should read as a failover, got: {msg}"
+                msg.starts_with(FAILOVER_WITHOUT_WRITER),
+                "{transient} should read as a failover still without a writer, got: {msg}"
             );
             assert!(
                 !msg.contains("writes will fail"),

@@ -314,13 +314,13 @@ impl ExternalServiceManager {
         // Monitor probe — best-effort. `cluster_health` already swallows
         // monitor errors and returns an empty `members` list.
         let health = self.cluster_health(&service).await;
-        let live: HashMap<String, (String, i32)> = if health.monitor_error.is_some() {
+        let live: HashMap<String, ClusterMemberHealth> = if health.monitor_error.is_some() {
             HashMap::new()
         } else {
             health
                 .members
                 .into_iter()
-                .map(|m| (m.nodename, (m.reported_state, m.health)))
+                .map(|m| (m.nodename.clone(), m))
                 .collect()
         };
 
@@ -333,7 +333,11 @@ impl ExternalServiceManager {
                 .or_else(|| live.get(&format!("node-{}", member.ordinal)));
             member.live_state = live_member_state(
                 member.node_id.is_some_and(|id| lost_nodes.contains(&id)),
-                row.map(|(state, health)| (state.as_str(), *health)),
+                row.map(|row| MonitorView {
+                    reported_state: &row.reported_state,
+                    health: row.health,
+                    seconds_since_report: row.seconds_since_report,
+                }),
             );
         }
 
@@ -1971,11 +1975,9 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Run a command inside a locally-managed container. Mirrors the
-    /// agent's `service_exec` for the control-plane half of bipartite
-    /// cluster operations. Returns `(exit_code, stdout, stderr)`.
     /// Drop a member from the monitor under its container name, or under
-    /// the legacy `node-N` name older clusters registered it with.
+    /// the legacy `node-N` name older clusters registered it with (see
+    /// [`drop_under_either_name`]).
     async fn drop_member_from_monitor(
         &self,
         service_id: i32,
@@ -1983,30 +1985,18 @@ impl ExternalServiceManager {
         legacy_name: &str,
         mode: MonitorDrop,
     ) -> Result<(), ExternalServiceError> {
-        match self
-            .drop_node_from_monitor(service_id, container_name, mode)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                debug!(
-                    service_id,
-                    container_name,
-                    error = %e,
-                    "drop_node by container name failed; trying legacy node-N alias"
-                );
-                self.drop_node_from_monitor(service_id, legacy_name, mode)
-                    .await
-            }
-        }
+        drop_under_either_name(container_name, legacy_name, |name| {
+            self.drop_node_from_monitor_reporting(service_id, name, mode)
+        })
+        .await
     }
 
     /// Run `pg_autoctl drop node --name <node_name>` inside the cluster's
     /// monitor container, with `--force` for [`MonitorDrop::Force`] (a
-    /// member that cannot confirm the drop: its container or host is gone). Returns `Ok(())` on success or any explainable
-    /// failure (monitor missing, container gone, exec error) — the caller
-    /// is expected to log loudly and proceed with row + container cleanup
-    /// regardless. The monitor row is the source of truth for
+    /// member that cannot confirm the drop: its container or host is gone).
+    /// `Ok(())` when the node was dropped or the monitor does not list it;
+    /// an error (monitor missing, exec failed, the drop refused) for the
+    /// caller to log loudly. The monitor row is the source of truth for
     /// pg_auto_failover; leaving an orphan there blocks FSM transitions.
     pub(super) async fn drop_node_from_monitor(
         &self,
@@ -2014,6 +2004,19 @@ impl ExternalServiceManager {
         node_name: &str,
         mode: MonitorDrop,
     ) -> Result<(), ExternalServiceError> {
+        self.drop_node_from_monitor_reporting(service_id, node_name, mode)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::drop_node_from_monitor`], saying whether the monitor listed
+    /// `node_name` at all.
+    async fn drop_node_from_monitor_reporting(
+        &self,
+        service_id: i32,
+        node_name: &str,
+        mode: MonitorDrop,
+    ) -> Result<MonitorDropOutcome, ExternalServiceError> {
         let monitor = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
@@ -2066,7 +2069,7 @@ impl ExternalServiceManager {
                     service_id,
                     node_name, "pg_autoctl drop node reported the node was already absent"
                 );
-                return Ok(());
+                return Ok(MonitorDropOutcome::Absent);
             }
             return Err(ExternalServiceError::InternalError {
                 reason: format!(
@@ -2082,25 +2085,90 @@ impl ExternalServiceManager {
             forced = mode == MonitorDrop::Force,
             "Dropped node from pg_auto_failover monitor"
         );
-        Ok(())
+        Ok(MonitorDropOutcome::Dropped)
     }
 }
 
+/// What one `pg_autoctl drop node --name <name>` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MonitorDropOutcome {
+    /// The monitor listed the node and dropped it.
+    Dropped,
+    /// The monitor does not list a node by that name.
+    Absent,
+}
+
+/// Drop a member registered under `container_name` or, on older clusters,
+/// `legacy_name`, with `drop` running one attempt. The legacy name is tried
+/// when the container name is absent or its drop failed. A failure is only
+/// excused by the member being dropped under the other name: when the legacy
+/// name is absent too, the container name's failure is returned, so a
+/// registration that may still be listed is never reported as gone.
+pub(super) async fn drop_under_either_name<'a, F, Fut>(
+    container_name: &'a str,
+    legacy_name: &'a str,
+    mut drop: F,
+) -> Result<(), ExternalServiceError>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<MonitorDropOutcome, ExternalServiceError>>,
+{
+    let first = match drop(container_name).await {
+        Ok(MonitorDropOutcome::Dropped) => return Ok(()),
+        first => first,
+    };
+    if let Err(error) = &first {
+        debug!(
+            container_name,
+            legacy_name,
+            error = %error,
+            "drop_node by container name failed; trying the legacy node-N name"
+        );
+    }
+    match (first, drop(legacy_name).await) {
+        (_, Ok(MonitorDropOutcome::Dropped)) => Ok(()),
+        // The container name's failure stands unless the legacy name dropped it.
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        // Listed under neither name: nothing is left to drop.
+        (Ok(_), Ok(MonitorDropOutcome::Absent)) => Ok(()),
+    }
+}
+
+/// One data member's row as the monitor last recorded it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MonitorView<'a> {
+    pub reported_state: &'a str,
+    /// 1 good, 0 failing, -1 not checked yet.
+    pub health: i32,
+    pub seconds_since_report: i64,
+}
+
+/// A keeper that has not reported for this long is not trusted to still be
+/// in the state it last reported; the primary selection
+/// (`healthy_writable_primary_nodename`) uses the same bound.
+const KEEPER_SILENT_AFTER_SECS: i64 = 30;
+
 /// The `live_state` the API reports for a data member (F-ui-4): `lost` on a
 /// node Temps has given up, `unreachable` while the monitor's health checks
-/// of it fail (a dead primary keeps reporting `primary` there), otherwise
-/// the state the monitor last heard, and `None` when the monitor does not
-/// list it (or could not be read).
-pub(crate) fn live_member_state(node_lost: bool, monitor: Option<(&str, i32)>) -> Option<String> {
+/// of it fail or its keeper has gone silent (a dead primary keeps reporting
+/// `primary` there), otherwise the state the monitor last heard, and `None`
+/// when the monitor does not list it (or could not be read).
+pub(crate) fn live_member_state(
+    node_lost: bool,
+    monitor: Option<MonitorView<'_>>,
+) -> Option<String> {
     if node_lost {
         return Some(MEMBER_LIVE_STATE_LOST.to_string());
     }
-    let (state, health) = monitor?;
-    Some(if health == 0 {
-        MEMBER_LIVE_STATE_UNREACHABLE.to_string()
-    } else {
-        state.to_string()
-    })
+    let row = monitor?;
+    Some(
+        if row.health == 0 || row.seconds_since_report >= KEEPER_SILENT_AFTER_SECS {
+            MEMBER_LIVE_STATE_UNREACHABLE.to_string()
+        } else {
+            row.reported_state.to_string()
+        },
+    )
 }
 
 /// `live_state` of a member lost with its node.

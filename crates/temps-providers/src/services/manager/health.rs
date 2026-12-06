@@ -37,6 +37,7 @@ fn down_data_members(
                 container_name: m.container_name.clone(),
                 provisioning_failed: !lost && m.status == "failed",
                 lost,
+                ordinal: m.ordinal,
             })
         })
         .collect()
@@ -960,6 +961,7 @@ mod tests {
                 container_name: "app-ha-1".to_string(),
                 provisioning_failed: false,
                 lost: true,
+                ordinal: 2,
             }]
         );
     }
@@ -1010,17 +1012,19 @@ mod tests {
             service_member_info(5, "app-ha-4", "replica", "provisioning"),
             service_member_info(6, "app-ha-5", "replica", "failed"),
         ];
-        let down = |name: &str, provisioning_failed| crate::services::types::DownDataMember {
-            container_name: name.to_string(),
-            provisioning_failed,
-            lost: false,
-        };
+        let down =
+            |name: &str, ordinal, provisioning_failed| crate::services::types::DownDataMember {
+                container_name: name.to_string(),
+                provisioning_failed,
+                lost: false,
+                ordinal,
+            };
         assert_eq!(
             super::down_data_members(&members, &std::collections::HashSet::new()),
             vec![
-                down("app-ha-2", false),
-                down("app-ha-3", false),
-                down("app-ha-5", true)
+                down("app-ha-2", 3, false),
+                down("app-ha-3", 4, false),
+                down("app-ha-5", 6, true)
             ]
         );
     }
