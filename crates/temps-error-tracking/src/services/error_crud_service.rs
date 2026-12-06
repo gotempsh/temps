@@ -900,6 +900,58 @@ impl ErrorCRUDService {
         Ok(Self::to_domain(event))
     }
 
+    /// The newest stored event of `project_id` an SDK reported with
+    /// `sdk_event_id` (32 hex digits, with or without dashes, any case),
+    /// through the `error_events_sdk_identity` index.
+    pub async fn find_event_by_sdk_id(
+        &self,
+        project_id: i32,
+        sdk_event_id: &str,
+    ) -> Result<ErrorEventDomain, ErrorTrackingError> {
+        let normalized = normalize_sdk_event_id(sdk_event_id).ok_or_else(|| {
+            ErrorTrackingError::Validation(format!(
+                "'{}' is not an SDK event ID: expected 32 hexadecimal digits",
+                sdk_event_id.chars().take(64).collect::<String>()
+            ))
+        })?;
+        // SDKs send the ID as they hold it; match the forms they use.
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &normalized[..8],
+            &normalized[8..12],
+            &normalized[12..16],
+            &normalized[16..20],
+            &normalized[20..]
+        );
+        let forms = vec![
+            normalized.clone(),
+            normalized.to_ascii_uppercase(),
+            dashed.clone(),
+            dashed.to_ascii_uppercase(),
+        ];
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM error_events \
+                 WHERE project_id = $1 AND (data #>> '{sentry,event_id}') = ANY($2) \
+                 ORDER BY timestamp DESC LIMIT 1",
+                [project_id.into(), forms.into()],
+            ))
+            .await?
+            .ok_or(ErrorTrackingError::SdkEventNotFound {
+                project_id,
+                event_id: normalized,
+            })?;
+        let id: i64 = row.try_get("", "id")?;
+        let event = error_events::Entity::find_by_id(id)
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(ErrorTrackingError::EventNotFound)?;
+        Ok(Self::to_domain(event))
+    }
+
     /// Check if project has any error groups
     pub async fn has_error_groups(&self, project_id: i32) -> Result<bool, ErrorTrackingError> {
         let count = error_groups::Entity::find()
@@ -909,6 +961,18 @@ impl ErrorCRUDService {
 
         Ok(count > 0)
     }
+}
+
+/// `sdk_event_id` as 32 lowercase hex digits, or `None` when it is not an
+/// event ID (dashes are allowed, as in a UUID).
+pub fn normalize_sdk_event_id(sdk_event_id: &str) -> Option<String> {
+    let id: String = sdk_event_id
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
 /// The statuses a group can hold. Anything else would drop the group out of every

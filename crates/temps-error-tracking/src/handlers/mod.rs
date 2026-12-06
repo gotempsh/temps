@@ -9,6 +9,8 @@ pub mod attachment_handler;
 pub mod audit;
 /// A project's auto-resolve setting.
 pub mod auto_resolve_handler;
+/// Find an event by the ID an SDK returned.
+pub mod event_lookup_handler;
 pub mod group_workflow_handler;
 pub mod handler;
 pub mod inbound_filter_handler;

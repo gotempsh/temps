@@ -70,6 +70,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .merge(super::performance_handler::routes())
         .merge(super::inbound_filter_handler::routes())
         .merge(super::auto_resolve_handler::routes())
+        .merge(super::event_lookup_handler::routes())
         .merge(super::release_handler::routes())
         .merge(super::release_health_handler::routes())
         .merge(super::client_outcome_handler::routes())
@@ -401,6 +402,16 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
                 .detail(err.to_string())
                 .value("project_id", project_id)
                 .value("group_ids", group_ids.clone())
+                .build(),
+            ErrorTrackingError::SdkEventNotFound {
+                project_id,
+                ref event_id,
+            } => temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-event-not-found")
+                .title("Error Event Not Found")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("event_id", event_id.clone())
                 .build(),
             ErrorTrackingError::GroupNotInProject {
                 project_id,
@@ -750,6 +761,7 @@ impl axum::response::IntoResponse for ErrorTrackingError {
             | ErrorTrackingError::SavedSearchNotFound { .. }
             | ErrorTrackingError::InboundFilterNotFound { .. }
             | ErrorTrackingError::AttachmentNotFound { .. }
+            | ErrorTrackingError::SdkEventNotFound { .. }
             | ErrorTrackingError::FingerprintsNotInGroup { .. } => {
                 (StatusCode::NOT_FOUND, self.to_string())
             }

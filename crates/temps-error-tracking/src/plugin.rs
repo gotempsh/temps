@@ -771,6 +771,9 @@ impl TempsPlugin for ErrorTrackingPlugin {
         schema.merge(
             <crate::handlers::auto_resolve_handler::AutoResolveApiDoc as OpenApiTrait>::openapi(),
         );
+        schema.merge(
+            <crate::handlers::event_lookup_handler::EventLookupApiDoc as OpenApiTrait>::openapi(),
+        );
         schema
             .merge(<crate::handlers::assignee_handler::AssigneeApiDoc as OpenApiTrait>::openapi());
         schema
@@ -868,6 +871,7 @@ mod tests {
             "/projects/{project_id}/error-inbound-filters",
             "/projects/{project_id}/error-inbound-filters/{filter_id}",
             "/projects/{project_id}/error-auto-resolve",
+            "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

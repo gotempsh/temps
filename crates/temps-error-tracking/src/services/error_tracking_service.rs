@@ -857,6 +857,27 @@ impl ErrorTrackingService {
         Ok(event)
     }
 
+    /// The event an SDK returned `sdk_event_id` for, symbolicated like
+    /// [`Self::get_error_event`], and the group it belongs to.
+    pub async fn find_event_by_sdk_id(
+        &self,
+        project_id: i32,
+        sdk_event_id: &str,
+    ) -> Result<(ErrorEventDomain, ErrorGroupDomain), ErrorTrackingError> {
+        let found = self
+            .crud
+            .find_event_by_sdk_id(project_id, sdk_event_id)
+            .await?;
+        let event = self
+            .get_error_event(found.id, found.error_group_id, project_id)
+            .await?;
+        let group = self
+            .crud
+            .get_error_group(event.error_group_id, project_id)
+            .await?;
+        Ok((event, group))
+    }
+
     /// Enrich alert notifications with project/environment names for better emails
     async fn enrich_notifications(
         &self,
