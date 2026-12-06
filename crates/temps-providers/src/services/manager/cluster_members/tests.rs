@@ -1669,6 +1669,7 @@ async fn an_orphaned_container_is_removed_once_its_node_is_back() {
 /// node: a replacement added on the same node, even one whose add fails,
 /// takes another name, so the cleanup that runs when the node is back still
 /// owns the old one.
+#[cfg(feature = "docker-tests")]
 #[tokio::test]
 async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
     use temps_entities::orphaned_service_containers;
