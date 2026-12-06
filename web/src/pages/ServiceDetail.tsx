@@ -8,9 +8,12 @@ import {
 import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
   clusterDownMembers,
+  canOfferPromote,
+  clusterHasNoWritablePrimary,
   describeClusterMember,
   memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
+import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -23,11 +26,9 @@ import {
   getRestoredDatabasesQueryKey,
   getServiceOptions,
   getServiceClusterDnsQueryKey,
-  getServiceQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
   listServiceProjectsOptions,
-  listServiceProjectsQueryKey,
   startServiceMutation,
   stopServiceMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -782,12 +783,20 @@ export function ServiceDetail() {
           service.service.members ?? []
         )
       : undefined
-  const verdict = downMembers
-    ? { tone: 'warn' as StatusTone, label: 'Degraded' }
-    : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
-        tone: 'idle' as StatusTone,
-        label: service.service.status,
-      })
+  // A running cluster with no member that can take a write is an outage
+  // for every linked app, whatever its own status says (F-ui-4).
+  const noWritablePrimary =
+    service.service.topology === 'cluster' &&
+    service.service.status === 'running' &&
+    clusterHasNoWritablePrimary(clusterHealth, service.service.members ?? [])
+  const verdict = noWritablePrimary
+    ? { tone: 'error' as StatusTone, label: 'No writable primary' }
+    : downMembers
+      ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+      : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+          tone: 'idle' as StatusTone,
+          label: service.service.status,
+        })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -847,16 +856,11 @@ export function ServiceDetail() {
         actions={
           <>
             <RefreshButton
-              queryKeys={[
-                getServiceQueryKey({ path: { id: service.service.id } }),
-                listServiceProjectsQueryKey({
-                  path: { id: service.service.id },
-                }),
-                ['pg-upgrades', id],
-                externalServiceBackupsQueryKey(service.service.id),
-                // The header badge and the health strip.
-                ['service-health', service.service.id],
-              ]}
+              queryKeys={serviceRefreshQueryKeys(
+                service.service.id,
+                id,
+                externalServiceBackupsQueryKey(service.service.id)
+              )}
             />
             {/*
               Linked projects: collapsed into a header chip so the body of the
@@ -1331,7 +1335,6 @@ export function ServiceDetail() {
                           member,
                           clusterHealth
                         )
-                        const isLivePrimary = presentation.isPrimary
                         // Remove: only a member a current answer says is
                         // not the primary; an unknown role keeps it.
                         const removable =
@@ -1340,14 +1343,13 @@ export function ServiceDetail() {
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
                         // Promote: a running data member the monitor
-                        // confirms is registered, and not already the
-                        // primary. Backend re-validates.
-                        const promotable =
-                          member.role !== 'monitor' &&
-                          !isLivePrimary &&
-                          presentation.registered === true &&
-                          member.status === 'running' &&
-                          service.service.status === 'running'
+                        // confirms is registered and not the primary.
+                        // Backend re-validates.
+                        const promotable = canOfferPromote(
+                          member,
+                          presentation,
+                          service.service.status
+                        )
                         return (
                           <div
                             key={member.id}

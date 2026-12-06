@@ -28,6 +28,7 @@ pub(super) fn st(pairs: &[(&str, &str)]) -> Vec<ClusterNodeState> {
             name: n.to_string(),
             state: s.to_string(),
             health: 1,
+            seconds_since_report: 0,
         })
         .collect()
 }

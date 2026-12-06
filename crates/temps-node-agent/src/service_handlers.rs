@@ -221,6 +221,9 @@ async fn ensure_service_network<'a>(
     Ok(Some(name))
 }
 
+mod absent_removal;
+use absent_removal::{container_already_absent, remove_absent_service_volumes};
+
 fn error_response(status: StatusCode, message: String) -> impl IntoResponse {
     (
         status,
@@ -1281,7 +1284,8 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent (its data volume cleared)", body = AgentResponse<String>),
+        (status = 409, description = "The container is absent and a create for this name is running; retry"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Remove failed")
     ),
@@ -1351,6 +1355,15 @@ pub async fn remove_service(
         Ok(()) => {
             tracing::info!(service = %name, "Service container removed");
             state.lifecycle_fence.forget(&name);
+        }
+        // Already gone: removal is idempotent, so the control plane can tell
+        // a container that is absent from one that could not be removed.
+        // The lifecycle fence is kept: this request removed nothing, and a
+        // same-name replacement may own the fence's stop record by now.
+        Err(e) if container_already_absent(&e) => {
+            return remove_absent_service_volumes(docker, &name, volume_names)
+                .await
+                .into_response();
         }
         Err(e) => {
             tracing::error!(service = %name, "Failed to remove service: {}", e);
@@ -4380,5 +4393,110 @@ mod failed_create_cleanup_tests {
             }
             server.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod remove_service_tests {
+    use super::container_already_absent;
+
+    /// CodeRabbit on #2306: a container Docker no longer has counts as
+    /// removed, so the control plane can force a member's monitor drop
+    /// once it is gone; any other failure still fails the removal.
+    #[test]
+    fn only_a_missing_container_counts_as_already_removed() {
+        let error = |status_code| bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        };
+        assert!(container_already_absent(&error(404)));
+        assert!(!container_already_absent(&error(409)));
+        assert!(!container_already_absent(&error(500)));
+    }
+
+    /// CodeRabbit on #2306: removing a container that is already gone
+    /// succeeds and clears its name's data volume, so a member re-added
+    /// under that name starts fresh rather than with the old identity; the
+    /// lifecycle fence's stop record is kept. While a create holds the name,
+    /// the removal is refused for a retry and the volume, which that create
+    /// may be about to mount, is left alone.
+    #[tokio::test]
+    async fn removing_an_absent_container_clears_its_volume_unless_a_create_holds_the_name() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        use std::sync::Arc;
+
+        let docker = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return;
+            }
+        };
+        let name = format!(
+            "agent-absent-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let volume = format!("{name}_data");
+        docker
+            .create_volume(bollard::models::VolumeCreateRequest {
+                name: Some(volume.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume a removed member left behind");
+
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                "http://127.0.0.1:9".into(),
+                "unused".into(),
+                "no-io".into(),
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(crate::handlers::AgentState {
+            lifecycle_fence: Default::default(),
+            service_runtime: crate::test_engines::service_runtime(),
+            plugin_builder: crate::test_engines::plugin_builder(),
+            container_deployer: remote.clone(),
+            image_builder: remote,
+            docker: Some(docker.clone()),
+            overlay_bridge_address: Default::default(),
+            overlay_peers: Default::default(),
+            platform: Default::default(),
+            host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+        });
+        // A stop already recorded for the name: the fence keeps it.
+        state.lifecycle_fence.record_stop(&name, Some(1_000)).await;
+
+        // A create holds the name: refused, the volume kept.
+        let claim = super::CreateInProgress::claim(&name).expect("no create holds the name");
+        let refused = super::remove_service(State(state.clone()), Path(name.clone()))
+            .await
+            .into_response();
+        let kept = docker.inspect_volume(&volume).await.is_ok();
+        drop(claim);
+
+        // No create: removed, the volume cleared.
+        let removed = super::remove_service(State(state.clone()), Path(name.clone()))
+            .await
+            .into_response();
+        let cleared = docker.inspect_volume(&volume).await.is_err();
+        let fenced = state
+            .lifecycle_fence
+            .admit_start(&name, Some(500))
+            .await
+            .is_err();
+        let _ = docker
+            .remove_volume(
+                &volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+        assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+        assert!(kept, "a volume a running create may claim is left alone");
+        assert_eq!(removed.status(), axum::http::StatusCode::OK);
+        assert!(cleared, "the absent member's data volume is cleared");
+        assert!(fenced, "the stop record is kept on the absent path");
     }
 }

@@ -314,42 +314,45 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
 }
 
 /// Regression for `remove_cluster_member`'s delete-protection gate
-/// (routed through `member_is_live_primary` -> `primary_member_from_health`):
-/// a 2-node cluster's survivor lands in `wait_primary` after failover
-/// (no third node left to attach as a standby) and stays there
-/// indefinitely -- it is genuinely the writable primary, not a
-/// transient state. Live evidence already proved a DELETE against a
-/// `wait_primary` member returns 400; this pins the same behaviour at
-/// the unit level so a future refactor back to a hand-rolled
-/// `"primary" | "single"` match (which previously let an operator
-/// delete the cluster's only writable node) fails the fast suite
-/// immediately instead of only being caught live.
+/// (routed through `member_is_live_primary` -> `standing_of`): a 2-node
+/// cluster's survivor lands in `wait_primary` after failover (no third node
+/// left to attach as a standby) and stays there indefinitely -- it is
+/// genuinely the writable primary, not a transient state. A future refactor
+/// back to a hand-rolled `"primary" | "single"` match (which previously let
+/// an operator delete the cluster's only writable node) fails here.
 #[test]
-fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
-    let health = ClusterHealthReport {
+fn standing_blocks_deletion_of_a_wait_primary_member() {
+    use super::super::lost_members::standing_of;
+
+    let report = |members| ClusterHealthReport {
         configured_standbys: 0,
         down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
-        members: vec![cluster_member_health("orders-2", "wait_primary")],
+        members,
+    };
+    let member = |name: &str| {
+        let mut member = cluster_member(2, "replica", "running");
+        member.container_name = name.to_string();
+        member
     };
 
+    let health = report(vec![cluster_member_health("orders-2", "wait_primary")]);
     assert!(
-        ExternalServiceManager::primary_member_from_health(&health, &["orders-2".to_string()]),
+        standing_of(&member("orders-2"), false, &health).live_primary,
         "a member reported as wait_primary must be treated as the live primary"
     );
+    assert!(ExternalServiceManager::primary_member_from_health(
+        &health,
+        &["orders-2".to_string()]
+    ));
 
     // Sanity: an unambiguous non-primary state must not be blocked,
     // and a name absent from the health report must never match.
-    let secondary_health = ClusterHealthReport {
-        configured_standbys: 0,
-        down_members: Vec::new(),
-        checked_at: chrono::Utc::now(),
-        monitor_response_ms: 5,
-        monitor_error: None,
-        members: vec![cluster_member_health("orders-3", "secondary")],
-    };
+    let secondary_health = report(vec![cluster_member_health("orders-3", "secondary")]);
+    assert!(!standing_of(&member("orders-3"), false, &secondary_health).live_primary);
+    assert!(!standing_of(&member("orders-does-not-exist"), false, &health).live_primary);
     assert!(!ExternalServiceManager::primary_member_from_health(
         &secondary_health,
         &["orders-3".to_string()]
@@ -1289,6 +1292,729 @@ async fn a_member_exec_gives_up_busy_and_never_retries_other_errors() {
     assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// F-ui-4: in a total outage the monitor still lists every dead member as
+/// it last was, up to three `primary`. The API reports them as lost or
+/// unreachable, never as primary.
+#[test]
+fn a_dead_member_is_never_reported_as_primary() {
+    use super::{live_member_state, MonitorView};
+    let view = |reported_state, health, seconds_since_report| {
+        Some(MonitorView {
+            reported_state,
+            health,
+            seconds_since_report,
+        })
+    };
+    assert_eq!(
+        live_member_state(true, view("secondary", 0, 0)).as_deref(),
+        Some("lost"),
+        "its node was given up"
+    );
+    assert_eq!(live_member_state(true, None).as_deref(), Some("lost"));
+    // Greptile on #2306: on a node marked lost, a member the monitor hears
+    // serving writes is reported as the primary it is.
+    assert_eq!(
+        live_member_state(true, view("primary", 1, 2)).as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        live_member_state(true, view("primary", 1, 45)).as_deref(),
+        Some("lost")
+    );
+    // A healthy standby the monitor hears is a standby, too.
+    assert_eq!(
+        live_member_state(true, view("secondary", 1, 2)).as_deref(),
+        Some("secondary")
+    );
+    assert_eq!(
+        live_member_state(false, view("primary", 0, 2)).as_deref(),
+        Some("unreachable")
+    );
+    assert_eq!(
+        live_member_state(false, view("primary", 1, 2)).as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        live_member_state(false, view("primary", 1, 30)).as_deref(),
+        Some("unreachable"),
+        "a keeper silent for 30s is not trusted to still be the primary"
+    );
+    assert_eq!(
+        live_member_state(false, view("secondary", -1, 0)).as_deref(),
+        Some("secondary"),
+        "not health-checked yet is not a failure"
+    );
+    assert_eq!(live_member_state(false, None), None);
+}
+
+/// Insert a cluster with `healthy` running data members and one more whose
+/// node is offline past the failover grace period, at an address nothing
+/// answers on, with no container and no monitor to ask. Returns the
+/// service and the lost member.
+#[cfg(feature = "docker-tests")]
+async fn insert_cluster_with_a_member_on_a_gone_host(
+    db: &DatabaseConnection,
+    name: &str,
+    healthy: i32,
+    node_id: i32,
+) -> (i32, i32) {
+    let service_id = insert_test_service(db, name, "postgres", "cluster", "running").await;
+    insert_test_member(
+        db,
+        service_id,
+        "monitor",
+        0,
+        &format!("postgres-{name}-monitor"),
+    )
+    .await;
+    for ordinal in 1..=healthy {
+        insert_test_member(
+            db,
+            service_id,
+            "replica",
+            ordinal,
+            &format!("postgres-{name}-{ordinal}"),
+        )
+        .await;
+    }
+    let lost_ordinal = healthy + 1;
+    let lost_id = insert_test_member(
+        db,
+        service_id,
+        "replica",
+        lost_ordinal,
+        &format!("postgres-{name}-{lost_ordinal}"),
+    )
+    .await;
+
+    let mut node = crate::services::test_support::nodes_test_model(node_id);
+    node.address = "https://127.0.0.1:1".to_string();
+    node.status = "offline".to_string();
+    node.failover_at = Some(Utc::now());
+    let node: nodes::ActiveModel = node.into();
+    nodes::Entity::insert(node).exec(db).await.unwrap();
+    let mut lost: service_members::ActiveModel = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    lost.node_id = sea_orm::Set(Some(node_id));
+    lost.status = sea_orm::Set(MEMBER_STATUS_UNREACHABLE.to_string());
+    lost.update(db).await.unwrap();
+    (service_id, lost_id)
+}
+
+/// F-ha-11: a member whose host was deleted is removed although its node
+/// never answers, its container is gone and the monitor cannot confirm a
+/// drop, as long as two data members are left to protect the cluster.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-lost", 2, 4343).await;
+
+    let removal = manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("a member lost with its host is removed");
+    // F-ha-15: its container could not be reached, so it is reported and
+    // recorded for when its node comes back; the member itself is finished.
+    let orphan = removal
+        .orphaned_container
+        .expect("the container on the lost node is reported");
+    assert_eq!(orphan.node_id, 4343);
+    assert!(service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    let recorded = temps_entities::orphaned_service_containers::Entity::find()
+        .all(manager.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].node_id, 4343);
+    assert_eq!(recorded[0].container_name, orphan.container_name);
+    assert_eq!(recorded[0].service_id, Some(service_id));
+}
+
+/// Greptile on #2306: removing the member of a node that is gone for good
+/// must not leave that node undeletable. The member's row goes, and its
+/// container is recorded on its own, so deleting the node succeeds and
+/// drops the record with it.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_lost_node_can_be_deleted_once_its_member_is_removed() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.clone();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db.as_ref(), "rm-delnode", 2, 4347).await;
+    let nodes_service = temps_nodes::services::node_service::NodeService::new(db.clone());
+    assert!(
+        nodes_service.remove(4347).await.is_err(),
+        "a node a member still references is refused"
+    );
+
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("the lost node's member is removed");
+    nodes_service
+        .remove(4347)
+        .await
+        .expect("the lost node is deleted once its member is gone");
+    assert!(nodes::Entity::find_by_id(4347)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        temps_entities::orphaned_service_containers::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .is_empty(),
+        "the container went with the node"
+    );
+}
+
+/// A manager on a pool of `connections` connections to `test_db`.
+#[cfg(feature = "docker-tests")]
+async fn manager_on_a_pool_of(
+    test_db: &temps_test_utils::TestDatabase,
+    connections: u32,
+) -> ExternalServiceManager {
+    let options = sea_orm::ConnectOptions::new(test_db.database_url.clone())
+        .max_connections(connections)
+        .min_connections(0)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .sqlx_logging(false)
+        .to_owned();
+    let db = Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a pool on the test database"),
+    );
+    ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+        Arc::new(Docker::connect_with_local_defaults().unwrap()),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    )
+}
+
+/// Greptile on #2306: the removal's hold kept a connection in its
+/// transaction while reading the monitor and the members' nodes through
+/// another, so on a pool of one connection every removal timed out. Every
+/// read is made before the transaction opens now. F-ha-15: removing a
+/// member whose node is truly gone finishes quickly, calling nothing on
+/// that node.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_member_is_removed_on_a_pool_of_one_connection() {
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-pool1", 2, 4345).await;
+    let single = manager_on_a_pool_of(&test_db, 1).await;
+
+    let started = std::time::Instant::now();
+    let removal = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        single.remove_cluster_member(service_id, lost_id),
+    )
+    .await
+    .expect("the removal answers")
+    .expect("a member lost with its host is removed on one connection");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(removal.orphaned_container.is_some());
+    assert!(service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// F-ha-15: a container a removal left on a lost node is removed once the
+/// node heartbeats again, and not before: not while it is offline or still
+/// failed over, nor right after it was recorded or tried. A try that cannot
+/// reach it keeps the record and says why. A member Temps tracks under the
+/// same name on that node now owns the name: its container is left alone.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn an_orphaned_container_is_removed_once_its_node_is_back() {
+    use temps_entities::orphaned_service_containers;
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.as_ref();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db, "rm-return", 2, 4346).await;
+    let container = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .container_name;
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("removed, its container recorded");
+    let later = Utc::now() + chrono::Duration::minutes(10);
+    let pending = |now| {
+        let manager = manager.clone();
+        async move {
+            manager
+                .pending_orphaned_containers(now)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|o| o.container_name)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(pending(later).await.is_empty(), "its node is still offline");
+
+    // The node comes back: heartbeats, the failover stamp cleared.
+    let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    node.status = sea_orm::Set("active".to_string());
+    node.failover_at = sea_orm::Set(None);
+    node.last_heartbeat = sea_orm::Set(Some(later));
+    node.update(db).await.unwrap();
+    assert!(
+        pending(Utc::now()).await.is_empty(),
+        "just recorded: not before the retry delay"
+    );
+    assert_eq!(pending(later).await, vec![container.clone()]);
+
+    // Tried now: its agent does not answer here, so the record stays,
+    // with the attempt and why.
+    let backdate = || async {
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::minutes(10)),
+            )
+            .exec(db)
+            .await
+            .unwrap();
+    };
+    backdate().await;
+    let mut node: nodes::ActiveModel = nodes::Entity::find_by_id(4346)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    node.last_heartbeat = sea_orm::Set(Some(Utc::now()));
+    node.update(db).await.unwrap();
+    let outcome = manager
+        .finish_member_removals_on_recovered_nodes()
+        .await
+        .expect("the pass runs");
+    assert_eq!(outcome.containers_removed, 0, "{outcome:?}");
+    assert_eq!(outcome.still_pending.len(), 1, "{outcome:?}");
+    let record = orphaned_service_containers::Entity::find()
+        .one(db)
+        .await
+        .unwrap()
+        .expect("kept for the next pass");
+    assert_eq!(record.attempts, 1);
+    assert!(record.last_error.is_some());
+
+    // A member row under that name on that node (one that bypassed the
+    // reservation) proves nothing about the container: the cleanup is kept,
+    // never cancelled, and says why.
+    let holder = insert_test_member(db, service_id, "replica", 9, &container).await;
+    let mut holder_row: service_members::ActiveModel = service_members::Entity::find_by_id(holder)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    holder_row.node_id = sea_orm::Set(Some(4346));
+    holder_row.status = sea_orm::Set("failed".to_string());
+    holder_row.update(db).await.unwrap();
+    backdate().await;
+    let outcome = manager
+        .finish_member_removals_on_recovered_nodes()
+        .await
+        .expect("the pass runs");
+    assert_eq!(outcome.containers_removed, 0, "{outcome:?}");
+    let record = orphaned_service_containers::Entity::find()
+        .one(db)
+        .await
+        .unwrap()
+        .expect("a name match never cancels the cleanup");
+    assert_eq!(record.attempts, 2);
+    assert!(
+        record
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains(&format!("member {holder}"))),
+        "{:?}",
+        record.last_error
+    );
+}
+
+/// A lost member's name stays reserved while its container waits for its
+/// node: a replacement added on the same node, even one whose add fails,
+/// takes another name, so the cleanup that runs when the node is back still
+/// owns the old one.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
+    use temps_entities::orphaned_service_containers;
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.as_ref();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db, "rm-reserve", 2, 4347).await;
+    let lost = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("removed, its container recorded");
+    let record = orphaned_service_containers::Entity::find()
+        .one(db)
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(record.container_name, lost.container_name);
+
+    // The replacement's add on the same node picks its ordinal, and so its
+    // container name, the way `plan_add_cluster_member` does: never the
+    // reserved one, although the member table no longer holds it.
+    let service = external_services::Entity::find_by_id(service_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service_id))
+        .all(db)
+        .await
+        .unwrap();
+    assert!(
+        members.iter().all(|m| m.ordinal != lost.ordinal),
+        "the lost member's ordinal is free in the member table"
+    );
+    let chosen = manager
+        .next_member_ordinal(service_id, &service.name, &members)
+        .await
+        .unwrap();
+    assert_ne!(chosen, lost.ordinal, "the reserved ordinal is skipped");
+    let chosen_name =
+        temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+            &service.name,
+            chosen,
+        );
+    assert_ne!(chosen_name, lost.container_name);
+
+    // The replacement's add failed and left a `failed` row under another
+    // name. When the node is back, the old container is still the one the
+    // cleanup removes: the failed row does not cancel it.
+    let failed = insert_test_member(db, service_id, "replica", chosen, &chosen_name).await;
+    let mut failed_row: service_members::ActiveModel = service_members::Entity::find_by_id(failed)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    failed_row.node_id = sea_orm::Set(Some(4347));
+    failed_row.status = sea_orm::Set("failed".to_string());
+    failed_row.update(db).await.unwrap();
+    let error = manager
+        .remove_orphaned_container(&record)
+        .await
+        .expect_err("its agent does not answer here");
+    assert!(
+        !error.contains("holds the name"),
+        "the cleanup goes for the old container, not stopped by the failed add: {error}"
+    );
+    assert!(
+        orphaned_service_containers::Entity::find_by_id(record.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some(),
+        "kept until the old container is removed"
+    );
+
+    // Once the old container is removed, its name is free again, so a
+    // delete-then-add gives the operator the same identity back.
+    orphaned_service_containers::Entity::delete_by_id(record.id)
+        .exec(db)
+        .await
+        .unwrap();
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service_id))
+        .all(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager
+            .next_member_ordinal(service_id, &service.name, &members)
+            .await
+            .unwrap(),
+        lost.ordinal
+    );
+}
+
+#[test]
+fn the_lowest_free_ordinal_skips_names_awaiting_cleanup() {
+    let used: std::collections::BTreeSet<i32> = [1, 3].into();
+    let name = |ordinal: i32| format!("db-node-{ordinal}");
+    assert_eq!(
+        super::lowest_free_ordinal(&used, &Default::default(), name),
+        2
+    );
+    let reserved: std::collections::HashSet<String> = ["db-node-2".to_string()].into();
+    assert_eq!(super::lowest_free_ordinal(&used, &reserved, name), 4);
+}
+
+/// F-ha-15: a step of a removal that does not answer gives up at its bound
+/// with an error naming it, instead of holding the request.
+#[tokio::test(start_paused = true)]
+async fn a_removal_step_that_never_answers_gives_up_at_its_bound() {
+    let never = std::future::pending::<Result<(), String>>();
+    let error = super::within(
+        std::time::Duration::from_secs(30),
+        "removing the member's container on its worker",
+        never,
+    )
+    .await
+    .expect_err("never answers");
+    assert_eq!(
+        error,
+        "removing the member's container on its worker timed out after 30s"
+    );
+    assert_eq!(
+        super::within(std::time::Duration::from_secs(30), "x", async { Ok(7) }).await,
+        Ok(7)
+    );
+}
+
+/// With one other data member left and the monitor unreadable, nothing
+/// confirms the lost member is not the cluster's last primary (#2287's
+/// rule), so it is kept and the refusal says why. With a readable monitor
+/// that no longer counts it, it goes (`a_member_out_of_quorum_never_counts`).
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn test_a_lost_member_is_kept_when_an_unreadable_monitor_leaves_one_other() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(manager.db.as_ref(), "rm-last", 1, 4344).await;
+
+    let error = manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect_err("the lost member may be the last primary");
+    assert!(error.to_string().contains("2-member quorum"), "{error}");
+    let kept = service_members::Entity::find_by_id(lost_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .expect("the member is kept");
+    assert_eq!(kept.status, MEMBER_STATUS_UNREACHABLE);
+}
+
+/// CodeRabbit on #2306: members that protect nothing (lost, or no longer
+/// listed by a readable monitor) never count towards the quorum of another
+/// member's removal, and one already being removed never does either. The
+/// member being removed is always counted, so a lost member out of the
+/// quorum can go with one healthy member left.
+#[test]
+fn a_member_out_of_quorum_never_counts() {
+    use super::{protecting_data_members, RemovalQuorum};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+    let member = |id: i32, role: &str, status: &str| {
+        let mut member = cluster_member(id, role, status);
+        member.id = id;
+        member
+    };
+    let members = vec![
+        member(1, "monitor", "running"),
+        member(2, "replica", "running"),
+        member(3, "replica", "running"),
+        member(4, "replica", MEMBER_STATUS_UNREACHABLE),
+        member(5, "replica", MEMBER_REMOVING_STATUS),
+    ];
+    let quorum = |not_protecting: &[i32], member_out_of_quorum| RemovalQuorum {
+        lost_replacement: None,
+        member_out_of_quorum,
+        not_protecting: not_protecting.iter().copied().collect(),
+        protecting: None,
+        vouched: Default::default(),
+    };
+
+    // Removing healthy member 3: the lost member 4 and the departing 5 do
+    // not protect anything, so only 2 and 3 count, and 3 must stay.
+    let healthy = quorum(&[4], false);
+    assert_eq!(protecting_data_members(&members, 3, &healthy), 2);
+    assert!(member_removal_breaks_quorum(
+        2,
+        healthy.member_out_of_quorum
+    ));
+    // Marked lost, 4 never counts for another's removal, even when the
+    // read before the lock did not count it out.
+    assert_eq!(protecting_data_members(&members, 3, &quorum(&[], false)), 2);
+
+    // Removing the lost member 4 itself: it counts, and protects nothing,
+    // so it may go while two members are left.
+    let lost = quorum(&[4], true);
+    assert_eq!(protecting_data_members(&members, 4, &lost), 3);
+    assert!(!member_removal_breaks_quorum(3, lost.member_out_of_quorum));
+    // Two data members, one of them lost and out of the quorum: removable.
+    let pair = [members[0].clone(), members[1].clone(), members[3].clone()];
+    let lost_of_pair = quorum(&[4], true);
+    assert_eq!(protecting_data_members(&pair, 4, &lost_of_pair), 2);
+    assert!(!member_removal_breaks_quorum(
+        2,
+        lost_of_pair.member_out_of_quorum
+    ));
+
+    // CodeRabbit on #2306: with the monitor answered, only members it
+    // showed protecting count. Member 6, added after that read and not
+    // registered yet, does not let the healthy member 3 go.
+    let mut later = members.clone();
+    later.push(member(6, "replica", "creating"));
+    let read = RemovalQuorum {
+        protecting: Some([2, 3].into_iter().collect()),
+        ..quorum(&[4], false)
+    };
+    assert_eq!(protecting_data_members(&later, 3, &read), 2);
+    assert!(member_removal_breaks_quorum(2, read.member_out_of_quorum));
+    // With the monitor unreadable, it would count.
+    assert_eq!(protecting_data_members(&later, 3, &quorum(&[4], false)), 3);
+
+    // CodeRabbit on #2306: writer 2 and standbys 3 and 7. Removing 3 read 7
+    // as protecting; 7's node then failed over (marked lost, perhaps swept
+    // already) before the lock. Under the lock it no longer counts.
+    let mut swept = vec![
+        member(1, "monitor", "running"),
+        member(2, "replica", "running"),
+        member(3, "replica", "running"),
+        member(7, "replica", MEMBER_STATUS_UNREACHABLE),
+    ];
+    let read = RemovalQuorum {
+        protecting: Some([2, 3, 7].into_iter().collect()),
+        ..quorum(&[], false)
+    };
+    assert_eq!(protecting_data_members(&swept, 3, &read), 2);
+    assert!(member_removal_breaks_quorum(2, false));
+    // Back to running (its node returned): it counts again.
+    swept[3].status = "running".to_string();
+    assert_eq!(protecting_data_members(&swept, 3, &read), 3);
+}
+
+/// A member registered under the legacy `node-N` name is dropped under it
+/// when its container name is not listed, and a failed drop is never
+/// reported as success because the other name happens to be absent.
+#[tokio::test]
+async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
+    use super::{drop_under_either_name, MonitorDropOutcome};
+    use std::sync::Mutex;
+
+    async fn run(
+        by_container: Result<MonitorDropOutcome, &'static str>,
+        by_legacy: Result<MonitorDropOutcome, &'static str>,
+    ) -> (Result<(), String>, Vec<String>) {
+        let tried = Mutex::new(Vec::new());
+        let result = drop_under_either_name("postgres-orders-2", "node-2", |name| {
+            tried.lock().unwrap().push(name.to_string());
+            let answer = if name == "node-2" {
+                by_legacy
+            } else {
+                by_container
+            };
+            async move {
+                answer.map_err(|reason| ExternalServiceError::InternalError {
+                    reason: reason.to_string(),
+                })
+            }
+        })
+        .await
+        .map_err(|e| e.to_string());
+        (result, tried.into_inner().unwrap())
+    }
+
+    use MonitorDropOutcome::{Absent, Dropped};
+    // Dropped under its container name: the legacy name is not tried.
+    let (result, tried) = run(Ok(Dropped), Ok(Absent)).await;
+    assert!(result.is_ok());
+    assert_eq!(tried, ["postgres-orders-2"]);
+
+    // Registered under the legacy name only: dropped under it.
+    let (result, tried) = run(Ok(Absent), Ok(Dropped)).await;
+    assert!(result.is_ok());
+    assert_eq!(tried, ["postgres-orders-2", "node-2"]);
+
+    // Listed under neither: nothing left to drop.
+    assert!(run(Ok(Absent), Ok(Absent)).await.0.is_ok());
+
+    // The container name's drop failed and the legacy name is absent: the
+    // failure is returned, not hidden.
+    let (result, _) = run(Err("drop node timed out"), Ok(Absent)).await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("drop node timed out")),
+        "{result:?}"
+    );
+    // A failure excused by the drop under the legacy name.
+    assert!(run(Err("drop node timed out"), Ok(Dropped)).await.0.is_ok());
+    // Absent under the container name, the legacy drop failing: its error.
+    let (result, _) = run(Ok(Absent), Err("monitor refused")).await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("monitor refused")),
+        "{result:?}"
+    );
+}
+
+/// After a graceful drop fails, a member is forced off the monitor only
+/// when nothing can serve under its registration any more: its container
+/// known gone, or its node lost. A container that could not be removed
+/// keeps its registration.
+#[test]
+fn a_failed_drop_is_forced_only_once_the_member_cannot_serve() {
+    use super::may_force_drop_after_failed_drop;
+    assert!(may_force_drop_after_failed_drop(true, false));
+    assert!(may_force_drop_after_failed_drop(false, true));
+    assert!(may_force_drop_after_failed_drop(true, true));
+    assert!(!may_force_drop_after_failed_drop(false, false));
+}
+
+/// A local container is gone when Docker removed it or has no such
+/// container; any other failure leaves it possibly running.
+#[test]
+fn a_local_container_is_gone_only_when_removed_or_missing() {
+    use super::local_container_gone;
+    let server_error = |status_code| -> Result<(), bollard::errors::Error> {
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        })
+    };
+    assert!(local_container_gone(&Ok::<(), bollard::errors::Error>(())));
+    assert!(local_container_gone(&server_error(404)));
+    assert!(!local_container_gone(&server_error(409)));
+    assert!(!local_container_gone(&server_error(500)));
+}
+
 /// CodeRabbit on #2287: a cluster registered before members were named
 /// after their containers knows them as `node-{ordinal}`. The primary guard
 /// checks that name too, so a reachable legacy primary is never removable.
@@ -1366,5 +2092,367 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         )
         .is_none(),
         "two writers are ambiguous"
+    );
+}
+
+/// CodeRabbit on #2306: while a monitor that answered still lists the
+/// member, the removal keeps its row for a retry instead of deleting it.
+#[test]
+fn a_removal_keeps_the_member_while_the_monitor_still_lists_it() {
+    use super::removal_left_registered;
+    let failed = Err(ExternalServiceError::InternalError {
+        reason: "drop node timed out".to_string(),
+    });
+    assert!(removal_left_registered(&failed, true, false).is_some_and(|r| r.contains("timed out")));
+    // A first removal with the monitor down from the start: best-effort.
+    assert_eq!(removal_left_registered(&failed, false, false), None);
+    // CodeRabbit on #2306: a retry of a removal that already stopped keeps
+    // the row while the monitor is down, rather than end untracked.
+    assert!(removal_left_registered(&failed, false, true).is_some());
+    assert_eq!(removal_left_registered(&Ok(()), true, true), None);
+}
+
+/// Greptile on #2306: three data members; the primary's worker agent went
+/// silent long enough for its node to fail over (its member marked lost),
+/// while its PostgreSQL keeps serving and the monitor hears it. Removing a
+/// healthy standby is allowed: the primary and the other standby protect
+/// the cluster. Once the monitor stops vouching for the primary, it is not.
+#[test]
+fn a_standby_may_go_while_a_primary_with_a_silent_agent_still_serves() {
+    use super::super::lost_members::standing_of;
+    use super::{protecting_data_members, removal_quorum};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32, status: &str| {
+        let mut member = cluster_member(ordinal, "replica", status);
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    let primary = member(11, 1, MEMBER_STATUS_UNREACHABLE);
+    let standby = member(12, 2, "running");
+    let other = member(13, 3, "running");
+    let all = vec![
+        monitor_member,
+        primary.clone(),
+        standby.clone(),
+        other.clone(),
+    ];
+
+    let row = |m: &service_members::Model, state: &str, health: i32, secs: i64| {
+        let mut row = cluster_member_health(&m.container_name, state);
+        row.health = health;
+        row.seconds_since_report = secs;
+        row
+    };
+    let report = |primary_row| ClusterHealthReport {
+        configured_standbys: 2,
+        down_members: Vec::new(),
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: None,
+        members: vec![
+            primary_row,
+            row(&standby, "secondary", 1, 1),
+            row(&other, "secondary", 1, 1),
+        ],
+    };
+    // Its node failed over; the other nodes are up.
+    let admit = |health: &ClusterHealthReport| {
+        let standings: HashMap<i32, _> = [&primary, &standby, &other]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, m.id == primary.id, health)))
+            .collect();
+        let quorum = removal_quorum(&standby, standings[&standby.id], &standings, &all, health);
+        let counted = protecting_data_members(&all, standby.id, &quorum);
+        (
+            counted,
+            member_removal_breaks_quorum(counted, quorum.member_out_of_quorum),
+        )
+    };
+
+    let serving = report(row(&primary, "primary", 1, 1));
+    assert_eq!(admit(&serving), (3, false), "the serving primary counts");
+
+    let silent = report(row(&primary, "primary", 0, 90));
+    assert_eq!(
+        admit(&silent),
+        (2, true),
+        "no longer vouched for: it does not"
+    );
+}
+
+/// Greptile on #2306 ("Newly lost peers still count"): the quorum a
+/// removal is admitted on comes from a monitor read taken under the
+/// removal's lock, right before anything irreversible, with one predicate:
+/// a peer counts while the monitor vouches for it (fresh and healthy),
+/// whatever its worker's heartbeat says. A peer whose standing changed
+/// since the request's own read is read once more; a monitor that cannot
+/// be read then refuses the removal, naming the peer.
+#[tokio::test]
+async fn a_removal_is_admitted_on_the_monitor_read_taken_under_its_lock() {
+    use super::super::lost_members::standing_of;
+    use super::{confirm_quorum, protecting_data_members, removal_quorum, QuorumRead};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32, status: &str| {
+        let mut member = cluster_member(ordinal, "replica", status);
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    // The primary's worker agent went silent: its node failed over and
+    // marked it, while its PostgreSQL keeps serving.
+    let primary = member(11, 1, MEMBER_STATUS_UNREACHABLE);
+    let standby = member(12, 2, "running");
+    let other = member(13, 3, "running");
+    let all = vec![
+        monitor_member,
+        primary.clone(),
+        standby.clone(),
+        other.clone(),
+    ];
+    let row = |m: &service_members::Model, state: &str, health: i32| {
+        let mut row = cluster_member_health(&m.container_name, state);
+        row.health = health;
+        row.seconds_since_report = 1;
+        row
+    };
+    // `other`'s monitor health, or no answer at all.
+    let health = |other_health: Option<i32>| ClusterHealthReport {
+        configured_standbys: 2,
+        down_members: Vec::new(),
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: other_health
+            .is_none()
+            .then(|| "connection refused".to_string()),
+        members: match other_health {
+            Some(other_health) => vec![
+                row(&primary, "primary", 1),
+                row(&standby, "secondary", 1),
+                row(&other, "secondary", other_health),
+            ],
+            None => Vec::new(),
+        },
+    };
+    // Removing `standby`, judged from one read.
+    let read_of = |other_health: Option<i32>| {
+        let health = health(other_health);
+        let standings: HashMap<i32, _> = [&primary, &standby, &other]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, m.id == primary.id, &health)))
+            .collect();
+        let standing = standings[&standby.id];
+        QuorumRead {
+            quorum: removal_quorum(&standby, standing, &standings, &all, &health),
+            standing,
+            readable: health.monitor_error.is_none(),
+        }
+    };
+    let admitted = |read: &QuorumRead| {
+        let counted = protecting_data_members(&all, standby.id, &read.quorum);
+        !member_removal_breaks_quorum(counted, read.quorum.member_out_of_quorum)
+    };
+    // Confirm under the lock against `earlier`, with the monitor answering
+    // `locked` in turn; how many reads it took.
+    let confirm = |earlier: Option<i32>, locked: Vec<Option<i32>>| {
+        let earlier = read_of(earlier).quorum;
+        let mut script = locked.into_iter();
+        let all = all.clone();
+        let read_of = &read_of;
+        async move {
+            let reads = std::cell::Cell::new(0);
+            let confirmed = confirm_quorum(7, standby.id, &earlier, &all, || {
+                reads.set(reads.get() + 1);
+                let next = script.next().expect("no more reads were scripted");
+                async move { Ok(read_of(next)) }
+            })
+            .await;
+            (confirmed, reads.get())
+        }
+    };
+
+    // (a) The primary's agent is silent but its PostgreSQL is healthy: it
+    // counts, so removing a standby is allowed, on one locked read.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(1)]).await;
+    let confirmed = confirmed.expect("an unchanged read confirms");
+    assert_eq!(reads, 1);
+    assert_eq!(
+        protecting_data_members(&all, standby.id, &confirmed.quorum),
+        3,
+        "the serving primary, whatever its agent says, and both standbys"
+    );
+    assert!(admitted(&confirmed));
+    assert!(!confirmed.standing.live_primary && !confirmed.standing.lost);
+
+    // (b) The other standby dies between the request's read and the locked
+    // one: its standing changed, it is read once more, still dead, and the
+    // removal is refused.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(0), Some(0)]).await;
+    let confirmed = confirmed.expect("the monitor answered");
+    assert_eq!(reads, 2, "a changed peer is read once more");
+    assert_eq!(
+        protecting_data_members(&all, standby.id, &confirmed.quorum),
+        2
+    );
+    assert!(!admitted(&confirmed), "only the primary would be left");
+
+    // ...the reverse: it was failing, and is back by the second read.
+    let (confirmed, reads) = confirm(Some(0), vec![Some(1), Some(1)]).await;
+    assert_eq!(reads, 2);
+    assert!(admitted(&confirmed.expect("the monitor answered")));
+
+    // ...and when the monitor cannot be read again, the removal is
+    // refused as retryable, naming the peer that changed.
+    let (confirmed, reads) = confirm(Some(1), vec![Some(0), None]).await;
+    assert_eq!(reads, 2);
+    match confirmed {
+        Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed {
+            service_id: 7,
+            member_id,
+            peers,
+            ..
+        }) => {
+            assert_eq!(member_id, standby.id);
+            assert!(peers.contains(&other.container_name), "{peers}");
+            assert!(!peers.contains(&primary.container_name), "{peers}");
+        }
+        Err(other) => panic!("expected an unconfirmed removal, got {other}"),
+        Ok(_) => panic!("expected an unconfirmed removal, got an admission"),
+    }
+    // A monitor that stops answering under the lock changes every peer it
+    // counted before, so it is read once more too.
+    let (confirmed, reads) = confirm(Some(1), vec![None, None]).await;
+    assert_eq!(reads, 2);
+    assert!(matches!(
+        confirmed,
+        Err(ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. })
+    ));
+}
+
+/// CodeRabbit on #2306: pg_auto_failover 2.2 answers a drop of a name it no
+/// longer lists by exiting nonzero with "Failed to find the node to remove
+/// on the monitor" (the message its `pg_autoctl` 2.2 binary carries). A
+/// member the sweep already dropped, listed under neither name, is then
+/// gone, not a failed drop; any other failure still leaves it registered.
+#[tokio::test]
+async fn a_member_the_monitor_no_longer_lists_is_already_dropped() {
+    use super::{drop_output_says_absent, drop_under_either_name, MonitorDropOutcome};
+
+    let absent = "Failed to find the node to remove on the monitor";
+    assert!(drop_output_says_absent(absent));
+    assert!(drop_output_says_absent(
+        "15:02:11 812 ERROR Failed to find the node to remove on the monitor"
+    ));
+    assert!(drop_output_says_absent("node \"node-2\" not found"));
+    for failure in [
+        "Failed to connect to \"postgres://autoctl_node@monitor:5432/pg_auto_failover\"",
+        "pg_autoctl drop node timed out",
+        "permission denied for function remove_node",
+    ] {
+        assert!(!drop_output_says_absent(failure), "{failure}");
+    }
+
+    // Both names absent, as pg_autoctl 2.2 reports it: the removal goes on.
+    let outcome = |output: &'static str| async move {
+        if drop_output_says_absent(output) {
+            Ok(MonitorDropOutcome::Absent)
+        } else {
+            Err(ExternalServiceError::InternalError {
+                reason: format!("pg_autoctl drop node failed (exit 1): {output}"),
+            })
+        }
+    };
+    assert!(
+        drop_under_either_name("postgres-orders-2", "node-2", |_| outcome(absent))
+            .await
+            .is_ok()
+    );
+    // The monitor could not be reached: a failure, the member kept.
+    let unreachable =
+        "Failed to connect to \"postgres://autoctl_node@monitor:5432/pg_auto_failover\"";
+    let kept = drop_under_either_name("postgres-orders-2", "node-2", |name| {
+        outcome(if name == "node-2" {
+            absent
+        } else {
+            unreachable
+        })
+    })
+    .await;
+    assert!(kept.is_err_and(|e| e.to_string().contains("Failed to connect")));
+}
+
+/// CodeRabbit on #2306: in a two-member cluster the monitor can omit a
+/// standby while its keeper starts. The lower floor for a member the
+/// monitor does not list comes from the read taken under the removal's
+/// lock: if the standby registered meanwhile, the usual floor refuses its
+/// removal; if it is still absent, it may go.
+#[tokio::test]
+async fn a_member_that_registered_since_the_request_keeps_the_usual_floor() {
+    use super::super::lost_members::standing_of;
+    use super::{confirm_quorum, protecting_data_members, removal_quorum, QuorumRead};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32| {
+        let mut member = cluster_member(ordinal, "replica", "running");
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    let writer = member(11, 1);
+    let joining = member(12, 2);
+    let all = vec![monitor_member, writer.clone(), joining.clone()];
+    let read_of = |registered: bool| {
+        let mut rows = vec![cluster_member_health(&writer.container_name, "primary")];
+        if registered {
+            rows.push(cluster_member_health(&joining.container_name, "secondary"));
+        }
+        let health = ClusterHealthReport {
+            configured_standbys: 1,
+            down_members: Vec::new(),
+            checked_at: chrono::Utc::now(),
+            monitor_response_ms: 5,
+            monitor_error: None,
+            members: rows,
+        };
+        let standings: HashMap<i32, _> = [&writer, &joining]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, false, &health)))
+            .collect();
+        let standing = standings[&joining.id];
+        QuorumRead {
+            quorum: removal_quorum(&joining, standing, &standings, &all, &health),
+            standing,
+            readable: true,
+        }
+    };
+    let admitted = |locked_registered: bool| {
+        let earlier = read_of(false).quorum;
+        let all = all.clone();
+        let read_of = &read_of;
+        async move {
+            let read = confirm_quorum(7, joining.id, &earlier, &all, || async move {
+                Ok(read_of(locked_registered))
+            })
+            .await
+            .expect("the monitor answered");
+            let counted = protecting_data_members(&all, joining.id, &read.quorum);
+            !member_removal_breaks_quorum(counted, read.quorum.member_out_of_quorum)
+        }
+    };
+    assert!(
+        !admitted(true).await,
+        "registered by the locked read: the usual floor keeps two members"
+    );
+    assert!(
+        admitted(false).await,
+        "still unlisted: it protects nothing and may go"
     );
 }
