@@ -691,10 +691,15 @@ async fn one_standby_at_a_time_owns_the_control_socket() {
 /// A stand-in standby that says it runs `build` and confirms every arm. It
 /// ignores the first `ignore_exits` exit requests (as a stuck standby does)
 /// and counts every exit it receives.
+/// A standby that answers `hello` as `build` and confirms every arm. It
+/// ignores the first `ignore_exits` exits (stuck, holding the connection),
+/// and with `drop_first_armed` closes the first connection it confirmed an
+/// arm on, as if that connection broke, while it keeps running.
 fn spawn_fake_standby(
     socket: &Path,
     build: &'static str,
     ignore_exits: usize,
+    drop_first_armed: bool,
 ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<usize>>) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_util::codec::{Framed, LinesCodec};
@@ -704,6 +709,7 @@ fn spawn_fake_standby(
     let path = socket.to_path_buf();
     let task = tokio::spawn(async move {
         let mut held = Vec::new();
+        let mut drop_next_armed = drop_first_armed;
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -718,6 +724,10 @@ fn spawn_fake_standby(
             while let Some(Ok(line)) = framed.next().await {
                 if line.contains(r#""type":"arm""#) {
                     let _ = framed.send(r#"{"type":"armed"}"#.to_string()).await;
+                    if drop_next_armed {
+                        drop_next_armed = false;
+                        break;
+                    }
                 } else if line.contains(r#""type":"exit""#) {
                     let count = {
                         let mut exits = seen.lock().unwrap();
@@ -742,7 +752,7 @@ fn spawn_fake_standby(
 async fn turning_cluster_dns_off_retries_until_the_standby_exits() {
     let dir = tempfile::tempdir().unwrap();
     let socket = socket_in(dir.path());
-    let (fake, exits) = spawn_fake_standby(&socket, "any-build", 1);
+    let (fake, exits) = spawn_fake_standby(&socket, "any-build", 1, false);
     let link = StandbyLink::start_with(
         socket.clone(),
         Arc::new(AlreadyRunning),
@@ -776,13 +786,17 @@ async fn turning_cluster_dns_off_retries_until_the_standby_exits() {
 async fn a_standby_the_link_started_from_a_newer_build_is_kept() {
     struct NewerBuild {
         launches: Mutex<u32>,
+        exits: Mutex<Option<Arc<Mutex<usize>>>>,
     }
 
     #[async_trait::async_trait]
     impl StandbyLauncher for NewerBuild {
         async fn launch(&self, socket: &Path) -> Result<(), StandbyError> {
             *self.launches.lock().unwrap() += 1;
-            let _ = spawn_fake_standby(socket, "9.9.9+upgraded", usize::MAX);
+            // Its first connection breaks after the arm: the link has to
+            // reach it again, and must keep it then too.
+            let (_, exits) = spawn_fake_standby(socket, "9.9.9+upgraded", usize::MAX, true);
+            *self.exits.lock().unwrap() = Some(exits);
             Ok(())
         }
     }
@@ -800,20 +814,25 @@ async fn a_standby_the_link_started_from_a_newer_build_is_kept() {
     .await;
     let launcher = Arc::new(NewerBuild {
         launches: Mutex::new(0),
+        exits: Mutex::new(None),
     });
     let link = StandbyLink::start_with(socket.clone(), launcher.clone(), policy, fast_link());
     link.arm(agent.standby_config(), agent.liveness());
     let state = link
-        .wait_for(Duration::from_secs(5), |state| state.armed)
+        .wait_for(Duration::from_secs(5), |state| {
+            state.armed && state.arms >= 2
+        })
         .await
-        .expect("the newer standby is armed");
+        .expect("the newer standby is armed again after reconnecting");
     assert_eq!(state.last_error, None);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         *launcher.launches.lock().unwrap(),
         1,
-        "started once, then kept"
+        "started once, then kept across the reconnect"
     );
+    let exits = launcher.exits.lock().unwrap().clone().expect("launched");
+    assert_eq!(*exits.lock().unwrap(), 0, "never told to exit");
     assert!(link.state().armed);
     agent.shutdown().await;
 }
