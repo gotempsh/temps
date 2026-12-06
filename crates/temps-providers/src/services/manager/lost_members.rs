@@ -129,9 +129,9 @@ pub(crate) struct MemberStanding {
 /// judged by its node now (see [`failed_over_node`]). Whether it is the
 /// primary is the monitor's answer (a former primary the monitor replaced
 /// is not), or with the monitor unreadable the stored role; a lost member
-/// never is. A member the monitor reports as a healthy, recently heard
-/// writer is not lost, whatever its node's heartbeat says: its worker's
-/// agent may have stopped reporting while PostgreSQL keeps serving.
+/// never is. A member the monitor reports as healthy and recently heard is
+/// not lost, whatever its node's heartbeat says: its worker's agent may
+/// have stopped reporting while PostgreSQL keeps serving.
 pub(crate) fn standing_of(
     member: &service_members::Model,
     node_failed_over: bool,
@@ -141,7 +141,9 @@ pub(crate) fn standing_of(
     let row = readable
         .then(|| monitor_row(member, &health.members))
         .flatten();
-    let serving = row.is_some_and(crate::services::cluster_state::monitor_row_is_healthy_writer);
+    // One predicate for "the monitor vouches for it": a fresh, healthy row
+    // (a primary or a standby), whatever its worker's heartbeat says.
+    let serving = row.is_some_and(crate::services::cluster_state::monitor_row_is_fresh);
     let node_lost = node_failed_over && !serving;
     let lost = node_lost || row.is_some_and(monitor_lost_member);
     // Silence alone is not proof the member stopped being the writer: with

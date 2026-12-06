@@ -41,19 +41,12 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
     Some(&candidate.nodename)
 }
 
-/// The monitor heard from this row recently, its health check passes, and
-/// it reports a writable primary state: whatever Temps thinks of its node,
-/// it is serving writes, so it is never taken for lost.
-pub(crate) fn monitor_row_is_healthy_writer(row: &ClusterMemberHealth) -> bool {
-    monitor_row_is_fresh(row) && live_state_is_writable_primary(Some(&row.reported_state))
-}
-
 /// Seconds without a report after which the monitor's row for a node is
 /// stale: what it last reported no longer says what the node is now.
 const STALE_MONITOR_REPORT_SECS: i64 = 30;
 
 /// The monitor heard from this node recently and its health check passes.
-fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
+pub(crate) fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
     member.health == 1 && member.seconds_since_report < STALE_MONITOR_REPORT_SECS
 }
 

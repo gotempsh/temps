@@ -283,7 +283,8 @@ export function memberOnLostNode(
 /**
  * Whether `member` protects nothing, as the server's `in_quorum` says: its
  * node failed over (lost, and its members marked `unreachable` by the node
- * failover) while a readable monitor does not hear it serving writes, or a
+ * failover) while a readable monitor does not vouch for it (a fresh,
+ * healthy row), or a
  * readable monitor (`report`) has stopped hearing from it for a minute or
  * no longer lists it. Missed heartbeats alone never count.
  */
@@ -298,12 +299,10 @@ function outOfQuorum(
         isMemberNode(candidate.nodename, member)
       )
     : undefined
-  // The server's `monitor_row_is_healthy_writer`: primary, single or
-  // wait_primary, not `apply_settings`.
-  const serving =
-    entry !== undefined &&
-    isFreshRow(entry) &&
-    isWritableState(entry.reported_state)
+  // The server's one predicate (`monitor_row_is_fresh`): the monitor
+  // vouches for a fresh, healthy member, primary or standby, whatever its
+  // worker's heartbeat says.
+  const serving = entry !== undefined && isFreshRow(entry)
   if (
     member.status === 'unreachable' &&
     memberOnLostNode(member, nodes) &&

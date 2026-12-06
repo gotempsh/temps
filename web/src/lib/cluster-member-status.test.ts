@@ -867,9 +867,10 @@ test('a silent primary stays protected until replaced or its node fails over', (
   expect(failedOver.confirmedNotPrimary).toBe(true)
 })
 
-// CodeRabbit on #2306: the quorum's "still serving" check is the server's
-// writer predicate, without apply_settings.
-test('a failed-over member applying settings is not counted as serving', () => {
+// Greptile on #2306: one predicate, as on the server. A member on a
+// failed-over node that the monitor hears, fresh and healthy, counts,
+// whatever its state (here applying settings) or its agent's heartbeat.
+test('a fresh healthy member on a failed-over node still counts', () => {
   const nodes = [
     { id: 4, status: 'offline' },
     { id: 5, status: 'active' },
@@ -886,5 +887,17 @@ test('a failed-over member applying settings is not counted as serving', () => {
       nodeHealth('postgres-orders-3'),
     ]),
   }
-  expect(memberRemovalBreaksQuorum(trio[2], trio, nodes, health)).toBe(true)
+  expect(memberRemovalBreaksQuorum(trio[2], trio, nodes, health)).toBe(false)
+  // Stale: no longer vouched for, it does not.
+  const stale = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'apply_settings',
+        seconds_since_report: 45,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+      nodeHealth('postgres-orders-3'),
+    ]),
+  }
+  expect(memberRemovalBreaksQuorum(trio[2], trio, nodes, stale)).toBe(true)
 })

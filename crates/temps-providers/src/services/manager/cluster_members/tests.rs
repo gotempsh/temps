@@ -1306,7 +1306,7 @@ fn a_dead_member_is_never_reported_as_primary() {
         })
     };
     assert_eq!(
-        live_member_state(true, view("secondary", 1, 0)).as_deref(),
+        live_member_state(true, view("secondary", 0, 0)).as_deref(),
         Some("lost"),
         "its node was given up"
     );
@@ -1320,6 +1320,11 @@ fn a_dead_member_is_never_reported_as_primary() {
     assert_eq!(
         live_member_state(true, view("primary", 1, 45)).as_deref(),
         Some("lost")
+    );
+    // A healthy standby the monitor hears is a standby, too.
+    assert_eq!(
+        live_member_state(true, view("secondary", 1, 2)).as_deref(),
+        Some("secondary")
     );
     assert_eq!(
         live_member_state(false, view("primary", 0, 2)).as_deref(),
@@ -1471,6 +1476,7 @@ fn a_member_out_of_quorum_never_counts() {
         member_out_of_quorum,
         not_protecting: not_protecting.iter().copied().collect(),
         protecting: None,
+        vouched: Default::default(),
     };
 
     // Removing healthy member 3: the lost member 4 and the departing 5 do
@@ -1724,4 +1730,76 @@ fn a_removal_keeps_the_member_while_the_monitor_still_lists_it() {
     // the row while the monitor is down, rather than end untracked.
     assert!(removal_left_registered(&failed, false, true).is_some());
     assert_eq!(removal_left_registered(&Ok(()), true, true), None);
+}
+
+/// Greptile on #2306: three data members; the primary's worker agent went
+/// silent long enough for its node to fail over (its member marked lost),
+/// while its PostgreSQL keeps serving and the monitor hears it. Removing a
+/// healthy standby is allowed: the primary and the other standby protect
+/// the cluster. Once the monitor stops vouching for the primary, it is not.
+#[test]
+fn a_standby_may_go_while_a_primary_with_a_silent_agent_still_serves() {
+    use super::super::lost_members::standing_of;
+    use super::{protecting_data_members, removal_quorum};
+    use crate::services::cluster_state::member_removal_breaks_quorum;
+
+    let member = |id: i32, ordinal: i32, status: &str| {
+        let mut member = cluster_member(ordinal, "replica", status);
+        member.id = id;
+        member.node_id = Some(40 + ordinal);
+        member
+    };
+    let mut monitor_member = cluster_member(0, "monitor", "running");
+    monitor_member.id = 10;
+    let primary = member(11, 1, MEMBER_STATUS_UNREACHABLE);
+    let standby = member(12, 2, "running");
+    let other = member(13, 3, "running");
+    let all = vec![
+        monitor_member,
+        primary.clone(),
+        standby.clone(),
+        other.clone(),
+    ];
+
+    let row = |m: &service_members::Model, state: &str, health: i32, secs: i64| {
+        let mut row = cluster_member_health(&m.container_name, state);
+        row.health = health;
+        row.seconds_since_report = secs;
+        row
+    };
+    let report = |primary_row| ClusterHealthReport {
+        configured_standbys: 2,
+        down_members: Vec::new(),
+        checked_at: chrono::Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: None,
+        members: vec![
+            primary_row,
+            row(&standby, "secondary", 1, 1),
+            row(&other, "secondary", 1, 1),
+        ],
+    };
+    // Its node failed over; the other nodes are up.
+    let admit = |health: &ClusterHealthReport| {
+        let standings: HashMap<i32, _> = [&primary, &standby, &other]
+            .into_iter()
+            .map(|m| (m.id, standing_of(m, m.id == primary.id, health)))
+            .collect();
+        let quorum = removal_quorum(&standby, standings[&standby.id], &standings, &all, health);
+        let counted = protecting_data_members(&all, standby.id, &quorum);
+        (
+            counted,
+            member_removal_breaks_quorum(counted, quorum.member_out_of_quorum),
+        )
+    };
+
+    let serving = report(row(&primary, "primary", 1, 1));
+    assert_eq!(admit(&serving), (3, false), "the serving primary counts");
+
+    let silent = report(row(&primary, "primary", 0, 90));
+    assert_eq!(
+        admit(&silent),
+        (2, true),
+        "no longer vouched for: it does not"
+    );
 }

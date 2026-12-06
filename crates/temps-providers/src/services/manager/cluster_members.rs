@@ -8,6 +8,7 @@ use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
+use super::lost_members::MemberStanding;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -1766,28 +1767,7 @@ impl ExternalServiceManager {
         // Members that protect nothing (lost, or no longer listed by the
         // monitor) do not count for the others either. The hold checks all
         // of it under the lock, against the rows as they are then.
-        let quorum = RemovalQuorum {
-            // Only a member that is lost (its node failed over, the monitor
-            // not hearing it write) may lean on a replacement: missed
-            // heartbeats alone are not a failover.
-            lost_replacement: standing
-                .lost
-                .then(|| Self::confirmed_replacement(&health, &monitor_names(&member)))
-                .flatten(),
-            member_out_of_quorum: !standing.in_quorum && health.monitor_error.is_none(),
-            not_protecting: standings
-                .iter()
-                .filter(|(_, standing)| !standing.in_quorum)
-                .map(|(id, _)| *id)
-                .collect(),
-            protecting: health.monitor_error.is_none().then(|| {
-                standings
-                    .iter()
-                    .filter(|(_, standing)| standing.in_quorum)
-                    .map(|(id, _)| *id)
-                    .collect()
-            }),
-        };
+        let quorum = removal_quorum(&member, standing, &standings, &all_members, &health);
 
         // Mark the member as being removed, unless a Stop, Start or member
         // restart holds the cluster: the health monitor's restart re-reads
@@ -2448,16 +2428,12 @@ pub(crate) fn live_member_state(
     node_lost: bool,
     monitor: Option<MonitorView<'_>>,
 ) -> Option<String> {
-    // A member the monitor hears serving writes is reported as such even
+    // A member the monitor hears, healthy, is reported as what it is even
     // on a node marked lost: its worker's agent may only have stopped
     // reporting.
-    let serving = monitor.as_ref().is_some_and(|row| {
-        row.health == 1
-            && row.seconds_since_report < KEEPER_SILENT_AFTER_SECS
-            && crate::services::cluster_state::live_state_is_writable_primary(Some(
-                row.reported_state,
-            ))
-    });
+    let serving = monitor
+        .as_ref()
+        .is_some_and(|row| row.health == 1 && row.seconds_since_report < KEEPER_SILENT_AFTER_SECS);
     if node_lost && !serving {
         return Some(MEMBER_LIVE_STATE_LOST.to_string());
     }
@@ -2564,6 +2540,58 @@ pub(super) struct RemovalQuorum<'a> {
     /// (not registered yet) never does. `None` with the monitor unreadable,
     /// when every member not in `not_protecting` counts.
     pub protecting: Option<std::collections::HashSet<i32>>,
+    /// Members the monitor read showed fresh and healthy (health 1,
+    /// reported within 30s), by id: they serve whatever their worker's
+    /// heartbeat says, so a node failover mark does not count them out.
+    pub vouched: std::collections::HashSet<i32>,
+}
+
+/// What admitting the removal of `member` needs from one monitor read
+/// (`health`) and the standings it gave every data member: a single
+/// predicate for whether a peer protects the cluster (see
+/// [`RemovalQuorum`]).
+pub(super) fn removal_quorum<'a>(
+    member: &service_members::Model,
+    standing: MemberStanding,
+    standings: &HashMap<i32, MemberStanding>,
+    all_members: &[service_members::Model],
+    health: &'a ClusterHealthReport,
+) -> RemovalQuorum<'a> {
+    let readable = health.monitor_error.is_none();
+    RemovalQuorum {
+        // Only a member that is lost (its node failed over, the monitor not
+        // hearing it write) may lean on a replacement: missed heartbeats
+        // alone are not a failover.
+        lost_replacement: standing
+            .lost
+            .then(|| ExternalServiceManager::confirmed_replacement(health, &monitor_names(member)))
+            .flatten(),
+        member_out_of_quorum: !standing.in_quorum && readable,
+        not_protecting: standings
+            .iter()
+            .filter(|(_, standing)| !standing.in_quorum)
+            .map(|(id, _)| *id)
+            .collect(),
+        protecting: readable.then(|| {
+            standings
+                .iter()
+                .filter(|(_, standing)| standing.in_quorum)
+                .map(|(id, _)| *id)
+                .collect()
+        }),
+        vouched: if readable {
+            all_members
+                .iter()
+                .filter(|m| {
+                    super::lost_members::monitor_row(m, &health.members)
+                        .is_some_and(crate::services::cluster_state::monitor_row_is_fresh)
+                })
+                .map(|m| m.id)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -2576,6 +2604,7 @@ impl<'a> RemovalQuorum<'a> {
             member_out_of_quorum: false,
             not_protecting: std::collections::HashSet::new(),
             protecting: None,
+            vouched: std::collections::HashSet::new(),
         }
     }
 }
@@ -2603,13 +2632,15 @@ pub(super) fn protecting_data_members(
         .count()
 }
 
-/// Whether peer `m`, as read under the removal's lock, has been marked lost
-/// since the monitor read: the node failover marked it, and the sweep may
-/// already have dropped it from the monitor. Its row protects nothing then.
-/// The confirmed replacement is exempt: the monitor heard it writing in
-/// that same read, and the mark only lags a returning node.
+/// Whether peer `m`, as read under the removal's lock, protects nothing
+/// because its node failed over: the node failover marked it, and the sweep
+/// may already have dropped it from the monitor. A peer the monitor read
+/// vouched for as fresh and healthy is exempt, whatever its worker's
+/// heartbeat says: it serves (the sweep never drops a healthy row), and the
+/// mark only lags a returning node. The confirmed replacement is too.
 fn lost_since_the_read(m: &service_members::Model, quorum: &RemovalQuorum<'_>) -> bool {
     m.status == MEMBER_STATUS_UNREACHABLE
+        && !quorum.vouched.contains(&m.id)
         && !quorum
             .lost_replacement
             .is_some_and(|primary| monitor_names(m).iter().any(|name| name == primary))
