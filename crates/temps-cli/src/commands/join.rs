@@ -1431,7 +1431,10 @@ impl JoinCommand {
             .post(&register_url)
             .json(&register_body)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                super::control_plane_tls::control_plane_request_error(&register_url, error)
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -1777,7 +1780,9 @@ impl JoinCommand {
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() {
+                if super::control_plane_tls::refused_certificate_hint(&error).is_some() {
+                    super::control_plane_tls::control_plane_request_error(&enroll_url, error)
+                } else if error.is_timeout() {
                     anyhow::anyhow!(
                         "The control plane at {enroll_url} did not answer within {}s. No \
                          network was set up on this machine. Check that the control plane is \
@@ -2181,7 +2186,10 @@ impl JoinCommand {
             .post(&register_url)
             .json(&register_body)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                super::control_plane_tls::control_plane_request_error(&register_url, error)
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();
