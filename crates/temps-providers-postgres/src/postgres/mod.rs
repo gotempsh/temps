@@ -109,7 +109,7 @@ impl PostgresService {
         network
             .attach(container)
             .await
-            .map_err(|reason| self.restore_network_error(container, &reason))
+            .map_err(|error| self.restore_network_error(container, &error))
     }
 
     /// Wait until the running `container` routes over the restore's network
@@ -121,7 +121,7 @@ impl PostgresService {
         network
             .await_routes(container)
             .await
-            .map_err(|reason| self.restore_network_error(container, &reason))
+            .map_err(|error| self.restore_network_error(container, &error))
     }
 
     /// Both steps, for a container that already runs.
@@ -130,12 +130,16 @@ impl PostgresService {
         self.await_restore_routes(container).await
     }
 
-    fn restore_network_error(&self, container: &str, reason: &str) -> EngineError {
+    fn restore_network_error(
+        &self,
+        container: &str,
+        error: &crate::externalsvc::RestoreNetworkError,
+    ) -> EngineError {
         EngineError::failed(
             &self.name,
             format!(
                 "the restore's container '{container}' cannot reach the backup's store over \
-                 the overlay network: {reason}"
+                 the overlay network: {error}"
             ),
         )
     }

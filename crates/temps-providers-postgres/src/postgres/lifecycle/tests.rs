@@ -1908,7 +1908,11 @@ struct RecordingRestoreNetwork {
 }
 
 impl RecordingRestoreNetwork {
-    async fn record(&self, step: &str, container: &str) -> std::result::Result<(), String> {
+    async fn record(
+        &self,
+        step: &str,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
         let state = match &self.docker {
             Some(docker) => docker
                 .inspect_container(
@@ -1927,7 +1931,10 @@ impl RecordingRestoreNetwork {
             .await
             .push((step.to_string(), container.to_string(), state));
         match &self.refuse {
-            Some(reason) => Err(reason.clone()),
+            Some(reason) => Err(crate::externalsvc::RestoreNetworkError::OverlayNotSetUp {
+                network: "temps0".to_string(),
+                source: reason.clone().into(),
+            }),
             None => Ok(()),
         }
     }
@@ -1939,11 +1946,17 @@ impl RecordingRestoreNetwork {
 
 #[async_trait::async_trait]
 impl crate::externalsvc::RestoreContainerNetwork for RecordingRestoreNetwork {
-    async fn attach(&self, container: &str) -> std::result::Result<(), String> {
+    async fn attach(
+        &self,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
         self.record("attach", container).await
     }
 
-    async fn await_routes(&self, container: &str) -> std::result::Result<(), String> {
+    async fn await_routes(
+        &self,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
         self.record("await_routes", container).await
     }
 }
@@ -2002,7 +2015,7 @@ async fn a_restore_network_is_joined_only_during_its_restore() {
 async fn a_container_that_cannot_join_fails_the_restore_saying_why() {
     let service = unreachable_docker_service("restore-network-refused");
     let network = Arc::new(RecordingRestoreNetwork {
-        refuse: Some("the overlay network 'temps0' is not set up on this host".to_string()),
+        refuse: Some("no such network".to_string()),
         ..Default::default()
     });
 
@@ -2120,7 +2133,7 @@ async fn a_container_that_never_started_is_removed_with_its_volume() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let service = PostgresService::new(format!("restore-gone-{}", &suffix[..8]), docker.clone());
     let network = Arc::new(RecordingRestoreNetwork {
-        refuse: Some("the overlay network is not set up on this host".to_string()),
+        refuse: Some("no such network".to_string()),
         ..Default::default()
     });
     let port = find_available_port(5432).expect("an OS-bindable port should exist");

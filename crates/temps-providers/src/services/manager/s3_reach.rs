@@ -182,6 +182,32 @@ fn names_published_listener(configured: Option<&str>, listener: &PublishedListen
         .is_some_and(|(host, port)| port.to_string() == listener.port && listener.reached_at(&host))
 }
 
+/// The addresses `store`'s published listener is reached at, given the node
+/// row it runs on (`None` when that row is gone: no address is taken for
+/// it). Pure.
+fn listener_host_from(
+    store: &external_services::Model,
+    node: Option<&nodes::Model>,
+) -> ListenerHost {
+    if host_of(store.node_id).is_none() {
+        return ListenerHost::Loopback;
+    }
+    let addresses = node
+        .map(|node| {
+            [
+                Some(node.address.clone()),
+                Some(node.private_address.clone()),
+                node.mesh_wg_address.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|address| !address.trim().is_empty())
+            .collect()
+        })
+        .unwrap_or_default();
+    ListenerHost::Node { addresses }
+}
+
 fn describe_host(node: Option<i32>) -> String {
     match host_of(node) {
         Some(id) => format!("node {id}"),
@@ -340,14 +366,18 @@ impl ExternalServiceManager {
         {
             return Ok(None);
         }
+        // One query: every store with the node it runs on. The ports come
+        // from the rows themselves (`effective_address_of` reads nothing).
         let stores = external_services::Entity::find()
             .filter(external_services::Column::ServiceType.is_in(S3_SERVICE_TYPES))
             .filter(external_services::Column::Topology.ne("cluster"))
+            .find_also_related(nodes::Entity)
             .all(self.db.as_ref())
             .await?;
         let mut listeners = Vec::with_capacity(stores.len());
-        for store in stores {
-            let published_port = match self.get_service_effective_address(store.id).await {
+        for (store, node) in stores {
+            let host = listener_host_from(&store, node.as_ref());
+            let published_port = match self.effective_address_of(store.clone()) {
                 Ok((_container, _internal_port, published_port)) => published_port,
                 Err(error) => {
                     tracing::debug!(
@@ -359,7 +389,6 @@ impl ExternalServiceManager {
                     continue;
                 }
             };
-            let host = self.listener_host(&store).await?;
             listeners.push((
                 store,
                 PublishedListener {
@@ -391,22 +420,10 @@ impl ExternalServiceManager {
         let Some(node_id) = host_of(store.node_id) else {
             return Ok(ListenerHost::Loopback);
         };
-        let addresses = nodes::Entity::find_by_id(node_id)
+        let node = nodes::Entity::find_by_id(node_id)
             .one(self.db.as_ref())
-            .await?
-            .map(|node| {
-                [
-                    Some(node.address),
-                    Some(node.private_address),
-                    node.mesh_wg_address,
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|address| !address.trim().is_empty())
-                .collect()
-            })
-            .unwrap_or_default();
-        Ok(ListenerHost::Node { addresses })
+            .await?;
+        Ok(listener_host_from(store, node.as_ref()))
     }
 
     /// The endpoint and keys of managed object store `service_id`, for an S3
@@ -940,9 +957,9 @@ mod tests {
         store: external_services::Model,
         nodes: Vec<temps_entities::nodes::Model>,
     ) -> ExternalServiceManager {
-        // The store is read for its keys, then for its address (twice).
+        // The store is read for its keys, then once for its address.
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results([vec![store.clone()], vec![store.clone()], vec![store]])
+            .append_query_results([vec![store.clone()], vec![store]])
             .append_query_results([nodes])
             .into_connection();
         crate::services::test_support::control_plane_manager_with_db(std::sync::Arc::new(db))

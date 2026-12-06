@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::{debug, info};
 
+use crate::externalsvc::RestoreNetworkError;
 use crate::services::ExternalServiceManager;
 
 /// How long a restore's container may wait for its overlay peer routes. The
@@ -80,25 +81,31 @@ impl ExternalServiceManager {
     /// fixed address, as a managed container is
     /// ([`Self::register_standalone_service_dns`]). Unlike that best-effort
     /// attach, a restore needs it: the error says why it cannot.
-    pub async fn attach_restore_container_to_overlay(&self, container: &str) -> Result<(), String> {
+    pub async fn attach_restore_container_to_overlay(
+        &self,
+        container: &str,
+    ) -> Result<(), RestoreNetworkError> {
         let names = temps_network::overlay_name::current();
         let network_config = temps_network::NetworkConfig::default().with_overlay_names(&names);
         let overlay = names.docker_network;
         let docker = self
             .docker
             .get()
-            .ok_or_else(|| "Docker is not available on the control plane".to_string())?;
+            .ok_or(RestoreNetworkError::DockerUnavailable)?;
         temps_network::docker::validate_owned_network(docker, &network_config)
             .await
-            .map_err(|error| {
-                format!("the overlay network '{overlay}' is not set up on this host: {error}")
+            .map_err(|error| RestoreNetworkError::OverlayNotSetUp {
+                network: overlay.clone(),
+                source: Box::new(error),
             })?;
         let address = temps_network::static_address::connect_with_stable_address(
             docker, &overlay, container, None,
         )
         .await
-        .map_err(|error| {
-            format!("could not attach it to the overlay network '{overlay}': {error}")
+        .map_err(|error| RestoreNetworkError::AttachFailed {
+            container: container.to_string(),
+            network: overlay.clone(),
+            source: Box::new(error),
         })?;
         info!(
             container,
@@ -116,17 +123,22 @@ impl ExternalServiceManager {
         &self,
         container: &str,
         store_host: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), RestoreNetworkError> {
         let overlay = temps_network::overlay_name::current().docker_network;
         let docker = self
             .docker
             .get()
-            .ok_or_else(|| "Docker is not available on the control plane".to_string())?;
+            .ok_or(RestoreNetworkError::DockerUnavailable)?;
         let gateway = temps_network::static_address::inspect_occupancy(docker, &overlay)
             .await
-            .map_err(|error| format!("could not read the overlay network '{overlay}': {error}"))?
+            .map_err(|error| RestoreNetworkError::OverlayUnreadable {
+                network: overlay.clone(),
+                source: Box::new(error),
+            })?
             .gateway
-            .ok_or_else(|| format!("the overlay network '{overlay}' has no gateway"))?;
+            .ok_or_else(|| RestoreNetworkError::NoGateway {
+                network: overlay.clone(),
+            })?;
         let exec = |command: Vec<String>| {
             crate::externalsvc::exec_util::run_exec(
                 docker,
@@ -172,20 +184,24 @@ impl ExternalServiceManager {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                let what = match store_address {
-                    Some(address) => format!(
-                        "it got no route to the store '{store_host}' ({address}) through the \
-                         overlay gateway {gateway}"
-                    ),
-                    None => format!("it could not resolve the store '{store_host}'"),
-                };
-                return Err(format!(
-                    "{what} within {}s; the control plane's overlay route reconciler gives \
-                     every container on '{overlay}' a route to each peer, so check that the \
-                     control plane's overlay is up and reaches the store's node \
-                     (`temps network status`)",
-                    ROUTE_WAIT.as_secs()
-                ));
+                let container = container.to_string();
+                let store_host = store_host.to_string();
+                let waited_secs = ROUTE_WAIT.as_secs();
+                return Err(match store_address {
+                    Some(address) => RestoreNetworkError::NoRouteToStore {
+                        container,
+                        store_host,
+                        address,
+                        gateway,
+                        network: overlay,
+                        waited_secs,
+                    },
+                    None => RestoreNetworkError::StoreUnresolved {
+                        container,
+                        store_host,
+                        waited_secs,
+                    },
+                });
             }
             tokio::time::sleep(ROUTE_POLL).await;
         }
@@ -213,13 +229,13 @@ impl OverlayRestoreNetwork {
 
 #[async_trait]
 impl crate::externalsvc::RestoreContainerNetwork for OverlayRestoreNetwork {
-    async fn attach(&self, container: &str) -> Result<(), String> {
+    async fn attach(&self, container: &str) -> Result<(), RestoreNetworkError> {
         self.manager
             .attach_restore_container_to_overlay(container)
             .await
     }
 
-    async fn await_routes(&self, container: &str) -> Result<(), String> {
+    async fn await_routes(&self, container: &str) -> Result<(), RestoreNetworkError> {
         self.manager
             .await_restore_container_routes(container, &self.store_host)
             .await
@@ -294,6 +310,39 @@ eth1\n";
             Some("store.overlay.internal")
         );
         assert_eq!(endpoint_host("http://"), None);
+    }
+
+    /// Greptile on #2305: the failure keeps its kind, and its message says
+    /// what was waited for and where to look.
+    #[test]
+    fn a_missing_route_is_its_own_error_naming_the_store() {
+        let error = RestoreNetworkError::NoRouteToStore {
+            container: "postgres-copy".to_string(),
+            store_host: "store.overlay.internal".to_string(),
+            address: STORE_ON_PEER,
+            gateway: GATEWAY,
+            network: "temps0".to_string(),
+            waited_secs: 20,
+        };
+        let message = error.to_string();
+        for part in [
+            "postgres-copy",
+            "store.overlay.internal",
+            "10.211.0.7",
+            "10.210.0.1",
+            "20s",
+            "temps network status",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(matches!(
+            RestoreNetworkError::StoreUnresolved {
+                container: "c".to_string(),
+                store_host: "s".to_string(),
+                waited_secs: 20,
+            },
+            RestoreNetworkError::StoreUnresolved { .. }
+        ));
     }
 
     #[test]

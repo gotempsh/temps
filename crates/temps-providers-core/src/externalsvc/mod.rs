@@ -1068,10 +1068,76 @@ pub struct RestoreContext<'a> {
 pub trait RestoreContainerNetwork: Send + Sync {
     /// Attach `container`, created or running. A container already attached
     /// is left as it is.
-    async fn attach(&self, container: &str) -> std::result::Result<(), String>;
+    async fn attach(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
 
-    /// Return once the running `container` routes to the overlay's peers.
-    async fn await_routes(&self, container: &str) -> std::result::Result<(), String>;
+    /// Return once the running `container` routes to the backup's store
+    /// over the network.
+    async fn await_routes(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
+}
+
+/// The failure of a source behind a [`RestoreNetworkError`].
+pub type RestoreNetworkSource = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why a restore's container could not join the network that reaches the
+/// backup's store ([`RestoreContainerNetwork`]).
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreNetworkError {
+    #[error("Docker is not available on the control plane")]
+    DockerUnavailable,
+
+    #[error("the overlay network '{network}' is not set up on this host: {source}")]
+    OverlayNotSetUp {
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error(
+        "could not attach container '{container}' to the overlay network '{network}': {source}"
+    )]
+    AttachFailed {
+        container: String,
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error("could not read the overlay network '{network}': {source}")]
+    OverlayUnreadable {
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error("the overlay network '{network}' has no gateway")]
+    NoGateway { network: String },
+
+    #[error(
+        "container '{container}' could not resolve the store '{store_host}' within \
+         {waited_secs}s; check that the control plane's overlay is up and reaches the store's \
+         node (`temps network status`)"
+    )]
+    StoreUnresolved {
+        container: String,
+        store_host: String,
+        waited_secs: u64,
+    },
+
+    #[error(
+        "container '{container}' got no route to the store '{store_host}' ({address}) \
+         through the overlay gateway {gateway} within {waited_secs}s; the control plane's \
+         overlay route reconciler gives every container on '{network}' a route to each peer, \
+         so check that the control plane's overlay is up and reaches the store's node \
+         (`temps network status`)"
+    )]
+    NoRouteToStore {
+        container: String,
+        store_host: String,
+        address: std::net::Ipv4Addr,
+        gateway: std::net::Ipv4Addr,
+        network: String,
+        waited_secs: u64,
+    },
 }
 
 /// Returned by [`RestoreGate::begin_target_writes`] when a cancellation won
