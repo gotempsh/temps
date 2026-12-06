@@ -10,7 +10,8 @@
 //! resolves, per opted-in project, unresolved groups whose `last_seen` is
 //! older than the window, in batches of [`AUTO_RESOLVE_BATCH`]. It skips a
 //! group someone changed the status of by hand within the window (a person
-//! reopened it, so it stays open until the window passes again), merged
+//! reopened it, so it stays open until the window passes again; read from
+//! `error_groups.status_changed_at`, set with the status), merged
 //! groups, and anything that is not an error or performance issue. Each
 //! resolved group gets an `auto_resolved` activity entry. A new event
 //! reopens the group through the normal regression path, so regression
@@ -69,9 +70,16 @@ pub fn validate_auto_resolve_hours(hours: Option<i32>) -> Result<(), ErrorTracki
 
 /// Conditions selecting the groups of project `$1` a pass resolves with a
 /// window of `$2` hours, for alias `g`.
+///
+/// A manual status change within the window is read from
+/// `g.status_changed_at`, written in the same statement as the status, so a
+/// pass never sees a reopened group without its guard. The activity check
+/// covers changes made before that column existed.
 const ELIGIBLE: &str = "g.project_id = $1 AND g.status = 'unresolved' \
      AND g.merged_into_group_id IS NULL AND g.issue_type IN ('error', 'performance') \
      AND g.last_seen < NOW() - make_interval(hours => $2::int) \
+     AND (g.status_changed_at IS NULL \
+          OR g.status_changed_at < NOW() - make_interval(hours => $2::int)) \
      AND NOT EXISTS (SELECT 1 FROM error_group_activity a \
          WHERE a.error_group_id = g.id AND a.kind = 'status_changed' \
            AND a.actor_user_id IS NOT NULL \

@@ -375,7 +375,7 @@ impl StatusWrite {
         values.push(self.fix_release.clone().into());
         let fix_release = values.len();
         format!(
-            "status = ${status}, updated_at = NOW(), ignore_until = ${until}, \
+            "status = ${status}, updated_at = NOW(), status_changed_at = NOW(), ignore_until = ${until}, \
              ignore_until_event_count = CASE WHEN ${events}::int IS NULL THEN NULL \
                ELSE LEAST(total_count::bigint + ${events}::int, 2147483647)::int END, \
              ignore_until_user_count = ${users}, ignore_user_count = 0, \

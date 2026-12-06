@@ -13248,3 +13248,93 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
 
     Ok(())
 }
+
+/// `error_groups.status_changed_at` is added empty, so no existing group
+/// looks changed by hand, and `down` removes it.
+#[tokio::test]
+async fn test_error_group_status_changed_at_starts_empty_and_reverses() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!(
+            "Skipping error group status_changed_at migration test: external database configured"
+        );
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error group status_changed_at migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261207_000009_error_group_status_changed_at";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+         status, project_id, created_at, updated_at) \
+         VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', {project}, now(), now())"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let changed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_groups WHERE status_changed_at IS NOT NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(
+        changed.try_get::<i64>("", "n")?,
+        0,
+        "no group looks changed by hand"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_groups' AND column_name = 'status_changed_at'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

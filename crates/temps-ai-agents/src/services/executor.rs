@@ -4816,6 +4816,7 @@ pub(crate) mod tests {
             assignee_team_id: None,
             issue_type: "error".to_string(),
             short_id_number: None,
+            status_changed_at: None,
             project_id: 1,
             environment_id: None,
             deployment_id: None,

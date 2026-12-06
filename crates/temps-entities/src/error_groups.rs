@@ -87,6 +87,10 @@ pub struct Model {
     /// field out.
     pub short_id_number: Option<i32>,
 
+    /// When a person last changed the status. Auto-resolve leaves the group
+    /// alone for its window after this; automatic changes never set it.
+    pub status_changed_at: Option<DBDateTime>,
+
     // Relations
     pub project_id: i32,
     pub environment_id: Option<i32>,

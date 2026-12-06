@@ -174,6 +174,74 @@ async fn a_group_reopened_by_hand_within_the_window_is_skipped() {
     assert_eq!(run.resolved, vec![(project, reopened)]);
 }
 
+/// A reopen by hand guards the group from the moment its status changes,
+/// with no activity entry needed: a pass between the status write and the
+/// entry, or after an entry that failed to write, leaves it open. Both the
+/// single and the bulk write set the guard.
+#[tokio::test]
+async fn a_reopen_guards_the_group_before_its_activity_entry_is_written() {
+    let test_db = test_db!("auto-resolve reopen guard");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let single = group_idle_for(db.as_ref(), project, 48).await;
+    let bulk = group_idle_for(db.as_ref(), project, 48).await;
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_groups SET status = 'resolved' WHERE id = ANY($1)",
+        [vec![single, bulk].into()],
+    ))
+    .await
+    .expect("resolve both");
+    crate::services::error_crud_service::ErrorCRUDService::new(db.clone())
+        .update_error_group_status(
+            single,
+            project,
+            "unresolved".into(),
+            None,
+            ReleaseResolution::default(),
+        )
+        .await
+        .expect("reopen one");
+    let service = GroupWorkflowService::new(db.clone());
+    service
+        .bulk_update_status(
+            project,
+            BulkGroupSelector::Ids(vec![bulk]),
+            BulkGroupAction::Unresolve,
+            None,
+            ReleaseResolution::default(),
+        )
+        .await
+        .expect("reopen the other");
+    service
+        .set_auto_resolve(project, Some(24))
+        .await
+        .expect("turn on");
+
+    // No activity entry was written for either reopen.
+    let run = service.run_auto_resolve().await.expect("pass");
+    assert!(run.resolved.is_empty(), "{run:?}");
+    assert_eq!(status_of(db.as_ref(), single).await, "unresolved");
+    assert_eq!(status_of(db.as_ref(), bulk).await, "unresolved");
+
+    // Once the reopen is older than the window, both are idle again.
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_groups SET status_changed_at = NOW() - interval '25 hours' \
+         WHERE id = ANY($1)",
+        [vec![single, bulk].into()],
+    ))
+    .await
+    .expect("age the reopens");
+    let mut resolved = service
+        .run_auto_resolve()
+        .await
+        .expect("later pass")
+        .resolved;
+    resolved.sort();
+    assert_eq!(resolved, vec![(project, single), (project, bulk)]);
+}
+
 #[tokio::test]
 async fn a_new_event_reopens_an_auto_resolved_group_as_a_regression() {
     let test_db = test_db!("auto-resolve regression");
