@@ -69,7 +69,9 @@ pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
-pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
+pub use manager::{
+    MemberAddressError, StandaloneAddressFollower, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL,
+};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]
 pub(crate) use manager::{HEALTHCHECK_CHANNEL, HEALTHCHECK_REGISTRY_TEST_LOCK};

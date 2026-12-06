@@ -638,6 +638,62 @@ pub enum NodeError {
     DnsRegistry(#[from] temps_dns::DnsRegistryError),
 }
 
+/// The `(container name, address)` pairs of a heartbeat's overlay report
+/// that are addresses, at most [`MAX_REPORTED_OVERLAY_ADDRESSES`] of them.
+pub fn parse_observed_addresses(observed: &[(String, String)]) -> Vec<(String, std::net::IpAddr)> {
+    observed
+        .iter()
+        .take(MAX_REPORTED_OVERLAY_ADDRESSES)
+        .filter_map(|(name, ip)| {
+            let ip = ip.trim().parse().ok()?;
+            (!name.is_empty()).then(|| (name.clone(), ip))
+        })
+        .collect()
+}
+
+/// The pairs of `observed` whose address is inside `compute_cidr`, the
+/// overlay subnet the control plane allocated node `node_id`. A worker's
+/// report is its own word: an address outside its subnet (or any, when it
+/// has none allocated) is dropped and logged, so a report can never move a
+/// service's stored address or DNS record somewhere its containers cannot
+/// be.
+pub fn addresses_within_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> Vec<(String, std::net::IpAddr)> {
+    if observed.is_empty() {
+        return observed;
+    }
+    let Some(subnet) = compute_cidr.and_then(|cidr| cidr.trim().parse::<ipnet::Ipv4Net>().ok())
+    else {
+        tracing::warn!(
+            node_id,
+            reported = observed.len(),
+            compute_cidr = ?compute_cidr,
+            "ignoring the node's reported container overlay addresses: it has no overlay subnet \
+             allocated to check them against"
+        );
+        return Vec::new();
+    };
+    let (inside, outside): (Vec<_>, Vec<_>) = observed.into_iter().partition(|(_, ip)| match ip {
+        std::net::IpAddr::V4(ip) => subnet.contains(ip),
+        std::net::IpAddr::V6(_) => false,
+    });
+    if let Some((container, address)) = outside.first() {
+        tracing::warn!(
+            node_id,
+            %subnet,
+            rejected = outside.len(),
+            container = %container,
+            address = %address,
+            "ignoring reported container overlay addresses outside the node's overlay subnet; \
+             their services' stored addresses and DNS records are left as they are"
+        );
+    }
+    inside
+}
+
 /// A managed service that blocks a node's removal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeServiceReference {
@@ -819,6 +875,11 @@ pub struct HeartbeatChanges {
     pub labels_pending: bool,
     /// Why the labels the node reports are not kept for approval.
     pub labels_refused: Option<String>,
+    /// The overlay subnet the control plane allocated the node, as this
+    /// heartbeat read it: the only addresses its containers can hold, so
+    /// the only ones a report of them may move a record to
+    /// ([`addresses_within_compute_cidr`]).
+    pub compute_cidr: Option<String>,
 }
 
 /// A node whose label request was approved, and what that changed.
@@ -1966,6 +2027,7 @@ impl NodeService {
             .one(self.db.as_ref())
             .await?
             .ok_or(NodeError::NotFoundById { node_id })?;
+        let compute_cidr = node.compute_cidr.clone();
 
         let mut active: nodes::ActiveModel = node.clone().into();
         active.last_heartbeat = Set(Some(chrono::Utc::now()));
@@ -2219,6 +2281,7 @@ impl NodeService {
             label_request,
             labels_pending,
             labels_refused,
+            compute_cidr,
         })
     }
 
@@ -2566,14 +2629,7 @@ impl NodeService {
         node_id: i32,
         observed: Vec<(String, String)>,
     ) -> Result<temps_dns::MemberFollow, NodeError> {
-        let observed: Vec<(String, std::net::IpAddr)> = observed
-            .into_iter()
-            .take(MAX_REPORTED_OVERLAY_ADDRESSES)
-            .filter_map(|(name, ip)| {
-                let ip = ip.trim().parse().ok()?;
-                (!name.is_empty()).then_some((name, ip))
-            })
-            .collect();
+        let observed = parse_observed_addresses(&observed);
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
             .follow_member_addresses(Some(node_id), &observed)
@@ -4380,6 +4436,32 @@ impl AffectedDeployment {
 
 #[cfg(test)]
 mod tests {
+    /// A worker can only move its services' records to addresses inside the
+    /// overlay subnet allocated to it: anything else it reports is dropped
+    /// before it reaches a stored address or a DNS record.
+    #[test]
+    fn reported_addresses_outside_the_nodes_overlay_subnet_are_dropped() {
+        let report = || {
+            super::parse_observed_addresses(&[
+                ("postgres-appdb".to_string(), "10.0.4.12".to_string()),
+                ("postgres-otherdb".to_string(), "10.0.5.7".to_string()),
+                ("postgres-public".to_string(), "203.0.113.10".to_string()),
+                ("postgres-v6".to_string(), "fd00::4".to_string()),
+            ])
+        };
+        let kept = super::addresses_within_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            kept,
+            vec![(
+                "postgres-appdb".to_string(),
+                "10.0.4.12".parse::<std::net::IpAddr>().unwrap()
+            )]
+        );
+        // No subnet allocated (or an unreadable one): nothing is trusted.
+        assert!(super::addresses_within_compute_cidr(4, None, report()).is_empty());
+        assert!(super::addresses_within_compute_cidr(4, Some("not a cidr"), report()).is_empty());
+    }
+
     #[tokio::test]
     async fn removing_node_placements_locks_project_configs_before_reading() {
         for lock_projects in [false, true] {

@@ -315,6 +315,15 @@ pub enum DnsRegistryError {
         current: i64,
     },
 
+    /// More addresses are named on one host than a create's reservation
+    /// list may carry. A partial list could leave out an address a record
+    /// still names, so none is returned.
+    #[error(
+        "more than {limit} overlay addresses are named by DNS records or cluster members on \
+         node {node_id:?}; the full set of reserved addresses could not be read"
+    )]
+    TooManyNamedAddresses { node_id: Option<i32>, limit: u64 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -748,6 +757,93 @@ impl DnsRegistry {
             .all(self.db.as_ref())
             .await
             .map_err(DnsRegistryError::Database)
+    }
+
+    /// Every record currently published for the owners `owner_ids` of one
+    /// kind, in a single query: the batch form of [`Self::list_by_owner`]
+    /// for a caller that checks many owners at once (a heartbeat's
+    /// services). Empty without a query when `owner_ids` is.
+    pub async fn list_by_owners(
+        &self,
+        owner_kind: OwnerKind,
+        owner_ids: &[i64],
+    ) -> Result<Vec<service_endpoints::Model>, DnsRegistryError> {
+        if owner_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        service_endpoints::Entity::find()
+            .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
+            .filter(service_endpoints::Column::OwnerId.is_in(owner_ids.iter().copied()))
+            .order_by_desc(service_endpoints::Column::Generation)
+            .all(self.db.as_ref())
+            .await
+            .map_err(DnsRegistryError::Database)
+    }
+
+    /// Most addresses [`Self::addresses_named_on_host`] returns.
+    pub const MAX_NAMED_ADDRESSES: u64 = 4096;
+
+    /// Every IPv4 address an A record or a cluster member on host `node_id`
+    /// (`None`: the control plane) still names, except the records of
+    /// `except` (an owner kind and id). A container given one of these would
+    /// receive the traffic of a record that names it, so a new service
+    /// container on that host is never attached on one. Bounded by
+    /// [`Self::MAX_NAMED_ADDRESSES`].
+    pub async fn addresses_named_on_host(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        self.addresses_named_on_host_within(node_id, except, Self::MAX_NAMED_ADDRESSES)
+            .await
+    }
+
+    /// [`Self::addresses_named_on_host`] with `limit` in place of
+    /// [`Self::MAX_NAMED_ADDRESSES`]: one row more is read, and finding it
+    /// is [`DnsRegistryError::TooManyNamedAddresses`].
+    async fn addresses_named_on_host_within(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+        limit: u64,
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT ip FROM ( \
+                     SELECT se.target_ip AS ip FROM service_endpoints se \
+                     WHERE se.node_id IS NOT DISTINCT FROM $1::int \
+                       AND se.record_type = 'A' AND se.target_ip IS NOT NULL \
+                       AND NOT (se.owner_kind = $2 AND se.owner_id = $3) \
+                     UNION \
+                     SELECT sm.compute_ip AS ip FROM service_members sm \
+                     WHERE sm.node_id IS NOT DISTINCT FROM $1::int \
+                       AND sm.compute_ip IS NOT NULL \
+                       AND NOT ($2 = 'service_member' AND sm.id::bigint = $3) \
+                       AND NOT ($2 = 'service_role' AND sm.service_id::bigint = $3) \
+                 ) named ORDER BY ip LIMIT $4",
+                vec![
+                    node_id.into(),
+                    except.0.as_str().into(),
+                    except.1.into(),
+                    i64::try_from(limit.saturating_add(1))
+                        .unwrap_or(i64::MAX)
+                        .into(),
+                ],
+            ))
+            .await?;
+        if rows.len() as u64 > limit {
+            return Err(DnsRegistryError::TooManyNamedAddresses { node_id, limit });
+        }
+        let mut addresses = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ip: String = row.try_get("", "ip")?;
+            if let Ok(address) = ip.trim().parse::<std::net::Ipv4Addr>() {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
     }
 
     /// Hourly janitor: delete `service_endpoints` rows whose owner has
@@ -1622,6 +1718,44 @@ const _: fn() -> Option<DBDateTime> = || None;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named_rows(ips: &[&str]) -> Vec<std::collections::BTreeMap<String, sea_orm::Value>> {
+        ips.iter()
+            .map(|ip| std::collections::BTreeMap::from([("ip".to_string(), (*ip).into())]))
+            .collect()
+    }
+
+    /// A reservation list cut at the limit could leave out an address a
+    /// record still names: one row past it is an error, not a short list.
+    #[tokio::test]
+    async fn more_named_addresses_than_the_limit_is_an_error_not_a_partial_list() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2", "10.0.0.3"])])
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2"])])
+                .into_connection(),
+        );
+        let registry = DnsRegistry::new(db);
+        let error = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect_err("three addresses do not fit in two");
+        assert!(
+            matches!(
+                error,
+                DnsRegistryError::TooManyNamedAddresses {
+                    node_id: Some(4),
+                    limit: 2
+                }
+            ),
+            "{error}"
+        );
+        let within = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect("two addresses fit");
+        assert_eq!(within.len(), 2);
+    }
 
     #[test]
     fn record_type_round_trip() {

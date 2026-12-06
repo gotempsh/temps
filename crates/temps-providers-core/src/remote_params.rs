@@ -24,6 +24,11 @@ pub struct RemoteServiceCreateParams {
     /// about the field still parse the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_limits: Option<crate::externalsvc::ServiceResourceLimits>,
+    /// How the agent picks the container's overlay address: keep the one
+    /// the service's records name, never one another record still names.
+    /// Skipped from the wire when unset, so older agents still parse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<temps_service_protocol::OverlayAddressHint>,
 }
 
 #[derive(Debug, serde::Serialize)]

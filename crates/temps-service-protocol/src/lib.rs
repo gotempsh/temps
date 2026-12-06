@@ -23,6 +23,8 @@ use utoipa::ToSchema;
 
 mod mariadb;
 pub use mariadb::*;
+pub mod overlay_address;
+pub use overlay_address::OverlayAddressHint;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {
@@ -1332,6 +1334,10 @@ pub struct WorkloadCreateBody {
     pub network: Option<String>,
     #[serde(default)]
     pub replace_existing: bool,
+    /// How the new container's overlay address is picked; absent from
+    /// older control planes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<OverlayAddressHint>,
 }
 
 impl std::fmt::Debug for WorkloadCreateBody {
@@ -1342,6 +1348,7 @@ impl std::fmt::Debug for WorkloadCreateBody {
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("network", &self.network)
             .field("replace_existing", &self.replace_existing)
+            .field("overlay", &self.overlay)
             .finish()
     }
 }

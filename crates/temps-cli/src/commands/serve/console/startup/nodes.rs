@@ -34,6 +34,9 @@ pub(super) fn start_node_control(
         alarm_service: service_context.get_service::<AlarmService>(),
         audit_service: service_context.require_service::<dyn temps_core::AuditLogger>(),
         metrics_store: service_context.get_service::<dyn temps_metrics::MetricsStore>(),
+        service_address_follower: standalone_address_follower(service_context).map(|follower| {
+            Arc::new(temps_deployments::handlers::nodes::StandaloneAddressQueue::new(follower))
+        }),
     });
     let node_routes =
         temps_deployments::handlers::nodes::configure_routes().with_state(node_app_state);
@@ -291,6 +294,27 @@ pub(super) fn start_node_control(
     }
 
     node_routes
+}
+
+/// The heartbeat's follower of standalone managed services' overlay
+/// addresses, when the providers plugin runs in this process.
+fn standalone_address_follower(
+    service_context: &temps_core::plugin::ServiceRegistrationContext,
+) -> Option<Arc<dyn temps_dns::ServiceAddressFollower>> {
+    let Some(manager) = service_context.get_service::<temps_providers::ExternalServiceManager>()
+    else {
+        warn!(
+            "The managed-service manager is not registered in this process; standalone services \
+             on workers do not follow their containers' overlay addresses"
+        );
+        return None;
+    };
+    Some(Arc::new(
+        temps_providers::services::StandaloneAddressFollower::new(
+            manager,
+            service_context.get_service::<AlarmService>(),
+        ),
+    ))
 }
 
 /// One health tick's lost-node work on managed services:

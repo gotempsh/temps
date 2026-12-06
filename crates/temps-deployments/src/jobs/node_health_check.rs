@@ -24,7 +24,9 @@ use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, Fi
 use crate::services::node_service::{
     AffectedDeployment, FailedOverReplica, NodeError, NodeService, RetireReason,
 };
-use crate::services::{DeploymentError, RecoveryPlacement, MAX_REDEPLOY_PLAN_BATCH};
+use crate::services::{
+    CapacityRestore, DeploymentError, RecoveryPlacement, MAX_REDEPLOY_PLAN_BATCH,
+};
 use crate::DeploymentService;
 
 mod lost_node_services;
@@ -772,7 +774,15 @@ pub async fn failover_due_nodes(
             chrono::Utc::now(),
         )
         .await;
-        settle_failover_pass(node, &mut pass, external_services, alarm_service).await;
+        settle_failover_pass(
+            node,
+            &mut pass,
+            &targets,
+            &mut redeployed_environments,
+            external_services,
+            alarm_service,
+        )
+        .await;
 
         if record_failover_outcome(node, &pass, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);
@@ -783,12 +793,15 @@ pub async fn failover_due_nodes(
 }
 
 /// What a node's failover pass does after its deployments were handled:
-/// mark the node's managed services lost (with their alarms) and raise the
-/// alarms of recoveries it could not queue. Either failing leaves the pass
-/// incomplete, so the node stays unstamped and the next tick retries.
+/// mark the node's managed services lost (with their alarms), raise the
+/// alarms of recoveries it could not queue, then retire the replicas that
+/// waited for those alarms. Any failing leaves the pass incomplete, so the
+/// node stays unstamped and the next tick retries.
 async fn settle_failover_pass(
     node: &nodes::Model,
     pass: &mut FailoverPass,
+    targets: &dyn FailoverTargets,
+    redeployed_environments: &mut HashSet<(i32, i32)>,
     external_services: Option<&temps_providers::ExternalServiceManager>,
     alarm_service: Option<&std::sync::Arc<AlarmService>>,
 ) {
@@ -805,8 +818,62 @@ async fn settle_failover_pass(
             pass.complete = false;
         }
     }
-    if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
+    let raised = raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await;
+    retire_after_blocked_alarms(node.id, pass, raised, targets, redeployed_environments).await;
+}
+
+/// Retire the replicas of the blocked environments that waited for their
+/// alarm ([`FailoverPass::retire_after_alarm`]) once `raised`. When the
+/// alarms could not be raised, those replicas stay in routing and the
+/// environments are released for this tick: the pass is incomplete, so the
+/// next one (or another node's pass now) finds and reports them again,
+/// instead of finding nothing left to alarm on.
+async fn retire_after_blocked_alarms(
+    node_id: i32,
+    pass: &mut FailoverPass,
+    raised: bool,
+    targets: &dyn FailoverTargets,
+    redeployed_environments: &mut HashSet<(i32, i32)>,
+) {
+    if !raised {
         pass.complete = false;
+        for blocked in &pass.blocked {
+            redeployed_environments.remove(&(
+                blocked.placement.project_id,
+                blocked.placement.environment_id,
+            ));
+        }
+        if !pass.retire_after_alarm.is_empty() {
+            tracing::warn!(
+                node_id,
+                deployments = ?pass.retire_after_alarm,
+                "Failover: keeping the replicas of blocked environments in routing until their \
+                 alarm is raised"
+            );
+        }
+        return;
+    }
+    for deployment_id in std::mem::take(&mut pass.retire_after_alarm) {
+        match targets
+            .retire_containers(node_id, deployment_id, RetireReason::FailoverReplica)
+            .await
+        {
+            Ok(count) => tracing::info!(
+                node_id,
+                deployment_id,
+                retired = count,
+                "Failover: retired the replicas of a blocked environment after raising its alarm"
+            ),
+            Err(e) => {
+                pass.complete = false;
+                tracing::error!(
+                    node_id,
+                    deployment_id,
+                    "Failover: failed to retire the replicas of a blocked environment: {}",
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -942,6 +1009,7 @@ async fn notify_node_failover(
             "node_name": node_name,
             "complete": pass.complete,
             "redeployed": pass.summary.redeployed.len(),
+            "replicas_restored": pass.summary.restored.len(),
             "not_redeployable": pass.summary.blocked.len(),
         })),
     };
@@ -960,6 +1028,11 @@ struct FailoverPass {
     /// Environments whose placement allows no node that can run them now:
     /// not redeployed, alarmed on instead.
     blocked: Vec<BlockedRecovery>,
+    /// Deployments of [`Self::blocked`] environments still serving from
+    /// other nodes, whose replicas here are retired only once the alarm is
+    /// raised: until then they keep the deployment visible to the next
+    /// pass, which reports it again.
+    retire_after_alarm: Vec<i32>,
     summary: FailoverSummary,
 }
 
@@ -988,6 +1061,16 @@ trait FailoverTargets: Send + Sync {
         environment_ids: &[i32],
     ) -> Result<Vec<RecoveryPlacement>, DeploymentError>;
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError>;
+    /// Re-create on healthy nodes the replicas of a deployment that still
+    /// serves from other nodes: from its recorded image, or by rebuilding
+    /// it when it has none. [`CapacityRestore::Impossible`], queuing
+    /// nothing, when there is nothing to rebuild it from.
+    async fn restore_capacity(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> Result<CapacityRestore, DeploymentError>;
 }
 
 struct LiveFailoverTargets<'a> {
@@ -1045,6 +1128,17 @@ impl FailoverTargets for LiveFailoverTargets<'_> {
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError> {
         self.node_service.list_all().await
     }
+
+    async fn restore_capacity(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> Result<CapacityRestore, DeploymentError> {
+        self.deployment_service
+            .restore_failover_capacity(project_id, environment_id, deployment_id)
+            .await
+    }
 }
 
 /// Placement of every environment in `affected` that would get a recovery
@@ -1058,7 +1152,9 @@ async fn recovery_context(
 ) -> Option<(HashMap<i32, RecoveryPlacement>, Vec<nodes::Model>)> {
     let environment_ids: Vec<i32> = affected
         .iter()
-        .filter(|dep| dep.is_current && dep.needs_redeploy())
+        // Every current deployment: one still serving from other nodes is
+        // re-created too, and its other replicas can be on nodes as dead.
+        .filter(|dep| dep.is_current)
         .map(|dep| dep.environment_id)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1102,6 +1198,91 @@ async fn recovery_context(
                 e
             );
             None
+        }
+    }
+}
+
+/// Re-create on healthy nodes the replicas a failover is about to retire
+/// from a deployment that keeps serving from other nodes, so the
+/// environment is back at its replica count while the node stays down. A
+/// recovery redeploy fenced like every failover recovery, at most one per
+/// environment per pass: from the deployment's recorded image, or a rebuild
+/// of its source when it has none. Only a deployment with nothing to
+/// rebuild from keeps serving from the replicas it has, with the gap logged.
+/// When the node comes back, its retired replicas belong to a replaced
+/// deployment and are settled, not put back (see
+/// [`restore_recovered_replicas`]).
+///
+/// Returns whether the replicas may be retired now. Not when the redeploy
+/// could not be queued: a later pass finds the deployment only through its
+/// replicas still in routing, so they stay until it is queued.
+async fn restore_lost_capacity(
+    node_id: i32,
+    dep: &AffectedDeployment,
+    targets: &dyn FailoverTargets,
+    redeployed_environments: &mut HashSet<(i32, i32)>,
+    pass: &mut FailoverPass,
+) -> bool {
+    if !redeployed_environments.insert((dep.project_id, dep.environment_id)) {
+        return true;
+    }
+    match targets
+        .restore_capacity(dep.project_id, dep.environment_id, dep.deployment_id)
+        .await
+    {
+        Ok(restore @ (CapacityRestore::FromImage | CapacityRestore::Rebuilt)) => {
+            let from = if restore == CapacityRestore::FromImage {
+                "the deployment's image"
+            } else {
+                "a rebuild of the deployment's source"
+            };
+            tracing::info!(
+                node_id,
+                project_id = dep.project_id,
+                environment_id = dep.environment_id,
+                deployment_id = dep.deployment_id,
+                lost = dep.containers_on_node,
+                "Failover: queued a recovery redeploy from {} to re-create its {} lost \
+                 replica(s) on healthy nodes",
+                from,
+                dep.containers_on_node
+            );
+            pass.summary.restored.push(format!(
+                "project {}/environment {}",
+                dep.project_id, dep.environment_id
+            ));
+            true
+        }
+        Ok(CapacityRestore::Impossible { reason }) => {
+            tracing::warn!(
+                node_id,
+                project_id = dep.project_id,
+                environment_id = dep.environment_id,
+                deployment_id = dep.deployment_id,
+                lost = dep.containers_on_node,
+                "Failover: the {} lost replica(s) of deployment {} cannot be re-created \
+             automatically: {}. It keeps serving from its other replicas; deploy it again to \
+             restore the replica count",
+                dep.containers_on_node,
+                dep.deployment_id,
+                reason
+            );
+            true
+        }
+        Err(e) => {
+            pass.complete = false;
+            redeployed_environments.remove(&(dep.project_id, dep.environment_id));
+            tracing::error!(
+                node_id,
+                project_id = dep.project_id,
+                environment_id = dep.environment_id,
+                deployment_id = dep.deployment_id,
+                "Failover: failed to queue the re-creation of lost replicas on healthy nodes; \
+                 their replicas on the node stay in routing and both are retried next health \
+                 check: {}",
+                e
+            );
+            false
         }
     }
 }
@@ -1210,17 +1391,7 @@ async fn failover_node(
                 continue;
             }
 
-            let blocked = context.as_ref().and_then(|(placements, nodes)| {
-                let placement = placements.get(&dep.environment_id)?;
-                let pinned =
-                    unavailable_pins(placement, nodes, now, HEARTBEAT_STALE_THRESHOLD_SECS)?;
-                Some(BlockedRecovery {
-                    placement: placement.clone(),
-                    deployment_id: dep.deployment_id,
-                    pinned,
-                })
-            });
-            if let Some(blocked) = blocked {
+            if let Some(blocked) = blocked_recovery(context.as_ref(), dep, now) {
                 tracing::warn!(
                     node_id,
                     project_id = dep.project_id,
@@ -1269,7 +1440,39 @@ async fn failover_node(
             // Other nodes have healthy replicas — take these out of
             // routing. They are recorded as failed over, so the replica
             // count is restored once the node sends heartbeats again
-            // (see `restore_recovered_replicas`).
+            // (see `restore_recovered_replicas`). Their re-creation on
+            // healthy nodes is queued first: once retired, a later pass no
+            // longer sees this deployment to retry it. Not when it is
+            // pinned to nodes none of which can run it: that is reported,
+            // once per environment, like a deployment with nothing left.
+            if let Some(blocked) = blocked_recovery(context.as_ref(), dep, now) {
+                if redeployed_environments.insert((dep.project_id, dep.environment_id)) {
+                    tracing::warn!(
+                        node_id,
+                        project_id = dep.project_id,
+                        environment_id = dep.environment_id,
+                        deployment_id = dep.deployment_id,
+                        pinned_nodes = ?blocked.pinned,
+                        "Failover: not re-creating the lost replicas of {}: it is pinned to \
+                         nodes none of which can run it",
+                        blocked.placement.label()
+                    );
+                    pass.summary.blocked.push(blocked.placement.label());
+                    pass.blocked.push(blocked);
+                    pass.retire_after_alarm.push(dep.deployment_id);
+                    continue;
+                }
+            } else if !restore_lost_capacity(
+                node_id,
+                dep,
+                targets,
+                redeployed_environments,
+                &mut pass,
+            )
+            .await
+            {
+                continue;
+            }
             match targets
                 .retire_containers(node_id, dep.deployment_id, RetireReason::FailoverReplica)
                 .await
@@ -1296,6 +1499,24 @@ async fn failover_node(
         }
     }
     pass
+}
+
+/// The recovery of `dep` that cannot run: its environment is pinned to
+/// nodes none of which can run it now. `None` when it can, or when the
+/// placements could not be read.
+fn blocked_recovery(
+    context: Option<&(HashMap<i32, RecoveryPlacement>, Vec<nodes::Model>)>,
+    dep: &AffectedDeployment,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<BlockedRecovery> {
+    let (placements, nodes) = context?;
+    let placement = placements.get(&dep.environment_id)?;
+    let pinned = unavailable_pins(placement, nodes, now, HEARTBEAT_STALE_THRESHOLD_SECS)?;
+    Some(BlockedRecovery {
+        placement: placement.clone(),
+        deployment_id: dep.deployment_id,
+        pinned,
+    })
 }
 
 /// `replicas` grouped by deployment, in first-seen order. The first row of

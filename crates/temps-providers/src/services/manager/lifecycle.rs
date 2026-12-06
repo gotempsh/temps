@@ -220,12 +220,20 @@ impl ExternalServiceManager {
         for (key, value) in &generated {
             string_params.insert((*key).to_string(), value.clone());
         }
-        let create_params = self.build_remote_create_params(
+        let mut create_params = self.build_remote_create_params(
             service_id,
             &service.name,
             service_type,
             &string_params,
         )?;
+        // Keep the address the service's records name, and never take one
+        // another record on the node still names.
+        // Read before anything is stopped or created: a create refused here
+        // leaves the current container as it is.
+        create_params.overlay = Some(
+            self.overlay_hint_for(service_id, node_id, parameters)
+                .await?,
+        );
 
         // Try to stop existing container first (ignore errors — may not exist)
         let container_name = create_params.name.clone();

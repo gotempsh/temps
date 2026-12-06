@@ -194,6 +194,62 @@ async fn replace_endpoints_for_owner_handles_ip_churn() {
     assert!(none.is_empty());
 }
 
+/// `list_by_owners` reads the records of many owners of one kind in one
+/// query, as a heartbeat does for every service on a node: each owner's
+/// records, nothing of another kind, nothing for an empty list.
+#[tokio::test]
+async fn list_by_owners_reads_the_records_of_every_owner_given() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let role = |fqdn: &str, ip: &str, owner_id: i64| EndpointDraft {
+        owner_kind: OwnerKind::ServiceRole,
+        ..draft(fqdn, ip, owner_id)
+    };
+    for (owner_id, fqdn, ip) in [
+        (610, "pg-a.temps.local", "10.0.4.254"),
+        (611, "pg-b.temps.local", "10.0.4.253"),
+        (612, "pg-c.temps.local", "10.0.4.252"),
+    ] {
+        registry
+            .replace_endpoints_for_owner(
+                OwnerKind::ServiceRole,
+                owner_id,
+                &[role(fqdn, ip, owner_id)],
+            )
+            .await
+            .expect("publish a service record");
+    }
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceMember,
+            610,
+            &[draft("pg-a-0.pg-a.temps.local", "10.0.4.9", 610)],
+        )
+        .await
+        .expect("publish a member record");
+
+    let mut owned: Vec<(i64, String)> = registry
+        .list_by_owners(OwnerKind::ServiceRole, &[610, 611, 699])
+        .await
+        .expect("list_by_owners")
+        .into_iter()
+        .map(|record| (record.owner_id, record.target_ip.unwrap_or_default()))
+        .collect();
+    owned.sort();
+    assert_eq!(
+        owned,
+        vec![
+            (610, "10.0.4.254".to_string()),
+            (611, "10.0.4.253".to_string())
+        ]
+    );
+    assert!(registry
+        .list_by_owners(OwnerKind::ServiceRole, &[])
+        .await
+        .expect("list_by_owners with no owners")
+        .is_empty());
+}
+
 /// Publishers re-run on every route reload and periodic reconcile with the
 /// same records. Only a publish that changes something may move the
 /// generation: each bump makes every node's resolver fetch a full snapshot.
@@ -1176,4 +1232,108 @@ async fn text_rows(db: &DatabaseConnection, sql: String) -> usize {
     .await
     .expect("query")
     .len()
+}
+
+/// The second half of a reported failure: after a database's container was
+/// recreated on another address, its record still named the old one, and
+/// the next service created on that node was given it. Every address a
+/// record or member on the node names, except the asking service's own, is
+/// reported so the agent never hands one out.
+#[tokio::test]
+async fn addresses_named_on_host_lists_every_other_owners_addresses_on_that_node() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let node = insert_node(db.as_ref(), "named-node", "named-hash").await;
+    let other_node = insert_node(db.as_ref(), "named-other", "named-other-hash").await;
+    let insert_service = |name: &'static str, topology: &'static str| {
+        let db = db.clone();
+        async move {
+            scalar_i64(
+                db.as_ref(),
+                format!(
+                    "INSERT INTO external_services (name, service_type, status, topology, \
+                     node_id, created_at, updated_at) VALUES ('{name}', 'postgres', 'running', \
+                     '{topology}', {node}, now(), now()) RETURNING id::bigint AS v"
+                ),
+            )
+            .await
+        }
+    };
+    let appdb = insert_service("named-appdb", "standalone").await;
+    let other = insert_service("named-other", "standalone").await;
+    let cluster = insert_service("named-cluster", "cluster").await;
+
+    let publish = |owner: i64, fqdn: &str, ip: &str, on: i32| {
+        let mut record = draft(fqdn, ip, owner);
+        record.owner_kind = OwnerKind::ServiceRole;
+        record.node_id = Some(on);
+        record
+    };
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            appdb,
+            &[publish(
+                appdb,
+                "named-appdb.temps.local",
+                "10.40.0.254",
+                node,
+            )],
+        )
+        .await
+        .expect("publish appdb");
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            other,
+            &[publish(
+                other,
+                "named-other.temps.local",
+                "10.40.0.253",
+                node,
+            )],
+        )
+        .await
+        .expect("publish other");
+    // Another node's records are that node's business.
+    let elsewhere = insert_service("named-elsewhere", "standalone").await;
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            elsewhere,
+            &[publish(
+                elsewhere,
+                "named-elsewhere.temps.local",
+                "10.40.1.254",
+                other_node,
+            )],
+        )
+        .await
+        .expect("publish elsewhere");
+    // A stopped cluster member whose record was withdrawn still names its
+    // address through its row.
+    insert_member(
+        db.as_ref(),
+        cluster,
+        node,
+        "named-cluster-1",
+        Some("10.40.0.250"),
+        1,
+    )
+    .await;
+
+    let named = registry
+        .addresses_named_on_host(Some(node), (OwnerKind::ServiceRole, appdb))
+        .await
+        .expect("read named addresses");
+    let named: Vec<String> = named.iter().map(|ip| ip.to_string()).collect();
+    assert_eq!(named, vec!["10.40.0.250", "10.40.0.253"]);
+
+    // The cluster asking for its own members' addresses gets the others.
+    let named = registry
+        .addresses_named_on_host(Some(node), (OwnerKind::ServiceRole, cluster))
+        .await
+        .expect("read named addresses");
+    let named: Vec<String> = named.iter().map(|ip| ip.to_string()).collect();
+    assert_eq!(named, vec!["10.40.0.253", "10.40.0.254"]);
 }
