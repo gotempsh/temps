@@ -1274,6 +1274,18 @@ pub async fn start_service(
     }
 }
 
+/// Whether removing a container failed only because Docker has no such
+/// container.
+fn container_already_absent(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
+
 /// Remove a service container and optionally its volumes.
 #[utoipa::path(
     tag = "Services",
@@ -1281,7 +1293,7 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent", body = AgentResponse<String>),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Remove failed")
     ),
@@ -1351,6 +1363,19 @@ pub async fn remove_service(
         Ok(()) => {
             tracing::info!(service = %name, "Service container removed");
             state.lifecycle_fence.forget(&name);
+        }
+        // Already gone: removal is idempotent, so the control plane can tell
+        // a container that is absent from one that could not be removed.
+        // Its volumes are left alone: whoever removed it cleaned up its
+        // own, and a same-name service being created now may already have
+        // claimed them.
+        Err(e) if container_already_absent(&e) => {
+            tracing::info!(
+                service = %name,
+                "Service container was already absent; leaving volumes untouched"
+            );
+            state.lifecycle_fence.forget(&name);
+            return ok_response("already absent".to_string()).into_response();
         }
         Err(e) => {
             tracing::error!(service = %name, "Failed to remove service: {}", e);
@@ -4380,5 +4405,87 @@ mod failed_create_cleanup_tests {
             }
             server.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod remove_service_tests {
+    use super::container_already_absent;
+
+    /// CodeRabbit on #2306: a container Docker no longer has counts as
+    /// removed, so the control plane can force a member's monitor drop
+    /// once it is gone; any other failure still fails the removal.
+    #[test]
+    fn only_a_missing_container_counts_as_already_removed() {
+        let error = |status_code| bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        };
+        assert!(container_already_absent(&error(404)));
+        assert!(!container_already_absent(&error(409)));
+        assert!(!container_already_absent(&error(500)));
+    }
+
+    /// CodeRabbit on #2306: removing a container that is already gone
+    /// succeeds and leaves its name's data volume alone, which a same-name
+    /// service being created may already have claimed.
+    #[tokio::test]
+    async fn removing_an_absent_container_succeeds_and_keeps_its_volume() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        use std::sync::Arc;
+
+        let docker = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return;
+            }
+        };
+        let name = format!(
+            "agent-absent-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let volume = format!("{name}_data");
+        docker
+            .create_volume(bollard::models::VolumeCreateRequest {
+                name: Some(volume.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("create the volume a same-name create claimed");
+
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                "http://127.0.0.1:9".into(),
+                "unused".into(),
+                "no-io".into(),
+            )
+            .unwrap(),
+        );
+        let state = Arc::new(crate::handlers::AgentState {
+            lifecycle_fence: Default::default(),
+            service_runtime: crate::test_engines::service_runtime(),
+            plugin_builder: crate::test_engines::plugin_builder(),
+            container_deployer: remote.clone(),
+            image_builder: remote,
+            docker: Some(docker.clone()),
+            overlay_bridge_address: Default::default(),
+            overlay_peers: Default::default(),
+            platform: Default::default(),
+            host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+        });
+        let response = super::remove_service(State(state), Path(name.clone()))
+            .await
+            .into_response();
+        let kept = docker.inspect_volume(&volume).await.is_ok();
+        let _ = docker
+            .remove_volume(
+                &volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(kept, "the volume of a container already gone is left alone");
     }
 }

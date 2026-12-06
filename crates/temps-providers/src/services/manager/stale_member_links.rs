@@ -14,10 +14,11 @@
 //! user's workload, which is theirs to schedule. After every member change
 //! [`ExternalServiceManager::warn_linked_apps_holding_member_addresses`]
 //! names them instead, with what to do. A deployment does not record the
-//! variables it was given, so which kind an app holds is not known: while
-//! the endpoint is not served everywhere every linked app holds member
-//! addresses (a warning); while it is, only apps deployed before it was
-//! (an info line, naming every linked project).
+//! variables it was given, so which kind an app holds is not known, only
+//! what an app deployed now would get: while the endpoint is not served
+//! everywhere, any linked app may hold member addresses (a warning); while
+//! it is, only those deployed when it was not (an info line). Either way
+//! every linked project is named, and only a redeploy replaces an old list.
 
 /// The linked projects of a cluster after a member change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,11 +94,12 @@ impl ExternalServiceManager {
                 service_id,
                 change,
                 projects = ?projects,
-                "These linked projects were given the cluster members' addresses, not its \
-                 stable primary endpoint, which is not served on every node that runs apps, \
-                 and keep the old member list until they are redeployed: after a switchover \
-                 they may find no writable member in it. Redeploy them now, or serve the \
-                 endpoint on every node that runs apps"
+                "These linked projects may hold the cluster members' addresses rather than its \
+                 stable primary endpoint, which is not served on every node that runs apps \
+                 now; an app holding the old member list keeps it until it is redeployed, and \
+                 after a switchover may find no writable member in it. Redeploy them now; to \
+                 have apps follow later member changes, serve the endpoint on every node that \
+                 runs apps, then redeploy them"
             ),
             Ok(LinkedAfterMemberChange {
                 endpoint_served: true,
@@ -106,9 +108,9 @@ impl ExternalServiceManager {
                 service_id,
                 change,
                 projects = ?projects,
-                "Linked projects deployed since the cluster's stable primary endpoint is \
-                 served on every node follow the member change; any of these deployed \
-                 before then keep the old member list until they are redeployed"
+                "Linked projects deployed while the cluster's stable primary endpoint was \
+                 served on every node follow the member change; any of these deployed while \
+                 it was not keep the old member list until they are redeployed"
             ),
             Err(error) => warn!(
                 service_id,

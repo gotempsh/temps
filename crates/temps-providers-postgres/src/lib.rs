@@ -11,6 +11,7 @@
     )
 )]
 pub mod app_connection;
+pub mod cluster_membership;
 pub mod dump_filter;
 pub mod postgres;
 pub mod postgres_cluster;

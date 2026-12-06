@@ -273,6 +273,20 @@ pub enum ExternalServiceError {
         action: &'static str,
     },
 
+    /// The failover monitor still lists a member whose removal was admitted:
+    /// its row is kept as `removing`, so retrying the removal finishes it.
+    #[error(
+        "Could not finish removing member '{container_name}' (id {member_id}) of cluster \
+         service {service_id}: the failover monitor still lists it ({reason}). The member is \
+         kept as being removed; retry the removal to finish it"
+    )]
+    ClusterMemberRemovalIncomplete {
+        service_id: i32,
+        member_id: i32,
+        container_name: String,
+        reason: String,
+    },
+
     /// A Stop or Start stalled past the claim's stale window and another
     /// action took the cluster over; this one stopped before the member it
     /// was on and left the cluster's status to the new holder.
@@ -682,6 +696,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }

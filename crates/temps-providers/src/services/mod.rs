@@ -17,6 +17,7 @@ use temps_entities::{external_services, nodes};
 use temps_core::EncryptionService;
 
 mod cluster_state;
+pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
@@ -69,6 +70,7 @@ pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use manager::{LostClusterMember, LostMemberSweep};
 pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]

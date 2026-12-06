@@ -518,6 +518,7 @@ fn abandoned_cluster_claims_are_told_apart() {
 #[cfg(feature = "docker-tests")]
 mod docker {
     use super::*;
+    use crate::services::manager::cluster_members::RemovalQuorum;
     use crate::services::test_support::*;
     use bollard::query_parameters::{
         CreateContainerOptionsBuilder, InspectContainerOptions, RemoveContainerOptions,
@@ -978,7 +979,11 @@ mod docker {
             member_at(&manager, lost, 2).await,
         );
         manager
-            .hold_member_for_removal(lost, &first, Some(&second.container_name))
+            .hold_member_for_removal(
+                lost,
+                &first,
+                &RemovalQuorum::replaced_by(Some(second.container_name.as_str())),
+            )
             .await
             .expect("a lost member of two may go once the other is the primary");
         // A provisioning task failing late must not hand the reserved
@@ -991,19 +996,23 @@ mod docker {
             MEMBER_REMOVING_STATUS
         );
         let refused = manager
-            .hold_member_for_removal(lost, &second, Some(&first.container_name))
+            .hold_member_for_removal(
+                lost,
+                &second,
+                &RemovalQuorum::replaced_by(Some(first.container_name.as_str())),
+            )
             .await;
         assert!(
             matches!(
                 &refused,
                 Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
-                    if reason.contains("1 data member(s) not already being removed")
+                    if reason.contains("1 data member(s) that still protect it")
             ),
             "the last data member stays: {refused:?}"
         );
         assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
         manager
-            .hold_member_for_removal(lost, &first, None)
+            .hold_member_for_removal(lost, &first, &RemovalQuorum::replaced_by(None))
             .await
             .expect("a retried removal finishes, even once its node is back");
 
@@ -1020,11 +1029,19 @@ mod docker {
         )
         .await;
         manager
-            .hold_member_for_removal(live, &member_at(&manager, live, 0).await, None)
+            .hold_member_for_removal(
+                live,
+                &member_at(&manager, live, 0).await,
+                &RemovalQuorum::replaced_by(None),
+            )
             .await
             .expect("one of three may go");
         let refused = manager
-            .hold_member_for_removal(live, &member_at(&manager, live, 1).await, None)
+            .hold_member_for_removal(
+                live,
+                &member_at(&manager, live, 1).await,
+                &RemovalQuorum::replaced_by(None),
+            )
             .await;
         assert!(
             matches!(
@@ -1057,23 +1074,41 @@ mod docker {
         .await;
         let lost = member_at(&manager, service_id, 1).await;
         let promoted = member_at(&manager, service_id, 2).await;
-        manager
-            .hold_member_for_removal(service_id, &promoted, None)
-            .await
-            .expect("one of three data members may go");
+        // CodeRabbit on #2306: the member marked lost protects nothing, so
+        // of these three only two count, and neither may go.
+        let refused = manager
+            .hold_member_for_removal(service_id, &promoted, &RemovalQuorum::replaced_by(None))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                    if reason.contains("2 data member(s) that still protect it")
+            ),
+            "a member marked lost does not count for another's removal: {refused:?}"
+        );
+        // A removal of the promoted member already under way (admitted
+        // before the other was lost).
+        let mut removing: service_members::ActiveModel = promoted.clone().into();
+        removing.status = Set(MEMBER_REMOVING_STATUS.to_string());
+        removing.update(manager.db.as_ref()).await.unwrap();
 
         for (replacement, why) in [
             (promoted.container_name.as_str(), "is itself being removed"),
             ("postgres-untracked-9", "is not a member Temps tracks"),
         ] {
             let refused = manager
-                .hold_member_for_removal(service_id, &lost, Some(replacement))
+                .hold_member_for_removal(
+                    service_id,
+                    &lost,
+                    &RemovalQuorum::replaced_by(Some(replacement)),
+                )
                 .await;
             assert!(
                 matches!(
                     &refused,
                     Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
-                        if reason.contains("2 data member(s) not already being removed")
+                        if reason.contains("2 data member(s) that still protect it")
                 ),
                 "a replacement that {why} keeps the usual floor: {refused:?}"
             );
@@ -1088,7 +1123,7 @@ mod docker {
             .hold_member_for_removal(
                 service_id,
                 &lost,
-                Some(&format!("node-{}", remaining.ordinal)),
+                &RemovalQuorum::replaced_by(Some(format!("node-{}", remaining.ordinal).as_str())),
             )
             .await
             .expect("a tracked replacement, known by its legacy monitor name, lowers the floor");
@@ -1487,7 +1522,7 @@ mod docker {
             .expect("the replica");
 
         manager
-            .hold_member_for_removal(service_id, &replica, None)
+            .hold_member_for_removal(service_id, &replica, &RemovalQuorum::replaced_by(None))
             .await
             .unwrap();
         assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
@@ -1967,7 +2002,7 @@ mod docker {
             .unwrap()
             .expect("claim");
         let refused = manager
-            .hold_member_for_removal(service_id, &member, None)
+            .hold_member_for_removal(service_id, &member, &RemovalQuorum::replaced_by(None))
             .await;
         assert!(
             matches!(
@@ -1983,7 +2018,7 @@ mod docker {
         assert!(manager.release_member_restart_claim(&claim).await.unwrap());
 
         manager
-            .hold_member_for_removal(service_id, &member, None)
+            .hold_member_for_removal(service_id, &member, &RemovalQuorum::replaced_by(None))
             .await
             .expect("removal may begin on a running cluster");
         let mut claim = manager
