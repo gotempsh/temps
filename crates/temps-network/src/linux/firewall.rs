@@ -43,6 +43,11 @@ const RELAY_COMMENT: &str = "temps-mesh-relay-v1";
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct OverlayForwardRule {
     physical_input: Option<String>,
+    /// `--physdev-is-bridged`: match only frames the bridge forwards, not
+    /// packets the host routes. Rules Temps writes now leave it off (see
+    /// [`OverlayForwardRule::ingress`]); a rule that has it is the previous
+    /// shape and is replaced.
+    bridged_only: bool,
     output: Option<String>,
     source: String,
     destination: String,
@@ -57,6 +62,13 @@ impl OverlayForwardRule {
             // hosts. physdev preserves the actual ingress bridge port and
             // lets us keep this exception restricted to trusted VXLAN input.
             physical_input: Some(config.vxlan_dev_name.clone()),
+            // Not only bridged: a peer addresses its frames to this node's
+            // bridge MAC and the host routes them on to the container
+            // (`crate::overlay_unicast`), so they reach FORWARD as routed
+            // packets that still carry the VXLAN port as their physical
+            // input. Frames from a peer on an older version, sent straight
+            // to a container's MAC, are bridged and match too.
+            bridged_only: false,
             output: None,
             source: peer.compute_cidr.to_string(),
             destination: alloc.compute_cidr.to_string(),
@@ -66,13 +78,11 @@ impl OverlayForwardRule {
     fn args(&self, operation: &str) -> Vec<String> {
         let mut args = vec![operation.to_string(), OVERLAY_FORWARD_CHAIN.to_string()];
         if let Some(input) = &self.physical_input {
-            args.extend([
-                "-m".to_string(),
-                "physdev".to_string(),
-                "--physdev-is-bridged".to_string(),
-                "--physdev-in".to_string(),
-                input.clone(),
-            ]);
+            args.extend(["-m".to_string(), "physdev".to_string()]);
+            if self.bridged_only {
+                args.push("--physdev-is-bridged".to_string());
+            }
+            args.extend(["--physdev-in".to_string(), input.clone()]);
         }
         args.extend([
             "-s".to_string(),
@@ -909,6 +919,7 @@ fn parse_legacy_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
     }
     Some(OverlayForwardRule {
         physical_input: input,
+        bridged_only: false,
         output: None,
         source: source?,
         destination: destination?,
@@ -976,7 +987,6 @@ fn parse_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
         index += 2;
     }
     if !physdev_module
-        || !physdev_is_bridged
         || physical_input.is_none()
         || !comment_module
         || comment.as_deref() != Some(RULE_COMMENT)
@@ -986,6 +996,7 @@ fn parse_overlay_rule(tokens: &[String]) -> Option<OverlayForwardRule> {
     }
     Some(OverlayForwardRule {
         physical_input,
+        bridged_only: physdev_is_bridged,
         output,
         source: source?,
         destination: destination?,
@@ -1954,6 +1965,7 @@ mod tests {
         let rules = desired_overlay_rules(&cfg, &alloc, &[peer]);
         assert!(rules.contains(&OverlayForwardRule {
             physical_input: Some("vxlan-temps0".into()),
+            bridged_only: false,
             output: None,
             source: "172.20.0.0/24".into(),
             destination: "172.20.255.0/24".into(),
@@ -1963,19 +1975,51 @@ mod tests {
 
     #[test]
     fn parses_owned_iptables_rule_semantically() {
-        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-is-bridged --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
+        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
             .split_ascii_whitespace()
             .map(str::to_string)
             .collect::<Vec<_>>();
+        let parsed = parse_overlay_rule(&tokens);
         assert_eq!(
-            parse_overlay_rule(&tokens),
+            parsed.as_ref().map(|rule| rule.args("-A")),
+            Some(tokens.clone()),
+            "the parsed rule renders back to the same command"
+        );
+        assert_eq!(
+            parsed,
             Some(OverlayForwardRule {
                 physical_input: Some("vxlan-temps0".into()),
+                bridged_only: false,
                 output: None,
                 source: "172.20.0.0/24".into(),
                 destination: "172.20.255.0/24".into(),
             })
         );
+    }
+
+    #[test]
+    fn the_bridged_only_rule_is_recognised_as_owned_but_replaced() {
+        let cfg = NetworkConfig::default();
+        let alloc = NodeAlloc {
+            node_id: Uuid::nil(),
+            compute_cidr: "172.20.255.0/24".parse().unwrap(),
+            bridge_address: "172.20.255.1".parse().unwrap(),
+            underlay_address: "10.200.4.1".parse().unwrap(),
+        };
+        let peer = Peer {
+            node_id: Uuid::from_u128(1),
+            compute_cidr: "172.20.0.0/24".parse().unwrap(),
+            underlay_address: "10.200.4.2".parse().unwrap(),
+        };
+        // Routed ingress never matched this one: it must be swapped out, not
+        // kept, and not rejected as foreign.
+        let tokens = "-A TEMPS_OVERLAY_FORWARD -m physdev --physdev-is-bridged --physdev-in vxlan-temps0 -s 172.20.0.0/24 -d 172.20.255.0/24 -m comment --comment temps-overlay-forward-rule-v1 -j ACCEPT"
+            .split_ascii_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let parsed = parse_overlay_rule(&tokens).expect("an owned rule");
+        assert!(parsed.bridged_only);
+        assert!(!desired_overlay_rules(&cfg, &alloc, &[peer]).contains(&parsed));
     }
 
     #[test]
@@ -1988,6 +2032,7 @@ mod tests {
             parse_legacy_overlay_rule(&tokens),
             Some(OverlayForwardRule {
                 physical_input: Some("vxlan-temps0".into()),
+                bridged_only: false,
                 output: None,
                 source: "172.20.0.0/24".into(),
                 destination: "172.20.255.0/24".into(),
