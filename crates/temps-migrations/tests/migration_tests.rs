@@ -12367,9 +12367,10 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     )
     .await?;
 
-    // Down. Only `target` was applied past the pre-target state, so roll
-    // back exactly one: `steps_back_to` counts from the newest migration and
-    // would also undo the one before `target` once another follows it.
+    // Down. Only migrations up to the target are applied here, so roll back
+    // exactly one: `steps_back_to` counts from the newest registered
+    // migration and would also undo the one before the target as soon as a
+    // later migration exists.
     Migrator::down(&db, Some(1)).await?;
     assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
     assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
