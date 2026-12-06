@@ -66,8 +66,11 @@ pub enum InflateError {
 pub enum ReadBodyError {
     #[error("Request body exceeds the {limit}-byte limit")]
     TooLarge { limit: usize },
-    #[error("Failed to read the request body: {0}")]
-    Read(String),
+    #[error("Failed to read the request body after {received_bytes} bytes: {reason}")]
+    Read {
+        received_bytes: usize,
+        reason: String,
+    },
     #[error(transparent)]
     Budget(#[from] ParseBudgetExhausted),
 }
@@ -169,7 +172,10 @@ impl ParsePermit {
         use futures::StreamExt;
         let mut body = Vec::new();
         while let Some(frame) = frames.next().await {
-            let frame = frame.map_err(|error| ReadBodyError::Read(error.to_string()))?;
+            let frame = frame.map_err(|error| ReadBodyError::Read {
+                received_bytes: body.len(),
+                reason: error.to_string(),
+            })?;
             let len = body.len() + frame.len();
             if len > limit {
                 return Err(ReadBodyError::TooLarge { limit });

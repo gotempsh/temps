@@ -228,7 +228,7 @@ impl axum::extract::FromRequest<Arc<AppState>> for ChargedBody {
                 Err(parse_budget_refused(&error))
             }
             Err(super::parse_budget::ReadBodyError::TooLarge { .. }) => Err(body_too_large()),
-            Err(error @ super::parse_budget::ReadBodyError::Read(_)) => {
+            Err(error @ super::parse_budget::ReadBodyError::Read { .. }) => {
                 Err((StatusCode::BAD_REQUEST, error.to_string()).into_response())
             }
         }
@@ -244,19 +244,24 @@ fn body_too_large() -> Response {
 }
 
 /// Decode `body` as its `Content-Encoding` says, charging an inflated gzip
-/// body to the request's parse budget.
-fn decompress_within(headers: &HeaderMap, body: &mut ChargedBody) -> Result<Bytes, Response> {
+/// body to the request's parse budget. A refusal is the response to send,
+/// boxed: it is large and the success path should not carry its size.
+fn decompress_within(headers: &HeaderMap, body: &mut ChargedBody) -> Result<Bytes, Box<Response>> {
     match gzip_encoded(headers) {
         Ok(false) => Ok(body.bytes.clone()),
         Ok(true) => body
             .permit
             .inflate_gzip(&body.bytes.clone(), MAX_DECOMPRESSED_SIZE)
             .map(Bytes::from)
-            .map_err(|error| match error {
-                super::parse_budget::InflateError::Budget(error) => parse_budget_refused(&error),
-                other => decompression_failed_response(&other.to_string()),
+            .map_err(|error| {
+                Box::new(match error {
+                    super::parse_budget::InflateError::Budget(error) => {
+                        parse_budget_refused(&error)
+                    }
+                    other => decompression_failed_response(&other.to_string()),
+                })
             }),
-        Err(error) => Err(decompression_failed_response(&error)),
+        Err(error) => Err(Box::new(decompression_failed_response(&error))),
     }
 }
 
@@ -488,7 +493,7 @@ async fn ingest_sentry_envelope(
     // Check if body is gzip-compressed
     let decompressed_body = match decompress_within(&headers, &mut body) {
         Ok(data) => data,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     // Authenticate using the provider (envelope parsing happens in provider)
@@ -813,7 +818,7 @@ async fn ingest_tunneled_envelope(
         // nothing above it needed the body.
         let decompressed_body = match decompress_within(&headers, &mut body) {
             Ok(data) => data,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
 
         let client_ip = temps_core::resolve_client_ip(&headers, peer);
@@ -893,7 +898,7 @@ async fn ingest_tunneled_envelope(
                     .release(reserved_project_id, marker)
                     .await;
             }
-            return response;
+            return *response;
         }
     };
 
