@@ -10900,6 +10900,15 @@ export type CreateSandboxPreviewSessionRequest = {
     url: string;
 };
 
+export type CreateSavedInsightRequest = {
+    definition: SavedInsightDefinition;
+    description?: string | null;
+    /**
+     * Unique in the project, 1 to 200 characters.
+     */
+    name: string;
+};
+
 export type CreateSavedSearchRequest = {
     description?: string | null;
     /**
@@ -22510,7 +22519,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split' | 'saved_insights';
 
 export type InsightsResponse = {
     count: number;
@@ -36038,6 +36047,118 @@ export type SaveHttpCheck = {
 };
 
 /**
+ * The question a saved insight asks, tagged by `kind`. Windows are
+ * relative (`window_days`, `window_hours` back from the time it runs), so a
+ * saved insight always answers from current data. Unknown fields are
+ * refused, so a misspelt parameter is not silently dropped.
+ */
+export type SavedInsightDefinition = {
+    /**
+     * 1 to 12.
+     */
+    cohorts?: number | null;
+    environment_id?: number | null;
+    /**
+     * Required with the `flag_variant` split.
+     */
+    flag_key?: string | null;
+    kind: 'retention';
+    /**
+     * 1 to 12.
+     */
+    periods?: number | null;
+    return_event?: string | null;
+    split?: RetentionSplitKind | null;
+    start_event?: string | null;
+} | {
+    /**
+     * Required for `instant`.
+     */
+    at?: string | null;
+    /**
+     * Required except for `instant`.
+     */
+    change_id?: number | null;
+    change_kind: ChangeKind;
+    goal_id?: number | null;
+    kind: 'impact';
+    metrics?: Array<ImpactMetric> | null;
+    /**
+     * 1 to 168.
+     */
+    window_hours?: number | null;
+} | {
+    goal_id?: number | null;
+    kind: 'what_changed';
+    /**
+     * 1 to 50.
+     */
+    limit?: number | null;
+    metric: ImpactMetric;
+    /**
+     * 1 to 168. Default 24.
+     */
+    window_hours?: number | null;
+} | {
+    environment_id?: number | null;
+    funnel_id: number;
+    kind: 'funnel_drop_off';
+    /**
+     * From 1; not the funnel's last step.
+     */
+    step: number;
+    /**
+     * 1 to 90. Default 30.
+     */
+    window_days?: number | null;
+} | {
+    aggregation_level?: AggregationLevel | null;
+    environment_id?: number | null;
+    event_name?: string | null;
+    group_by: PropertyColumn;
+    kind: 'breakdown';
+    /**
+     * 1 to 100. Default 20.
+     */
+    limit?: number | null;
+    /**
+     * 1 to 90. Default 30.
+     */
+    window_days?: number | null;
+};
+
+export type SavedInsightListResponse = {
+    /**
+     * Most recently created first.
+     */
+    items: Array<SavedInsightResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type SavedInsightResponse = {
+    created_at: string;
+    created_by?: number | null;
+    definition: SavedInsightDefinition;
+    description?: string | null;
+    id: number;
+    name: string;
+    project_id: number;
+    /**
+     * The `operation_id` that answers it.
+     */
+    run_operation_id: string;
+    /**
+     * The GET path, with its windows resolved against the time of this
+     * response, that answers it now.
+     */
+    run_path: string;
+    updated_at: string;
+};
+
+/**
  * The list filters a saved search applies. Every field is optional; an
  * empty set is "all groups, newest first".
  */
@@ -44642,6 +44763,15 @@ export type UpdateSandboxPlacementBody = {
      * sandboxes keep running wherever they are.
      */
     allowed_node_ids: Array<number> | null;
+};
+
+/**
+ * Fields left out keep their value. An empty `description` clears it.
+ */
+export type UpdateSavedInsightRequest = {
+    definition?: SavedInsightDefinition | null;
+    description?: string | null;
+    name?: string | null;
 };
 
 export type UpdateSavedSearchRequest = {
@@ -103202,6 +103332,253 @@ export type RevokeSandboxServiceResponses = {
 };
 
 export type RevokeSandboxServiceResponse = RevokeSandboxServiceResponses[keyof RevokeSandboxServiceResponses];
+
+export type ListSavedInsightsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only this kind: `retention`, `impact`, `what_changed`,
+         * `funnel_drop_off` or `breakdown`.
+         */
+        kind?: string;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/saved-insights';
+};
+
+export type ListSavedInsightsErrors = {
+    /**
+     * Unknown kind
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListSavedInsightsResponses = {
+    /**
+     * A page of saved insights
+     */
+    200: SavedInsightListResponse;
+};
+
+export type ListSavedInsightsResponse = ListSavedInsightsResponses[keyof ListSavedInsightsResponses];
+
+export type CreateSavedInsightData = {
+    body: CreateSavedInsightRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights';
+};
+
+export type CreateSavedInsightErrors = {
+    /**
+     * Invalid name or definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The name is taken, or the project keeps the most saved insights allowed
+     */
+    409: unknown;
+    /**
+     * The body does not parse, or has an unknown field
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    201: SavedInsightResponse;
+};
+
+export type CreateSavedInsightResponse = CreateSavedInsightResponses[keyof CreateSavedInsightResponses];
+
+export type DeleteSavedInsightData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type DeleteSavedInsightErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteSavedInsightResponses = {
+    /**
+     * The deleted saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type DeleteSavedInsightResponse = DeleteSavedInsightResponses[keyof DeleteSavedInsightResponses];
+
+export type GetSavedInsightData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type GetSavedInsightErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type GetSavedInsightResponse = GetSavedInsightResponses[keyof GetSavedInsightResponses];
+
+export type UpdateSavedInsightData = {
+    body: UpdateSavedInsightRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type UpdateSavedInsightErrors = {
+    /**
+     * Invalid name or definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * The new name is taken
+     */
+    409: unknown;
+    /**
+     * The body does not parse, or has an unknown field
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type UpdateSavedInsightResponse = UpdateSavedInsightResponses[keyof UpdateSavedInsightResponses];
 
 export type ListProjectSecretsData = {
     body?: never;

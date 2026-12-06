@@ -352,6 +352,16 @@ its method and a stable hash, never by its path.
   `https://temps.sh/probs/retention-unavailable-cookieless`.
 - **Saved insights:** a name and a typed query definition (retention,
   impact, what-changed, funnel drop-off, breakdown), per project, API only.
+  *Implemented:* `list_saved_insights`, `get_saved_insight`
+  (`analytics:read`), `create_saved_insight`, `update_saved_insight`,
+  `delete_saved_insight` (`analytics:write`, deployment tokens refused,
+  audit-logged as `SAVED_INSIGHT_*`). The definition is tagged by `kind` and
+  refuses unknown fields; its parameters are checked against the limits of
+  the endpoint that answers it, its references (funnel, goal, change) when it
+  runs. Windows are relative (`window_days`, `window_hours`), and each
+  response carries `run_operation_id` and `run_path`, that endpoint's GET
+  path with the window resolved to the time of the response. Results are
+  never stored. Names are unique per project; a project keeps at most 500.
 - **CSV export:** breakdowns, event lists and funnels, streamed in pages of
   5,000 rows, bounded by a period of at most 366 days and at most 1,000,000
   rows, with the permission of the view it exports.

@@ -4554,6 +4554,7 @@ View project analytics
 - `incident-impact` - Visitors, conversions and revenue an alarm or incident cost, against the same hours of earlier weeks
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
 - `retention` - Weekly cohorts and the share of visitors returning each week after
+- `saved` - Analytics questions kept to run again, each with the path that answers it now
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -5216,6 +5217,83 @@ Weekly cohorts and the share of visitors returning each week after
 | `--environment-id <id>` | Only this environment's events | - | No |
 | `--split <kind>` | Split each cohort: flag_variant or error_in_first_session | - | No |
 | `--flag-key <key>` | The flag for --split flag_variant | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics saved`
+
+Analytics questions kept to run again, each with the path that answers it now
+
+**Subcommands:**
+
+- `list` - List saved insights, newest first
+- `show` - Show a saved insight and the path that runs it
+- `create` - Save an analytics question
+- `update` - Rename, describe or redefine a saved insight
+- `delete` - Delete a saved insight (no data is deleted)
+
+#### `analytics saved list`
+
+List saved insights, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--kind <kind>` | Only one kind: retention, impact, what_changed, funnel_drop_off, breakdown | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Per page (default 20, at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics saved show <saved-insight-id>`
+
+Show a saved insight and the path that runs it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics saved create`
+
+Save an analytics question
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--name <name>` | Unique in the project, 1 to 200 characters | - | Yes |
+| `--description <text>` | What it answers | - | No |
+| `--definition <json>` | The question: {"kind": "retention" \| "impact" \| "what_changed" \| "funnel_drop_off" \| "breakdown", ...that endpoint's parameters} | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics saved update <saved-insight-id>`
+
+Rename, describe or redefine a saved insight
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--name <name>` | New name | - | No |
+| `--description <text>` | New description; an empty one clears it | - | No |
+| `--definition <json>` | New definition | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics saved delete <saved-insight-id>`
+
+Delete a saved insight (no data is deleted)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

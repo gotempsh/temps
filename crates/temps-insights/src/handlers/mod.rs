@@ -17,6 +17,7 @@ pub mod impact;
 pub mod incidents;
 pub mod persons;
 pub mod retention;
+pub mod saved_insights;
 pub mod what_changed;
 
 use std::sync::Arc;
@@ -37,6 +38,7 @@ use crate::impact::ImpactService;
 use crate::incidents::IncidentImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
 use crate::retention::RetentionService;
+use crate::saved_insights::SavedInsightService;
 use crate::what_changed::WhatChangedService;
 
 pub struct InsightsAppState {
@@ -51,6 +53,7 @@ pub struct InsightsAppState {
     pub incidents: Arc<IncidentImpactService>,
     pub what_changed: Arc<WhatChangedService>,
     pub retention: Arc<RetentionService>,
+    pub saved_insights: Arc<SavedInsightService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -80,6 +83,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(incidents::IncidentsApiDoc::openapi());
     doc.merge(what_changed::WhatChangedApiDoc::openapi());
     doc.merge(retention::RetentionApiDoc::openapi());
+    doc.merge(saved_insights::SavedInsightsApiDoc::openapi());
     doc
 }
 
@@ -95,6 +99,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(incidents::routes())
         .merge(what_changed::routes())
         .merge(retention::routes())
+        .merge(saved_insights::routes())
 }
 
 pub(crate) fn audit_context(
@@ -287,6 +292,7 @@ pub(crate) mod test_support {
                 StorageProfile::postgres_only(),
             )),
             ai_cost: Arc::new(AiCostService::new(db.clone())),
+            saved_insights: Arc::new(SavedInsightService::new(db.clone())),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
             capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),

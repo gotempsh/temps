@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use temps_core::DateTime;
 use utoipa::ToSchema;
 
-#[derive(Debug, Deserialize, ToSchema, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum AggregationLevel {
@@ -28,7 +28,7 @@ impl AggregationLevel {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema, Clone)]
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyColumn {
     /// Traffic source channel (direct, organic, paid, social, etc.)

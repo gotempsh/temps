@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
 
 use super::types::*;
-use crate::common::{normalize_page, statement, Binds, TimeWindow};
+use crate::common::{normalize_page, statement, url_encode, Binds, TimeWindow};
 use crate::error::InsightsError;
 use crate::errors::Money;
 
@@ -397,19 +397,6 @@ impl AiCostService {
 }
 
 /// Percent-encode a query value (RFC 3986 unreserved characters kept).
-fn url_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

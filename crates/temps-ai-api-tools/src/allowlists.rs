@@ -433,6 +433,12 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // Retention (ADR-126 D10): counts and rates per weekly cohort, split by
     // a flag variant name or an error flag. No visitor or person identifier.
     "get_retention",
+    // Saved insights (ADR-126 D10): a name, a description and typed query
+    // parameters written by project members, plus the path that runs them.
+    // They store no results, so reading one reveals no analytics data; the
+    // run path is answered under that endpoint's own permission.
+    "list_saved_insights",
+    "get_saved_insight",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
@@ -1575,6 +1581,11 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "stop_experiment",
     "delete_experiment",
     "update_experiment_safety_settings",
+    // Saved insights hold query parameters only: deleting one deletes no
+    // data, and each write is confirmed and audit-logged.
+    "create_saved_insight",
+    "update_saved_insight",
+    "delete_saved_insight",
     "update_project_cloud_telemetry",
     // Which traffic analytics counts: reversible (a rule is deleted, a
     // switch flipped back) and takes no credential.

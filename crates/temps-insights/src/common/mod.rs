@@ -39,3 +39,17 @@ impl Binds {
 pub fn statement(sql: impl Into<String>, binds: Binds) -> sea_orm::Statement {
     sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres, sql, binds.values)
 }
+
+/// Percent-encode a query-string value (RFC 3986 unreserved kept).
+pub(crate) fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}

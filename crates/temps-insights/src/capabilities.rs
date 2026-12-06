@@ -72,6 +72,8 @@ pub enum InsightsFeature {
     /// Retention split by errors in the first session; needs events in
     /// PostgreSQL, where error events are.
     RetentionErrorSplit,
+    /// Named analytics questions kept to run again.
+    SavedInsights,
 }
 
 /// Whether one feature works for this project now.
@@ -273,6 +275,7 @@ impl CapabilityService {
         });
         features.push(ready(InsightsFeature::IncidentImpact));
         features.push(ready(InsightsFeature::WhatChanged));
+        features.push(ready(InsightsFeature::SavedInsights));
         features.push(if facts.identity_mode == "cookieless" {
             missing(
                 InsightsFeature::Retention,

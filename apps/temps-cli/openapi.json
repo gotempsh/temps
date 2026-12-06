@@ -22172,6 +22172,29 @@
         ],
         "type": "object"
       },
+      "CreateSavedInsightRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/SavedInsightDefinition"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Unique in the project, 1 to 200 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "definition"
+        ],
+        "type": "object"
+      },
       "CreateSavedSearchRequest": {
         "properties": {
           "description": {
@@ -47627,7 +47650,8 @@
           "incident_impact",
           "what_changed",
           "retention",
-          "retention_error_split"
+          "retention_error_split",
+          "saved_insights"
         ],
         "type": "string"
       },
@@ -76964,6 +76988,380 @@
         ],
         "type": "object"
       },
+      "SavedInsightDefinition": {
+        "description": "The question a saved insight asks, tagged by `kind`. Windows are\nrelative (`window_days`, `window_hours` back from the time it runs), so a\nsaved insight always answers from current data. Unknown fields are\nrefused, so a misspelt parameter is not silently dropped.",
+        "oneOf": [
+          {
+            "description": "Weekly retention (`get_retention`).",
+            "properties": {
+              "cohorts": {
+                "description": "1 to 12.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "environment_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "flag_key": {
+                "description": "Required with the `flag_variant` split.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "retention"
+                ],
+                "type": "string"
+              },
+              "periods": {
+                "description": "1 to 12.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "return_event": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "split": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RetentionSplitKind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start_event": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Metrics before and after a change (`get_change_impact`).",
+            "properties": {
+              "at": {
+                "description": "Required for `instant`.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "change_id": {
+                "description": "Required except for `instant`.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "change_kind": {
+                "$ref": "#/components/schemas/ChangeKind"
+              },
+              "goal_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "impact"
+                ],
+                "type": "string"
+              },
+              "metrics": {
+                "items": {
+                  "$ref": "#/components/schemas/ImpactMetric"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "window_hours": {
+                "description": "1 to 168.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "change_kind",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Ranked causes of a metric's move over the last `window_hours`\n(`explain_what_changed`).",
+            "properties": {
+              "goal_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "enum": [
+                  "what_changed"
+                ],
+                "type": "string"
+              },
+              "limit": {
+                "description": "1 to 50.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metric": {
+                "$ref": "#/components/schemas/ImpactMetric"
+              },
+              "window_hours": {
+                "description": "1 to 168. Default 24.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "metric",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Why sessions leave a funnel step, over the last `window_days`\n(`explain_funnel_drop_off`).",
+            "properties": {
+              "environment_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "funnel_id": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "funnel_drop_off"
+                ],
+                "type": "string"
+              },
+              "step": {
+                "description": "From 1; not the funnel's last step.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "window_days": {
+                "description": "1 to 90. Default 30.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "funnel_id",
+              "step",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Events grouped by one property over the last `window_days`\n(`get_property_breakdown`).",
+            "properties": {
+              "aggregation_level": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/AggregationLevel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "environment_id": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "event_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "group_by": {
+                "$ref": "#/components/schemas/PropertyColumn"
+              },
+              "kind": {
+                "enum": [
+                  "breakdown"
+                ],
+                "type": "string"
+              },
+              "limit": {
+                "description": "1 to 100. Default 20.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "window_days": {
+                "description": "1 to 90. Default 30.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "group_by",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SavedInsightListResponse": {
+        "properties": {
+          "items": {
+            "description": "Most recently created first.",
+            "items": {
+              "$ref": "#/components/schemas/SavedInsightResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "SavedInsightResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "definition": {
+            "$ref": "#/components/schemas/SavedInsightDefinition"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "run_operation_id": {
+            "description": "The `operation_id` that answers it.",
+            "type": "string"
+          },
+          "run_path": {
+            "description": "The GET path, with its windows resolved against the time of this\nresponse, that answers it now.",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "definition",
+          "run_operation_id",
+          "run_path",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "SavedSearchFilters": {
         "description": "The list filters a saved search applies. Every field is optional; an\nempty set is \"all groups, newest first\".",
         "properties": {
@@ -95174,6 +95572,35 @@
         "required": [
           "allowed_node_ids"
         ],
+        "type": "object"
+      },
+      "UpdateSavedInsightRequest": {
+        "additionalProperties": false,
+        "description": "Fields left out keep their value. An empty `description` clears it.",
+        "properties": {
+          "definition": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SavedInsightDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateSavedSearchRequest": {
@@ -193497,6 +193924,353 @@
         ],
         "tags": [
           "Sandbox services"
+        ]
+      }
+    },
+    "/projects/{project_id}/saved-insights": {
+      "get": {
+        "description": "Each carries `run_operation_id` and `run_path`: the endpoint, with its\nwindow resolved to now, that answers it from current data. Example:\n`GET /projects/12/saved-insights?kind=retention`.",
+        "operationId": "list_saved_insights",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this kind: `retention`, `impact`, `what_changed`,\n`funnel_drop_off` or `breakdown`.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1 to 100. Default 20.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedInsightListResponse"
+                }
+              }
+            },
+            "description": "A page of saved insights"
+          },
+          "400": {
+            "description": "Unknown kind"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The analytics questions this project keeps, newest first.",
+        "tags": [
+          "Insights"
+        ]
+      },
+      "post": {
+        "description": "`definition.kind` is `retention`, `impact`, `what_changed`,\n`funnel_drop_off` or `breakdown`, with that endpoint's parameters;\nwindows are relative (`window_days`, `window_hours`), so it always\nanswers from current data. Parameters are checked against the\nendpoint's limits; referenced funnels, goals and changes when it runs.\nNames are unique in the project. Example body: `{\"name\": \"Errors this\nweek\", \"definition\": {\"kind\": \"what_changed\", \"metric\": \"error_rate\",\n\"window_hours\": 168}}`.",
+        "operationId": "create_saved_insight",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSavedInsightRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedInsightResponse"
+                }
+              }
+            },
+            "description": "The saved insight"
+          },
+          "400": {
+            "description": "Invalid name or definition; the detail names the field"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "The name is taken, or the project keeps the most saved insights allowed"
+          },
+          "422": {
+            "description": "The body does not parse, or has an unknown field"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Save an analytics question to run again.",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/saved-insights/{saved_insight_id}": {
+      "delete": {
+        "description": "Returns what was deleted. Example: `DELETE /projects/12/saved-insights/4`.",
+        "operationId": "delete_saved_insight",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Saved insight ID",
+            "in": "path",
+            "name": "saved_insight_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedInsightResponse"
+                }
+              }
+            },
+            "description": "The deleted saved insight"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "No saved insight with this id in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a saved insight. Only the saved question goes; no data does.",
+        "tags": [
+          "Insights"
+        ]
+      },
+      "get": {
+        "description": "Example: `GET /projects/12/saved-insights/4`, then `GET` its `run_path`.",
+        "operationId": "get_saved_insight",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Saved insight ID",
+            "in": "path",
+            "name": "saved_insight_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedInsightResponse"
+                }
+              }
+            },
+            "description": "The saved insight"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "No saved insight with this id in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One saved insight, with the path that answers it now.",
+        "tags": [
+          "Insights"
+        ]
+      },
+      "patch": {
+        "description": "Fields left out keep their value; an empty `description` clears it.\nExample body: `{\"definition\": {\"kind\": \"retention\", \"cohorts\": 12}}`.",
+        "operationId": "update_saved_insight",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Saved insight ID",
+            "in": "path",
+            "name": "saved_insight_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSavedInsightRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedInsightResponse"
+                }
+              }
+            },
+            "description": "The saved insight"
+          },
+          "400": {
+            "description": "Invalid name or definition; the detail names the field"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
+          },
+          "404": {
+            "description": "No saved insight with this id in the project"
+          },
+          "409": {
+            "description": "The new name is taken"
+          },
+          "422": {
+            "description": "The body does not parse, or has an unknown field"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Rename, describe or redefine a saved insight.",
+        "tags": [
+          "Insights"
         ]
       }
     },

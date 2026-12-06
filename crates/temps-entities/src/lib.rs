@@ -182,6 +182,7 @@ pub mod request_sessions;
 pub mod restore_runs;
 pub mod roles;
 pub mod s3_sources;
+pub mod saved_insights;
 pub mod schedule_runs;
 pub mod secret_compose_services;
 pub mod secret_environments;

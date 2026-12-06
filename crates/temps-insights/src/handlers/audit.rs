@@ -99,6 +99,40 @@ impl AuditOperation for ExperimentAudit {
     }
 }
 
+/// `SAVED_INSIGHT_CREATED`, `SAVED_INSIGHT_UPDATED` or
+/// `SAVED_INSIGHT_DELETED`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedInsightAudit {
+    pub operation: &'static str,
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub saved_insight_id: i32,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+impl AuditOperation for SavedInsightAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ExperimentSafetySettingsUpdatedAudit {
     pub context: AuditContext,

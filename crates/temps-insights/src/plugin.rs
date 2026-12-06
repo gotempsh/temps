@@ -39,6 +39,7 @@ use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
 use crate::incidents::IncidentImpactService;
 use crate::persons::{spawn_deletion_worker, PersonDeletionService, PersonService};
 use crate::retention::RetentionService;
+use crate::saved_insights::SavedInsightService;
 use crate::what_changed::WhatChangedService;
 
 pub struct InsightsPlugin;
@@ -149,6 +150,7 @@ impl TempsPlugin for InsightsPlugin {
                 profile,
             )));
             context.register_service(Arc::new(AiCostService::new(db.clone())));
+            context.register_service(Arc::new(SavedInsightService::new(db.clone())));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -191,6 +193,7 @@ impl TempsPlugin for InsightsPlugin {
             incidents: context.require_service::<IncidentImpactService>(),
             what_changed: context.require_service::<WhatChangedService>(),
             retention: context.require_service::<RetentionService>(),
+            saved_insights: context.require_service::<SavedInsightService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

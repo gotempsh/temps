@@ -24,6 +24,7 @@ pub mod incidents;
 pub mod persons;
 pub mod plugin;
 pub mod retention;
+pub mod saved_insights;
 pub mod what_changed;
 
 pub use error::InsightsError;
