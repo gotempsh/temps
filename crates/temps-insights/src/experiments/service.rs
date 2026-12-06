@@ -514,13 +514,22 @@ impl ExperimentService {
         active.exposure_sample_rate = Set(definition.exposure_sample_rate);
         active.planned_days = Set(definition.planned_days);
         active.updated_at = Set(now);
-        let model = active
-            .update(self.db.as_ref())
+        // Still a draft when written: a start that ran since the load above
+        // must not have its definition changed under it.
+        let model = experiments::Entity::update(active)
+            .filter(experiments::Column::Status.eq(ExperimentStatus::Draft.as_str()))
+            .exec(self.db.as_ref())
             .await
-            .map_err(InsightsError::db(
-                project_id,
-                format!("update experiment {experiment_id}"),
-            ))?;
+            .map_err(|e| match e {
+                sea_orm::DbErr::RecordNotUpdated => InsightsError::Conflict {
+                    project_id,
+                    message: format!(
+                        "experiment {experiment_id} changed while it was being updated; \
+                         only a draft can be changed"
+                    ),
+                },
+                e => InsightsError::db(project_id, format!("update experiment {experiment_id}"))(e),
+            })?;
         Ok(to_response(model, flag_key))
     }
 
@@ -946,13 +955,29 @@ impl ExperimentService {
                 ),
             });
         }
-        experiments::Entity::delete_by_id(experiment_id)
+        // Still not running when deleted: a start that ran since the load
+        // above keeps its experiment.
+        let deleted = experiments::Entity::delete_many()
+            .filter(experiments::Column::Id.eq(experiment_id))
+            .filter(experiments::Column::ProjectId.eq(project_id))
+            .filter(experiments::Column::Status.is_not_in([
+                ExperimentStatus::Running.as_str(),
+                ExperimentStatus::Stopping.as_str(),
+            ]))
             .exec(self.db.as_ref())
             .await
             .map_err(InsightsError::db(
                 project_id,
                 format!("delete experiment {experiment_id}"),
             ))?;
+        if deleted.rows_affected == 0 {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} changed while it was being deleted; stop it first"
+                ),
+            });
+        }
         Ok(to_response(model, flag_key))
     }
 }
@@ -1033,5 +1058,101 @@ mod tests {
             },
         );
         assert!(matches!(stale, InsightsError::Conflict { .. }));
+    }
+
+    /// A draft experiment with its flag, as `load` reads it.
+    fn draft_row() -> (experiments::Model, feature_flags::Model) {
+        let now = Utc::now();
+        let experiment = experiments::Model {
+            id: 5,
+            project_id: 1,
+            flag_id: 3,
+            name: "Checkout button".into(),
+            hypothesis: None,
+            status: "draft".into(),
+            control_variant: "control".into(),
+            variants: vec!["control".into(), "test".into()],
+            primary_goal_id: Some(2),
+            primary_funnel_id: None,
+            secondary_goal_ids: vec![],
+            exposure_sample_rate: 1.0,
+            previous_exposure_sample_rate: None,
+            planned_days: 14,
+            started_at: None,
+            ends_at: None,
+            stopped_at: None,
+            stop_reason: None,
+            replaced_rules: None,
+            stop_claimed_at: None,
+            breach_notified_at: None,
+            safety_checked_at: None,
+            created_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let flag = feature_flags::Model {
+            id: 3,
+            project_id: 1,
+            key: "checkout-button".into(),
+            value_type: "string".into(),
+            default_value: serde_json::json!("control"),
+            description: None,
+            salt: "s".into(),
+            client_visible: true,
+            archived_at: None,
+            last_evaluated_at: None,
+            variants: serde_json::json!([]),
+            exposure_sample_rate: 1.0,
+            created_at: now,
+            updated_at: now,
+        };
+        (experiment, flag)
+    }
+
+    #[tokio::test]
+    async fn a_delete_keeps_an_experiment_started_since_its_check() {
+        // The load sees a draft; by the delete it is running, so no row
+        // matches the delete's status condition.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![draft_row()]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .into_connection(),
+        );
+        let (recorder, _receiver) = ExposureRecorder::new();
+        let service = ExperimentService::new(
+            db.clone(),
+            Arc::new(temps_flags::FlagService::new(db.clone())),
+            Arc::new(AnalyticsGoalService::new(db.clone())),
+            Arc::new(temps_analytics_funnels::services::FunnelService::new(
+                db.clone(),
+            )),
+            Arc::new(recorder),
+            StorageProfile::postgres_only(),
+        );
+        let error = service.delete(1, 5).await.expect_err("started meanwhile");
+        assert!(
+            error
+                .to_string()
+                .contains("experiment 5 changed while it was being deleted"),
+            "{error}"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .map(|d| d.into_transaction_log())
+            .expect("the only handle");
+        let delete = log
+            .iter()
+            .flat_map(|t| t.statements())
+            .find(|s| s.sql.starts_with("DELETE"))
+            .expect("a delete");
+        assert!(
+            delete.sql.contains(r#""experiments"."status" NOT IN"#),
+            "{}",
+            delete.sql
+        );
     }
 }

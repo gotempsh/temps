@@ -898,3 +898,121 @@ async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
         "the tick refreshed the running experiments though it did not lead"
     );
 }
+
+/// The flag service, but reading the flag starts experiment `start` first,
+/// as a concurrent start through another request would between an
+/// update's draft check and its write.
+struct StartingFlags {
+    inner: Arc<FlagService>,
+    db: Arc<DatabaseConnection>,
+    start: std::sync::atomic::AtomicI32,
+}
+
+#[async_trait]
+impl super::flags::ExperimentFlags for StartingFlags {
+    async fn get(
+        &self,
+        project_id: i32,
+        key: &str,
+    ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
+    {
+        let id = self.start.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if id != 0 {
+            self.db
+                .execute(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE experiments SET status = 'running', started_at = now(), \
+                     ends_at = now() + interval '7 days' WHERE id = $1",
+                    [id.into()],
+                ))
+                .await
+                .expect("start concurrently");
+        }
+        self.inner.get(project_id, key).await
+    }
+
+    async fn update(
+        &self,
+        project_id: i32,
+        key: &str,
+        request: temps_flags::services::flag_service::UpdateFlag,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
+    }
+
+    async fn set_rules(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: SetRules,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_rules(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn set_environment_value(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: temps_flags::services::flag_service::SetEnvironmentValue,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_environment_value(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn an_update_does_not_change_an_experiment_started_since_its_check() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let flags = Arc::new(StartingFlags {
+        inner: Arc::new(FlagService::new(db.clone())),
+        db: db.clone(),
+        start: std::sync::atomic::AtomicI32::new(0),
+    });
+    let (project_id, id, service, _) = running_experiment(&db, "update-race", flags.clone()).await;
+    // Back to a draft, then started again while the update runs.
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .expect("draft");
+    flags.start.store(id, std::sync::atomic::Ordering::SeqCst);
+    let error = service
+        .update(
+            project_id,
+            id,
+            UpdateExperimentRequest {
+                name: Some("Renamed while running".into()),
+                ..Default::default()
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("the experiment started");
+    assert!(
+        error.to_string().contains("changed while it was being updated"),
+        "{error}"
+    );
+    let now = service.get(project_id, id).await.expect("get");
+    assert_eq!(now.status, ExperimentStatus::Running);
+    assert_eq!(now.name, "Checkout button");
+}
