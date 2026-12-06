@@ -677,14 +677,26 @@ impl ReachabilityTransitions {
 
     /// Take in one judgment of an environment's addresses. Never fails the
     /// caller: a failure is logged, and the next judgment tries again.
-    pub async fn observe(&self, scope: &TransitionScope, addresses: &[AddressReachability]) {
-        if let Err(error) = self.record(scope, addresses).await {
-            error!(
-                project_id = scope.project_id,
-                environment_id = scope.environment_id,
-                %error,
-                "could not record whether the environment's addresses are reachable"
-            );
+    ///
+    /// `false` when the judgment was dropped for being made from an older
+    /// reading of the addresses than the last one taken: what it says must
+    /// not be kept anywhere else either.
+    pub async fn observe(
+        &self,
+        scope: &TransitionScope,
+        addresses: &[AddressReachability],
+    ) -> bool {
+        match self.record(scope, addresses).await {
+            Ok(taken) => taken,
+            Err(error) => {
+                error!(
+                    project_id = scope.project_id,
+                    environment_id = scope.environment_id,
+                    %error,
+                    "could not record whether the environment's addresses are reachable"
+                );
+                true
+            }
         }
     }
 
@@ -692,7 +704,7 @@ impl ReachabilityTransitions {
         &self,
         scope: &TransitionScope,
         addresses: &[AddressReachability],
-    ) -> Result<(), TransitionError> {
+    ) -> Result<bool, TransitionError> {
         let environment_id = scope.environment_id;
         let seen = seen(addresses, scope.deployed);
         // When this judgment was made. Waiting for a turn or for the
@@ -712,10 +724,10 @@ impl ReachabilityTransitions {
                 "a judgment made from an older reading of the addresses than the last one \
                  taken is dropped"
             );
-            return Ok(());
+            return Ok(false);
         }
         if self.unchanged(environment_id, &seen) {
-            return Ok(());
+            return Ok(true);
         }
         // Before anything that can fail: an address seen reachable in
         // between is not one that stayed broken.
@@ -795,7 +807,7 @@ impl ReachabilityTransitions {
             );
         }
         self.prune_if_due().await;
-        Ok(())
+        Ok(true)
     }
 
     /// Open or close the alarm, and say whether it now stands as `wanted`
@@ -878,10 +890,14 @@ impl ReachabilityTransitions {
         let Ok(mut memory) = self.memory.lock() else {
             return false;
         };
-        let may_forget = memory
-            .written
-            .get(&environment_id)
-            .is_none_or(|written| gathered_at >= *written);
+        // Read before the order was last dropped: nothing says what was
+        // written since.
+        let before_the_floor = memory.order_floor.is_some_and(|floor| gathered_at < floor);
+        let may_forget = !before_the_floor
+            && memory
+                .written
+                .get(&environment_id)
+                .is_none_or(|written| gathered_at >= *written);
         memory.written.insert(environment_id, Instant::now());
         may_forget
     }

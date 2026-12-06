@@ -145,6 +145,23 @@ impl AddressCache {
     }
 }
 
+/// A turn per environment. [`MAX_CACHED`] of them at most; the ones nobody
+/// holds or waits for are dropped beyond that.
+#[derive(Default)]
+struct Turns(Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Turns {
+    fn of(&self, environment_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut turns) = self.0.lock() else {
+            return Arc::default();
+        };
+        if turns.len() >= MAX_CACHED && !turns.contains_key(&environment_id) {
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+        turns.entry(environment_id).or_default().clone()
+    }
+}
+
 pub struct EnvironmentAddressService {
     reachability: Arc<ReachabilityService>,
     notifications: Arc<dyn NotificationService>,
@@ -152,6 +169,12 @@ pub struct EnvironmentAddressService {
     /// the alarm for a route that broke.
     transitions: Arc<ReachabilityTransitions>,
     cache: AddressCache,
+    /// One judgment of an environment at a time, from reading its addresses
+    /// to keeping the answer. Two that overlap each hold evidence from a
+    /// different moment (the list of addresses, a DNS answer, a
+    /// certificate), and the one that began later is not always the one
+    /// that looked last: taken in turn, the later one always is.
+    turns: Turns,
     preview: tokio::sync::Mutex<Option<PreviewCache>>,
 }
 
@@ -166,6 +189,7 @@ impl EnvironmentAddressService {
             notifications,
             transitions,
             cache: AddressCache::default(),
+            turns: Turns::default(),
             preview: tokio::sync::Mutex::new(None),
         }
     }
@@ -263,8 +287,19 @@ impl EnvironmentAddressService {
         Ok(response)
     }
 
-    /// The environment's address, judged now.
+    /// The environment's address, judged now, once the judgment of it that
+    /// is under way (if any) has ended.
     pub async fn compute(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<EnvironmentAddress, ReachabilityError> {
+        let _turn = self.turns.of(environment_id).lock_owned().await;
+        self.judge_in_turn(project_id, environment_id).await
+    }
+
+    /// [`Self::compute`], for a caller that holds the environment's turn.
+    async fn judge_in_turn(
         &self,
         project_id: i32,
         environment_id: i32,
@@ -291,7 +326,8 @@ impl EnvironmentAddressService {
                 super::probe_cache::ProbeMode::Fresh,
             )
             .await;
-        self.transitions
+        let taken = self
+            .transitions
             .observe(
                 &TransitionScope {
                     project_id,
@@ -392,7 +428,11 @@ impl EnvironmentAddressService {
             warning,
             reach: summary,
         };
-        self.cache.remember(&address, gathered_at);
+        // A judgment the recorder dropped as older than the last one taken
+        // is returned to its caller and kept nowhere.
+        if taken {
+            self.cache.remember(&address, gathered_at);
+        }
         Ok(address)
     }
 
@@ -491,7 +531,12 @@ impl EnvironmentAddresses for EnvironmentAddressService {
         if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
             return Ok(address);
         }
-        self.compute(project_id, environment_id)
+        let _turn = self.turns.of(environment_id).lock_owned().await;
+        // Judged by another caller while this one waited for the turn.
+        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
+            return Ok(address);
+        }
+        self.judge_in_turn(project_id, environment_id)
             .await
             .map_err(|e| address_error(project_id, environment_id, e))
     }
@@ -605,6 +650,33 @@ mod tests {
         );
         assert!(cache.within(9, Duration::ZERO).is_none(), "its age counts");
         assert!(cache.within(10, ADDRESS_TTL).is_none());
+    }
+
+    #[tokio::test]
+    async fn judgments_of_one_environment_take_turns_and_others_do_not_wait() {
+        let turns = Turns::default();
+        let held = turns.of(7).lock_owned().await;
+        // The same environment waits; another one does not.
+        assert!(turns.of(7).try_lock().is_err());
+        assert!(turns.of(8).try_lock().is_ok());
+        drop(held);
+        assert!(turns.of(7).try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn turns_nobody_holds_are_dropped_when_there_are_too_many() {
+        let turns = Turns::default();
+        let held = turns.of(1).lock_owned().await;
+        for environment_id in 2..=MAX_CACHED as i32 {
+            turns.of(environment_id);
+        }
+        assert_eq!(turns.0.lock().expect("turns").len(), MAX_CACHED);
+        turns.of(MAX_CACHED as i32 + 1);
+        let kept = turns.0.lock().expect("turns").len();
+        assert_eq!(kept, 2, "the one that is held, and the new one");
+        // The held one is still the same lock.
+        assert!(turns.of(1).try_lock().is_err());
+        drop(held);
     }
 
     #[test]

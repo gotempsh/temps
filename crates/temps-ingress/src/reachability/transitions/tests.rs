@@ -966,6 +966,19 @@ async fn a_judgment_under_way_when_the_order_is_dropped_is_not_taken() {
     assert_eq!(forgotten(&log), 1, "{log}");
 }
 
+/// When the order was dropped, nothing says what was written before: a
+/// judgment whose addresses were read before that may not forget either.
+#[tokio::test]
+async fn a_reading_from_before_the_order_was_dropped_forgets_nothing() {
+    let transitions =
+        ReachabilityTransitions::new(database(Vec::new()), Arc::new(StoredAlarms::default()));
+    let before = Instant::now();
+    std::thread::sleep(Duration::from_millis(2));
+    transitions.memory.lock().expect("memory").order_floor = Some(Instant::now());
+    assert!(!transitions.begin_write(7, before));
+    assert!(transitions.begin_write(8, Instant::now()));
+}
+
 /// A recovery can be committed without its judgment ever hearing so: the
 /// connection drops as the write ends, or the caller gives up at that
 /// moment. The alarm of the outage is still open, and the next judgment has
@@ -1041,7 +1054,14 @@ async fn a_judgment_is_compared_with_what_is_remembered_only_in_its_turn() {
                 .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // It holds the turn's lock too once it waits for it.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Arc::strong_count(&turn) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the judgment reached the turn");
     assert!(!waiting.is_finished(), "it waits for its turn");
     // What the recovery leaves behind.
     {
@@ -1756,6 +1776,7 @@ async fn transitions_are_stored_and_the_newest_row_is_the_current_state() {
     restarted.record(&scope, &down).await.expect("restart");
     assert_eq!(rows(db.clone(), environment_id).await.len(), 2);
     assert_eq!(alarms.raised(), 1);
+    assert_eq!(alarms.resolved(), 0, "the outage is still open");
 
     // The domain is removed from the environment: its rows go, and the
     // episode closes.
