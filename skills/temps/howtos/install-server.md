@@ -270,7 +270,7 @@ packages: `docker.io` from the distribution comes without it.
 | Step 1 said | Do |
 |---|---|
 | `compose` 2.35.0 or newer | Nothing. |
-| `docker=none` | On the server, `curl -fsSL https://get.docker.com -o /root/get-docker.sh`, `sh /root/get-docker.sh`, `systemctl enable --now docker`. It installs Compose too. |
+| `docker=none` | Run the address-pool script below first, then on the server `curl -fsSL https://get.docker.com -o /root/get-docker.sh`, `sh /root/get-docker.sh`, `systemctl enable --now docker`. It installs Compose too. |
 | Docker, but `compose` older or `none` | Keep their Docker, which may run other things, and add only the plugin (Debian and Ubuntu) with the script below. |
 
 ```sh
@@ -298,6 +298,49 @@ apt-get install -y --no-install-recommends docker-compose-plugin $old
 ```
 
 Expect `docker compose version` to show v2.35.0 or newer. Otherwise stop.
+
+**Address pools.** Every sandbox and workspace gets a Docker network, and
+Docker's built-in pools hold only about 31. Before installing Docker
+(`docker=none`), give it room for 1024 networks, so it starts with them and
+never needs a restart. The script never replaces an existing file:
+
+```sh
+set -eu
+mkdir -p /etc/docker
+if [ -e /etc/docker/daemon.json ]; then
+  echo "pools=later /etc/docker/daemon.json exists; temps setup adds the pool to it"
+else
+  printf '%s\n' '{' '  "default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]' '}' > /etc/docker/daemon.json
+  echo "pools=set"
+fi
+```
+
+Only `pools=set` means Docker starts with the pool. On `pools=later`, or when
+Docker was already there, `temps setup` (step 5) adds the pool to
+`daemon.json`, keeping every other setting and a backup, but does not restart
+Docker: the database container from step 3 is already running, and a restart
+stops every container on the host. Those with a restart policy come back;
+those without one (Docker's default, `no`) stay stopped until someone starts
+them. So on those hosts, after step 6, run
+`<ssh> 'sudo -n temps doctor docker-pools'` and act on its line:
+
+- `PASS`: nothing to do.
+- `WARN` saying Docker uses its built-in address pools, or that `daemon.json`
+  already sets the pool and Docker applies it when it restarts: tell the user
+  the restart stops every container on the host and that any without a
+  restart policy stay stopped until started again. Show them which, from each
+  running container's name and policy:
+
+  ```sh
+  <ssh> 'sudo -n sh -c "docker ps -q | xargs -r docker inspect -f \"{{.Name}} {{.HostConfig.RestartPolicy.Name}}\""'
+  ```
+
+  Only once they agree, run
+  `<ssh> 'sudo -n temps doctor docker-pools --fix --yes --restart-docker'`.
+- `WARN` saying the address pools are nearly full, on a pool already
+  configured: `--fix` never changes a pool someone configured. Report it;
+  enlarging that pool or removing unused networks is the user's decision, each
+  with its own approval.
 
 ## 3. Database
 
