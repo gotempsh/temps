@@ -220,7 +220,7 @@ fn decode_bundle(project_id: i32, data: &[u8]) -> Result<Vec<ArtifactMap>, Artif
         if stored_bytes > MAX_SOURCE_MAP_BYTES {
             return Err(bad("expanded source maps exceed 50 MiB"));
         }
-        sourcemap::SourceMap::from_slice(&bytes)
+        super::decode::decode_source_map(&bytes)
             .map_err(|_| bad("unsupported or malformed source map"))?;
         maps.push(ArtifactMap {
             debug_id,

@@ -88,7 +88,7 @@ impl SourceMapService {
             bytes
                 .into_iter()
                 .filter_map(|(id, data)| {
-                    sourcemap::SourceMap::from_slice(&data)
+                    super::decode::decode_source_map(&data)
                         .ok()
                         .map(|map| (id, map))
                 })

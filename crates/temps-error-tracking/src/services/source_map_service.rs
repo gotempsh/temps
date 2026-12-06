@@ -18,6 +18,8 @@ use super::types::CreateErrorEventData;
 mod artifacts;
 mod build_credentials;
 mod debug_ids;
+/// Regular, index and Hermes source maps.
+pub mod decode;
 pub use artifacts::{ArtifactAssembly, ArtifactUploadError, ARTIFACT_WORKERS, CHUNK_BYTES};
 pub use build_credentials::{BuildCredentialError, ProjectBuildCredential};
 
@@ -163,8 +165,9 @@ impl SourceMapService {
         validate_source_map_size(project_id, release, file_path, source_map_data.len())?;
 
         // Validate that the data is a valid source map
-        sourcemap::SourceMap::from_slice(&source_map_data)
-            .map_err(|e| SourceMapError::ParseError(format!("Invalid source map: {}", e)))?;
+        decode::decode_source_map(&source_map_data).map_err(|e| {
+            SourceMapError::ParseError(format!("Invalid source map for {file_path}: {e}"))
+        })?;
 
         let size_bytes = source_map_data.len() as i64;
         let checksum = {
@@ -598,12 +601,14 @@ impl SourceMapService {
 
                 let colno = obj.get("colno").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
-                if let Some(resolved) = self
+                let lookup = self
                     .resolve_frame(project_id, &release, &filename, lineno, colno)
-                    .await
-                {
+                    .await;
+                if let FrameLookup::Resolved(resolved) = lookup {
                     apply_resolved_to_json(obj, resolved, &filename);
                     any_symbolicated = true;
+                } else if let FrameLookup::Unusable { source_map, error } = lookup {
+                    record_unusable_map(obj, &source_map, &error);
                 } else if native_enabled && !obj.contains_key("context_line") {
                     // Native frame: filename+lineno are already original; just
                     // attach the source code lines from an uploaded source file.
@@ -684,11 +689,13 @@ impl SourceMapService {
             let colno = obj.get("colno").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
             // Try to find and apply source map for this frame
-            if let Some(resolved) = self
+            let lookup = self
                 .resolve_frame(project_id, release, &filename, lineno, colno)
-                .await
-            {
+                .await;
+            if let FrameLookup::Resolved(resolved) = lookup {
                 apply_resolved_to_json(obj, resolved, &filename);
+            } else if let FrameLookup::Unusable { source_map, error } = lookup {
+                record_unusable_map(obj, &source_map, &error);
             } else if native_enabled {
                 // Native frame (Go/Rust/etc.): filename+lineno are already the
                 // original coordinates, so there is nothing to un-minify — we
@@ -712,9 +719,12 @@ impl SourceMapService {
         filename: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
+    ) -> FrameLookup {
         // Try multiple path normalizations to find a matching source map
         let candidates = generate_lookup_paths(filename);
+        // A map that matched but could not be used, reported when no other
+        // candidate resolves the frame.
+        let mut unusable = None;
 
         debug!(
             "resolve_frame: project={} release='{}' filename='{}' candidates={:?}",
@@ -723,15 +733,21 @@ impl SourceMapService {
 
         // Phase 1: Exact match against candidate paths
         for candidate in &candidates {
-            if let Some(resolved) = self
+            match self
                 .try_source_map(project_id, release, filename, candidate, lineno, colno)
                 .await
             {
-                debug!(
-                    "resolve_frame: MATCHED candidate '{}' → {}:{}:{}",
-                    candidate, resolved.file, resolved.line, resolved.column
-                );
-                return Some(resolved);
+                FrameLookup::Resolved(resolved) => {
+                    debug!(
+                        "resolve_frame: MATCHED candidate '{}' → {}:{}:{}",
+                        candidate, resolved.file, resolved.line, resolved.column
+                    );
+                    return FrameLookup::Resolved(resolved);
+                }
+                found @ FrameLookup::Unusable { .. } => {
+                    unusable.get_or_insert(found);
+                }
+                FrameLookup::NotFound => {}
             }
         }
 
@@ -754,7 +770,10 @@ impl SourceMapService {
 
             if let Some(map) = source_map {
                 debug!("resolve_frame: suffix match found: '{}'", map.file_path);
-                return self.apply_source_map(&map, filename, lineno, colno);
+                match self.apply_source_map(&map, filename, lineno, colno) {
+                    FrameLookup::NotFound => {}
+                    found => return found,
+                }
             }
         }
 
@@ -762,7 +781,7 @@ impl SourceMapService {
             "resolve_frame: NO match found for '{}' in release '{}'",
             filename, release
         );
-        None
+        unusable.unwrap_or(FrameLookup::NotFound)
     }
 
     /// Try to find and apply a source map for a specific candidate path.
@@ -774,7 +793,7 @@ impl SourceMapService {
         candidate: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
+    ) -> FrameLookup {
         let source_map = source_maps::Entity::find()
             .filter(source_maps::Column::ProjectId.eq(project_id))
             .filter(source_maps::Column::Release.eq(release))
@@ -782,9 +801,11 @@ impl SourceMapService {
             .one(self.db.as_ref())
             .await
             .ok()
-            .flatten()?;
-
-        self.apply_source_map(&source_map, original_filename, lineno, colno)
+            .flatten();
+        match source_map {
+            Some(map) => self.apply_source_map(&map, original_filename, lineno, colno),
+            None => FrameLookup::NotFound,
+        }
     }
 
     /// Parse a source map and resolve coordinates, extracting source context if available.
@@ -794,8 +815,8 @@ impl SourceMapService {
         original_filename: &str,
         lineno: u32,
         colno: u32,
-    ) -> Option<ResolvedFrame> {
-        match sourcemap::SourceMap::from_slice(&map.source_map_data) {
+    ) -> FrameLookup {
+        match decode::decode_source_map(&map.source_map_data) {
             Ok(sm) => {
                 // Source maps use 0-indexed lines and columns,
                 // but Sentry uses 1-indexed lines and 0-indexed columns
@@ -815,7 +836,7 @@ impl SourceMapService {
                             (None, vec![], vec![])
                         };
 
-                    return Some(ResolvedFrame {
+                    return FrameLookup::Resolved(ResolvedFrame {
                         file,
                         line: resolved_line,
                         column: resolved_col,
@@ -825,14 +846,17 @@ impl SourceMapService {
                         post_context,
                     });
                 }
-                None
+                FrameLookup::NotFound
             }
-            Err(e) => {
+            Err(error) => {
                 warn!(
                     "Failed to parse source map for file '{}' release '{}': {}",
-                    map.file_path, map.release, e
+                    map.file_path, map.release, error
                 );
-                None
+                FrameLookup::Unusable {
+                    source_map: map.file_path.clone(),
+                    error,
+                }
             }
         }
     }
@@ -1169,6 +1193,34 @@ const MAX_NATIVE_SUFFIX_ATTEMPTS: usize = 16;
 /// `\` separators so it also catches Windows-style paths.
 fn has_parent_dir_component(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// What looking a frame up in the release's source maps found.
+enum FrameLookup {
+    Resolved(ResolvedFrame),
+    /// A map matched the frame's file but cannot be used.
+    Unusable {
+        source_map: String,
+        error: decode::SourceMapDecodeError,
+    },
+    NotFound,
+}
+
+/// Say on the frame why its source map was not applied, so the reason is
+/// visible on the event instead of only in the server log.
+fn record_unusable_map(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    source_map: &str,
+    error: &decode::SourceMapDecodeError,
+) {
+    obj.insert(
+        "symbolication_error".to_string(),
+        serde_json::json!({
+            "reason": error.code(),
+            "source_map": source_map,
+            "detail": error.to_string(),
+        }),
+    );
 }
 
 /// A resolved stack frame with original source coordinates and source context.
