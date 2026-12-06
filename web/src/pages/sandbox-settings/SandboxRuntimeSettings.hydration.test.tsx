@@ -7,6 +7,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  screen,
   waitFor,
   within,
 } from '@testing-library/react'
@@ -14,6 +15,7 @@ import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { Toaster, toast } from 'sonner'
 import { MemoryRouter } from 'react-router'
 
 import { getSandboxResourceDefaultsOptions } from '@/api/client/@tanstack/react-query.gen'
@@ -21,7 +23,10 @@ import { AuthContext } from '@/contexts/AuthContext-shared'
 import { SandboxRuntimeSettings } from './SandboxRuntimeSettings'
 
 installBrowserWindow()
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  toast.dismiss()
+})
 
 /**
  * Settings are often already cached when this page mounts (another settings
@@ -333,6 +338,114 @@ test('an edit made while a save is in flight stays as the unsaved draft', async 
     await waitFor(() => expect(sent).toHaveLength(2))
     expect(sent[0].expected_revision).toBe('r1')
     expect(sent[1].expected_revision).toBe('r2')
+  } finally {
+    api.restore()
+  }
+})
+
+test('an edit typed while "Load latest" is reading stays as the draft', async () => {
+  const sent: { expected_revision?: string | null }[] = []
+  let releaseRead: (() => void) | undefined
+  let holdReads = false
+  const stored = {
+    sandbox_backend: 'docker',
+    cpu_limit: 1,
+    memory_limit_mb: 1024,
+    stopped_sandbox_retention_days: 7,
+  }
+  // Another admin has turned retention off since this page loaded.
+  const latest = {
+    preview_domain: 'example.com',
+    agent_sandbox: { ...stored, stopped_sandbox_retention_days: 0 },
+    revision: 'r2',
+  }
+  const api = mockApi({
+    'GET /v1/sandboxes/resource-defaults': () =>
+      jsonResponse({
+        host_cpu_cores: 2,
+        host_memory_mb: 2048,
+        agent_cpu: 1,
+        agent_memory_mb: 1024,
+      }),
+    'GET /settings': async () => {
+      if (holdReads) {
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve
+        })
+      }
+      return jsonResponse(latest)
+    },
+    'PUT /settings': async (request) => {
+      sent.push(await request.json())
+      return jsonResponse(
+        {
+          title: 'Settings Changed Since They Were Read',
+          detail: 'Platform settings changed since it was read',
+          expected_revision: 'r1',
+          current_revision: 'r2',
+        },
+        409
+      )
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity },
+      mutations: { retry: false },
+    },
+  })
+  client.setQueryData(['platform-settings'], {
+    agent_sandbox: stored,
+    revision: 'r1',
+  })
+  client.setQueryData(['sandbox-status'], null)
+  try {
+    const view = render(
+      <>
+        {settingsTree(client)}
+        <Toaster />
+      </>
+    )
+    const retention = view.getByLabelText(
+      'Destroy stopped sandboxes after (days)'
+    ) as HTMLInputElement
+    const pids = view.getByLabelText(
+      'Max processes per sandbox'
+    ) as HTMLInputElement
+    fireEvent.change(retention, { target: { value: '3' } })
+    fireEvent.click(view.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(sent).toHaveLength(1))
+
+    // "Load latest", and an edit typed while its read is out.
+    holdReads = true
+    fireEvent.click(await screen.findByRole('button', { name: 'Load latest' }))
+    await waitFor(() => expect(releaseRead).toBeDefined())
+    fireEvent.change(pids, { target: { value: '900' } })
+    holdReads = false
+    await act(async () => {
+      releaseRead?.()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+
+    // The draft survives the read, and saving it is still based on r1, so
+    // it is refused again instead of turning the cleanup back on.
+    expect(retention.value).toBe('3')
+    expect(pids.value).toBe('900')
+    fireEvent.click(view.getByRole('button', { name: /^save$/i }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    expect(sent[1].expected_revision).toBe('r1')
+
+    // A "Load latest" with no edit during its read takes their values.
+    toast.dismiss()
+    const loadLatest = await screen.findByRole('button', {
+      name: 'Load latest',
+    })
+    await act(async () => {
+      fireEvent.click(loadLatest)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+    await waitFor(() => expect(retention.value).toBe('0'))
+    expect(pids.value).toBe('')
   } finally {
     api.restore()
   }
