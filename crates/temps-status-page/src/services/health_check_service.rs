@@ -1415,7 +1415,6 @@ impl HealthCheckService {
         // existing worker runtime observations. Everything this machine runs
         // is asked through its own proxy, so a broken route cannot make it
         // Down; reachability (ADR-064) announces the route instead.
-        let mut address_unknown = false;
         let address = match &addresses {
             Some(addresses) => match addresses.address(environment.project_id, env_id).await {
                 Ok(address) => Some(address),
@@ -1426,12 +1425,18 @@ impl HealthCheckService {
                         %error,
                         "Could not tell the primary address; probing the generated URL"
                     );
-                    address_unknown = true;
                     None
                 }
             },
+            // Not there yet: the first sweep after a start can run before
+            // the address provider is registered.
             None => None,
         };
+        // Nothing settled either way: the lookup failed, there is nobody to
+        // ask yet, or the address is still being checked.
+        let address_unknown = address
+            .as_ref()
+            .is_none_or(|address| address.primary.is_none() && !address.has_no_address());
         let no_address = address
             .as_ref()
             .is_some_and(EnvironmentAddress::has_no_address);
@@ -3655,11 +3660,18 @@ mod tests {
         // uses check_monitor. Supplying only these reads also makes any attempt
         // to resolve an HTTP URL or write a status check fail the test.
         for managed in [true, false] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![make_env(1, false)]])
+                .append_query_results([vec![health_probe_deployment()]]);
+            // With nobody to ask for the address, a managed monitor looks
+            // up where the deployment runs.
+            let db = if managed {
+                db.append_query_results([Vec::<deployment_containers::Model>::new()])
+            } else {
+                db
+            };
             let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([vec![make_env(1, false)]])
-                    .append_query_results([vec![health_probe_deployment()]])
-                    .append_query_results([vec![health_probe_counts(2, 0)]])
+                db.append_query_results([vec![health_probe_counts(2, 0)]])
                     .append_query_results([Vec::<status_checks::Model>::new()])
                     .into_connection(),
             );
@@ -3671,7 +3683,7 @@ mod tests {
                 .await
                 .unwrap();
             let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
-            assert_eq!(log.len(), 4);
+            assert_eq!(log.len(), if managed { 5 } else { 4 });
             let log = format!("{log:?}");
             assert!(!log.contains("INSERT"));
             assert!(
@@ -4633,7 +4645,8 @@ mod tests {
         console_url: Option<&'static str>,
         address: EnvironmentAddress,
         /// Whether the monitor looks up where the deployment runs: it does
-        /// with no address, and for a managed monitor with a public one.
+        /// with no address, and for a managed monitor with a public one or
+        /// one that is not settled.
         asks_where_it_runs: bool,
     }
 
@@ -4754,8 +4767,10 @@ mod tests {
                 true,
             ),
             // A way in was set up and broke: no primary, and no "nothing to
-            // check" either. Reachability announces it; the monitor does not.
-            (settled(None, None), false),
+            // check" either. Reachability announces it; the monitor does
+            // not. It looks up where the app runs, as the address is not
+            // settled, and asks this machine's proxy for one it runs.
+            (settled(None, None), true),
         ] {
             let request = probe_answered_by_the_local_proxy(LocalProbe {
                 is_managed: true,
@@ -4934,57 +4949,73 @@ mod tests {
         }
     }
 
-    /// The address lookup fails for a check. That says nothing about where
-    /// the app runs: one on a worker is still asked at its generated URL,
-    /// not through this machine's own proxy, which may have no route to it.
+    /// The address of the environment is not settled for a check: the
+    /// lookup fails, the address provider is not registered yet (the first
+    /// sweep after a start), or the address is still being checked. None of
+    /// them says where the app runs: one on a worker is still asked at its
+    /// generated URL, not through this machine's own proxy, which may have
+    /// no route to it.
     #[tokio::test]
     async fn an_app_on_a_worker_whose_address_cannot_be_told_is_not_asked_through_the_local_proxy()
     {
         use sea_orm::{DatabaseBackend, MockDatabase};
-        let mut monitor = make_monitor(1, Some(1));
-        monitor.is_managed = true;
-        let on_a_worker: deployment_containers::Model = serde_json::from_value(serde_json::json!({
-            "id": 1, "deployment_id": 1, "container_id": "c1", "container_name": "web",
-            "health_state": "healthy", "created_at": Utc::now(), "deployed_at": Utc::now(),
-            "node_id": 3
-        }))
-        .expect("a container row");
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![make_env(1, false)]])
-            .append_query_results([vec![health_probe_deployment()]])
-            .append_query_results([vec![on_a_worker]])
-            .append_query_results([vec![health_probe_counts(1, 1)]])
-            .append_query_results([vec![settings_row(temps_config::AppSettings {
-                preview_domain: "apps.example.invalid".into(),
-                ..temps_config::AppSettings::default()
-            })]]);
-        let db = Arc::new(persisted_check(db, &monitor, "major_outage").into_connection());
-        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(UnknownAddress);
-        let queue = Arc::new(CaptureCheck::default());
-        HealthCheckService::check_monitor_with(
-            db.clone(),
-            test_config_service(&db, "postgres://localhost/test"),
-            monitor,
-            queue.clone(),
-            ProbeLookups::with_addresses(addresses),
-        )
-        .await
-        .expect("the check is recorded");
-        let check = queue
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .expect("a check was emitted");
-        // The name was resolved, which a probe through this machine's own
-        // proxy never does.
-        assert!(
-            check
-                .error_message
-                .as_deref()
-                .is_some_and(|message| message.starts_with("DNS resolution failed")),
-            "{check:?}"
-        );
+        let unsettled: [(&str, ProbeLookups); 3] = [
+            (
+                "the lookup failed",
+                ProbeLookups::with_addresses(Arc::new(UnknownAddress)),
+            ),
+            ("no provider yet", ProbeLookups::default()),
+            (
+                "still being checked",
+                ProbeLookups::with_addresses(Arc::new(FixedAddress(settled(None, None)))),
+            ),
+        ];
+        for (case, lookups) in unsettled {
+            let mut monitor = make_monitor(1, Some(1));
+            monitor.is_managed = true;
+            let on_a_worker: deployment_containers::Model =
+                serde_json::from_value(serde_json::json!({
+                    "id": 1, "deployment_id": 1, "container_id": "c1", "container_name": "web",
+                    "health_state": "healthy", "created_at": Utc::now(), "deployed_at": Utc::now(),
+                    "node_id": 3
+                }))
+                .expect("a container row");
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![make_env(1, false)]])
+                .append_query_results([vec![health_probe_deployment()]])
+                .append_query_results([vec![on_a_worker]])
+                .append_query_results([vec![health_probe_counts(1, 1)]])
+                .append_query_results([vec![settings_row(temps_config::AppSettings {
+                    preview_domain: "apps.example.invalid".into(),
+                    ..temps_config::AppSettings::default()
+                })]]);
+            let db = Arc::new(persisted_check(db, &monitor, "major_outage").into_connection());
+            let queue = Arc::new(CaptureCheck::default());
+            HealthCheckService::check_monitor_with(
+                db.clone(),
+                test_config_service(&db, "postgres://localhost/test"),
+                monitor,
+                queue.clone(),
+                lookups,
+            )
+            .await
+            .expect("the check is recorded");
+            let check = queue
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+                .expect("a check was emitted");
+            // The name was resolved, which a probe through this machine's
+            // own proxy never does.
+            assert!(
+                check
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with("DNS resolution failed")),
+                "{case}: {check:?}"
+            );
+        }
     }
 
     #[tokio::test]
