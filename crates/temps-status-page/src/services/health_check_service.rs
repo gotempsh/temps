@@ -333,9 +333,9 @@ fn managed_probe_base(generated_url: &str) -> Result<String, StatusPageError> {
 ///
 /// The exception is an app whose containers run on a worker and that has a
 /// public address (a custom domain, a tunnel host, or its generated host
-/// when that one is reachable): a control plane that cannot route to that
-/// worker would call a healthy app Down, so it keeps asking at the address
-/// as before.
+/// when that one is reachable), or whose address could not be told just
+/// now: a control plane that cannot route to that worker would call a
+/// healthy app Down, so it keeps asking at the address as before.
 /// (Without an address, the worker's own runtime health answers: ADR-096.)
 fn managed_probes_locally(is_managed: bool, on_worker: bool, has_public_primary: bool) -> bool {
     is_managed && !(on_worker && has_public_primary)
@@ -1415,6 +1415,7 @@ impl HealthCheckService {
         // existing worker runtime observations. Everything this machine runs
         // is asked through its own proxy, so a broken route cannot make it
         // Down; reachability (ADR-064) announces the route instead.
+        let mut address_unknown = false;
         let address = match &addresses {
             Some(addresses) => match addresses.address(environment.project_id, env_id).await {
                 Ok(address) => Some(address),
@@ -1425,6 +1426,7 @@ impl HealthCheckService {
                         %error,
                         "Could not tell the primary address; probing the generated URL"
                     );
+                    address_unknown = true;
                     None
                 }
             },
@@ -1434,7 +1436,10 @@ impl HealthCheckService {
             .as_ref()
             .is_some_and(EnvironmentAddress::has_no_address);
         let primary_url = primary_probe_url(address.as_ref());
-        let public_primary = has_public_primary(address.as_ref());
+        // An address Temps could not tell just now may be a public one: an
+        // app on a worker is then asked at its generated URL, as it was
+        // before, rather than through a proxy that may have no route to it.
+        let public_primary = has_public_primary(address.as_ref()) || address_unknown;
         let has_worker = if no_address || (monitor.is_managed && public_primary) {
             deployment_containers::Entity::find()
                 .filter(deployment_containers::Column::DeploymentId.eq(current_deployment_id))
@@ -4891,6 +4896,88 @@ mod tests {
         // The name was resolved, which a probe through this machine's own
         // proxy never does.
         assert_eq!(check.status, "major_outage", "{check:?}");
+        assert!(
+            check
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("DNS resolution failed")),
+            "{check:?}"
+        );
+    }
+
+    /// An environment whose address cannot be told just now.
+    struct UnknownAddress;
+
+    #[async_trait::async_trait]
+    impl EnvironmentAddresses for UnknownAddress {
+        async fn address(
+            &self,
+            project_id: i32,
+            environment_id: i32,
+        ) -> Result<EnvironmentAddress, temps_core::environment_address::EnvironmentAddressError>
+        {
+            Err(temps_core::environment_address::EnvironmentAddressError {
+                project_id,
+                environment_id,
+                reason: "the database did not answer".to_string(),
+            })
+        }
+        fn cached(&self, _environment_id: i32) -> Option<EnvironmentAddress> {
+            None
+        }
+        async fn deployment_completed(
+            &self,
+            _project_id: i32,
+            _environment_id: i32,
+        ) -> Option<temps_core::environment_address::ReachabilityWarning> {
+            None
+        }
+    }
+
+    /// The address lookup fails for a check. That says nothing about where
+    /// the app runs: one on a worker is still asked at its generated URL,
+    /// not through this machine's own proxy, which may have no route to it.
+    #[tokio::test]
+    async fn an_app_on_a_worker_whose_address_cannot_be_told_is_not_asked_through_the_local_proxy()
+    {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let mut monitor = make_monitor(1, Some(1));
+        monitor.is_managed = true;
+        let on_a_worker: deployment_containers::Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "deployment_id": 1, "container_id": "c1", "container_name": "web",
+            "health_state": "healthy", "created_at": Utc::now(), "deployed_at": Utc::now(),
+            "node_id": 3
+        }))
+        .expect("a container row");
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![make_env(1, false)]])
+            .append_query_results([vec![health_probe_deployment()]])
+            .append_query_results([vec![on_a_worker]])
+            .append_query_results([vec![health_probe_counts(1, 1)]])
+            .append_query_results([vec![settings_row(temps_config::AppSettings {
+                preview_domain: "apps.example.invalid".into(),
+                ..temps_config::AppSettings::default()
+            })]]);
+        let db = Arc::new(persisted_check(db, &monitor, "major_outage").into_connection());
+        let addresses: Arc<dyn EnvironmentAddresses> = Arc::new(UnknownAddress);
+        let queue = Arc::new(CaptureCheck::default());
+        HealthCheckService::check_monitor_with(
+            db.clone(),
+            test_config_service(&db, "postgres://localhost/test"),
+            monitor,
+            queue.clone(),
+            ProbeLookups::with_addresses(addresses),
+        )
+        .await
+        .expect("the check is recorded");
+        let check = queue
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .expect("a check was emitted");
+        // The name was resolved, which a probe through this machine's own
+        // proxy never does.
         assert!(
             check
                 .error_message
