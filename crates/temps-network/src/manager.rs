@@ -54,7 +54,13 @@ struct Inner {
 
 /// The kernel work a reconcile drives: [`LinuxKernel`] in production; tests
 /// substitute a fake to run reconciles against each other.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 trait Dataplane {
     /// The peers to lay out routed ([`crate::linux::observe_layout`]).
     fn observe_layout(
@@ -124,32 +130,61 @@ impl Dataplane for LinuxKernel {
 #[derive(Default)]
 struct State {
     /// `Some` after a successful bootstrap.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     alloc: Option<NodeAlloc>,
     /// Last peer list we successfully reconciled to.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+        )
+    )]
     peers: Vec<Peer>,
     /// Last successful firewall installation or drift check. Peer polling is
     /// frequent, but spawning `nft` on every unchanged poll would create
     /// needless production load.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+        )
+    )]
     last_firewall_check: Option<Instant>,
     /// Peers whose kernel state may be half-written: everything involved in
     /// an apply that failed part-way. Non-empty means the next reconcile
     /// repairs in full, even for a peer list equal to `peers`, which a diff
     /// against `peers` alone would take for a no-op.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+        )
+    )]
     unsettled: Vec<Peer>,
     /// Peers this node routes through their gateway: those seen with the
     /// bridge MAC of the routed layout (`crate::overlay_unicast`). The rest
     /// keep the bridged layout an earlier version expects.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+        )
+    )]
     routed: HashSet<Uuid>,
 }
 
 /// What a reconcile has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 enum Step {
     /// Nothing changed and nothing is due.
     Skip,
@@ -160,7 +195,13 @@ enum Step {
     Repair { seen: Vec<Peer> },
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn next_step(
     state: &State,
     desired: &[Peer],
@@ -180,7 +221,13 @@ fn next_step(
 
 /// After a failed apply from `state.peers` towards `attempted`, any of
 /// those peers' entries may be on the kernel, half-written.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn record_failure(state: &mut State, attempted: &[Peer]) {
     state.unsettled = union(&kernel_may_hold(state), attempted);
 }
@@ -188,7 +235,13 @@ fn record_failure(state: &mut State, attempted: &[Peer]) {
 /// The peers whose entries the kernel may hold: the recorded ones, and those
 /// of any apply that failed part-way. A bootstrap or a repair removes what
 /// of them is no longer wanted, which is what lets it clear `unsettled`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn kernel_may_hold(state: &State) -> Vec<Peer> {
     union(&state.unsettled, &state.peers)
 }
@@ -199,7 +252,13 @@ fn kernel_may_hold(state: &State) -> Vec<Peer> {
 /// it is recorded like a failed reconcile: the next reconcile repairs in
 /// full even for a peer list equal to the recorded one. Validation errors
 /// never reach this, as they come before any kernel work.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn commit_bootstrap(
     state: &mut State,
     alloc: NodeAlloc,
@@ -225,13 +284,25 @@ fn commit_bootstrap(
 /// The routed confirmations recorded in `state` that still hold for
 /// `peers`: only for a peer whose gateway is unchanged
 /// ([`crate::overlay_unicast::confirmations_to_carry`]).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn carried_confirmations(state: &State, peers: &[Peer]) -> HashSet<Uuid> {
     crate::overlay_unicast::confirmations_to_carry(&state.peers, &state.routed, peers)
 }
 
 /// `a` followed by the peers of `b` not already in it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 fn union(a: &[Peer], b: &[Peer]) -> Vec<Peer> {
     let mut all = a.to_vec();
     for peer in b {
@@ -242,7 +313,13 @@ fn union(a: &[Peer], b: &[Peer]) -> Vec<Peer> {
     all
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+    )
+)]
 const FIREWALL_DRIFT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 impl NetworkManager {
@@ -320,7 +397,13 @@ impl NetworkManager {
     /// [`Self::reconcile_peers`] against `kernel`. The state lock is held
     /// from the read of the recorded peers and layout to the commit of what
     /// was applied (see `Inner::state`).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(target_os = "linux"), not(test)),
+        expect(
+            dead_code,
+            reason = "the overlay is driven only on Linux; elsewhere only the tests use this"
+        )
+    )]
     async fn reconcile_with<D: Dataplane>(
         &self,
         kernel: &D,
