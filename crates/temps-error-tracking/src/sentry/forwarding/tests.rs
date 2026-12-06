@@ -341,3 +341,38 @@ mod settings {
         );
     }
 }
+
+#[test]
+fn replay_items_are_removed_and_the_rest_kept_byte_for_byte() {
+    let recording = "{\"segment_id\":0}\n[{\"type\":4}]";
+    let body = format!(
+        "{{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\"}}\n\
+         {{\"type\":\"event\"}}\n{{\"message\":\"boom\"}}\n\
+         {{\"type\":\"replay_event\"}}\n{{\"replay_id\":\"r\"}}\n\
+         {{\"type\":\"replay_recording\",\"length\":{}}}\n{recording}\n\
+         {{\"type\":\"attachment\",\"length\":3}}\nabc\n",
+        recording.len()
+    );
+    let stripped = without_item_types(body.as_bytes(), REPLAY_ITEM_TYPES)
+        .expect("readable")
+        .expect("replay removed");
+    assert_eq!(
+        std::str::from_utf8(&stripped).unwrap(),
+        "{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\"}\n\
+         {\"type\":\"event\"}\n{\"message\":\"boom\"}\n\
+         {\"type\":\"attachment\",\"length\":3}\nabc\n"
+    );
+}
+
+#[test]
+fn an_envelope_without_replay_is_left_alone_and_a_broken_one_is_refused() {
+    let plain = "{}\n{\"type\":\"event\"}\n{\"message\":\"boom\"}\n";
+    assert_eq!(
+        without_item_types(plain.as_bytes(), REPLAY_ITEM_TYPES).expect("readable"),
+        None
+    );
+    let truncated = "{}\n{\"type\":\"replay_recording\",\"length\":99}\nshort";
+    assert!(without_item_types(truncated.as_bytes(), REPLAY_ITEM_TYPES).is_err());
+    let garbled = "{}\nnot json\npayload\n";
+    assert!(without_item_types(garbled.as_bytes(), REPLAY_ITEM_TYPES).is_err());
+}

@@ -199,6 +199,72 @@ pub fn rewrite_envelope_dsn(body: &[u8], dsn: &str) -> Result<Bytes, EnvelopeRew
     Ok(Bytes::from(out))
 }
 
+/// Envelope item types that carry a session replay.
+pub const REPLAY_ITEM_TYPES: &[&str] = &["replay_event", "replay_recording", "replay_video"];
+
+/// The envelope without its items of the given `types`, byte for byte
+/// otherwise; `None` when it has none of them. An item header that does not
+/// parse fails the whole envelope rather than risk sending what it hides.
+pub fn without_item_types(
+    body: &[u8],
+    types: &[&str],
+) -> Result<Option<Bytes>, EnvelopeRewriteError> {
+    let line_end = |from: usize| {
+        body[from..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(body.len(), |at| from + at)
+    };
+    let header_end = line_end(0);
+    let mut out = body[..header_end.min(body.len())].to_vec();
+    let mut removed = false;
+    let mut at = (header_end + 1).min(body.len());
+    while at < body.len() {
+        let item_header_end = line_end(at);
+        let item_header = &body[at..item_header_end];
+        if item_header.iter().all(u8::is_ascii_whitespace) {
+            at = item_header_end + 1;
+            continue;
+        }
+        let parsed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(item_header).map_err(|error| EnvelopeRewriteError::Header {
+                detail: format!("item header at byte {at}: {error}"),
+            })?;
+        let payload_start = (item_header_end + 1).min(body.len());
+        let payload_end = match parsed.get("length").and_then(serde_json::Value::as_u64) {
+            Some(length) => {
+                let end = payload_start.saturating_add(length as usize);
+                if end > body.len() {
+                    return Err(EnvelopeRewriteError::Header {
+                        detail: format!("item at byte {at} is longer than the envelope"),
+                    });
+                }
+                end
+            }
+            None => line_end(payload_start),
+        };
+        // A length-delimited payload may be followed by its own newline.
+        let next = if body.get(payload_end) == Some(&b'\n') {
+            payload_end + 1
+        } else {
+            payload_end
+        };
+        let item_type = parsed.get("type").and_then(serde_json::Value::as_str);
+        if item_type.is_some_and(|kind| types.contains(&kind)) {
+            removed = true;
+        } else {
+            out.push(b'\n');
+            out.extend_from_slice(&body[at..payload_end]);
+        }
+        at = next;
+    }
+    if !removed {
+        return Ok(None);
+    }
+    out.push(b'\n');
+    Ok(Some(Bytes::from(out)))
+}
+
 /// Whether an incoming envelope was itself forwarded by an instance.
 pub fn was_forwarded(headers: &HeaderMap) -> bool {
     headers.contains_key(FORWARDED_HEADER)

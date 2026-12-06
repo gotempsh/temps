@@ -123,21 +123,48 @@ fn forward_target<'a>(
 }
 
 /// After an envelope was acknowledged, queue it for the DSN's forward
-/// target, if it has one. Never waits and never changes the response; an
-/// envelope that was itself forwarded is not forwarded again.
-fn forward_acknowledged(
+/// target, if it has one. Never waits on the target and never changes the
+/// response; an envelope that was itself forwarded is not forwarded again.
+/// A cookieless project keeps no session replay (ADR 109 D3), so its
+/// replay items are not forwarded either.
+async fn forward_acknowledged(
     state: &AppState,
     dsn: &temps_entities::project_dsns::Model,
     headers: &HeaderMap,
     body: &Bytes,
-    response: &Response,
+    status: StatusCode,
 ) {
-    let Some(target) = forward_target(dsn, headers, response.status()) else {
+    let Some(target) = forward_target(dsn, headers, status) else {
         return;
     };
-    if state
-        .forwarder
-        .offer(dsn.id, Arc::from(target), body.clone())
+    let body =
+        match super::forwarding::without_item_types(body, super::forwarding::REPLAY_ITEM_TYPES) {
+            Ok(None) => body.clone(),
+            Ok(Some(without_replay)) => match state
+                .cookieless_identity
+                .identity_mode(dsn.project_id)
+                .await
+            {
+                Ok(mode) if !mode.is_cookieless() => body.clone(),
+                Ok(_) => without_replay,
+                Err(error) => {
+                    tracing::warn!(
+                        project_id = dsn.project_id,
+                        dsn_id = dsn.id,
+                        "visitor identity mode unavailable; replay not forwarded: {error}"
+                    );
+                    without_replay
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    dsn_id = dsn.id,
+                    "Envelope not forwarded: its items could not be read: {error}"
+                );
+                return;
+            }
+        };
+    if state.forwarder.offer(dsn.id, Arc::from(target), body)
         == super::forwarding::ForwardOffer::Dropped
     {
         tracing::debug!(
@@ -540,7 +567,14 @@ async fn ingest_sentry_envelope(
     .await;
     // The DSN row is in the resolution cache: authentication just read it.
     if let Ok(Some(dsn)) = state.dsn_service.get_project_by_public_key(dsn_key).await {
-        forward_acknowledged(&state, &dsn, &headers, &decompressed_body, &response);
+        forward_acknowledged(
+            &state,
+            &dsn,
+            &headers,
+            &decompressed_body,
+            response.status(),
+        )
+        .await;
     }
     response
 }
@@ -831,7 +865,14 @@ async fn ingest_tunneled_envelope(
             true,
         )
         .await;
-        forward_acknowledged(&state, &dsn, &headers, &decompressed_body, &response);
+        forward_acknowledged(
+            &state,
+            &dsn,
+            &headers,
+            &decompressed_body,
+            response.status(),
+        )
+        .await;
         return response;
     }
 
@@ -982,7 +1023,7 @@ async fn ingest_tunneled_envelope(
     )
     .await;
     if let Some(dsn) = &embedded {
-        forward_acknowledged(&state, dsn, &headers, &decompressed_body, &response);
+        forward_acknowledged(&state, dsn, &headers, &decompressed_body, response.status()).await;
     }
     response
 }
@@ -2308,6 +2349,77 @@ mod tests {
         );
         assert_eq!(refused.header("x-temps-sentry-unsupported-items"), "2");
         assert_eq!(sessions().await, 1, "no session or visitor is stored");
+    }
+
+    /// A cookieless project keeps no replay, so forwarding its DSN sends the
+    /// envelope's other items but not the recording; a persistent project's
+    /// replay is forwarded as sent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cookieless_project_forwards_no_replay() {
+        use sea_orm::ConnectionTrait;
+        let Some(ctx) = conformance_test_context().await else {
+            return;
+        };
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE project_dsns SET forward_dsn_encrypted = 'ciphertext' \
+                 WHERE public_key = '{}'",
+                ctx.dsn_key
+            ))
+            .await
+            .expect("set a forward target");
+        let (forwarder, mut forwarded, _) = crate::sentry::forwarding::EnvelopeForwarder::new();
+        let mut state = (*ctx.app_state).clone();
+        state.forwarder = Arc::new(forwarder);
+        let server = TestServer::new(configure_routes().with_state(Arc::new(state)));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+        let envelope = |replay_id: &str| {
+            let event = serde_json::json!({
+                "event_id": replay_id,
+                "timestamp": chrono::Utc::now().timestamp(),
+                "platform": "javascript",
+                "level": "error",
+                "message": "checkout failed",
+            });
+            format!(
+                "{}{{\"type\":\"event\"}}\n{event}\n",
+                replay_envelope(replay_id)
+            )
+        };
+
+        server
+            .post(&url)
+            .text(envelope("33333333333333333333333333333333"))
+            .await
+            .assert_status_ok();
+        let kept = forwarded.try_recv().expect("forwarded");
+        let kept = String::from_utf8_lossy(&kept.body).to_string();
+        assert!(kept.contains("\"type\":\"replay_recording\""), "{kept}");
+
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {}",
+                ctx.project_id
+            ))
+            .await
+            .expect("switch to cookieless");
+        ctx.app_state
+            .cookieless_identity
+            .forget_identity_mode(ctx.project_id)
+            .await;
+        server
+            .post(&url)
+            .text(envelope("44444444444444444444444444444444"))
+            .await
+            .assert_status_ok();
+        let stripped = forwarded.try_recv().expect("forwarded");
+        let stripped = String::from_utf8_lossy(&stripped.body).to_string();
+        assert!(!stripped.contains("replay_recording"), "{stripped}");
+        assert!(!stripped.contains("replay_event"), "{stripped}");
+        assert!(stripped.contains("checkout failed"), "{stripped}");
     }
 
     #[tokio::test]
