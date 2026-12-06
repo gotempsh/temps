@@ -106,6 +106,7 @@ pub fn build_router(
         runtime.spawn(async move { compose_state.warn_about_removed_checkouts().await });
     }
     let state = Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer,
         service_runtime: engines.service_runtime,
         plugin_builder: engines.plugin_builder,
@@ -356,6 +357,10 @@ fn service_data_routes(router: Router<Arc<AgentState>>) -> Router<Arc<AgentState
         .route(
             "/agent/services/postgres/walg-backup/outcome",
             post(crate::service_data_handlers::postgres_walg_backup_outcome),
+        )
+        .route(
+            "/agent/services/postgres/walg-backup/cancel",
+            post(crate::service_data_handlers::postgres_walg_backup_cancel),
         )
         .route(
             "/agent/services/postgres/cluster-walg-backup",

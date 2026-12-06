@@ -59,7 +59,11 @@ const node: PlacementNode = {
   allowed: true,
   eligible: true,
   reason: null,
+  running_sandboxes: 2,
+  stopped_sandboxes: 0,
+  hosted_sandboxes: 2,
   live_sandboxes: 2,
+  takes_unrequested_sandboxes: true,
 }
 
 function sandbox(id: string, extra: Partial<SandboxInner> = {}): SandboxInner {
@@ -130,13 +134,19 @@ const controlPlane: PlacementNode = {
   allowed: false,
   eligible: false,
   reason: 'this control plane runs no workloads; sandboxes run on worker nodes',
+  running_sandboxes: 0,
+  stopped_sandboxes: 0,
+  hosted_sandboxes: 0,
   live_sandboxes: 0,
+  takes_unrequested_sandboxes: true,
 }
 
 describe('NodeSandboxesPanel', () => {
   test('explains to non-admins why the list is hidden', () => {
     const html = renderPanel(fakeQuery({ isLoading: true }), false)
-    expect(html).toContain('Only administrators can see the sandboxes on a node')
+    expect(html).toContain(
+      'Only administrators can see the sandboxes on a node'
+    )
     expect(html).not.toContain('Destroy all')
   })
 
@@ -412,7 +422,8 @@ describe('eviction report', () => {
     {
       type: 'https://temps.sh/probs/sandbox-node-eviction-incomplete',
       title: 'Sandbox Node Eviction Incomplete',
-      detail: 'Destroyed 1 sandbox(es) on node worker-1, but 1 could not be destroyed.',
+      detail:
+        'Destroyed 1 sandbox(es) on node worker-1, but 1 could not be destroyed.',
       destroyed: ['sbx_a'],
       containers_unconfirmed: [
         {
@@ -449,20 +460,28 @@ describe('eviction report', () => {
     const html = wrap(
       <EvictionReportAlert report={report!} onDismiss={() => {}} />
     )
-    expect(html).toContain('Destroyed 2 sandbox(es), but 1 could not be destroyed.')
+    expect(html).toContain(
+      'Destroyed 2 sandbox(es), but 1 could not be destroyed.'
+    )
   })
 
   test('ignores errors that are not a partial eviction', () => {
-    expect(evictionReportFromProblem(withHttpStatus({ detail: 'x' }, 500))).toBeNull()
+    expect(
+      evictionReportFromProblem(withHttpStatus({ detail: 'x' }, 500))
+    ).toBeNull()
     // A 503 for another reason destroyed nothing.
     expect(
-      evictionReportFromProblem(withHttpStatus({ detail: 'sandbox subsystem is down' }, 503))
+      evictionReportFromProblem(
+        withHttpStatus({ detail: 'sandbox subsystem is down' }, 503)
+      )
     ).toBeNull()
     expect(evictionReportFromProblem(undefined)).toBeNull()
   })
 
   test('recognises an eviction already in progress (409)', () => {
-    expect(isEvictionInProgress(withHttpStatus({ detail: 'busy' }, 409))).toBe(true)
+    expect(isEvictionInProgress(withHttpStatus({ detail: 'busy' }, 409))).toBe(
+      true
+    )
     expect(isEvictionInProgress(partialProblem)).toBe(false)
   })
 
@@ -476,7 +495,9 @@ describe('eviction report', () => {
 
   test('renders a partial eviction like the success path, with copyable cleanup commands', () => {
     const report = evictionReportFromProblem(partialProblem)!
-    const html = wrap(<EvictionReportAlert report={report} onDismiss={() => {}} />)
+    const html = wrap(
+      <EvictionReportAlert report={report} onDismiss={() => {}} />
+    )
     expect(html).toContain('Destroyed 1 sandbox(es), but not all of them.')
     expect(html).toContain('Could not destroy 1 sandbox(es):')
     expect(html).toContain('sbx_c')

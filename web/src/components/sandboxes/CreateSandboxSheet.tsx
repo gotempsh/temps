@@ -59,6 +59,7 @@ import {
   toCreateSandboxBody,
   type CreateSandboxFormValues,
 } from './sandbox-create'
+import { sandboxRunningLabel } from './sandbox-placement'
 import { SandboxBackendLogo } from './SandboxBackendLogo'
 import { SandboxCreationSteps } from './SandboxCreationSteps'
 import { useSandboxCreation } from './useSandboxCreation'
@@ -474,7 +475,7 @@ export function CreateSandboxSheet({
                               value={node.name}
                               disabled={!runs}
                             >
-                              {node.name} ({node.live_sandboxes} running)
+                              {node.name} ({sandboxRunningLabel(node)})
                               {!runs && ` · no ${selectedBackend}`}
                             </SelectItem>
                           )

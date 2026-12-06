@@ -23,13 +23,13 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use temps_service_protocol::{
     MongodbBackupRequest, MongodbBackupResult, MongodbRestoreRequest, MongodbRestoreResult,
     PostgresClusterWalgBackupRequest, PostgresWalgArchiveRequest, PostgresWalgArchiveResult,
-    PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress, PostgresWalgBackupRequest,
-    PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
-    PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecreateHook, RedisRdbBackupRequest,
-    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
-    RedisWalgBackupResult, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
-    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, TargetWriteBoundary,
-    WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
+    PostgresWalgBackupCancel, PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress,
+    PostgresWalgBackupRequest, PostgresWalgBackupResult, PostgresWalgCredentialsRequest,
+    PostgresWalgCredentialsResult, PostgresWalgRestoreRequest, PostgresWalgRestoreResult,
+    RecreateHook, RedisRdbBackupRequest, RedisRdbBackupResult, RedisRestoreRequest,
+    RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult, RemoteServiceBackupRequest,
+    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
+    TargetWriteBoundary, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
 };
 use tokio::sync::Semaphore;
 
@@ -420,9 +420,12 @@ pub async fn postgres_cluster_walg_backup(
     );
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
+    // A cancel from the control plane stops it (in the member's container
+    // too), so its task ends and frees this node's slot.
+    let cancel = tracker.cancellation();
     let outcome = match run_detached(permit, None, async move {
         let result = runtime
-            .postgres_cluster_walg_backup(request, engine_docker)
+            .postgres_cluster_walg_backup(request, engine_docker, cancel)
             .await;
         tracker.finish_walg(&result);
         result
@@ -966,6 +969,37 @@ pub async fn postgres_walg_backup_outcome(
     AgentResponse::ok(progress).into_response()
 }
 
+/// `POST /agent/services/postgres/walg-backup/cancel`: stop the WAL-G base
+/// backup of a service started under a `backup_uuid`, when its engine can be
+/// stopped (an HA cluster's backup: its script in the member's container is
+/// stopped too). Its outcome is recorded when its task ends, which frees this
+/// node's slot. A standalone backup is `not_cancellable`: it may be
+/// recreating the container to turn archiving on.
+#[utoipa::path(
+    tag = "Services",
+    post,
+    path = "/agent/services/postgres/walg-backup/cancel",
+    request_body = PostgresWalgBackupOutcomeRequest,
+    responses(
+        (status = 200, description = "What was done", body = AgentResponse<PostgresWalgBackupCancel>),
+        (status = 401, description = "Unauthorized")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn postgres_walg_backup_cancel(
+    Json(request): Json<PostgresWalgBackupOutcomeRequest>,
+) -> axum::response::Response {
+    let cancelled =
+        crate::backup_outcomes::WORKER_BACKUPS.cancel(&request.service, &request.backup_uuid);
+    tracing::info!(
+        service = %request.service,
+        backup_uuid = %request.backup_uuid,
+        ?cancelled,
+        "WAL-G base backup cancel asked for"
+    );
+    AgentResponse::ok(cancelled).into_response()
+}
+
 /// `POST /agent/services/mongodb/backup`: back up a MongoDB service this
 /// node runs with the control plane's own engine (ADR-099). The engine checks
 /// the image for WAL-G as on the control plane: with it, `wal-g backup-push`
@@ -1457,6 +1491,10 @@ mod tests {
                 post(postgres_walg_backup_outcome),
             )
             .route(
+                "/agent/services/postgres/walg-backup/cancel",
+                post(postgres_walg_backup_cancel),
+            )
+            .route(
                 "/agent/services/postgres/cluster-walg-backup",
                 post(postgres_cluster_walg_backup),
             )
@@ -1798,6 +1836,77 @@ mod tests {
             1,
             "the overlapping backup never reached the engine"
         );
+    }
+
+    /// The reported failure: cancelling a cluster backup left WAL-G running
+    /// in the member's container, and this node's backup slot stayed taken
+    /// until it ended. The control plane now asks the node to stop it: only
+    /// the backup with that id is stopped, its task ends, and the next backup
+    /// of the cluster runs.
+    #[tokio::test]
+    async fn a_cancelled_cluster_walg_backup_stops_and_frees_the_slot() {
+        let runtime = Arc::new(crate::test_engines::StubRuntime {
+            walg_backup_hold: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            ..Default::default()
+        });
+        let state = agent_state(runtime.clone(), plugin_builder());
+        // A name of its own: the node's backup registry is process-wide.
+        let service = "orders-ha-cancel";
+        let cancel = |backup_uuid: &'static str| {
+            post_json(
+                app(state.clone()),
+                "/agent/services/postgres/walg-backup/cancel",
+                serde_json::json!({"service": service, "backup_uuid": backup_uuid}),
+            )
+        };
+        let outcome = |backup_uuid: &'static str| {
+            post_json(
+                app(state.clone()),
+                "/agent/services/postgres/walg-backup/outcome",
+                serde_json::json!({"service": service, "backup_uuid": backup_uuid}),
+            )
+        };
+
+        let first = tokio::spawn(post_json(
+            app(state.clone()),
+            "/agent/services/postgres/cluster-walg-backup",
+            cluster_walg_body(service, "u-1"),
+        ));
+        let mut running = false;
+        for _ in 0..200 {
+            let (_, json) = outcome("u-1").await;
+            if json["data"]["state"] == "running" {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(running, "the backup is reported running");
+
+        // Another id stops nothing.
+        let (status, json) = cancel("u-9").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["state"], "not_running", "{json}");
+        let (_, json) = outcome("u-1").await;
+        assert_eq!(json["data"]["state"], "running", "{json}");
+
+        let (status, json) = cancel("u-1").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["state"], "cancelling", "{json}");
+        let (status, json) = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the cancelled backup's request returns")
+            .expect("the request task");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["status"], "failed", "{json}");
+
+        // The slot is free: the next backup of the cluster runs.
+        let next = crate::backup_outcomes::WORKER_BACKUPS
+            .begin(service, "u-2")
+            .expect("no backup of the cluster runs after the cancel");
+        drop(next);
+        let (_, json) = cancel("u-1").await;
+        assert_eq!(json["data"]["state"], "not_running", "{json}");
     }
 
     /// Re-pointing archiving takes a service and a destination only, and

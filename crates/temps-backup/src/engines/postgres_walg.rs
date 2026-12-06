@@ -424,7 +424,12 @@ async fn backup_on_worker(
                         .walg_backup_outcome_worker_postgres(service.id, backup_uuid)
                 },
             )
-            .await?
+            .await
+            .inspect_err(|error| {
+                if matches!(error, BackupError::Cancelled) {
+                    node_backup_runs_on(service, node_id, backup_uuid);
+                }
+            })?
         }
         Err(e) => {
             return Err(BackupError::Failed {
@@ -482,6 +487,9 @@ pub(crate) fn node_backup_runs_on(
 ///   executor may retry; nothing of it runs on the node.
 /// - Unanswered for `wait.unreachable_for`: failed. A retry then waits for
 ///   the node, which refuses another backup of the service while one runs.
+///
+/// Cancelled: `Err(Cancelled)` at once; the caller says what becomes of the
+/// run on the node.
 pub(crate) async fn await_worker_backup<Ask, Fut>(
     wait: &BackupOutcomeWait,
     cancel: &tokio_util::sync::CancellationToken,
@@ -510,7 +518,6 @@ where
     loop {
         let asked = tokio::select! {
             _ = cancel.cancelled() => {
-                node_backup_runs_on(service, node_id, backup_uuid);
                 return Err(BackupError::Cancelled);
             }
             asked = ask() => asked,
@@ -543,7 +550,6 @@ where
         }
         tokio::select! {
             _ = cancel.cancelled() => {
-                node_backup_runs_on(service, node_id, backup_uuid);
                 return Err(BackupError::Cancelled);
             }
             _ = tokio::time::sleep(wait.interval) => {}
@@ -827,6 +833,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 

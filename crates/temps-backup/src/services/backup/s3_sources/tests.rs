@@ -1770,6 +1770,8 @@ fn only_a_postgres_service_is_checked_from_its_container() {
         healthcheck_start_period_secs: None,
         healthcheck_timeout_secs: None,
         healthcheck_retries: None,
+        claim_token: None,
+        claim_heartbeat_at: None,
     };
     assert!(require_container_upload(&service("postgres")).is_ok());
     for engine in ["mongodb", "redis", "mariadb"] {
