@@ -252,7 +252,9 @@ pub async fn get_experiment(
         &state.project_access_checker
     );
     let experiment = state.experiments.get(project_id, experiment_id).await?;
-    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+    Ok(Json(
+        visible_to(&auth, project_id, &state, experiment).await,
+    ))
 }
 
 /// The experiment as the caller may see it: the flag rules a stop
@@ -335,7 +337,9 @@ pub async fn update_experiment(
         None,
     )
     .await;
-    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+    Ok(Json(
+        visible_to(&auth, project_id, &state, experiment).await,
+    ))
 }
 
 /// Delete an experiment that is not running, with its exposures.
@@ -378,7 +382,9 @@ pub async fn delete_experiment(
         None,
     )
     .await;
-    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+    Ok(Json(
+        visible_to(&auth, project_id, &state, experiment).await,
+    ))
 }
 
 /// Start a draft experiment.
@@ -436,7 +442,9 @@ pub async fn start_experiment(
         detail,
     )
     .await;
-    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+    Ok(Json(
+        visible_to(&auth, project_id, &state, experiment).await,
+    ))
 }
 
 /// Stop a running experiment early.
@@ -500,7 +508,9 @@ pub async fn stop_experiment(
         detail,
     )
     .await;
-    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+    Ok(Json(
+        visible_to(&auth, project_id, &state, experiment).await,
+    ))
 }
 
 /// Which variant is winning, and is any of them unsafe?

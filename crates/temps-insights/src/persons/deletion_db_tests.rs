@@ -660,8 +660,10 @@ async fn the_replica_purge_covers_request_logs_linked_only_through_a_session() {
     // The first purge fails after PostgreSQL committed and the sessions
     // are gone: their ids must survive on the job for the retry.
     let replica = FlakyReplica::new(1);
-    let deletions =
-        PersonDeletionService::with_replica(db.clone(), Some(replica.clone() as Arc<dyn ReplicaPurge>));
+    let deletions = PersonDeletionService::with_replica(
+        db.clone(),
+        Some(replica.clone() as Arc<dyn ReplicaPurge>),
+    );
     let queued = deletions
         .request(p, &PersonKey::User("u-1".into()), None)
         .await

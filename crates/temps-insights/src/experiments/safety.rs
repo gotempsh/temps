@@ -472,7 +472,10 @@ impl SafetyChecker {
                 format!("Experiment '{}' finished stopping", stopped.name),
                 format!(
                     "An earlier stop failed part way and was retried: {}.{served}",
-                    model.stop_reason.as_deref().unwrap_or("planned end reached")
+                    model
+                        .stop_reason
+                        .as_deref()
+                        .unwrap_or("planned end reached")
                 ),
                 HashMap::from([
                     ("project_id".to_string(), project_id.to_string()),

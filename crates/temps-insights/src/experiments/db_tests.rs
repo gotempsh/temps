@@ -1019,7 +1019,9 @@ async fn an_update_does_not_change_an_experiment_started_since_its_check() {
         .await
         .expect_err("the experiment started");
     assert!(
-        error.to_string().contains("changed while it was being updated"),
+        error
+            .to_string()
+            .contains("changed while it was being updated"),
         "{error}"
     );
     let now = service.get(project_id, id).await.expect("get");
