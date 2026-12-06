@@ -509,82 +509,13 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
                     .value("setup_path", "/storage")
                     .build()
             }
-            ErrorTrackingError::IssueLinkNotFound { group_id, link_id } => {
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
-                    .type_("https://temps.sh/probs/error-issue-link-not-found")
-                    .title("Issue Link Not Found")
-                    .detail(err.to_string())
-                    .value("group_id", group_id)
-                    .value("link_id", link_id)
-                    .build()
-            }
-            ErrorTrackingError::IssueAlreadyLinked { group_id, ref url } => {
-                let url = url.clone();
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
-                    .type_("https://temps.sh/probs/error-issue-already-linked")
-                    .title("Issue Already Linked")
-                    .detail(err.to_string())
-                    .value("group_id", group_id)
-                    .value("url", url)
-                    .build()
-            }
-            ErrorTrackingError::IssueLinkLimit { group_id, limit } => {
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
-                    .type_("https://temps.sh/probs/error-issue-link-limit")
-                    .title("Too Many Linked Issues")
-                    .detail(err.to_string())
-                    .value("group_id", group_id)
-                    .value("limit", limit)
-                    .build()
-            }
-            ErrorTrackingError::IssueCreationInProgress { group_id } => {
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
-                    .type_("https://temps.sh/probs/error-issue-creation-in-progress")
-                    .title("Issue Creation In Progress")
-                    .detail(err.to_string())
-                    .value("group_id", group_id)
-                    .build()
-            }
-            ErrorTrackingError::IssueOpenedNotLinked {
-                group_id,
-                number,
-                ref url,
-                ref source,
-            } => {
-                let url = url.clone();
-                temps_core::error_builder::ErrorBuilder::new(issue_not_linked_status(source))
-                    .type_("https://temps.sh/probs/error-issue-opened-not-linked")
-                    .title("Issue Opened But Not Linked")
-                    .detail(err.to_string())
-                    .value("group_id", group_id)
-                    .value("number", number)
-                    .value("url", url)
-                    .build()
-            }
-            ErrorTrackingError::SourceControlUnavailable { project_id, .. } => {
-                temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
-                    .type_("https://temps.sh/probs/source-control-unavailable")
-                    .title("Source Control Unavailable")
-                    .detail(err.to_string())
-                    .value("project_id", project_id)
-                    .value(
-                        "setup_path",
-                        crate::services::source_control::GIT_PROVIDERS_PATH,
-                    )
-                    .build()
-            }
-            ErrorTrackingError::SourceControl {
-                project_id,
-                ref source,
-            } => {
-                let (status, kind, title) = source_control_status(source);
-                temps_core::error_builder::ErrorBuilder::new(status)
-                    .type_(kind)
-                    .title(title)
-                    .detail(err.to_string())
-                    .value("project_id", project_id)
-                    .build()
-            }
+            ErrorTrackingError::IssueLinkNotFound { .. }
+            | ErrorTrackingError::IssueAlreadyLinked { .. }
+            | ErrorTrackingError::IssueLinkLimit { .. }
+            | ErrorTrackingError::IssueCreationInProgress { .. }
+            | ErrorTrackingError::IssueOpenedNotLinked { .. }
+            | ErrorTrackingError::SourceControlUnavailable { .. }
+            | ErrorTrackingError::SourceControl { .. } => issue_link_problem(err),
             ErrorTrackingError::InboundFilterNotFound {
                 project_id,
                 filter_id,
@@ -751,6 +682,89 @@ fn alert_rule_problem(err: ErrorTrackingError) -> temps_core::problemdetails::Pr
                 .title("Invalid Alert Rule")
                 .detail(err.to_string())
                 .value("field", field)
+                .build()
+        }
+        other => temps_core::problemdetails::Problem::from(other),
+    }
+}
+
+/// The Problem for a failure linking or opening a git issue for a group.
+fn issue_link_problem(err: ErrorTrackingError) -> temps_core::problemdetails::Problem {
+    match err {
+        ErrorTrackingError::IssueLinkNotFound { group_id, link_id } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/error-issue-link-not-found")
+                .title("Issue Link Not Found")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("link_id", link_id)
+                .build()
+        }
+        ErrorTrackingError::IssueAlreadyLinked { group_id, ref url } => {
+            let url = url.clone();
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-already-linked")
+                .title("Issue Already Linked")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("url", url)
+                .build()
+        }
+        ErrorTrackingError::IssueLinkLimit { group_id, limit } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-link-limit")
+                .title("Too Many Linked Issues")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("limit", limit)
+                .build()
+        }
+        ErrorTrackingError::IssueCreationInProgress { group_id } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+                .type_("https://temps.sh/probs/error-issue-creation-in-progress")
+                .title("Issue Creation In Progress")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .build()
+        }
+        ErrorTrackingError::IssueOpenedNotLinked {
+            group_id,
+            number,
+            ref url,
+            ref source,
+        } => {
+            let url = url.clone();
+            temps_core::error_builder::ErrorBuilder::new(issue_not_linked_status(source))
+                .type_("https://temps.sh/probs/error-issue-opened-not-linked")
+                .title("Issue Opened But Not Linked")
+                .detail(err.to_string())
+                .value("group_id", group_id)
+                .value("number", number)
+                .value("url", url)
+                .build()
+        }
+        ErrorTrackingError::SourceControlUnavailable { project_id, .. } => {
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                .type_("https://temps.sh/probs/source-control-unavailable")
+                .title("Source Control Unavailable")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value(
+                    "setup_path",
+                    crate::services::source_control::GIT_PROVIDERS_PATH,
+                )
+                .build()
+        }
+        ErrorTrackingError::SourceControl {
+            project_id,
+            ref source,
+        } => {
+            let (status, kind, title) = source_control_status(source);
+            temps_core::error_builder::ErrorBuilder::new(status)
+                .type_(kind)
+                .title(title)
+                .detail(err.to_string())
+                .value("project_id", project_id)
                 .build()
         }
         other => temps_core::problemdetails::Problem::from(other),
