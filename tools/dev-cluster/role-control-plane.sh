@@ -95,11 +95,17 @@ if [[ ! -f "$MARKER" ]]; then
     # Setup only runs on first boot, so the certificate must outlive the
     # cluster: a short-lived one silently breaks every worker's heartbeat
     # once it expires. Only the test topology's containers trust it.
+    # It is a leaf (CA:FALSE): `openssl req -x509` marks a certificate as a
+    # CA by default, and the node's rustls client refuses a CA certificate
+    # presented as a server's own, trusted or not.
     log "generating throwaway TLS certificate for $TLS_HOST"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
       -keyout "$TLS_KEY_FILE" -out "$TLS_CERT_FILE" -days 365 -nodes \
       -subj "/CN=$TLS_HOST" \
       -addext "subjectAltName=DNS:$TLS_HOST,DNS:$WILDCARD_DOMAIN" \
+      -addext "basicConstraints=critical,CA:FALSE" \
+      -addext "keyUsage=critical,digitalSignature" \
+      -addext "extendedKeyUsage=serverAuth" \
       >/dev/null 2>&1
     chmod 600 "$TLS_KEY_FILE"
     chmod 644 "$TLS_CERT_FILE"

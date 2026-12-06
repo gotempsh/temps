@@ -18,6 +18,7 @@ mod backup_restore_sql;
 pub mod build;
 pub mod ch_backfill_domains;
 pub mod cloud_telemetry_backfill;
+pub mod control_plane_tls;
 pub mod data_dir_discovery;
 pub mod deploy;
 pub mod docker_pools;
