@@ -716,6 +716,9 @@ async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
     assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
 }
 
+/// A later pass finds a deployment only through its replicas still in
+/// routing on the node. When the re-creation cannot be queued, they are
+/// not retired, so the next pass sees the deployment and queues it then.
 #[tokio::test]
 async fn a_failed_re_creation_is_retried_on_the_next_pass() {
     let mut targets = two_environments_on_a_dead_node();
@@ -727,6 +730,16 @@ async fn a_failed_re_creation_is_retried_on_the_next_pass() {
         "the node stays unstamped so the next tick retries"
     );
     assert!(!handled.contains(&(3, 9)));
+    assert!(
+        !targets.retired.lock().expect("lock").contains(&61),
+        "its replicas stay where the next pass finds them"
+    );
+
+    targets.restore_fails = false;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(pass.complete);
+    assert_eq!(*targets.restored.lock().expect("lock"), vec![9]);
+    assert!(targets.retired.lock().expect("lock").contains(&61));
 }
 
 /// Alarm service over `mock`, and what it wrote once dropped.

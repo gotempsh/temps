@@ -1093,25 +1093,29 @@ async fn recovery_context(
     }
 }
 
-/// Re-create on healthy nodes the replicas a failover just retired from
-/// a deployment that keeps serving from other nodes, so the environment is
-/// back at its replica count while the node stays down. A recovery redeploy
-/// fenced like every failover recovery, at most one per environment per
-/// pass: from the deployment's recorded image, or a rebuild of its source
-/// when it has none. Only a deployment with nothing to rebuild from keeps
-/// serving from the replicas it has, with the gap logged.
+/// Re-create on healthy nodes the replicas a failover is about to retire
+/// from a deployment that keeps serving from other nodes, so the
+/// environment is back at its replica count while the node stays down. A
+/// recovery redeploy fenced like every failover recovery, at most one per
+/// environment per pass: from the deployment's recorded image, or a rebuild
+/// of its source when it has none. Only a deployment with nothing to
+/// rebuild from keeps serving from the replicas it has, with the gap logged.
 /// When the node comes back, its retired replicas belong to a replaced
 /// deployment and are settled, not put back (see
 /// [`restore_recovered_replicas`]).
+///
+/// Returns whether the replicas may be retired now. Not when the redeploy
+/// could not be queued: a later pass finds the deployment only through its
+/// replicas still in routing, so they stay until it is queued.
 async fn restore_lost_capacity(
     node_id: i32,
     dep: &AffectedDeployment,
     targets: &dyn FailoverTargets,
     redeployed_environments: &mut HashSet<(i32, i32)>,
     pass: &mut FailoverPass,
-) {
+) -> bool {
     if !redeployed_environments.insert((dep.project_id, dep.environment_id)) {
-        return;
+        return true;
     }
     match targets
         .restore_capacity(dep.project_id, dep.environment_id, dep.deployment_id)
@@ -1138,20 +1142,24 @@ async fn restore_lost_capacity(
                 "project {}/environment {}",
                 dep.project_id, dep.environment_id
             ));
+            true
         }
-        Ok(CapacityRestore::Impossible { reason }) => tracing::warn!(
-            node_id,
-            project_id = dep.project_id,
-            environment_id = dep.environment_id,
-            deployment_id = dep.deployment_id,
-            lost = dep.containers_on_node,
-            "Failover: the {} lost replica(s) of deployment {} cannot be re-created \
+        Ok(CapacityRestore::Impossible { reason }) => {
+            tracing::warn!(
+                node_id,
+                project_id = dep.project_id,
+                environment_id = dep.environment_id,
+                deployment_id = dep.deployment_id,
+                lost = dep.containers_on_node,
+                "Failover: the {} lost replica(s) of deployment {} cannot be re-created \
              automatically: {}. It keeps serving from its other replicas; deploy it again to \
              restore the replica count",
-            dep.containers_on_node,
-            dep.deployment_id,
-            reason
-        ),
+                dep.containers_on_node,
+                dep.deployment_id,
+                reason
+            );
+            true
+        }
         Err(e) => {
             pass.complete = false;
             redeployed_environments.remove(&(dep.project_id, dep.environment_id));
@@ -1161,9 +1169,11 @@ async fn restore_lost_capacity(
                 environment_id = dep.environment_id,
                 deployment_id = dep.deployment_id,
                 "Failover: failed to queue the re-creation of lost replicas on healthy nodes; \
-                 retrying next health check: {}",
+                 their replicas on the node stay in routing and both are retried next health \
+                 check: {}",
                 e
             );
+            false
         }
     }
 }
@@ -1331,7 +1341,14 @@ async fn failover_node(
             // Other nodes have healthy replicas — take these out of
             // routing. They are recorded as failed over, so the replica
             // count is restored once the node sends heartbeats again
-            // (see `restore_recovered_replicas`).
+            // (see `restore_recovered_replicas`). Their re-creation on
+            // healthy nodes is queued first: once retired, a later pass no
+            // longer sees this deployment to retry it.
+            if !restore_lost_capacity(node_id, dep, targets, redeployed_environments, &mut pass)
+                .await
+            {
+                continue;
+            }
             match targets
                 .retire_containers(node_id, dep.deployment_id, RetireReason::FailoverReplica)
                 .await
@@ -1344,14 +1361,6 @@ async fn failover_node(
                         remaining = dep.total_active_containers - dep.containers_on_node,
                         "Failover: retired containers, healthy replicas remain"
                     );
-                    restore_lost_capacity(
-                        node_id,
-                        dep,
-                        targets,
-                        redeployed_environments,
-                        &mut pass,
-                    )
-                    .await;
                 }
                 Err(e) => {
                     pass.complete = false;
