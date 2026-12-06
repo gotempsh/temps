@@ -6642,6 +6642,8 @@ mod tests {
         }
         async fn events(&self, run: &str) -> Vec<(i32, serde_json::Value)> {
             use sea_orm::{ConnectionTrait, DbBackend, Statement};
+            // Ingest only spools; store what was sent before reading it.
+            self.ctx.digest().await;
             self.ctx._db.connection().query_all(Statement::from_sql_and_values(DbBackend::Postgres,
                 "SELECT error_group_id,data FROM error_events WHERE project_id=$1 AND data #>> '{sentry,tags,synthetic.run}'=$2 ORDER BY id",
                 [self.ctx.project_id.into(),run.into()])).await.unwrap().into_iter().map(|r|(r.try_get("","error_group_id").unwrap(),r.try_get("","data").unwrap())).collect()
