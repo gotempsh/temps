@@ -54,13 +54,15 @@ pub use manager::{
     ServiceHealthcheckUpdate,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
+pub use manager::{
+    BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
+};
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{
     ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
-pub use manager::{ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
