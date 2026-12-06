@@ -323,9 +323,15 @@ impl ExternalServiceManager {
 
     /// [`Self::publish_standalone_service_record`]. For a worker service,
     /// `held` is the address its node's agent already reported the container
-    /// holds (a heartbeat): it is published as is, without asking the agent
+    /// holds (a heartbeat), stored by the caller: the agent is not asked
     /// again, so a node whose agent API does not answer cannot hold the
-    /// publish up. `None` asks the agent, and falls back to the stored address.
+    /// publish up. `None` asks the agent (storing a moved address), and falls
+    /// back to the stored address.
+    ///
+    /// A worker's record is written under its record lock
+    /// ([`Self::lock_worker_record`]) with the address stored at that
+    /// moment: a publish that raced a newer store writes that one, never
+    /// the older address it set out with.
     pub(super) async fn publish_standalone_service_record_at(
         &self,
         service_id: i32,
@@ -354,6 +360,7 @@ impl ExternalServiceManager {
         let (container_name, internal_port, _host_port) =
             self.get_service_effective_address(service_id).await?;
 
+        let mut record_lock = None;
         let overlay_ip = match service.node_id {
             // Control plane: we own this Docker daemon, so attach + inspect.
             None => self.attach_container_to_overlay(&container_name).await,
@@ -361,39 +368,20 @@ impl ExternalServiceManager {
             // it and reported the overlay IP back; we persisted it as an
             // inferred parameter. A recreate on the node (WAL archiving, a
             // restore) can move it, so the agent is asked which address the
-            // container holds now; the stored one is used when it does not
-            // answer.
-            Some(_) if held.is_some() => held.map(str::to_string),
+            // container holds now (unless the caller was just told); the
+            // record is then written with the address stored, under the
+            // service's record lock.
             Some(node_id) => {
-                let parameters = self.get_service_parameters(service_id).await?;
-                let stored = parameters
-                    .get("compute_ip")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|ip| !ip.is_empty())
-                    .map(str::to_string);
-                // A service with no persisted container name may run under
-                // the legacy name an earlier release used.
-                let legacy = ServiceType::from_str(&service.service_type)
-                    .ok()
-                    .and_then(|service_type| {
-                        super::remote::expected_remote_container_name(
-                            service_id,
-                            &service.name,
-                            service_type,
-                            &parameters,
-                        )
-                        .ok()
-                    })
-                    .and_then(|(_, legacy)| legacy);
-                self.live_remote_compute_ip(
-                    service_id,
-                    node_id,
-                    &container_name,
-                    legacy.as_deref(),
-                    stored,
-                )
-                .await?
+                let candidate = match held {
+                    Some(held) => Some(held.to_string()),
+                    None => {
+                        self.live_compute_ip_of(&service, node_id, &container_name)
+                            .await?
+                    }
+                };
+                let (lock, stored) = self.lock_worker_record(service_id).await?;
+                record_lock = Some(lock);
+                stored.or(candidate)
             }
         };
 
@@ -439,6 +427,9 @@ impl ExternalServiceManager {
                     fqdn, service_id, service.name, e
                 ),
             })?;
+        if let Some(lock) = record_lock {
+            lock.commit().await?;
+        }
 
         info!(
             service_id,
@@ -448,6 +439,47 @@ impl ExternalServiceManager {
             "Published internal DNS A record for standalone managed service"
         );
         Ok(Some((fqdn, ip)))
+    }
+
+    /// The address the container of worker service `service` on `node_id`
+    /// holds, asked of the agent ([`Self::live_remote_compute_ip`]), else the
+    /// stored one.
+    async fn live_compute_ip_of(
+        &self,
+        service: &external_services::Model,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        let service_id = service.id;
+        let parameters = self.get_service_parameters(service_id).await?;
+        let stored = parameters
+            .get("compute_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string);
+        // A service with no persisted container name may run under the
+        // legacy name an earlier release used.
+        let legacy = ServiceType::from_str(&service.service_type)
+            .ok()
+            .and_then(|service_type| {
+                super::remote::expected_remote_container_name(
+                    service_id,
+                    &service.name,
+                    service_type,
+                    &parameters,
+                )
+                .ok()
+            })
+            .and_then(|(_, legacy)| legacy);
+        self.live_remote_compute_ip(
+            service_id,
+            node_id,
+            container_name,
+            legacy.as_deref(),
+            stored,
+        )
+        .await
     }
 
     /// How a container running on a **different node** should address this

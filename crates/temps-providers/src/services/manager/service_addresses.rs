@@ -106,15 +106,27 @@ impl ExternalServiceManager {
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<OverlayAddressHint, ExternalServiceError> {
         let preferred = stored_compute_ip(parameters).and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+        // The service's own records name the address it keeps.
+        let own_records = (
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service_id),
+        );
+        self.overlay_hint_excluding(service_id, node_id, preferred, own_records)
+            .await
+    }
+
+    /// The hint keeping `preferred`, with every address a record on
+    /// `node_id` names reserved, except those owned by `except`.
+    async fn overlay_hint_excluding(
+        &self,
+        service_id: i32,
+        node_id: i32,
+        preferred: Option<Ipv4Addr>,
+        except: (temps_dns::InternalOwnerKind, i64),
+    ) -> Result<OverlayAddressHint, ExternalServiceError> {
         match self
             .dns_registry
-            .addresses_named_on_host(
-                Some(node_id),
-                (
-                    temps_dns::InternalOwnerKind::ServiceRole,
-                    i64::from(service_id),
-                ),
-            )
+            .addresses_named_on_host(Some(node_id), except)
             .await
         {
             Ok(reserved) => {
@@ -139,16 +151,62 @@ impl ExternalServiceManager {
         }
     }
 
-    /// [`Self::overlay_hint_for`] a new member of cluster `service_id` on
-    /// `node_id`: no address to keep (a member is new), but never one
-    /// another record on that node still names, as for a standalone create.
+    /// The hint for a new member of cluster `service_id` on `node_id`: no
+    /// address to keep (a member is new), and every address a record or a
+    /// member on that node names reserved, the cluster's own members'
+    /// included: one whose container is gone may still be named by the
+    /// cluster's role records.
     pub(super) async fn cluster_member_overlay_hint(
         &self,
         service_id: i32,
         node_id: i32,
     ) -> Result<OverlayAddressHint, ExternalServiceError> {
-        self.overlay_hint_for(service_id, node_id, &HashMap::new())
+        // No owner has a negative ID: nothing is excluded.
+        let nobody = (temps_dns::InternalOwnerKind::Node, -1);
+        self.overlay_hint_excluding(service_id, node_id, None, nobody)
             .await
+    }
+
+    /// Serialize the DNS writes of worker service `service_id`: a
+    /// per-service advisory lock held until the returned transaction ends,
+    /// and the address stored for the service, read under it. Every writer
+    /// stores an address before it publishes, and every publish writes the
+    /// address read here, so the record ends on the last address stored,
+    /// whichever publish runs last.
+    pub(super) async fn lock_worker_record(
+        &self,
+        service_id: i32,
+    ) -> Result<(sea_orm::DatabaseTransaction, Option<String>), ExternalServiceError> {
+        use sea_orm::ConnectionTrait;
+        const OPERATION: &str = "publishing the internal DNS record of";
+        let txn = begin_bounded_transaction(&self.db, service_id, OPERATION, SERVICE_LOCK_TIMEOUT)
+            .await?;
+        let stored = async {
+            txn.execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT pg_advisory_xact_lock(hashtextextended('external-service-record:' || $1, 0))",
+                [service_id.to_string().into()],
+            ))
+            .await?;
+            let row = external_services::Entity::find_by_id(service_id)
+                .one(&txn)
+                .await?
+                .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+            Ok::<_, ExternalServiceError>(stored_compute_ip(&self.parameters_of(&row)?))
+        }
+        .await;
+        match stored {
+            Ok(stored) => Ok((txn, stored)),
+            Err(error) => {
+                let error = lock_timeout_or_database_error(
+                    service_id,
+                    OPERATION,
+                    SERVICE_LOCK_TIMEOUT,
+                    error,
+                );
+                Err(rollback_before_error(txn, error).await)
+            }
+        }
     }
 
     /// The overlay address the container of worker service `service_id`
@@ -307,10 +365,15 @@ impl ExternalServiceManager {
     /// reported address, so an agent API that does not answer cannot hold
     /// it up. The caller checks the addresses are inside the node's overlay
     /// subnet first.
+    ///
+    /// `on_moved` is handed each move as soon as its record is written,
+    /// before the next service is followed, so a move outlives a follow cut
+    /// short after it.
     pub async fn follow_standalone_service_addresses(
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
+        on_moved: &(dyn Fn(&ServiceAddressDrift) + Send + Sync),
     ) -> Result<Vec<ServiceAddressDrift>, ExternalServiceError> {
         if observed.is_empty() {
             return Ok(Vec::new());
@@ -391,7 +454,10 @@ impl ExternalServiceManager {
                 )
                 .await
             {
-                Ok(Some(drift)) => moved.push(drift),
+                Ok(Some(drift)) => {
+                    on_moved(&drift);
+                    moved.push(drift);
+                }
                 Ok(None) => {}
                 Err(error) => warn!(
                     service_id = service.id,
@@ -563,38 +629,47 @@ impl ServiceAddressFollower for StandaloneAddressFollower {
         node_id: i32,
         observed: &[(String, IpAddr)],
     ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError> {
-        let moved = self
-            .manager
-            .follow_standalone_service_addresses(node_id, observed)
+        // Each move's alarm is raised in a task of its own, started as soon
+        // as its record is written: nothing that cuts the follow short
+        // afterwards can drop it, or its notification and `AlarmFired` job.
+        // At most one task per service on the report.
+        let alarms = self.alarms.clone();
+        let raise = move |drift: &ServiceAddressDrift| {
+            if let Some(alarms) = alarms.clone() {
+                tokio::spawn(raise_drift_alarm(alarms, drift.clone()));
+            }
+        };
+        self.manager
+            .follow_standalone_service_addresses(node_id, observed, &raise)
             .await
             .map_err(|error| ServiceAddressFollowError::List {
                 node_id,
                 reason: error.to_string(),
-            })?;
-        let Some(alarms) = self.alarms.as_ref() else {
-            return Ok(moved);
-        };
-        for drift in &moved {
-            match alarms.fire_alarm(Self::alarm_for(drift)).await {
-                Ok(Some(alarm_id)) => info!(
-                    alarm_id,
-                    service_id = drift.service_id,
-                    node_id,
-                    "raised a service address drift alarm"
-                ),
-                Ok(None) => debug!(
-                    service_id = drift.service_id,
-                    "service address drift alarm suppressed by cooldown"
-                ),
-                Err(error) => error!(
-                    service_id = drift.service_id,
-                    node_id,
-                    %error,
-                    "could not raise a service address drift alarm; the record was still moved"
-                ),
-            }
-        }
-        Ok(moved)
+            })
+    }
+}
+
+async fn raise_drift_alarm(alarms: Arc<AlarmService>, drift: ServiceAddressDrift) {
+    match alarms
+        .fire_alarm(StandaloneAddressFollower::alarm_for(&drift))
+        .await
+    {
+        Ok(Some(alarm_id)) => info!(
+            alarm_id,
+            service_id = drift.service_id,
+            node_id = drift.node_id,
+            "raised a service address drift alarm"
+        ),
+        Ok(None) => debug!(
+            service_id = drift.service_id,
+            "service address drift alarm suppressed by cooldown"
+        ),
+        Err(error) => error!(
+            service_id = drift.service_id,
+            node_id = drift.node_id,
+            %error,
+            "could not raise a service address drift alarm; the record was still moved"
+        ),
     }
 }
 
@@ -760,7 +835,7 @@ mod tests {
         ];
 
         let moved = manager
-            .follow_standalone_service_addresses(4, &observed)
+            .follow_standalone_service_addresses(4, &observed, &|_| {})
             .await
             .unwrap();
 
@@ -989,7 +1064,7 @@ mod tests {
             ),
         ];
         let moved = manager
-            .follow_standalone_service_addresses(node_id, &observed)
+            .follow_standalone_service_addresses(node_id, &observed, &|_| {})
             .await
             .unwrap();
         assert_eq!(moved.len(), 1, "only the published move: {moved:?}");
@@ -1039,6 +1114,211 @@ mod tests {
             .unwrap();
         assert_eq!(now.as_deref(), Some("10.0.4.9"));
         assert_eq!(stored(orders.id).await.as_deref(), Some("10.0.4.9"));
+    }
+
+    /// Inserts a worker node for a Docker DB test and returns its ID.
+    #[cfg(feature = "docker-tests")]
+    async fn insert_worker_node(db: &sea_orm::DatabaseConnection, name: &str) -> i32 {
+        use sea_orm::ConnectionTrait;
+        db.query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+             labels, capacity) VALUES ($1, $2, 'http://127.0.0.1:9', '10.0.0.4', 'worker', \
+             'active', '{}', '{}') RETURNING id",
+            [name.into(), format!("{name}-hash").into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap()
+    }
+
+    /// A worker standalone postgres service stored on `ip`, for Docker DB
+    /// tests.
+    #[cfg(feature = "docker-tests")]
+    fn worker_service(
+        manager: &ExternalServiceManager,
+        node_id: i32,
+        name: &str,
+        topology: &str,
+        ip: &str,
+    ) -> external_services::ActiveModel {
+        let parameters: HashMap<String, serde_json::Value> = HashMap::from([
+            (
+                "container_name".to_string(),
+                format!("postgres-{name}").into(),
+            ),
+            ("port".to_string(), "5432".into()),
+            (COMPUTE_IP.to_string(), ip.into()),
+        ]);
+        external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set(topology.to_string()),
+            node_id: Set(Some(node_id)),
+            config: Set(Some(manager.encrypt_parameters(&parameters).unwrap())),
+            ..Default::default()
+        }
+    }
+
+    /// A new cluster member never gets an address one of its own cluster's
+    /// members is recorded on: the cluster's role records may still name
+    /// it after that member's container is gone.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_cluster_member_create_reserves_its_own_clusters_member_addresses() {
+        use crate::services::test_support::*;
+        use sea_orm::ActiveModelTrait;
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node_id = insert_worker_node(db.as_ref(), "cluster-hint-node").await;
+        let cluster = worker_service(&manager, node_id, "pgcluster", "cluster", "10.0.4.20")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        temps_entities::service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node_id)),
+            role: Set("primary".to_string()),
+            container_name: Set("pgcluster-0".to_string()),
+            compute_ip: Set(Some("10.0.4.5".to_string())),
+            status: Set("running".to_string()),
+            ordinal: Set(0),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+        let hint = manager
+            .cluster_member_overlay_hint(cluster.id, node_id)
+            .await
+            .unwrap();
+        assert_eq!(hint.preferred, None);
+        assert!(
+            hint.reserved.contains(&"10.0.4.5".parse().unwrap()),
+            "{hint:?}"
+        );
+    }
+
+    /// A publish that set out with an address older than the one stored
+    /// since writes the stored one, and waits for a publish holding the
+    /// service's record lock instead of interleaving with it.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
+        use crate::services::test_support::*;
+        use sea_orm::ActiveModelTrait;
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node_id = insert_worker_node(db.as_ref(), "record-lock-node").await;
+        let service = worker_service(&manager, node_id, "racedb", "standalone", "10.0.4.254")
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+        let record_ips = || {
+            let manager = manager.clone();
+            async move {
+                manager
+                    .dns_registry
+                    .list_by_owner(
+                        temps_dns::InternalOwnerKind::ServiceRole,
+                        i64::from(service.id),
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|r| r.target_ip)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // A heartbeat stored .252; a publish that read .254 before it runs
+        // now, and writes .252.
+        manager
+            .store_compute_ip(service.id, "10.0.4.252")
+            .await
+            .unwrap();
+        let published = manager
+            .publish_standalone_service_record_at(service.id, Some("10.0.4.254"))
+            .await
+            .unwrap()
+            .expect("record published");
+        assert_eq!(published.1, "10.0.4.252");
+        let ips = record_ips().await;
+        assert!(
+            !ips.is_empty() && ips.iter().all(|ip| ip == "10.0.4.252"),
+            "{ips:?}"
+        );
+
+        // While another publish holds the lock, this one waits for it.
+        let (held, _) = manager.lock_worker_record(service.id).await.unwrap();
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .publish_standalone_service_record_at(service.id, Some("10.0.4.252"))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "waits for the record lock");
+        held.commit().await.unwrap();
+        waiting.await.unwrap().unwrap().expect("record published");
+    }
+
+    /// Each move is handed off as soon as its record is written, before
+    /// the rest of the report is followed: a follow cut short after a move
+    /// still raises that move's alarm.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_move_is_handed_off_before_the_rest_is_followed() {
+        use crate::services::test_support::*;
+        use sea_orm::ActiveModelTrait;
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node_id = insert_worker_node(db.as_ref(), "hand-off-node").await;
+        for (name, ip) in [("firstdb", "10.0.4.254"), ("seconddb", "10.0.4.253")] {
+            let service = worker_service(&manager, node_id, name, "standalone", ip)
+                .insert(db.as_ref())
+                .await
+                .unwrap();
+            manager
+                .register_standalone_service_dns(service.id)
+                .await
+                .unwrap()
+                .expect("record published");
+        }
+        let observed = [
+            (
+                "postgres-firstdb".to_string(),
+                "10.0.4.252".parse().unwrap(),
+            ),
+            (
+                "postgres-seconddb".to_string(),
+                "10.0.4.251".parse().unwrap(),
+            ),
+        ];
+        let handed = std::sync::Mutex::new(Vec::new());
+        let first_moved = tokio::sync::Notify::new();
+        let on_moved = |drift: &ServiceAddressDrift| {
+            handed.lock().unwrap().push(drift.clone());
+            first_moved.notify_one();
+        };
+        // Cut the follow short as soon as the first move is handed off.
+        tokio::select! {
+            biased;
+            () = first_moved.notified() => {}
+            _ = manager.follow_standalone_service_addresses(node_id, &observed, &on_moved) => {
+                panic!("the follow ran to its end before the first move was handed off")
+            }
+        }
+        let handed = handed.lock().unwrap().clone();
+        assert_eq!(handed.len(), 1, "{handed:?}");
     }
 
     /// A node whose agent API accepts connections but never answers (its
@@ -1134,7 +1414,7 @@ mod tests {
         )];
         let moved = tokio::time::timeout(
             budget,
-            manager.follow_standalone_service_addresses(node_id, &observed),
+            manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
         )
         .await
         .expect("following never waits on the silent agent")
@@ -1159,7 +1439,7 @@ mod tests {
             .unwrap();
         let moved = tokio::time::timeout(
             budget,
-            manager.follow_standalone_service_addresses(node_id, &observed),
+            manager.follow_standalone_service_addresses(node_id, &observed, &|_| {}),
         )
         .await
         .expect("republishing never waits on the silent agent")
@@ -1243,7 +1523,7 @@ mod tests {
             ),
         ];
         let moved = manager
-            .follow_standalone_service_addresses(node_id, &observed)
+            .follow_standalone_service_addresses(node_id, &observed, &|_| {})
             .await
             .unwrap();
         assert_eq!(moved.len(), 1, "{moved:?}");
@@ -1295,7 +1575,7 @@ mod tests {
 
         // Followed once: the next report changes nothing.
         let again = manager
-            .follow_standalone_service_addresses(node_id, &observed)
+            .follow_standalone_service_addresses(node_id, &observed, &|_| {})
             .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
@@ -1312,7 +1592,7 @@ mod tests {
             .unwrap();
         assert!(record_ips(other.id).await.is_empty());
         let republished = manager
-            .follow_standalone_service_addresses(node_id, &observed)
+            .follow_standalone_service_addresses(node_id, &observed, &|_| {})
             .await
             .unwrap();
         assert!(republished.is_empty(), "{republished:?}");
