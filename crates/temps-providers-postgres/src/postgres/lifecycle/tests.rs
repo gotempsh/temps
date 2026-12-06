@@ -2151,6 +2151,102 @@ async fn a_restore_container_joins_its_network_before_it_starts() {
     );
 }
 
+/// CodeRabbit on #2305: an imported container is started again, not
+/// rebuilt, after the data swap. It starts straight into recovery too, so
+/// it joins the restore's network before it starts and its routes (and the
+/// marker its recovery waits for) are confirmed before Temps waits for its
+/// health.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn an_imported_container_restarted_by_a_restore_rejoins_its_network() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-imp-{}", &suffix[..8]), docker.clone());
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let outcome = async {
+        service
+            .init(config)
+            .await
+            .map_err(|e| format!("init: {e}"))?;
+        let container = service.get_container_name();
+        // From here on the service treats the container as imported: the
+        // operator's, started again rather than rebuilt.
+        if let Some(config) = service.config.write().await.as_mut() {
+            config.container_name = Some(container.clone());
+        }
+        docker
+            .stop_container(
+                &container,
+                None::<bollard::query_parameters::StopContainerOptions>,
+            )
+            .await
+            .map_err(|e| format!("stop: {e}"))?;
+
+        let network = Arc::new(RecordingRestoreNetwork {
+            docker: Some(docker.clone()),
+            ..Default::default()
+        });
+        service
+            .with_restore_network(
+                Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+                service.start(),
+            )
+            .await
+            .map_err(|e| format!("start: {e}"))?;
+        Ok::<_, String>((container, network.steps().await))
+    }
+    .await;
+    if let Some(config) = service.config.write().await.as_mut() {
+        config.container_name = None;
+    }
+    let _ = service.remove().await;
+    let (container, steps) = outcome.expect("the imported container restarts");
+
+    assert_eq!(
+        steps,
+        vec![
+            (
+                "attach".to_string(),
+                container.clone(),
+                Some("exited".to_string())
+            ),
+            (
+                "await_routes".to_string(),
+                container,
+                Some("running".to_string())
+            ),
+        ],
+        "attached while stopped, routes awaited once running"
+    );
+}
+
 /// A restore whose container could not join its network leaves that
 /// container created but never started. Removing the service (what a failed
 /// restore does) must remove it and its volume all the same: Docker answers

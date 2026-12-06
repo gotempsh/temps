@@ -139,6 +139,29 @@ impl PostgresService {
             .map_err(|error| self.restore_network_error(container, &error))
     }
 
+    /// Start the stopped imported `container` again. During a restore whose
+    /// store is reached over the overlay it is treated as a managed
+    /// container is: on the network before it starts into recovery, then
+    /// its routes confirmed (which writes the marker its recovery waits
+    /// for; a `/tmp` on tmpfs lost it with the stop) before anyone waits
+    /// for its health.
+    pub(crate) async fn start_stopped_imported(&self, container: &str) -> Result<()> {
+        self.attach_restore_network(container).await?;
+        self.docker
+            .start_container(
+                container,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+            .map_err(|e| {
+                EngineError::failed(
+                    &self.name,
+                    format!("Failed to start imported PostgreSQL container {container}: {e}"),
+                )
+            })?;
+        self.await_restore_routes(container).await
+    }
+
     /// Both steps, for a container that already runs.
     pub(crate) async fn join_restore_network(&self, container: &str) -> Result<()> {
         self.attach_restore_network(container).await?;

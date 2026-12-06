@@ -484,21 +484,7 @@ impl ExternalService for PostgresService {
                 Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
             );
             if !is_running {
-                self.docker
-                    .start_container(
-                        &container_name,
-                        None::<bollard::query_parameters::StartContainerOptions>,
-                    )
-                    .await
-                    .map_err(|e| {
-                        EngineError::failed(
-                            &self.name,
-                            format!(
-                                "Failed to start imported PostgreSQL container {}: {}",
-                                container_name, e
-                            ),
-                        )
-                    })?;
+                self.start_stopped_imported(&container_name).await?;
             }
             self.wait_for_container_health(&self.docker, &container_name)
                 .await?;
