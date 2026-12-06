@@ -3868,6 +3868,12 @@ async fn run_restore_inner(
             run_id, e
         );
     }
+    if new_service_parameters.is_none() && in_place_recreates_local_container(&target_service) {
+        // An in-place restore of a database on this host recreated its
+        // container, whose overlay address can differ from the one its
+        // record names: the record follows the container it now has.
+        resync_restored_service_address(&mgr, run_id, target_service.id).await;
+    }
 
     // If a new service was created, insert its row now and link it to
     // the run. The template is the TARGET service (we're provisioning a
@@ -4099,6 +4105,39 @@ async fn cancel_new_service(
         restore_run_id: run_id,
         message: super::restore_cancel::cancelled_message(&phase, false, &cleanup),
         phase,
+    }
+}
+
+/// Whether an in-place restore of `target` recreated a container on this
+/// host whose service record names its overlay address: a standalone
+/// service on the control plane (a worker's database is recreated by its
+/// agent, which reports its address; a cluster keeps its members).
+fn in_place_recreates_local_container(target: &temps_entities::external_services::Model) -> bool {
+    target.node_id.is_none() && target.topology != "cluster"
+}
+
+/// Point `service_id`'s internal DNS record at the address its container
+/// has after the restore. Best effort: the restore is done, and a failure
+/// here is logged with what it leaves stale.
+async fn resync_restored_service_address(
+    mgr: &Arc<ExternalServiceManager>,
+    run_id: i32,
+    service_id: i32,
+) {
+    match mgr.register_standalone_service_dns(service_id).await {
+        Ok(Some(fqdn)) => info!(
+            run_id,
+            service_id, %fqdn, "Restored service's internal record names its container's overlay address"
+        ),
+        Ok(None) => {}
+        Err(error) => warn!(
+            run_id,
+            service_id,
+            %error,
+            "Restore run {run_id} could not update service {service_id}'s internal DNS record \
+             after recreating its container; it may name the old address until the service is \
+             restarted"
+        ),
     }
 }
 
@@ -9650,6 +9689,20 @@ mod tests {
 
         assert!(teardown.removed().is_empty());
         assert!(message.contains("service 42"), "{message}");
+    }
+
+    /// A restore that recreates a container keeps its recorded address in
+    /// sync. Only a standalone database on this host has a container the
+    /// restore recreated here.
+    #[test]
+    fn only_a_local_standalone_service_has_its_address_resynced() {
+        let mut service = crashed_run_service();
+        assert!(in_place_recreates_local_container(&service));
+        service.node_id = Some(4);
+        assert!(!in_place_recreates_local_container(&service));
+        service.node_id = None;
+        service.topology = "cluster".to_string();
+        assert!(!in_place_recreates_local_container(&service));
     }
 
     /// Only a staged download that may still be writing keeps the service.
