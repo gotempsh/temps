@@ -130,7 +130,42 @@ SELECT id FROM backups
     for row in rows {
         cancelled += cancel_backup(db, row.id, reason).await?;
     }
+    // Each child cancelled above closes the run when it is the last live
+    // one. A run with none live (cancelled before its fan-out created any,
+    // or after the last one ended) is closed here, or it never would be.
+    finish_schedule_run_if_done(db, schedule_run_id).await?;
     Ok(cancelled)
+}
+
+/// Close `schedule_run_id` when none of its backups is live. No-op when it is
+/// already closed or a backup still runs.
+pub async fn finish_schedule_run_if_done(
+    db: &DatabaseConnection,
+    schedule_run_id: i64,
+) -> Result<(), BackupQueueError> {
+    let sql = r#"
+UPDATE schedule_runs sr
+   SET finished_at = NOW()
+ WHERE sr.id = $1
+   AND sr.finished_at IS NULL
+   AND NOT EXISTS (
+       SELECT 1
+         FROM backups b
+        WHERE b.schedule_run_id = sr.id
+          AND b.state IN ('pending', 'running')
+   )
+    "#;
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        vec![SValue::from(schedule_run_id)],
+    ))
+    .await
+    .map_err(|e| BackupQueueError::Database {
+        operation: "finish_schedule_run_if_done",
+        source: e,
+    })?;
+    Ok(())
 }
 
 /// Close the parent `schedule_runs` row when all children have reached a
@@ -334,7 +369,8 @@ mod tests {
             ]])
             // Per child: the backup update, then the schedule-run close.
             .append_query_results([transitioned(7), transitioned(9)])
-            .append_exec_results([exec(0), exec(1)])
+            // The run's own close, after its children.
+            .append_exec_results([exec(0), exec(1), exec(0)])
             .into_connection();
 
         let cancelled = cancel_schedule_run(&db, 55, "schedule run cancelled")
@@ -343,7 +379,7 @@ mod tests {
 
         assert_eq!(cancelled, 2);
         let statements = statements(&db.into_transaction_log());
-        assert_eq!(statements.len(), 5, "{statements:?}");
+        assert_eq!(statements.len(), 6, "{statements:?}");
         assert!(statements[0].0.contains("SELECT id FROM backups"));
         assert_eq!(statements[0].1, Some(Values(vec![SValue::from(55i64)])));
         let cancelled_ids: Vec<_> = statements
@@ -352,6 +388,44 @@ mod tests {
             .filter_map(|(_, values)| values.as_ref().and_then(|v| v.0.get(1).cloned()))
             .collect();
         assert_eq!(cancelled_ids, vec![SValue::from(7), SValue::from(9)]);
+    }
+
+    /// A run cancelled before its fan-out created a backup (or after the last
+    /// one ended) has no child to close it: it is closed itself, by its id.
+    #[tokio::test]
+    async fn cancel_schedule_run_closes_a_run_with_no_live_backup() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<BTreeMap<&'static str, SValue>>::new()])
+            .append_exec_results([exec(1)])
+            .into_connection();
+
+        let cancelled = cancel_schedule_run(&db, 55, "schedule run cancelled")
+            .await
+            .expect("cancel succeeds");
+
+        assert_eq!(cancelled, 0);
+        let statements = statements(&db.into_transaction_log());
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        let (sql, values) = &statements[1];
+        assert!(sql.contains("UPDATE schedule_runs"), "{sql}");
+        assert!(sql.contains("SET finished_at = NOW()"), "{sql}");
+        assert!(sql.contains("sr.finished_at IS NULL"), "{sql}");
+        assert!(sql.contains("b.state IN ('pending', 'running')"), "{sql}");
+        assert_eq!(values, &Some(Values(vec![SValue::from(55i64)])));
+    }
+
+    #[tokio::test]
+    async fn finish_schedule_run_if_done_names_the_operation_on_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+
+        let error = finish_schedule_run_if_done(&db, 55)
+            .await
+            .expect_err("the update fails");
+
+        let BackupQueueError::Database { operation, .. } = &error;
+        assert_eq!(*operation, "finish_schedule_run_if_done");
     }
 
     #[tokio::test]
