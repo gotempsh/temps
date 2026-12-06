@@ -34422,7 +34422,9 @@ export type SandboxEvent = {
      * Machine-readable operation (`created`, `stopped`, `resumed`,
      * `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
      * `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-     * `destroyed`).
+     * `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+     * stopped-sandbox retention pass, not a user; its detail carries
+     * `stopped_at` and `idle_deadline`.
      */
     event_type: string;
 };
@@ -34574,6 +34576,16 @@ export type SandboxInner = {
      * Creation time as Unix epoch milliseconds.
      */
     requestedAt: number;
+    /**
+     * When Temps will destroy this sandbox, with its files, because it has
+     * stayed stopped for the stopped-sandbox retention period
+     * (`agent_sandbox.stopped_sandbox_retention_days`) and was not resumed
+     * (temps-native, ISO 8601). The destroy happens within a quarter of an
+     * hour after it. `null` when the retention will not destroy it: it is
+     * running, a workspace, an agent run's or an AI application
+     * workspace, or the retention is set to 0.
+     */
+    retention_destroys_at?: string | null;
     runtime: string;
     /**
      * Repo the work dir was seeded from. Never carries credentials.

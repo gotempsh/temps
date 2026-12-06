@@ -20,13 +20,9 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  GitBranch,
-  HardDrive,
-  KeyRound,
   Loader2,
   MoreHorizontal,
   Play,
-  Plus,
   RefreshCw,
   RotateCw,
   Square,
@@ -115,63 +111,11 @@ import {
 import { SandboxTerminalCard } from '@/components/sandboxes/SandboxTerminalCard'
 import { terminalUnavailableReason } from '@/components/sandboxes/sandbox-terminal'
 import { SandboxNodeValue } from '@/components/sandboxes/SandboxNode'
+import { SandboxRetentionNotice } from '@/components/sandboxes/SandboxRetentionNotice'
+import { eventPresentation } from '@/components/sandboxes/sandbox-events'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { execFailureResult } from '@/lib/sandbox-exec'
-
-// Presentation for each timeline event type: icon, human label, and an
-// optional one-line detail derived from the event's structured payload.
-function eventPresentation(e: SandboxEvent): {
-  icon: typeof Plus
-  label: string
-  detail?: string
-} {
-  const d = (e.detail ?? {}) as Record<string, unknown>
-  switch (e.event_type) {
-    case 'created':
-      return {
-        icon: Plus,
-        label: 'Created',
-        detail: [d.backend, d.image].filter(Boolean).join(' · ') || undefined,
-      }
-    case 'stopped':
-      return { icon: Square, label: 'Stopped' }
-    case 'resumed':
-      return { icon: Play, label: 'Resumed' }
-    case 'restarted':
-      return { icon: RotateCw, label: 'Restarted' }
-    case 'timeout_extended':
-      return {
-        icon: Timer,
-        label: 'Timeout extended',
-        detail:
-          typeof d.extra_secs === 'number'
-            ? `+${Math.round((d.extra_secs as number) / 60)}m`
-            : undefined,
-      }
-    case 'resized':
-      return {
-        icon: HardDrive,
-        label: 'Disk resized',
-        detail:
-          d.from_mb && d.to_mb ? `${d.from_mb} → ${d.to_mb} MiB` : undefined,
-      }
-    case 'preview_password_set':
-      return { icon: KeyRound, label: 'Preview password set' }
-    case 'preview_password_cleared':
-      return { icon: KeyRound, label: 'Preview password cleared' }
-    case 'source_seeded':
-      return {
-        icon: GitBranch,
-        label: 'Source seeded',
-        detail: typeof d.type === 'string' ? (d.type as string) : undefined,
-      }
-    case 'destroyed':
-      return { icon: Trash2, label: 'Destroyed' }
-    default:
-      return { icon: Terminal, label: e.event_type }
-  }
-}
 
 // Dev-server defaults the Open Preview dropdown surfaces as quick picks.
 // Ordered by popularity so Next.js (3000) and Vite (5173) land on top.
@@ -907,6 +851,10 @@ export default function SandboxDetail() {
                 </DropdownMenu>
               </div>
             )}
+            <SandboxRetentionNotice
+              destroysAt={sandbox.retention_destroys_at}
+              now={now}
+            />
 
             <SandboxDetailTabs
               key={sandbox.id}

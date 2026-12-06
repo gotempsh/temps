@@ -600,7 +600,9 @@ export function SandboxRuntimeSettings() {
               idle deadline also waits until that deadline is as old as the
               retention, so it can stay longer. Workspace sandboxes, AI
               application workspaces and sandboxes of agent runs are never
-              destroyed by it.
+              destroyed by it. Sandboxes already stopped when retention was
+              introduced get one full period from then, and each sandbox page
+              shows the date it will be destroyed.
             </p>
           </CardContent>
         </Card>

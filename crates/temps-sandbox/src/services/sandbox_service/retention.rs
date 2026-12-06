@@ -100,16 +100,71 @@ pub(crate) fn next_cursor(rows: &[sandboxes::Model]) -> RetentionCursor {
     rows.last().map(|row| (row.last_activity_at, row.id))
 }
 
+/// When `row` started counting toward the retention, or `None` for a sandbox
+/// the retention never destroys: not stopped, a workspace, an agent run's or
+/// an AI application workspace. It is the later of when the sandbox stopped
+/// and its idle deadline, the same rule as [`stopped_ephemeral_sandboxes`].
+pub(crate) fn retention_counted_from(row: &sandboxes::Model) -> Option<DateTime<Utc>> {
+    let destroyable = row.status == "stopped"
+        && row.lifecycle == SandboxLifecycle::Ephemeral.as_str()
+        && row.agent_run_id.is_none()
+        && !row.name.starts_with(APPLICATION_WORKSPACE_NAME_PREFIX);
+    destroyable.then(|| row.last_activity_at.max(row.expires_at))
+}
+
 /// Whether `row` may be destroyed by a retention pass with `cutoff`: the same
 /// rule as [`stopped_ephemeral_sandboxes`], checked again on the current row
 /// before destroying it.
 pub(crate) fn past_retention(row: &sandboxes::Model, cutoff: DateTime<Utc>) -> bool {
-    row.status == "stopped"
-        && row.lifecycle == SandboxLifecycle::Ephemeral.as_str()
-        && row.agent_run_id.is_none()
-        && !row.name.starts_with(APPLICATION_WORKSPACE_NAME_PREFIX)
-        && row.last_activity_at < cutoff
-        && row.expires_at < cutoff
+    retention_counted_from(row).is_some_and(|since| since < cutoff)
+}
+
+/// When the retention will destroy a sandbox that started counting at
+/// `counted_from`: a full `retention` after that, and never before a full
+/// `retention` after the retention's clock started on this instance
+/// (`clock_started_at`). Passes run every [`RETENTION_INTERVAL`], so the
+/// destroy happens at most that long after this time.
+pub fn retention_destroys_at(
+    counted_from: DateTime<Utc>,
+    clock_started_at: DateTime<Utc>,
+    retention: chrono::Duration,
+) -> DateTime<Utc> {
+    counted_from.max(clock_started_at) + retention
+}
+
+/// The event a retention destroy records instead of `destroyed`, so the
+/// timeline says why the sandbox is gone.
+pub(crate) const RETENTION_DESTROY_EVENT: &str = "destroyed_by_retention";
+
+/// When the retention started counting on this instance: written by the
+/// migration that introduced it, so sandboxes that existed then get a full
+/// period from the upgrade. Should the row be missing, it is written now,
+/// which only ever delays a destroy.
+pub(crate) async fn retention_clock_started_at(
+    db: &DatabaseConnection,
+) -> Result<DateTime<Utc>, SandboxError> {
+    use temps_entities::sandbox_retention_clock::{self as clock, CLOCK_ID};
+    if let Some(row) = clock::Entity::find_by_id(CLOCK_ID).one(db).await? {
+        return Ok(row.started_at);
+    }
+    let now = Utc::now();
+    clock::Entity::insert(clock::ActiveModel {
+        id: Set(CLOCK_ID),
+        started_at: Set(now),
+    })
+    .on_conflict(
+        sea_orm::sea_query::OnConflict::column(clock::Column::Id)
+            .do_nothing()
+            .to_owned(),
+    )
+    .do_nothing()
+    .exec(db)
+    .await?;
+    // Another writer may have won the insert; its time is as good as ours.
+    Ok(clock::Entity::find_by_id(CLOCK_ID)
+        .one(db)
+        .await?
+        .map_or(now, |row| row.started_at))
 }
 
 impl SandboxService {
@@ -152,8 +207,58 @@ impl SandboxService {
         let Some(retention) = settings.stopped_sandbox_retention() else {
             return Ok(RetentionPass::default());
         };
-        self.destroy_stopped_before(Utc::now() - retention, after)
-            .await
+        let cutoff = Utc::now() - retention;
+        // Nothing is destroyed until a full period has passed since the
+        // retention started counting on this instance: a sandbox stopped
+        // long before the upgrade gets the whole period from it.
+        let clock_started_at = retention_clock_started_at(self.db.as_ref()).await?;
+        if clock_started_at >= cutoff {
+            tracing::debug!(
+                %clock_started_at,
+                %cutoff,
+                "Stopped-sandbox retention: still within the first period since it started counting"
+            );
+            return Ok(RetentionPass::default());
+        }
+        self.destroy_stopped_before(cutoff, after).await
+    }
+
+    /// Fill `retention_destroys_at` on the summaries the retention can
+    /// destroy, from the stored setting and the retention clock (one read of
+    /// each, and none when no summary qualifies). Left `None` when either
+    /// cannot be read: the date is informative, and a list must still load.
+    pub async fn fill_retention_deadlines(&self, summaries: &mut [SandboxSummary]) {
+        if summaries.iter().all(|s| s.retention_counted_from.is_none()) {
+            return;
+        }
+        let retention = match self.platform_config.get_agent_sandbox_settings().await {
+            Ok(settings) => settings.stopped_sandbox_retention(),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "Could not read the stopped-sandbox retention; sandboxes are listed without their destroy date"
+                );
+                return;
+            }
+        };
+        let Some(retention) = retention else {
+            return;
+        };
+        let clock_started_at = match retention_clock_started_at(self.db.as_ref()).await {
+            Ok(started_at) => started_at,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "Could not read when the stopped-sandbox retention started; sandboxes are listed without their destroy date"
+                );
+                return;
+            }
+        };
+        for summary in summaries.iter_mut() {
+            summary.retention_destroys_at = summary
+                .retention_counted_from
+                .map(|from| retention_destroys_at(from, clock_started_at, retention));
+        }
     }
 
     /// [`Self::destroy_expired_stopped_sandboxes`] for a given cutoff.
@@ -613,5 +718,185 @@ mod tests {
             .await
             .expect("third pass");
         assert_eq!(third.skipped, usize::try_from(batch).expect("batch"));
+    }
+
+    #[test]
+    fn a_sandbox_counts_from_the_later_of_its_stop_and_its_idle_deadline() {
+        let stopped = row("ephemeral", "stopped", 30);
+        assert_eq!(
+            retention_counted_from(&stopped),
+            Some(stopped.last_activity_at)
+        );
+        let mut early_stop = row("ephemeral", "stopped", 30);
+        early_stop.expires_at = early_stop.last_activity_at + chrono::Duration::days(2);
+        assert_eq!(
+            retention_counted_from(&early_stop),
+            Some(early_stop.expires_at)
+        );
+        assert_eq!(
+            retention_counted_from(&row("ephemeral", "running", 30)),
+            None
+        );
+        assert_eq!(
+            retention_counted_from(&row("workspace", "stopped", 30)),
+            None
+        );
+    }
+
+    /// A sandbox stopped long before the retention started counting gets a
+    /// whole period from that moment; one stopped after it counts from its
+    /// own stop.
+    #[test]
+    fn the_destroy_date_is_never_within_a_period_of_the_clock_start() {
+        let week = chrono::Duration::days(7);
+        let clock = Utc::now() - chrono::Duration::days(1);
+        let long_stopped = clock - chrono::Duration::days(150);
+        assert_eq!(
+            retention_destroys_at(long_stopped, clock, week),
+            clock + week
+        );
+        let stopped_since = clock + chrono::Duration::hours(3);
+        assert_eq!(
+            retention_destroys_at(stopped_since, clock, week),
+            stopped_since + week
+        );
+    }
+
+    async fn retention_db() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => {
+                db.connection()
+                    .execute_unprepared(&format!(
+                        "INSERT INTO users (id, name, email) VALUES ({OWNER}, 'Owner', 'owner@example.com')"
+                    ))
+                    .await
+                    .expect("seed user");
+                Some(db)
+            }
+            // Skipped only without any database to run on; a configured
+            // external database that fails to prepare fails the test.
+            Err(error)
+                if !temps_test_utils::external_database_configured()
+                    && !temps_test_utils::docker_available().await =>
+            {
+                eprintln!("Docker unavailable, skipping retention test: {error}");
+                None
+            }
+            Err(error) => panic!("the test database could not be prepared: {error}"),
+        }
+    }
+
+    async fn set_clock_days_ago(db: &TestDatabase, days: i32) {
+        db.connection()
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE sandbox_retention_clock SET started_at = now() - make_interval(days => $1)",
+                [days.into()],
+            ))
+            .await
+            .expect("move the retention clock");
+    }
+
+    /// The upgrade case: sandboxes stopped months before the retention was
+    /// introduced are kept until a full period has passed since then, and
+    /// destroyed once it has, each with an event saying why.
+    #[tokio::test]
+    async fn sandboxes_stopped_before_the_upgrade_get_a_full_period_from_it() {
+        let Some(db) = retention_db().await else {
+            return;
+        };
+        let old_ephemeral = insert(&db, 1, "ephemeral", "stopped", None, 150).await;
+        let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
+
+        // The migration started the clock when it ran, moments ago.
+        let pass = service
+            .destroy_expired_stopped_sandboxes(None)
+            .await
+            .expect("first pass");
+        assert_eq!(pass, RetentionPass::default());
+        assert_eq!(status_of(&db, &old_ephemeral).await, "stopped");
+
+        // Six days after the upgrade: still within the first period.
+        set_clock_days_ago(&db, 6).await;
+        let pass = service
+            .destroy_expired_stopped_sandboxes(None)
+            .await
+            .expect("pass within the first period");
+        assert_eq!(pass, RetentionPass::default());
+        assert_eq!(status_of(&db, &old_ephemeral).await, "stopped");
+
+        // A full period after the upgrade it goes, with its own event.
+        set_clock_days_ago(&db, 8).await;
+        let pass = service
+            .destroy_expired_stopped_sandboxes(None)
+            .await
+            .expect("pass after the first period");
+        assert_eq!(pass.destroyed, 1);
+        assert_eq!(status_of(&db, &old_ephemeral).await, "destroyed");
+        let event = temps_entities::sandbox_events::Entity::find()
+            .filter(temps_entities::sandbox_events::Column::SandboxId.eq(1))
+            .order_by_desc(temps_entities::sandbox_events::Column::Id)
+            .one(db.connection())
+            .await
+            .expect("query events")
+            .expect("an event");
+        assert_eq!(event.event_type, RETENTION_DESTROY_EVENT);
+        let detail = event.detail.expect("the event says from when it counted");
+        assert!(detail.get("stopped_at").is_some(), "{detail}");
+        assert!(detail.get("idle_deadline").is_some(), "{detail}");
+    }
+
+    /// Responses say when the retention will destroy a stopped ephemeral
+    /// sandbox, and nothing for one it never will.
+    #[tokio::test]
+    async fn summaries_carry_the_retention_destroy_date() {
+        let Some(db) = retention_db().await else {
+            return;
+        };
+        insert(&db, 1, "ephemeral", "stopped", None, 150).await;
+        insert(&db, 2, "ephemeral", "stopped", None, 2).await;
+        insert(&db, 3, "workspace", "stopped", None, 150).await;
+        insert(&db, 4, "ephemeral", "running", None, 150).await;
+        // Sandbox 1 stopped long before the clock started, sandbox 2 after.
+        set_clock_days_ago(&db, 3).await;
+        let clock = retention_clock_started_at(db.connection())
+            .await
+            .expect("clock");
+        let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
+        let rows = sandboxes::Entity::find()
+            .order_by_asc(sandboxes::Column::Id)
+            .all(db.connection())
+            .await
+            .expect("rows");
+        let mut summaries: Vec<SandboxSummary> = rows.iter().map(SandboxSummary::from).collect();
+
+        service.fill_retention_deadlines(&mut summaries).await;
+
+        let week = chrono::Duration::days(7);
+        assert_eq!(
+            summaries[0].retention_destroys_at,
+            Some(clock + week),
+            "stopped before the clock started: a full period from it"
+        );
+        assert_eq!(
+            summaries[1].retention_destroys_at,
+            Some(rows[1].last_activity_at + week),
+            "stopped after the clock started: a period from its stop"
+        );
+        assert_eq!(summaries[2].retention_destroys_at, None, "a workspace");
+        assert_eq!(summaries[3].retention_destroys_at, None, "running");
+
+        // Retention off: nothing is scheduled.
+        db.connection()
+            .execute_unprepared(
+                "INSERT INTO settings (id, data, created_at, updated_at) VALUES \
+                 (1, '{\"agent_sandbox\": {\"stopped_sandbox_retention_days\": 0}}', now(), now()) \
+                 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
+            )
+            .await
+            .expect("turn retention off");
+        let mut summaries: Vec<SandboxSummary> = rows.iter().map(SandboxSummary::from).collect();
+        service.fill_retention_deadlines(&mut summaries).await;
+        assert!(summaries.iter().all(|s| s.retention_destroys_at.is_none()));
     }
 }

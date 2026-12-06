@@ -73153,7 +73153,7 @@
             "description": "Optional structured context (shape depends on `event_type`)."
           },
           "event_type": {
-            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`).",
+            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the\nstopped-sandbox retention pass, not a user; its detail carries\n`stopped_at` and `idle_deadline`.",
             "type": "string"
           }
         },
@@ -73389,6 +73389,14 @@
             "description": "Creation time as Unix epoch milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "retention_destroys_at": {
+            "description": "When Temps will destroy this sandbox, with its files, because it has\nstayed stopped for the stopped-sandbox retention period\n(`agent_sandbox.stopped_sandbox_retention_days`) and was not resumed\n(temps-native, ISO 8601). The destroy happens within a quarter of an\nhour after it. `null` when the retention will not destroy it: it is\nrunning, a workspace, an agent run's or an AI application\nworkspace, or the retention is set to 0.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "runtime": {
             "type": "string"

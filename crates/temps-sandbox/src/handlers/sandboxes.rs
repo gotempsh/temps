@@ -909,6 +909,14 @@ pub struct SandboxInner {
     /// log record of the sandbox's project. See
     /// `GET /v1/sandboxes/{id}/egress-recording` for whether it can be.
     pub egress_recording: bool,
+    /// When Temps will destroy this sandbox, with its files, because it has
+    /// stayed stopped for the stopped-sandbox retention period
+    /// (`agent_sandbox.stopped_sandbox_retention_days`) and was not resumed
+    /// (temps-native, ISO 8601). The destroy happens within a quarter of an
+    /// hour after it. `null` when the retention will not destroy it: it is
+    /// running, a workspace, an agent run's or an AI application
+    /// workspace, or the retention is set to 0.
+    pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `@vercel/sandbox` wraps every single-sandbox response as
@@ -979,6 +987,7 @@ impl SandboxResponse {
                 node_name: s.node_name,
                 egress_policy: s.egress_policy,
                 egress_recording: s.egress_recording,
+                retention_destroys_at: s.retention_destroys_at,
             },
             routes,
         }
@@ -1508,7 +1517,9 @@ pub struct SandboxEvent {
     /// Machine-readable operation (`created`, `stopped`, `resumed`,
     /// `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
     /// `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-    /// `destroyed`).
+    /// `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+    /// stopped-sandbox retention pass, not a user; its detail carries
+    /// `stopped_at` and `idle_deadline`.
     pub event_type: String,
     /// Optional structured context (shape depends on `event_type`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3654,6 +3665,8 @@ mod tests {
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
             egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
             name: "name".into(),
             status: "running".into(),
             image: None,
@@ -3691,6 +3704,8 @@ mod tests {
             node_name: "control-plane".into(),
             egress_policy: Default::default(),
             egress_recording: false,
+            retention_counted_from: None,
+            retention_destroys_at: None,
             name: "name".into(),
             status: "running".into(),
             image: None,

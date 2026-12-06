@@ -316,6 +316,15 @@ pub struct SandboxSummary {
     pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
     /// Whether the sandbox's outbound connections are recorded.
     pub egress_recording: bool,
+    /// When the sandbox started counting toward the stopped-sandbox
+    /// retention (see [`retention::retention_counted_from`]); `None` for a
+    /// sandbox the retention never destroys. Internal: the response carries
+    /// [`Self::retention_destroys_at`] instead.
+    pub retention_counted_from: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the stopped-sandbox retention will destroy this sandbox unless
+    /// it is resumed first. `None` when it never will (running, a workspace,
+    /// retention set to 0). Filled by the service with the stored setting.
+    pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<&sandboxes::Model> for SandboxSummary {
@@ -355,6 +364,8 @@ impl From<&sandboxes::Model> for SandboxSummary {
             },
             egress_policy: m.egress_policy.0.clone(),
             egress_recording: m.egress_recording,
+            retention_counted_from: retention::retention_counted_from(m),
+            retention_destroys_at: None,
         }
     }
 }

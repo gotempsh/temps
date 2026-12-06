@@ -237,7 +237,21 @@ impl SandboxService {
                     .await
                 };
                 return match destroyed {
-                    Ok(Ok(())) => self.finish_destroy(&row, Ok(())).await,
+                    Ok(Ok(())) => {
+                        // Its own event, so the timeline says the retention
+                        // removed it and from when it counted.
+                        let detail = serde_json::json!({
+                            "stopped_at": row.last_activity_at,
+                            "idle_deadline": row.expires_at,
+                        });
+                        self.finish_destroy_recording(
+                            &row,
+                            Ok(()),
+                            super::retention::RETENTION_DESTROY_EVENT,
+                            Some(detail),
+                        )
+                        .await
+                    }
                     Ok(Err(
                         e @ (AgentError::SandboxNodeUnavailable { .. }
                         | AgentError::SandboxProviderUnavailable { .. }),
@@ -336,6 +350,19 @@ impl SandboxService {
         row: &sandboxes::Model,
         destroyed: Result<(), AgentError>,
     ) -> Result<ContainerOutcome, SandboxError> {
+        self.finish_destroy_recording(row, destroyed, "destroyed", None)
+            .await
+    }
+
+    /// [`Self::finish_destroy`], recording `event_type` (with `detail`) on
+    /// the timeline instead of `destroyed`.
+    async fn finish_destroy_recording(
+        &self,
+        row: &sandboxes::Model,
+        destroyed: Result<(), AgentError>,
+        event_type: &str,
+        detail: Option<serde_json::Value>,
+    ) -> Result<ContainerOutcome, SandboxError> {
         let public_id_value = row.public_id.as_str();
         let outcome = match destroyed {
             Ok(()) => ContainerOutcome::Destroyed,
@@ -363,7 +390,7 @@ impl SandboxService {
         // explicitly asked for the sandbox to be gone, and the row is
         // marked destroyed either way.
         self.remove_work_dir(public_id_value).await;
-        self.record_event(row.id, "destroyed", None).await;
+        self.record_event(row.id, event_type, detail).await;
         self.mark_destroyed(row.id).await?;
 
         // Standalone snapshots may outlive their deleted sandbox without
