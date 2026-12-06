@@ -1111,32 +1111,29 @@ impl JoinCommand {
                         None,
                     )
                     .await;
-                match joined {
-                    Err(error) => {
-                        let Some(new_name) = (!name_was_given)
-                            .then(|| error.downcast_ref::<NameHeldByAnotherNode>())
-                            .flatten()
-                            .and_then(|taken| taken.suggested_name.clone())
-                        else {
-                            return Err(error);
-                        };
-                        println!(
-                            "A node named '{node_name}' already exists and this machine is not \
-                             it, so it joins as a new node, '{new_name}'. The old node stays as \
-                             it is until you remove it."
-                        );
-                        let control_plane = direct_control_plane_client(self.target())?;
-                        self.join_direct(
-                            &new_name,
-                            &private_addr,
-                            &labels,
-                            platform.as_deref(),
-                            control_plane,
-                            None,
-                        )
-                        .await?;
-                    }
-                    Ok(()) => {}
+                if let Err(error) = joined {
+                    let Some(new_name) = (!name_was_given)
+                        .then(|| error.downcast_ref::<NameHeldByAnotherNode>())
+                        .flatten()
+                        .and_then(|taken| taken.suggested_name.clone())
+                    else {
+                        return Err(error);
+                    };
+                    println!(
+                        "A node named '{node_name}' already exists and this machine is not \
+                         it, so it joins as a new node, '{new_name}'. The old node stays as \
+                         it is until you remove it."
+                    );
+                    let control_plane = direct_control_plane_client(self.target())?;
+                    self.join_direct(
+                        &new_name,
+                        &private_addr,
+                        &labels,
+                        platform.as_deref(),
+                        control_plane,
+                        None,
+                    )
+                    .await?;
                 }
             }
             JoinMode::Relay(relay_url) => {
