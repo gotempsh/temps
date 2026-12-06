@@ -883,6 +883,9 @@ impl ServeCommand {
                 )
                 .with_control_plane_gateway(internal_names_slot.clone()),
             );
+            // Which workers are silent is not in the zone: the watch tells
+            // every resolver to fetch it again when that changes.
+            rt.spawn(publisher.clone().run_silence_watch());
             route_table.set_on_reload_callback(Arc::new(move || {
                 let publisher = publisher.clone();
                 Box::pin(async move {

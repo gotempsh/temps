@@ -166,21 +166,14 @@ pub async fn get_dns_changes(
         .await
         .map_err(Problem::from)?;
 
-    // Each node's resolver answers an environment's name with that node's
-    // own internal proxy (ADR-104 D6). Done here, not in the agent, so an
-    // agent that predates it gets the right answer too.
-    // A worker that stopped sending heartbeats is left out of the names'
-    // fallback; when this cannot be read, every worker stays in it, as
-    // before silence was counted.
-    let silent = app_state
-        .registry
-        .silent_worker_ids(temps_core::node_liveness::process_watching_since())
-        .await
-        .unwrap_or_else(|error| {
-            warn!(node_id, %error, "could not read which workers stopped sending heartbeats; scoping internal names without it");
-            Vec::new()
-        });
-    let records = scope_internal_names(change_set.records, ResolverScope::Worker(node_id), &silent);
+    let records = worker_view(
+        &app_state.registry,
+        node_id,
+        change_set.records,
+        temps_core::node_liveness::process_watching_since(),
+    )
+    .await
+    .map_err(Problem::from)?;
     Ok(Json(DnsChangesResponse {
         generation: change_set.generation,
         full_snapshot: change_set.full_snapshot,
@@ -275,6 +268,44 @@ async fn authenticate_node(
     Ok(())
 }
 
+/// The records worker `node_id`'s resolver is sent (ADR-104 D6): each
+/// environment's name answered with that node's own internal proxy, and a
+/// worker that stopped sending heartbeats (counted from `watching_since`) left
+/// out of the names' fallback. Done here, not in the agent, so an agent that
+/// predates it gets the right answer too.
+///
+/// When the silent workers cannot be read, the request fails rather than
+/// answering without them: the resolver would apply that view and acknowledge
+/// its generation, and nothing would send it again until the zone next
+/// changed. Failing keeps the resolver on its last view, and it asks again.
+/// Nothing is read when there are no records to scope.
+async fn worker_view(
+    registry: &DnsRegistry,
+    node_id: i32,
+    records: Vec<service_endpoints::Model>,
+    watching_since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<service_endpoints::Model>, DnsRegistryError> {
+    if records.is_empty() {
+        return Ok(records);
+    }
+    let silent = registry
+        .silent_worker_ids(watching_since)
+        .await
+        .map_err(|error| {
+            warn!(
+                node_id,
+                %error,
+                "could not read which workers stopped sending heartbeats; refusing this DNS sync so the worker retries"
+            );
+            error
+        })?;
+    Ok(scope_internal_names(
+        records,
+        ResolverScope::Worker(node_id),
+        &silent,
+    ))
+}
+
 fn worker_auth_problem() -> Problem {
     problemdetails::new(StatusCode::UNAUTHORIZED)
         .with_value("code", "WORKER_CREDENTIAL_REQUIRED")
@@ -344,6 +375,62 @@ impl From<DnsRegistryError> for Problem {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    fn endpoint(node_id: i32, ip: &str) -> temps_entities::service_endpoints::Model {
+        temps_entities::service_endpoints::Model {
+            id: i64::from(node_id),
+            fqdn: "production.shop.temps.local".into(),
+            record_type: "A".into(),
+            target_ip: Some(ip.into()),
+            target_port: Some(80),
+            ttl: 10,
+            owner_kind: "environment".into(),
+            owner_id: 7,
+            node_id: Some(node_id),
+            generation: 1,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// F-dns-3: a sync whose silent workers cannot be read fails, so the
+    /// worker keeps its last view and asks again, instead of applying and
+    /// acknowledging a view that hands out a lost worker's address.
+    #[tokio::test]
+    async fn a_sync_fails_when_the_silent_workers_cannot_be_read() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("connection reset".into())])
+            .into_connection();
+        let registry = DnsRegistry::new(Arc::new(db));
+        let watching_since = chrono::Utc::now() - chrono::Duration::hours(1);
+        let result = worker_view(
+            &registry,
+            9,
+            vec![endpoint(3, "10.205.0.1"), endpoint(4, "10.206.0.1")],
+            watching_since,
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    /// An idle poll has nothing to scope and reads nothing.
+    #[tokio::test]
+    async fn an_empty_sync_reads_no_silent_workers() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        // No result queued: any query would fail.
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let registry = DnsRegistry::new(Arc::new(db));
+        let view = worker_view(
+            &registry,
+            9,
+            Vec::new(),
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        )
+        .await
+        .expect("nothing to read");
+        assert!(view.is_empty());
+    }
 
     #[test]
     fn extract_bearer_token_happy() {

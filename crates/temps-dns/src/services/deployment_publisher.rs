@@ -93,10 +93,15 @@ pub struct DeploymentDnsPublisher {
     /// Held across each reconcile, from reading the nodes to the last
     /// publish, and across a removal: every route reload starts one, and
     /// without it a run that read the nodes earlier could publish after a
-    /// later one. Holds the silent workers the resolvers were last told
-    /// about (`None` until the first reconcile).
-    publish_lock: tokio::sync::Mutex<Option<Vec<i32>>>,
+    /// later one.
+    publish_lock: tokio::sync::Mutex<()>,
 }
+
+/// How often [`DeploymentDnsPublisher::run_silence_watch`] reads which workers
+/// are silent: one indexed query of the small `nodes` table, at the route
+/// table's own cadence, so a name's fallback follows within seconds of the
+/// routes and a failed announcement is retried as soon.
+const SILENCE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Where one environment's name points: a node's bridge gateway, or the
 /// control plane's app-network gateway (`node_id` `None`, ADR-104 D3).
@@ -260,7 +265,7 @@ impl DeploymentDnsPublisher {
             registry,
             control_plane_gateway: None,
             watching_since: temps_core::node_liveness::process_watching_since(),
-            publish_lock: tokio::sync::Mutex::new(None),
+            publish_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -339,41 +344,65 @@ impl DeploymentDnsPublisher {
     ///
     /// Every worker's address is published, silent or not: a silent worker's
     /// own resolver still answers with it, and the others leave it out of
-    /// their fallback ([`scope_internal_names`]). That is not stored in the
-    /// zone, so when the set of silent workers changes, the generation is
-    /// advanced for every resolver to fetch the zone again and scope it with
-    /// the new set.
+    /// their fallback ([`scope_internal_names`]). Which workers are silent is
+    /// announced by [`Self::run_silence_watch`].
     pub async fn reconcile_all(&self) -> Result<usize, DnsRegistryError> {
-        let mut announced_silence = self.publish_lock.lock().await;
-        let published = self.publish_names().await;
-        self.announce_silence(&mut announced_silence).await;
-        published
+        let _publishing = self.publish_lock.lock().await;
+        self.publish_names().await
     }
 
-    /// Advance the generation when the silent workers changed since the
-    /// resolvers were last told. A failure is logged and retried by the next
-    /// reconcile, which every route reload runs.
-    async fn announce_silence(&self, announced: &mut Option<Vec<i32>>) {
-        let silent = match self.registry.silent_worker_ids(self.watching_since).await {
-            Ok(silent) => silent,
-            Err(error) => {
-                warn!(%error, "could not read which workers stopped sending heartbeats; internal names keep the fallback they had");
-                return;
+    /// Tell resolvers whenever a worker goes silent or comes back, for the
+    /// life of the process. Which workers are silent is not stored in the
+    /// zone, so the generation is advanced for every resolver to fetch the
+    /// zone again and scope it with the new set. The first set read after a
+    /// start is announced too: a resolver may still hold a view scoped by the
+    /// previous process.
+    pub async fn run_silence_watch(self: std::sync::Arc<Self>) {
+        let mut interval = tokio::time::interval(SILENCE_POLL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let failures = temps_core::log_transitions::FailureLatch::default();
+        let mut announced: Option<Vec<i32>> = None;
+        loop {
+            interval.tick().await;
+            match self.announce_silence(&mut announced).await {
+                Ok(()) => {
+                    if let Some(failures) = failures.record_success() {
+                        info!(
+                            failures,
+                            "telling DNS resolvers which workers are silent works again"
+                        );
+                    }
+                }
+                Err(error) => {
+                    let log = failures.record_failure();
+                    if log.should_log() {
+                        warn!(
+                            %error,
+                            consecutive = log.consecutive(),
+                            "could not tell DNS resolvers which workers are silent; internal names keep the fallback they had, retrying"
+                        );
+                    }
+                }
             }
-        };
+        }
+    }
+
+    /// Advance the generation when the silent workers differ from
+    /// `announced`, the set resolvers were last told about (`None` before the
+    /// first announcement), and record the new set. On an error nothing is
+    /// recorded, so the next call tries again.
+    async fn announce_silence(
+        &self,
+        announced: &mut Option<Vec<i32>>,
+    ) -> Result<(), DnsRegistryError> {
+        let silent = self.registry.silent_worker_ids(self.watching_since).await?;
         if announced.as_ref() == Some(&silent) {
-            return;
+            return Ok(());
         }
-        // The first reconcile has nothing to announce: every resolver reads
-        // the silent workers when it scopes the zone it fetches.
-        if announced.is_some() {
-            if let Err(error) = self.registry.bump_generation().await {
-                warn!(%error, silent = ?silent, "could not tell resolvers that a worker's heartbeat changed; retrying on the next reconcile");
-                return;
-            }
-            info!(silent = ?silent, "workers that stopped sending heartbeats changed; resolvers refresh their internal names");
-        }
+        self.registry.bump_generation().await?;
+        info!(silent = ?silent, "workers that stopped sending heartbeats changed; resolvers refresh their internal names");
         *announced = Some(silent);
+        Ok(())
     }
 
     /// [`Self::reconcile_all`]'s publish, run under its lock.
@@ -1250,6 +1279,13 @@ mod tests {
         let control_plane = ResolverScope::ControlPlane { gateway: None };
 
         publisher.reconcile_all().await.unwrap();
+        // The first set read after a start is announced: a resolver may hold
+        // a view the previous process scoped.
+        let mut announced = None;
+        let published_generation = generation().await;
+        publisher.announce_silence(&mut announced).await.unwrap();
+        assert_eq!(announced, Some(vec![workers[1]]));
+        assert!(generation().await > published_generation);
         assert_eq!(
             registry.silent_worker_ids(watching_since).await.unwrap(),
             [workers[1]]
@@ -1291,6 +1327,12 @@ mod tests {
             );
         }
         publisher.reconcile_all().await.unwrap();
+        assert_eq!(
+            generation().await,
+            silent_generation,
+            "a reconcile no longer announces silence"
+        );
+        publisher.announce_silence(&mut announced).await.unwrap();
         assert!(
             generation().await > silent_generation,
             "resolvers are told to fetch the zone again, though no record changed"
@@ -1299,8 +1341,44 @@ mod tests {
 
         // Nothing changed since: nothing for resolvers to fetch.
         let back_generation = generation().await;
-        publisher.reconcile_all().await.unwrap();
+        publisher.announce_silence(&mut announced).await.unwrap();
         assert_eq!(generation().await, back_generation);
+    }
+
+    /// A failed announcement records nothing, so the watch's next poll
+    /// announces again.
+    #[tokio::test]
+    async fn a_failed_silence_announcement_is_retried() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase, Value};
+        let silent_row =
+            || std::collections::BTreeMap::from([("id".to_string(), Value::Int(Some(4)))]);
+        let generation_row = |generation: i64| {
+            std::collections::BTreeMap::from([(
+                "current".to_string(),
+                Value::BigInt(Some(generation)),
+            )])
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // First poll: worker 4 is silent, the generation cannot advance.
+            .append_query_results([vec![silent_row()]])
+            .append_query_errors([DbErr::Custom("connection reset".into())])
+            // Second poll: the same set, and the generation advances.
+            .append_query_results([vec![silent_row()]])
+            .append_query_results([vec![generation_row(42)]])
+            .into_connection();
+        let db = Arc::new(db);
+        let mut publisher =
+            DeploymentDnsPublisher::new(db.clone(), Arc::new(DnsRegistry::new(db.clone())));
+        publisher.watching_since = chrono::Utc::now() - chrono::Duration::hours(1);
+
+        let mut announced = None;
+        assert!(publisher.announce_silence(&mut announced).await.is_err());
+        assert_eq!(
+            announced, None,
+            "nothing announced, so the next poll retries"
+        );
+        publisher.announce_silence(&mut announced).await.unwrap();
+        assert_eq!(announced, Some(vec![4]));
     }
 
     #[tokio::test]
