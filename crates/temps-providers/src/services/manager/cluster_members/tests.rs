@@ -1630,28 +1630,157 @@ async fn an_orphaned_container_is_removed_once_its_node_is_back() {
     assert_eq!(record.attempts, 1);
     assert!(record.last_error.is_some());
 
-    // A member now tracked under that name on that node owns it: the record
-    // is dropped without touching the container.
-    let reused = insert_test_member(db, service_id, "replica", 9, &container).await;
-    let mut reused: service_members::ActiveModel = service_members::Entity::find_by_id(reused)
+    // A member row under that name on that node (one that bypassed the
+    // reservation) proves nothing about the container: the cleanup is kept,
+    // never cancelled, and says why.
+    let holder = insert_test_member(db, service_id, "replica", 9, &container).await;
+    let mut holder_row: service_members::ActiveModel = service_members::Entity::find_by_id(holder)
         .one(db)
         .await
         .unwrap()
         .unwrap()
         .into();
-    reused.node_id = sea_orm::Set(Some(4346));
-    reused.update(db).await.unwrap();
+    holder_row.node_id = sea_orm::Set(Some(4346));
+    holder_row.status = sea_orm::Set("failed".to_string());
+    holder_row.update(db).await.unwrap();
     backdate().await;
     let outcome = manager
         .finish_member_removals_on_recovered_nodes()
         .await
         .expect("the pass runs");
-    assert_eq!(outcome.containers_removed, 1, "{outcome:?}");
-    assert!(orphaned_service_containers::Entity::find()
-        .all(db)
+    assert_eq!(outcome.containers_removed, 0, "{outcome:?}");
+    let record = orphaned_service_containers::Entity::find()
+        .one(db)
         .await
         .unwrap()
-        .is_empty());
+        .expect("a name match never cancels the cleanup");
+    assert_eq!(record.attempts, 2);
+    assert!(
+        record
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains(&format!("member {holder}"))),
+        "{:?}",
+        record.last_error
+    );
+}
+
+/// A lost member's name stays reserved while its container waits for its
+/// node: a replacement added on the same node, even one whose add fails,
+/// takes another name, so the cleanup that runs when the node is back still
+/// owns the old one.
+#[tokio::test]
+async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
+    use temps_entities::orphaned_service_containers;
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.as_ref();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db, "rm-reserve", 2, 4347).await;
+    let lost = service_members::Entity::find_by_id(lost_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .remove_cluster_member(service_id, lost_id)
+        .await
+        .expect("removed, its container recorded");
+    let record = orphaned_service_containers::Entity::find()
+        .one(db)
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(record.container_name, lost.container_name);
+
+    // The replacement's add on the same node picks its ordinal, and so its
+    // container name, the way `plan_add_cluster_member` does: never the
+    // reserved one, although the member table no longer holds it.
+    let service = external_services::Entity::find_by_id(service_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service_id))
+        .all(db)
+        .await
+        .unwrap();
+    assert!(
+        members.iter().all(|m| m.ordinal != lost.ordinal),
+        "the lost member's ordinal is free in the member table"
+    );
+    let chosen = manager
+        .next_member_ordinal(service_id, &service.name, &members)
+        .await
+        .unwrap();
+    assert_ne!(chosen, lost.ordinal, "the reserved ordinal is skipped");
+    let chosen_name =
+        temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+            &service.name,
+            chosen,
+        );
+    assert_ne!(chosen_name, lost.container_name);
+
+    // The replacement's add failed and left a `failed` row under another
+    // name. When the node is back, the old container is still the one the
+    // cleanup removes: the failed row does not cancel it.
+    let failed = insert_test_member(db, service_id, "replica", chosen, &chosen_name).await;
+    let mut failed_row: service_members::ActiveModel = service_members::Entity::find_by_id(failed)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    failed_row.node_id = sea_orm::Set(Some(4347));
+    failed_row.status = sea_orm::Set("failed".to_string());
+    failed_row.update(db).await.unwrap();
+    let error = manager
+        .remove_orphaned_container(&record)
+        .await
+        .expect_err("its agent does not answer here");
+    assert!(
+        !error.contains("holds the name"),
+        "the cleanup goes for the old container, not stopped by the failed add: {error}"
+    );
+    assert!(
+        orphaned_service_containers::Entity::find_by_id(record.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some(),
+        "kept until the old container is removed"
+    );
+
+    // Once the old container is removed, its name is free again, so a
+    // delete-then-add gives the operator the same identity back.
+    orphaned_service_containers::Entity::delete_by_id(record.id)
+        .exec(db)
+        .await
+        .unwrap();
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service_id))
+        .all(db)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager
+            .next_member_ordinal(service_id, &service.name, &members)
+            .await
+            .unwrap(),
+        lost.ordinal
+    );
+}
+
+#[test]
+fn the_lowest_free_ordinal_skips_names_awaiting_cleanup() {
+    let used: std::collections::BTreeSet<i32> = [1, 3].into();
+    let name = |ordinal: i32| format!("db-node-{ordinal}");
+    assert_eq!(
+        super::lowest_free_ordinal(&used, &Default::default(), name),
+        2
+    );
+    let reserved: std::collections::HashSet<String> = ["db-node-2".to_string()].into();
+    assert_eq!(super::lowest_free_ordinal(&used, &reserved, name), 4);
 }
 
 /// F-ha-15: a step of a removal that does not answer gives up at its bound

@@ -21,7 +21,7 @@ use sea_orm::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use temps_entities::{external_services, nodes, service_members};
+use temps_entities::{external_services, nodes, orphaned_service_containers, service_members};
 use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
 use tracing::{debug, error, info, warn};
 
@@ -756,6 +756,39 @@ impl ExternalServiceManager {
         Ok(address)
     }
 
+    /// The ordinal a new member of cluster `service_id` (named
+    /// `service_name`) takes: the lowest one no member in `existing_members`
+    /// holds and whose container name is not reserved.
+    ///
+    /// A removed member whose container still waits for its lost node to
+    /// come back keeps its name reserved: the cleanup removes the container
+    /// by that name, so no new member may take it while the cleanup is
+    /// pending, whether that member's add succeeds or fails. The reservation
+    /// and the member row's deletion commit together, so a concurrent add
+    /// sees one or the other.
+    pub(crate) async fn next_member_ordinal(
+        &self,
+        service_id: i32,
+        service_name: &str,
+        existing_members: &[service_members::Model],
+    ) -> Result<i32, ExternalServiceError> {
+        let used: std::collections::BTreeSet<i32> =
+            existing_members.iter().map(|m| m.ordinal).collect();
+        let reserved: HashSet<String> = orphaned_service_containers::Entity::find()
+            .filter(orphaned_service_containers::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|orphan| orphan.container_name)
+            .collect();
+        Ok(lowest_free_ordinal(&used, &reserved, |ordinal| {
+            temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+                service_name,
+                ordinal,
+            )
+        }))
+    }
+
     /// Validate the add-member request and resolve everything needed by
     /// the background provisioner. Anything that should fail synchronously
     /// (returning a 400 to the user) belongs here.
@@ -899,12 +932,9 @@ impl ExternalServiceManager {
         // peer, blocking the FSM. Together with the
         // `pg_autoctl drop node` call in `remove_cluster_member`, this
         // makes delete+add idempotent from the cluster's point of view.
-        let used_ordinals: std::collections::BTreeSet<i32> =
-            existing_members.iter().map(|m| m.ordinal).collect();
-        let mut next_ordinal: i32 = 1;
-        while used_ordinals.contains(&next_ordinal) {
-            next_ordinal += 1;
-        }
+        let next_ordinal = self
+            .next_member_ordinal(service_id, &service.name, &existing_members)
+            .await?;
 
         let has_any_remote =
             existing_members.iter().any(|m| m.node_id.is_some()) || node_id.is_some();
@@ -2570,6 +2600,21 @@ where
     tokio::time::timeout(limit, fut)
         .await
         .unwrap_or_else(|_| Err(format!("{what} timed out after {}s", limit.as_secs())))
+}
+
+/// The lowest ordinal (≥ 1; 0 is the monitor's) that no member holds and
+/// whose container name, `name_of(ordinal)`, no pending orphaned-container
+/// cleanup has reserved.
+fn lowest_free_ordinal(
+    used: &std::collections::BTreeSet<i32>,
+    reserved_names: &HashSet<String>,
+    name_of: impl Fn(i32) -> String,
+) -> i32 {
+    let mut ordinal: i32 = 1;
+    while used.contains(&ordinal) || reserved_names.contains(&name_of(ordinal)) {
+        ordinal += 1;
+    }
+    ordinal
 }
 
 /// Whether removing a local container left it gone: removed, or Docker

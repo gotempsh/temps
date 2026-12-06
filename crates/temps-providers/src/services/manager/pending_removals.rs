@@ -15,6 +15,12 @@
 //! node that comes back does not keep running a member Temps no longer
 //! tracks. Deleting the node drops its records instead. The node health
 //! loop runs it as its own task, never inline with failover detection.
+//!
+//! A recorded name stays reserved until its container is removed:
+//! `add_cluster_member` never gives it to a new member
+//! (`next_member_ordinal`), so a container under that name on that node is
+//! always the removed member's, and a replacement, added or failed, never
+//! cancels the cleanup.
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -150,35 +156,44 @@ impl ExternalServiceManager {
             .await?)
     }
 
-    /// Remove recorded container `orphan` from its node, now back. A member
-    /// Temps tracks under that name on that node owns it now (the name was
-    /// reused after the removal): it is left alone and the record dropped.
-    async fn remove_orphaned_container(
+    /// Remove recorded container `orphan` from its node, now back.
+    ///
+    /// While the record exists its name is reserved: `add_cluster_member`
+    /// never gives it to a new member, so a container under that name on
+    /// that node is the removed member's. A member row holding the name
+    /// anyway proves nothing about who owns the container: the record is
+    /// kept, with the reason, and nothing is removed. A name match never
+    /// cancels the cleanup.
+    pub(crate) async fn remove_orphaned_container(
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), String> {
-        let reused = service_members::Entity::find()
+        if let Some(holder) = service_members::Entity::find()
             .filter(service_members::Column::NodeId.eq(orphan.node_id))
             .filter(service_members::Column::ContainerName.eq(orphan.container_name.clone()))
             .one(self.db.as_ref())
             .await
             .map_err(|e| e.to_string())?
-            .is_some();
-        if !reused {
-            super::cluster_members::within(
-                super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
-                "removing the orphaned container on its node",
-                async {
-                    self.get_remote_client(orphan.node_id)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .remove_service(&orphan.container_name)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
-            )
-            .await?;
+        {
+            return Err(format!(
+                "member {} (status '{}') holds the name '{}' on node {}; the orphaned container \
+                 is kept until that member is gone",
+                holder.id, holder.status, orphan.container_name, orphan.node_id
+            ));
         }
+        super::cluster_members::within(
+            super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
+            "removing the orphaned container on its node",
+            async {
+                self.get_remote_client(orphan.node_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .remove_service(&orphan.container_name)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await?;
         orphaned_service_containers::Entity::delete_by_id(orphan.id)
             .exec(self.db.as_ref())
             .await
