@@ -127,6 +127,55 @@ domain:
 Self-hosted installs that turn nothing on keep exactly today's behaviour: the
 label under `localho.st`, nothing published.
 
+### D4 amendment — Up and Reachable are two statuses (2026-12-05)
+
+A reported install served its console over HTTPS on a port of its own and
+its apps on a host that only resolves locally. Every app was drawn Down
+while answering: the managed monitor took the scheme and listener for its
+probe from the visitor's address, and was sent to a TLS listener with no
+certificate for that host.
+
+**Up** says the app answers. **Reachable** says visitors can get to it
+(ADR 064 D3). Neither is derived from the other, and no surface merges them
+into one colour.
+
+- A managed monitor of an app this machine runs asks this machine's own
+  proxy: the local HTTP listener, the environment's generated host as
+  `Host`, signed with the probe credential, following only the proxy's own
+  marked redirect to the local TLS listener. Nothing about the probe is read
+  from the primary address or the console URL. The proxy lets a signed probe
+  past its HTTP to HTTPS redirect, since a certificate is a visitor's
+  concern. DNS, the console URL, certificates and CDNs cannot make a managed
+  monitor Down. This replaces "the uptime monitor" in the list of surfaces
+  that use the primary address, and the two paragraphs below about a managed
+  monitor probing a broken way in.
+- A way in that was set up and broke is a **reachability** outage. It is
+  announced three ways, all read from what reachability last judged, never
+  by resolving a name per row:
+  - `GET /monitors-health/projects` carries `reachable` (state, how many of
+    how many, the reason) beside the uptime status;
+  - a row is written to `reachability_transitions` only when an address
+    changes between reachable and not reachable, kept 90 days (the newest
+    row of an address is always kept). A break counts once seen twice, 30
+    seconds apart. An address that was reachable and stops being so raises
+    one `address_unreachable` alarm per environment (the D5 episode rule),
+    closed when every such address is reachable again. An address already
+    broken when first observed raises none;
+  - a public status page counts it when the component says so:
+    `status_page_monitors.counts_unreachable`, on for managed monitors
+    already on a page at upgrade and for new ones, off when the operator
+    turns it off. It changes the component's current status only, not its
+    uptime history.
+- An address that only opens on this computer is not an outage. Lists say
+  "This computer only", and the Domains row is shown before any domain is
+  added.
+- One case keeps the earlier behaviour: an app whose containers run on a
+  worker and that has a public primary address is still asked at that
+  address, because the control plane cannot ask a worker's app through its
+  own proxy (ADR 096). It ends when the worker's runtime health is the Up
+  signal for such apps.
+- A monitor created by hand is unchanged, `no_address` included.
+
 ### D4. One primary address per environment
 
 Reachability (ADR 064 D3) names one **primary address** per environment: the
