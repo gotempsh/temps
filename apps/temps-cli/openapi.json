@@ -139325,13 +139325,13 @@
             }
           },
           {
-            "description": "Whether the worker listens on every endpoint it was given. A worker\nthat does not say so is not counted as serving them.",
+            "description": "The endpoint ports the worker listens on now, comma-separated. A\ncluster whose port is not listed is not served by this worker.",
             "in": "query",
-            "name": "all_listening",
+            "name": "listening",
             "required": false,
             "schema": {
               "type": [
-                "boolean",
+                "string",
                 "null"
               ]
             }
@@ -139347,6 +139347,9 @@
               }
             },
             "description": "Every cluster's endpoint port and current primary"
+          },
+          "400": {
+            "description": "A listening port is not a port number"
           },
           "401": {
             "description": "Missing or invalid node token"

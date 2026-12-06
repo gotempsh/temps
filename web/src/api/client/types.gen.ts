@@ -71905,15 +71905,19 @@ export type ListPrimaryEndpointsData = {
     };
     query?: {
         /**
-         * Whether the worker listens on every endpoint it was given. A worker
-         * that does not say so is not counted as serving them.
+         * The endpoint ports the worker listens on now, comma-separated. A
+         * cluster whose port is not listed is not served by this worker.
          */
-        all_listening?: boolean | null;
+        listening?: string | null;
     };
     url: '/internal/nodes/{node_id}/postgres/primary-endpoints';
 };
 
 export type ListPrimaryEndpointsErrors = {
+    /**
+     * A listening port is not a port number
+     */
+    400: unknown;
     /**
      * Missing or invalid node token
      */
