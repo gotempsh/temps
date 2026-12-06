@@ -555,6 +555,12 @@ impl CreatesInProgress {
     fn contains(&self, public_id: &str) -> bool {
         self.set().contains(public_id)
     }
+
+    /// The public ids being created right now, copied so the lock is not
+    /// held across a query.
+    fn snapshot(&self) -> Vec<String> {
+        self.set().iter().cloned().collect()
+    }
 }
 
 /// Holds a sandbox's create mark; see [`CreatesInProgress::begin`].

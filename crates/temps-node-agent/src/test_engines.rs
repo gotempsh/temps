@@ -249,13 +249,23 @@ impl NodeServiceRuntime for StubRuntime {
         &self,
         request: temps_service_protocol::PostgresClusterWalgBackupRequest,
         _docker: Arc<Docker>,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<temps_service_protocol::PostgresWalgBackupResult, NodeServiceError> {
         self.cluster_walg_backups
             .lock()
             .expect("cluster_walg_backups")
             .push(request);
         if let Some(hold) = &self.walg_backup_hold {
-            let _released = hold.acquire().await;
+            // A held backup also ends when it is cancelled, as the engine's
+            // does once it has stopped WAL-G in the member's container.
+            let _released = tokio::select! {
+                released = hold.acquire() => released,
+                _ = cancel.cancelled() => {
+                    return Ok(temps_service_protocol::PostgresWalgBackupResult::Failed {
+                        reason: "cancelled".to_string(),
+                    });
+                }
+            };
             return Ok(
                 temps_service_protocol::PostgresWalgBackupResult::Completed {
                     restarted: false,
