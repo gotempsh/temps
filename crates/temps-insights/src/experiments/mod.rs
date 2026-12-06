@@ -4,6 +4,7 @@
 //! Experiments with safety checks (ADR-126 D7, amending ADR-110 D2).
 
 pub mod exposure;
+pub mod flags;
 pub mod results;
 pub mod safety;
 pub mod service;
@@ -14,6 +15,7 @@ pub mod types;
 mod db_tests;
 
 pub use exposure::ExposureRecorder;
+pub use flags::ExperimentFlags;
 pub use safety::{spawn_safety_checker, SafetyChecker};
 pub use service::ExperimentService;
 pub use types::*;

@@ -18,6 +18,10 @@ pub enum ExperimentStatus {
     Draft,
     /// Exposures are recorded and safety is checked every five minutes.
     Running,
+    /// Being stopped: the flag's original rules are recorded, then
+    /// replaced. A stop that failed part way stays here, and stopping again
+    /// resumes it.
+    Stopping,
     /// Ended early, by hand or by an automatic stop.
     Stopped,
     /// Ran for its planned days.
@@ -29,6 +33,7 @@ impl ExperimentStatus {
         match self {
             Self::Draft => "draft",
             Self::Running => "running",
+            Self::Stopping => "stopping",
             Self::Stopped => "stopped",
             Self::Completed => "completed",
         }
@@ -38,6 +43,7 @@ impl ExperimentStatus {
         match value {
             "draft" => Some(Self::Draft),
             "running" => Some(Self::Running),
+            "stopping" => Some(Self::Stopping),
             "stopped" => Some(Self::Stopped),
             "completed" => Some(Self::Completed),
             _ => None,

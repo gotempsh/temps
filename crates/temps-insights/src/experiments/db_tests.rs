@@ -463,3 +463,273 @@ async fn a_definition_must_name_what_the_project_has() {
         format!("Project {} not found", project_id + 10_000)
     );
 }
+
+/// The flag service, but `set_environment_value` fails while `fail` is set:
+/// a stop that empties an environment's rules and then cannot set its value.
+struct FailingFlags {
+    inner: Arc<FlagService>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl super::flags::ExperimentFlags for FailingFlags {
+    async fn get(
+        &self,
+        project_id: i32,
+        key: &str,
+    ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
+    {
+        self.inner.get(project_id, key).await
+    }
+
+    async fn update(
+        &self,
+        project_id: i32,
+        key: &str,
+        request: temps_flags::services::flag_service::UpdateFlag,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
+    }
+
+    async fn set_rules(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: SetRules,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_rules(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn set_environment_value(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: temps_flags::services::flag_service::SetEnvironmentValue,
+    ) -> Result<(), temps_flags::FlagError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(temps_flags::FlagError::NotFound {
+                project_id,
+                key: format!("{key} (injected failure)"),
+            });
+        }
+        super::flags::ExperimentFlags::set_environment_value(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+}
+
+/// A running experiment on a flag with a 50/50 split rule in one
+/// environment, through `flags`.
+async fn running_experiment(
+    db: &Arc<DatabaseConnection>,
+    slug: &str,
+    flags: Arc<dyn super::flags::ExperimentFlags>,
+) -> (i32, i32, Arc<ExperimentService>, Vec<FlagRule>) {
+    let (project_id, environment_id) = create_project(db.as_ref(), slug).await;
+    let real = FlagService::new(db.clone());
+    let variant = |key: &str| FlagVariant {
+        key: key.into(),
+        value: serde_json::json!(key),
+        description: None,
+    };
+    real.create(
+        project_id,
+        CreateFlag {
+            key: "checkout-button".into(),
+            value_type: FlagValueType::String,
+            default_value: serde_json::json!("control"),
+            description: None,
+            client_visible: true,
+            variants: vec![variant("control"), variant("test")],
+            exposure_sample_rate: 0.1,
+        },
+    )
+    .await
+    .expect("flag");
+    let split = vec![FlagRule {
+        description: None,
+        conditions: vec![],
+        rollout_percentage: None,
+        serve: RuleServe::Split {
+            split: vec![
+                VariantWeight {
+                    variant: "control".into(),
+                    weight: 50,
+                },
+                VariantWeight {
+                    variant: "test".into(),
+                    weight: 50,
+                },
+            ],
+        },
+    }];
+    real.set_rules(
+        project_id,
+        "checkout-button",
+        environment_id,
+        SetRules {
+            rules: split.clone(),
+            expected_updated_at: None,
+        },
+    )
+    .await
+    .expect("rules");
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    let goal = goals
+        .create(
+            project_id,
+            AnalyticsGoalInput {
+                name: "Signup".into(),
+                kind: AnalyticsGoalKind::Event,
+                event_name: Some("signup".into()),
+                event_filter: vec![],
+                page_path: None,
+                revenue_property: None,
+                revenue_currency: None,
+            },
+        )
+        .await
+        .expect("goal")
+        .id;
+    let (recorder, _receiver) = ExposureRecorder::new();
+    let service = Arc::new(ExperimentService::new(
+        db.clone(),
+        flags,
+        goals,
+        Arc::new(FunnelService::new(db.clone())),
+        Arc::new(recorder),
+        StorageProfile::postgres_only(),
+    ));
+    let now = Utc::now();
+    let draft = service
+        .create(
+            project_id,
+            CreateExperimentRequest {
+                name: "Checkout button".into(),
+                hypothesis: None,
+                flag_key: "checkout-button".into(),
+                control_variant: "control".into(),
+                variants: None,
+                primary_goal_id: Some(goal),
+                primary_funnel_id: None,
+                secondary_goal_ids: None,
+                exposure_sample_rate: Some(0.5),
+                planned_days: Some(7),
+            },
+            None,
+            now - Duration::hours(2),
+        )
+        .await
+        .expect("create");
+    service
+        .start(project_id, draft.id, now - Duration::hours(1))
+        .await
+        .expect("start");
+    (project_id, draft.id, service, split)
+}
+
+#[tokio::test]
+async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let failing = Arc::new(FailingFlags {
+        inner: real.clone(),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let (project_id, experiment_id, service, split) =
+        running_experiment(&db, "stop-retry", failing.clone()).await;
+    let now = Utc::now();
+    let stop = || {
+        service.end(
+            project_id,
+            experiment_id,
+            ExperimentStatus::Stopped,
+            Some("Error rate up".into()),
+            true,
+            now,
+        )
+    };
+
+    // The rules are emptied, then setting the value fails.
+    stop().await.expect_err("injected failure");
+    let midway = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(midway.status, ExperimentStatus::Stopping);
+    assert_eq!(midway.replaced_rules.len(), 1, "recorded before the change");
+    assert_eq!(midway.replaced_rules[0].rules, split);
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(parse_rules(&flag.environments[0]), Some(vec![]));
+
+    // The retry sees emptied rules but keeps the recorded originals.
+    failing
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let stopped = stop().await.expect("retry");
+    assert_eq!(stopped.status, ExperimentStatus::Stopped);
+    assert_eq!(stopped.replaced_rules.len(), 1);
+    assert_eq!(stopped.replaced_rules[0].rules, split);
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(
+        flag.environments[0].value,
+        Some(serde_json::json!("control"))
+    );
+    assert_eq!(flag.flag.exposure_sample_rate, 0.1, "rate restored");
+}
+
+#[tokio::test]
+async fn two_concurrent_stops_leave_one_winner_and_the_originals_intact() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let (project_id, experiment_id, service, split) =
+        running_experiment(&db, "stop-race", real.clone()).await;
+    let now = Utc::now();
+    let stop = |control: bool| {
+        service.end(
+            project_id,
+            experiment_id,
+            ExperimentStatus::Stopped,
+            Some("Stop".into()),
+            control,
+            now,
+        )
+    };
+    let (first, second) = tokio::join!(stop(true), stop(true));
+    let outcomes = [first.is_ok(), second.is_ok()];
+    assert_eq!(
+        outcomes.iter().filter(|ok| **ok).count(),
+        1,
+        "exactly one stop wins: {first:?} / {second:?}"
+    );
+    let loser = if first.is_ok() { second } else { first };
+    assert!(matches!(
+        loser,
+        Err(crate::error::InsightsError::Conflict { .. })
+    ));
+    let stopped = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(stopped.status, ExperimentStatus::Stopped);
+    assert_eq!(stopped.replaced_rules.len(), 1);
+    assert_eq!(stopped.replaced_rules[0].rules, split);
+    // A stop after the end is a conflict and changes nothing.
+    stop(true).await.expect_err("already stopped");
+    let again = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(again.replaced_rules[0].rules, split);
+}

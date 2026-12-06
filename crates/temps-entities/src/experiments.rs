@@ -17,7 +17,7 @@ pub struct Model {
     pub flag_id: i32,
     pub name: String,
     pub hypothesis: Option<String>,
-    /// `draft`, `running`, `stopped` or `completed`.
+    /// `draft`, `running`, `stopping`, `stopped` or `completed`.
     pub status: String,
     pub control_variant: String,
     /// Variant keys compared, the control among them.
@@ -37,6 +37,9 @@ pub struct Model {
     /// What an automatic stop replaced, per environment, to restore by hand.
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub replaced_rules: Option<Json>,
+    /// When a stop claimed the experiment; `None` once it ended, or when a
+    /// stop failed part way and released it for a retry.
+    pub stop_claimed_at: Option<DBDateTime>,
     /// When a safety breach was last notified, so it is notified once.
     pub breach_notified_at: Option<DBDateTime>,
     pub created_by: Option<i32>,

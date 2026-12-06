@@ -23,10 +23,11 @@ use temps_entities::{experiments, feature_flags, funnels};
 use temps_flags::services::flag_service::{
     parse_rules, parse_variants, SetEnvironmentValue, SetRules, UpdateFlag,
 };
-use temps_flags::{FlagError, FlagService};
+use temps_flags::FlagError;
 use tracing::{info, warn};
 
 use super::exposure::ExposureRecorder;
+use super::flags::ExperimentFlags;
 use super::types::*;
 use crate::common::{normalize_page, statement, Binds, StorageProfile};
 use crate::error::InsightsError;
@@ -37,10 +38,13 @@ pub const DEFAULT_PLANNED_DAYS: i32 = 14;
 pub const MAX_PLANNED_DAYS: i32 = 90;
 const MAX_NAME_LEN: usize = 200;
 const MAX_TEXT_LEN: usize = 2_000;
+/// How long a stop holds its claim before another may take it over, for a
+/// process that died mid-stop.
+const STOP_CLAIM_SECS: i64 = 300;
 
 pub struct ExperimentService {
     pub(super) db: Arc<DatabaseConnection>,
-    pub(super) flags: Arc<FlagService>,
+    pub(super) flags: Arc<dyn ExperimentFlags>,
     pub(super) goals: Arc<AnalyticsGoalService>,
     pub(super) funnels: Arc<temps_analytics_funnels::services::FunnelService>,
     pub(super) recorder: Arc<ExposureRecorder>,
@@ -218,7 +222,7 @@ pub fn to_response(model: experiments::Model, flag_key: String) -> ExperimentRes
 impl ExperimentService {
     pub fn new(
         db: Arc<DatabaseConnection>,
-        flags: Arc<FlagService>,
+        flags: Arc<dyn ExperimentFlags>,
         goals: Arc<AnalyticsGoalService>,
         funnels: Arc<temps_analytics_funnels::services::FunnelService>,
         recorder: Arc<ExposureRecorder>,
@@ -626,15 +630,18 @@ impl ExperimentService {
         self.get(project_id, experiment_id).await
     }
 
-    /// Make the flag serve the control in every environment, keeping what
-    /// was replaced on the experiment. Environments already replaced (by an
-    /// earlier attempt that failed part way) are skipped.
+    /// Make the flag serve the control in every environment. Each
+    /// environment's original rules and value are recorded on the
+    /// experiment *before* it is changed, and a recorded original is never
+    /// overwritten, so a stop that fails part way and is retried keeps the
+    /// true originals. Changing an environment again is harmless, so a
+    /// retry re-applies every environment.
     async fn serve_control(
         &self,
         project_id: i32,
         model: &experiments::Model,
         flag_key: &str,
-    ) -> Result<Vec<ReplacedEnvironment>, InsightsError> {
+    ) -> Result<(), InsightsError> {
         let flag = self
             .flags
             .get(project_id, flag_key)
@@ -652,77 +659,181 @@ impl ExperimentService {
                     ),
                 )
             })?;
-        let mut replaced_rules = replaced(model);
-        let done: HashSet<i32> = replaced_rules.iter().map(|r| r.environment_id).collect();
-        for environment in flag
-            .environments
-            .iter()
-            .filter(|e| !done.contains(&e.environment_id))
-        {
-            let entry = ReplacedEnvironment {
-                environment_id: environment.environment_id,
-                rules: parse_rules(environment).unwrap_or_default(),
-                value_json: environment.value.as_ref().map(|v| v.to_string()),
-            };
-            let outcome = async {
-                self.flags
-                    .set_rules(
-                        project_id,
-                        flag_key,
-                        environment.environment_id,
-                        SetRules {
-                            rules: Vec::new(),
-                            expected_updated_at: Some(environment.updated_at),
-                        },
-                    )
-                    .await?;
-                self.flags
-                    .set_environment_value(
-                        project_id,
-                        flag_key,
-                        environment.environment_id,
-                        SetEnvironmentValue {
-                            value: Some(Some(control.value.clone())),
-                            enabled: None,
-                        },
-                    )
-                    .await
-            }
-            .await;
-            if let Err(e) = outcome {
-                // Keep what was already replaced, so a retry does not record
-                // the emptied rules as the originals.
-                self.save_replaced(project_id, model.id, &replaced_rules)
-                    .await?;
-                return Err(flag_error(project_id, e));
-            }
-            replaced_rules.push(entry);
+        for environment in &flag.environments {
+            self.record_original(
+                project_id,
+                model.id,
+                &ReplacedEnvironment {
+                    environment_id: environment.environment_id,
+                    rules: parse_rules(environment).unwrap_or_default(),
+                    value_json: environment.value.as_ref().map(|v| v.to_string()),
+                },
+            )
+            .await?;
+            self.flags
+                .set_rules(
+                    project_id,
+                    flag_key,
+                    environment.environment_id,
+                    SetRules {
+                        rules: Vec::new(),
+                        expected_updated_at: Some(environment.updated_at),
+                    },
+                )
+                .await
+                .map_err(|e| flag_error(project_id, e))?;
+            self.flags
+                .set_environment_value(
+                    project_id,
+                    flag_key,
+                    environment.environment_id,
+                    SetEnvironmentValue {
+                        value: Some(Some(control.value.clone())),
+                        enabled: None,
+                    },
+                )
+                .await
+                .map_err(|e| flag_error(project_id, e))?;
         }
-        Ok(replaced_rules)
+        Ok(())
     }
 
-    async fn save_replaced(
+    /// Append an environment's originals unless that environment is
+    /// already recorded: append-only, so nothing recorded is ever lost.
+    async fn record_original(
         &self,
         project_id: i32,
         experiment_id: i32,
-        replaced_rules: &[ReplacedEnvironment],
+        original: &ReplacedEnvironment,
     ) -> Result<(), InsightsError> {
-        let value = serde_json::to_value(replaced_rules).map_err(|e| {
+        let value = serde_json::to_value(original).map_err(|e| {
             InsightsError::validation(project_id, format!("encode replaced rules: {e}"))
         })?;
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE experiments SET replaced_rules = {} WHERE id = {}",
-            b.push(value),
-            b.push(experiment_id)
+            "UPDATE experiments \
+             SET replaced_rules = COALESCE(replaced_rules, '[]'::jsonb) || jsonb_build_array({value}::jsonb) \
+             WHERE id = {id} AND status = 'stopping' AND NOT EXISTS ( \
+                 SELECT 1 FROM jsonb_array_elements(COALESCE(replaced_rules, '[]'::jsonb)) r \
+                 WHERE (r ->> 'environment_id')::int = {environment})",
+            value = b.push(value),
+            id = b.push(experiment_id),
+            environment = b.push(original.environment_id),
         );
         self.db
             .execute(statement(sql, b))
             .await
             .map_err(InsightsError::db(
                 project_id,
-                format!("record rules replaced by experiment {experiment_id}"),
+                format!(
+                    "record the rules of environment {} replaced by experiment {experiment_id}",
+                    original.environment_id
+                ),
             ))?;
+        Ok(())
+    }
+
+    /// Move a running experiment (or one whose earlier stop failed or whose
+    /// stopper died) to `stopping`. Only one stop holds the claim.
+    async fn claim_stop(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        now: DateTime<Utc>,
+    ) -> Result<(), InsightsError> {
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET status = 'stopping', stop_claimed_at = {now}, updated_at = {now} \
+             WHERE id = {id} AND project_id = {p} AND (status = 'running' OR ( \
+                 status = 'stopping' AND (stop_claimed_at IS NULL OR stop_claimed_at < {stale})))",
+            now = b.push(now),
+            id = b.push(experiment_id),
+            p = b.push(project_id),
+            stale = b.push(now - Duration::seconds(STOP_CLAIM_SECS)),
+        );
+        let result = self
+            .db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("claim experiment {experiment_id} to stop it"),
+            ))?;
+        if result.rows_affected() == 0 {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} is already being stopped by another request, or is \
+                     no longer running"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Let the next stop resume a stop that failed.
+    async fn release_stop(&self, project_id: i32, experiment_id: i32) {
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET stop_claimed_at = NULL WHERE id = {} AND status = 'stopping'",
+            b.push(experiment_id)
+        );
+        if let Err(e) = self.db.execute(statement(sql, b)).await {
+            warn!(
+                project_id,
+                experiment_id,
+                error = %e,
+                "Failed to release a failed stop; it can be retried after five minutes"
+            );
+        }
+    }
+
+    /// The part of a stop done under the claim.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one call site, each argument is the stop's own"
+    )]
+    async fn finish_stop(
+        &self,
+        project_id: i32,
+        model: &experiments::Model,
+        flag_key: &str,
+        outcome: ExperimentStatus,
+        reason: Option<String>,
+        serve_control: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), InsightsError> {
+        // A stop that already began serving the control finishes doing so,
+        // so no environment is left half switched.
+        if serve_control || !replaced(model).is_empty() {
+            self.serve_control(project_id, model, flag_key).await?;
+        }
+        self.restore_rate(project_id, model, flag_key).await;
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET status = {status}, stopped_at = {now}, stop_reason = {reason}, \
+                 stop_claimed_at = NULL, updated_at = {now} \
+             WHERE id = {id} AND project_id = {p} AND status = 'stopping'",
+            status = b.push(outcome.as_str()),
+            now = b.push(now),
+            reason = b.push(reason),
+            id = b.push(model.id),
+            p = b.push(project_id),
+        );
+        let result = self
+            .db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("end experiment {}", model.id),
+            ))?;
+        if result.rows_affected() == 0 {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!("experiment {} changed while it was being stopped", model.id),
+            });
+        }
         Ok(())
     }
 
@@ -754,6 +865,13 @@ impl ExperimentService {
     }
 
     /// End a running experiment as `stopped` (early) or `completed`.
+    ///
+    /// The experiment is claimed first (`stopping`), so a concurrent stop
+    /// gets a conflict instead of racing. With `serve_control`, or when an
+    /// earlier stop already began serving the control, every environment
+    /// is switched to the control after its originals are recorded. If
+    /// anything fails, the experiment stays `stopping` with its claim
+    /// released, and stopping it again resumes.
     pub async fn end(
         &self,
         project_id: i32,
@@ -764,7 +882,9 @@ impl ExperimentService {
         now: DateTime<Utc>,
     ) -> Result<ExperimentResponse, InsightsError> {
         let (model, flag_key) = self.load(project_id, experiment_id).await?;
-        if model.status != ExperimentStatus::Running.as_str() {
+        if model.status != ExperimentStatus::Running.as_str()
+            && model.status != ExperimentStatus::Stopping.as_str()
+        {
             return Err(InsightsError::Conflict {
                 project_id,
                 message: format!(
@@ -781,39 +901,22 @@ impl ExperimentService {
                 ));
             }
         }
-        let replaced_rules = if serve_control {
-            Some(self.serve_control(project_id, &model, &flag_key).await?)
-        } else {
-            None
-        };
-        self.restore_rate(project_id, &model, &flag_key).await;
-        let mut b = Binds::default();
-        let replaced_sql = match &replaced_rules {
-            Some(rules) => {
-                let value = serde_json::to_value(rules).map_err(|e| {
-                    InsightsError::validation(project_id, format!("encode replaced rules: {e}"))
-                })?;
-                b.push(value)
-            }
-            None => "replaced_rules".to_string(),
-        };
-        let sql = format!(
-            "UPDATE experiments SET status = {status}, stopped_at = {now}, stop_reason = {reason}, \
-                 replaced_rules = {replaced_sql}, updated_at = {now} \
-             WHERE id = {id} AND project_id = {p} AND status = 'running'",
-            status = b.push(outcome.as_str()),
-            now = b.push(now),
-            reason = b.push(reason.clone()),
-            id = b.push(experiment_id),
-            p = b.push(project_id),
-        );
-        self.db
-            .execute(statement(sql, b))
-            .await
-            .map_err(InsightsError::db(
+        self.claim_stop(project_id, experiment_id, now).await?;
+        let finished = self
+            .finish_stop(
                 project_id,
-                format!("end experiment {experiment_id}"),
-            ))?;
+                &model,
+                &flag_key,
+                outcome,
+                reason,
+                serve_control,
+                now,
+            )
+            .await;
+        if finished.is_err() {
+            self.release_stop(project_id, experiment_id).await;
+        }
+        finished?;
         self.refresh_running().await;
         info!(
             project_id,
@@ -832,10 +935,15 @@ impl ExperimentService {
         experiment_id: i32,
     ) -> Result<ExperimentResponse, InsightsError> {
         let (model, flag_key) = self.load(project_id, experiment_id).await?;
-        if model.status == ExperimentStatus::Running.as_str() {
+        if model.status == ExperimentStatus::Running.as_str()
+            || model.status == ExperimentStatus::Stopping.as_str()
+        {
             return Err(InsightsError::Conflict {
                 project_id,
-                message: format!("experiment {experiment_id} is running; stop it first"),
+                message: format!(
+                    "experiment {experiment_id} is {}; stop it first",
+                    model.status
+                ),
             });
         }
         experiments::Entity::delete_by_id(experiment_id)
