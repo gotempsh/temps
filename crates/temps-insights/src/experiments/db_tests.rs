@@ -484,6 +484,8 @@ struct FailingFlags {
     /// Reading the flag fails too: a stop that fails before it records or
     /// changes anything.
     fail_get: std::sync::atomic::AtomicBool,
+    /// Updating the flag (its exposure rate) fails too.
+    fail_update: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -509,6 +511,12 @@ impl super::flags::ExperimentFlags for FailingFlags {
         key: &str,
         request: temps_flags::services::flag_service::UpdateFlag,
     ) -> Result<(), temps_flags::FlagError> {
+        if self.fail_update.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(temps_flags::FlagError::NotFound {
+                project_id,
+                key: format!("{key} (injected failure)"),
+            });
+        }
         super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
     }
 
@@ -674,6 +682,7 @@ async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
         inner: real.clone(),
         fail: std::sync::atomic::AtomicBool::new(true),
         fail_get: std::sync::atomic::AtomicBool::new(false),
+        fail_update: std::sync::atomic::AtomicBool::new(false),
     });
     let (project_id, experiment_id, service, split) =
         running_experiment(&db, "stop-retry", failing.clone()).await;
@@ -1040,6 +1049,7 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
         inner: real.clone(),
         fail: std::sync::atomic::AtomicBool::new(false),
         fail_get: std::sync::atomic::AtomicBool::new(false),
+        fail_update: std::sync::atomic::AtomicBool::new(false),
     });
     let (project_id, experiment_id, service, _) =
         running_experiment(&db, "stop-resume", failing.clone()).await;
@@ -1092,4 +1102,199 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
         Some(serde_json::json!("control"))
     );
     assert_eq!(parse_rules(&flag.environments[0]), Some(vec![]));
+}
+
+#[tokio::test]
+async fn a_stop_whose_rate_restore_fails_stays_pending_and_is_retried() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let failing = Arc::new(FailingFlags {
+        inner: real.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        fail_get: std::sync::atomic::AtomicBool::new(false),
+        fail_update: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (project_id, experiment_id, service, _) =
+        running_experiment(&db, "stop-restore-rate", failing.clone()).await;
+    let raised = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(raised.flag.exposure_sample_rate, 0.5, "the start raised it");
+
+    failing
+        .fail_update
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stop = || {
+        service.end(
+            project_id,
+            experiment_id,
+            ExperimentStatus::Stopped,
+            Some("Stop".into()),
+            false,
+            Utc::now(),
+        )
+    };
+    stop().await.expect_err("the rate could not be restored");
+    let pending = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(pending.status, ExperimentStatus::Stopping);
+
+    failing
+        .fail_update
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let stopped = stop().await.expect("retry");
+    assert_eq!(stopped.status, ExperimentStatus::Stopped);
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(flag.flag.exposure_sample_rate, 0.1, "rate restored");
+}
+
+/// The flag service, but raising the exposure rate first tries to stop the
+/// experiment, as a stop arriving from another request mid-start would.
+struct StopDuringRaise {
+    inner: Arc<FlagService>,
+    service: std::sync::OnceLock<Arc<ExperimentService>>,
+    experiment: std::sync::atomic::AtomicI32,
+    stop_result: std::sync::Mutex<Option<Result<(), String>>>,
+}
+
+#[async_trait]
+impl super::flags::ExperimentFlags for StopDuringRaise {
+    async fn get(
+        &self,
+        project_id: i32,
+        key: &str,
+    ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
+    {
+        self.inner.get(project_id, key).await
+    }
+
+    async fn update(
+        &self,
+        project_id: i32,
+        key: &str,
+        request: temps_flags::services::flag_service::UpdateFlag,
+    ) -> Result<(), temps_flags::FlagError> {
+        let id = self.experiment.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if id != 0 {
+            if let Some(service) = self.service.get() {
+                let stopped = service
+                    .end(
+                        project_id,
+                        id,
+                        ExperimentStatus::Stopped,
+                        Some("Stopped mid-start".into()),
+                        false,
+                        Utc::now(),
+                    )
+                    .await;
+                *self.stop_result.lock().unwrap() =
+                    Some(stopped.map(|_| ()).map_err(|e| e.to_string()));
+            }
+        }
+        super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
+    }
+
+    async fn set_rules(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: SetRules,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_rules(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn set_environment_value(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: temps_flags::services::flag_service::SetEnvironmentValue,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_environment_value(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_a_start_never_leaves_a_stopped_experiment_with_a_raised_rate() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let flags = Arc::new(StopDuringRaise {
+        inner: real.clone(),
+        service: std::sync::OnceLock::new(),
+        experiment: std::sync::atomic::AtomicI32::new(0),
+        stop_result: std::sync::Mutex::new(None),
+    });
+    let (project_id, id, service, _) =
+        running_experiment(&db, "stop-mid-start", flags.clone()).await;
+    let _ = flags.service.set(service.clone());
+    // Back to a draft on a flag at its own rate, then started again.
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+         previous_exposure_sample_rate = NULL WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .expect("draft");
+    super::flags::ExperimentFlags::update(
+        real.as_ref(),
+        project_id,
+        "checkout-button",
+        temps_flags::services::flag_service::UpdateFlag {
+            exposure_sample_rate: Some(0.1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rate back");
+    flags
+        .experiment
+        .store(id, std::sync::atomic::Ordering::SeqCst);
+
+    let started = service.start(project_id, id, Utc::now()).await;
+    let stop = flags
+        .stop_result
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a stop was tried");
+    let rate = real
+        .get(project_id, "checkout-button")
+        .await
+        .unwrap()
+        .flag
+        .exposure_sample_rate;
+    let status = service.get(project_id, id).await.unwrap().status;
+    // Whichever wins, the flag's rate matches the experiment's state.
+    if status == ExperimentStatus::Running {
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(rate, 0.5);
+        assert!(
+            stop.is_err(),
+            "the stop saw a draft it cannot stop: {stop:?}"
+        );
+    } else {
+        assert_eq!(
+            rate, 0.1,
+            "a {status:?} experiment left its flag at the raised rate (stop: {stop:?})"
+        );
+    }
 }
