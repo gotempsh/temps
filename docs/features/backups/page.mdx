@@ -118,7 +118,8 @@ Without `--yes` and all of the flags above, `schedules create` asks for the miss
 **Frequency:**
 - Any cron expression whose runs are **at least one hour apart**. A more frequent schedule is rejected with `Backup schedule must be at least 1 hour apart`.
 - The expression has six fields with **seconds first** (`0 0 2 * * *` is 02:00 UTC daily). A standard five-field expression (`0 2 * * *`) is rejected with what to send instead.
-- On a standalone managed PostgreSQL whose WAL archiving is off, the first scheduled backup turns archiving on. That recreates the database container, a short restart that a schedule does not ask you to confirm (a manual backup does). From then on the service can be recovered to a point in time. To control when that restart happens, run one manual backup first.
+- On a standalone managed PostgreSQL backed up with WAL-G (its image includes `wal-g`) whose WAL archiving is off, the first scheduled backup turns archiving on. That recreates the database container, a short restart that a schedule does not ask you to confirm (a manual backup does). From then on the service can be recovered to a point in time. To control when that restart happens, run one manual backup first.
+- A PostgreSQL service whose image has no `wal-g` is backed up with `pg_dump`: a schedule never restarts it or turns archiving on, and its backups restore to the time each one was taken, not to any point in between.
 - A schedule never turns archiving on for an HA PostgreSQL cluster: a cluster has base backups only and no point-in-time recovery.
 
 **Targets:**
