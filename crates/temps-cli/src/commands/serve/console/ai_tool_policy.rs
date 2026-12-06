@@ -32,6 +32,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "CSV exports stream up to a million raw rows of visitor-written text and custom properties for people to download, not a typed answer an assistant can read (ADR-126 D10); the typed analytics reads answer the same questions",
+        &["export_events_csv", "export_breakdown_csv", "export_funnel_csv"],
+    ),
+    (
         "live sandbox service grants require direct operator consent; assistants cannot approve their own access",
         &["approve_service_grant"],
     ),
