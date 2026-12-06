@@ -5,7 +5,7 @@
 //! ("Fixes SLUG-12").
 //!
 //! The number is allocated per project by a database trigger when a group
-//! is inserted (migration `m20261206_000001_error_group_short_ids`); this
+//! is inserted (migration `m20261207_000001_error_group_short_ids`); this
 //! module formats it with the project slug, parses it back, and finds the
 //! references a commit message makes.
 

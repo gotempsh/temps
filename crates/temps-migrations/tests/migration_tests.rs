@@ -12197,7 +12197,7 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000001_error_group_short_ids";
+    let target = "m20261207_000001_error_group_short_ids";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
 
@@ -12342,7 +12342,7 @@ async fn test_error_release_order_backfills_semver_and_compares_releases() -> an
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000003_error_release_order";
+    let target = "m20261207_000003_error_release_order";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
 
@@ -12523,7 +12523,7 @@ async fn test_performance_detection_thresholds_default_and_are_checked() -> anyh
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000004_performance_detection_thresholds";
+    let target = "m20261207_000004_performance_detection_thresholds";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
 
@@ -12628,7 +12628,7 @@ async fn test_dsn_forwarding_column_is_added_and_removed() -> anyhow::Result<()>
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000005_dsn_forwarding";
+    let target = "m20261207_000005_dsn_forwarding";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
     let column = || {
@@ -12688,7 +12688,7 @@ async fn test_error_issue_automation_columns_default_off_and_are_checked() -> an
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000006_error_issue_automation";
+    let target = "m20261207_000006_error_issue_automation";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
 
@@ -12809,7 +12809,7 @@ async fn test_proguard_mappings_table_is_unique_per_project_and_uuid() -> anyhow
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000007_proguard_mappings";
+    let target = "m20261207_000007_proguard_mappings";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
     let project: i32 = db
@@ -12899,7 +12899,7 @@ async fn test_error_issue_claims_allow_one_claim_per_group() -> anyhow::Result<(
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261206_000008_error_issue_claims";
+    let target = "m20261207_000008_error_issue_claims";
     let steps = steps_back_to(target);
     Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
     let project: i32 = db
@@ -13168,8 +13168,9 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     )
     .await?;
 
-    // Down.
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    // Down. Only the target is applied on top, so it is one step back,
+    // however many migrations are registered after it.
+    Migrator::down(&db, Some(1)).await?;
     assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
     assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
 
