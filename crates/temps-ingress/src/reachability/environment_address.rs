@@ -233,6 +233,7 @@ impl EnvironmentAddressService {
                     environment_id,
                     environment_name: scope.environment.name.clone(),
                     deployment_id: scope.environment.current_deployment_id,
+                    deployed: gathered.deployed,
                 },
                 &addresses,
             )

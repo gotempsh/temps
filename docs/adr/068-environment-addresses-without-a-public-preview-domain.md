@@ -160,7 +160,11 @@ into one colour.
     seconds apart. An address that was reachable and stops being so raises
     one `address_unreachable` alarm per environment (the D5 episode rule),
     closed when every such address is reachable again. An address already
-    broken when first observed raises none;
+    broken when first observed raises none. An address that was recorded as
+    reachable had a way in: a generated host whose DNS record goes away is
+    a break, not an address to forget. The alarm follows the recorded
+    state, so one that failed to open, was held back by the alarm cooldown
+    or was lost to a restart is set right by the next judgment;
   - a public status page counts it when the component says so:
     `status_page_monitors.counts_unreachable`, on for managed monitors
     already on a page at upgrade and for new ones, off when the operator

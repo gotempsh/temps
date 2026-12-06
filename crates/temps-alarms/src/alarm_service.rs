@@ -1009,6 +1009,29 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// Whether a firing or acknowledged alarm of `alarm_type` is open about
+    /// one environment, whichever deployment it names: so a condition that
+    /// lasts is raised once, not again after a restart or a retry.
+    pub async fn has_open_environment_alarm(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<bool, AlarmError> {
+        use sea_orm::PaginatorTrait;
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .count(self.db.as_ref())
+            .await?;
+        Ok(open > 0)
+    }
+
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
     /// no project, when there is one: for instance-wide conditions a monitor
     /// raises once and reads back, not on every pass.
@@ -3778,6 +3801,73 @@ mod tests {
         assert!(sql.contains("\"9\""), "{sql}");
         assert!(sql.contains("dns_sync_stale"), "{sql}");
         assert!(sql.contains("acknowledged"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn an_open_environment_alarm_is_found_for_that_environment_whatever_the_deployment() {
+        let count = |open: i64| {
+            [[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(open)),
+            }]]
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(count(1))
+                .append_query_results(count(0))
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        assert!(service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect("an open alarm is found"));
+        assert!(!service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect("none is open"));
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let select = &log[0].statements()[0].sql;
+        for expected in [
+            r#""project_id" = "#,
+            r#""environment_id" = "#,
+            r#""alarm_type" = "#,
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."deployment_id" ="#),
+            "any deployment of the environment: {select}"
+        );
+        let sql = format!("{log:?}");
+        assert!(sql.contains("address_unreachable"), "{sql}");
+        assert!(
+            sql.contains("acknowledged"),
+            "an acknowledged alarm is still open: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_environment_alarm_lookup_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let service = AlarmService::new(
+            Arc::new(db),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let error = service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
     }
 
     #[tokio::test]
