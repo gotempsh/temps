@@ -188560,7 +188560,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions (requires analytics:read)"
+            "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
           "500": {
             "description": "Internal server error"

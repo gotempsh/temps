@@ -101143,7 +101143,7 @@ export type ListAiCostByCustomerErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions (requires analytics:read)
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
      */
     403: unknown;
     /**
