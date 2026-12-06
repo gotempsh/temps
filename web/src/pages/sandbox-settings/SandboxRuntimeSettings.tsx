@@ -579,7 +579,9 @@ export function SandboxRuntimeSettings() {
               the per-user cap counts a user&apos;s sandboxes that are not
               destroyed; workspace-owned sandboxes and autofix runs are exempt.
               Ephemeral sandboxes stopped for longer than the retention are
-              destroyed with their files; 0 keeps them. Workspace sandboxes, AI
+              destroyed with their files; 0 keeps them. One paused before its
+              idle deadline also waits until that deadline is as old as the
+              retention, so it can stay longer. Workspace sandboxes, AI
               application workspaces and sandboxes of agent runs are never
               destroyed by it.
             </p>

@@ -65,6 +65,9 @@ test('settings already in the cache fill the form on the first render', () => {
   expect(html).toContain('Default: 2 cores (host has 2) · Max: 2 cores')
   expect(html).toContain('Default: 1024 MB (host has 2048) · Max: 2048 MB')
   expect(html).toContain('acme/global-config')
+  // Retention also waits for an idle deadline still ahead of a pause.
+  expect(html).toContain('paused before its')
+  expect(html).toContain('idle deadline also waits')
 })
 
 function settingsTree(client: QueryClient) {
