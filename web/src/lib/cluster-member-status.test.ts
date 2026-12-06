@@ -532,7 +532,7 @@ test('removing a member keeps two data members, or one when its node is lost', (
     { id: 4, status: 'offline' },
     { id: 5, status: 'active' },
   ]
-  const lost = onNode(1, 4)
+  const lost = onNode(1, 4, 'unreachable')
   const live = onNode(2, 5)
   const monitorMember = {
     id: 3,
@@ -603,7 +603,7 @@ test('a report a failed refresh left in place confirms no replacement', () => {
     { id: 4, status: 'offline' },
     { id: 5, status: 'active' },
   ]
-  const lost = onNode(1, 4)
+  const lost = onNode(1, 4, 'unreachable')
   const pair = [lost, onNode(2, 5)]
   const promoted = report([
     nodeHealth('postgres-orders-1', {
@@ -646,7 +646,7 @@ test('a lost member keeps the usual floor until another member is confirmed as t
     { id: 4, status: 'offline' },
     { id: 5, status: 'active' },
   ]
-  const lost = onNode(1, 4)
+  const lost = onNode(1, 4, 'unreachable')
   const pair = [lost, onNode(2, 5)]
   const stale = nodeHealth('postgres-orders-1', {
     reported_state: 'primary',
@@ -683,7 +683,7 @@ test('a member the monitor counts out may go, and never counts for another', () 
     { id: 5, status: 'active' },
     { id: 6, status: 'active' },
   ]
-  const lost = onNode(1, 4)
+  const lost = onNode(1, 4, 'unreachable')
   const pair = [lost, onNode(2, 5)]
   const stale = nodeHealth('postgres-orders-1', {
     reported_state: 'primary',
@@ -743,4 +743,96 @@ test('a member the monitor counts out may go, and never counts for another', () 
       report: blip,
     })
   ).toBe(true)
+})
+
+// Greptile on #2306: an offline worker whose PostgreSQL the monitor still
+// hears serving writes keeps the primary's protection, and missed
+// heartbeats without a failover never count a member out.
+test('a member the monitor hears writing is never counted out by its node', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const serving = report([
+    nodeHealth('postgres-orders-1', {
+      reported_state: 'primary',
+      seconds_since_report: 2,
+    }),
+    nodeHealth('postgres-orders-2'),
+  ])
+  const marked = onNode(1, 4, 'unreachable')
+  expect(
+    memberRemovalBreaksQuorum(marked, [marked, onNode(2, 5)], nodes, {
+      report: serving,
+    })
+  ).toBe(true)
+  // Offline but not failed over (no `unreachable` mark): it still counts,
+  // for its own removal and for another's.
+  const unmarked = onNode(1, 4)
+  const silentStandby = report([
+    nodeHealth('postgres-orders-1'),
+    nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+  ])
+  expect(
+    memberRemovalBreaksQuorum(unmarked, [unmarked, onNode(2, 5)], nodes, {
+      report: silentStandby,
+    })
+  ).toBe(true)
+  const trio = [unmarked, onNode(2, 5), onNode(3, 5)]
+  expect(
+    memberRemovalBreaksQuorum(trio[2], trio, nodes, {
+      report: report([
+        nodeHealth('postgres-orders-1'),
+        nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+        nodeHealth('postgres-orders-3'),
+      ]),
+    })
+  ).toBe(false)
+})
+
+// CodeRabbit on #2306: a stopped container says so, even while the
+// monitor cannot reach it; a running one reads Unreachable.
+test('a stopped member the monitor cannot reach shows its container state', () => {
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'secondary',
+        health: 0,
+        seconds_since_report: 20,
+      }),
+    ]),
+  }
+  const exited = describeClusterMember(dataNode(1, 'exited'), health)
+  expect(exited.status.label).toBe('Exited')
+  expect(exited.role.label).toBe('unknown role')
+  expect(describeClusterMember(dataNode(1), health).status.label).toBe(
+    'Unreachable'
+  )
+})
+
+// CodeRabbit on #2306: before the monitor answers, `unreachable` may be a
+// silent writer the server still protects, so no Promote yet.
+test('an unreachable member is not confirmed non-primary before the monitor answers', () => {
+  const member = { ...dataNode(1), live_state: 'unreachable' }
+  const view = describeClusterMember(member, {})
+  expect(view.confirmedNotPrimary).toBe(false)
+  expect(canOfferPromote(member, view, 'running')).toBe(false)
+})
+
+// CodeRabbit on #2306: a member the server reports lost is no writer,
+// under either of its monitor names, even beside a fresh primary row.
+test('a member reported lost never counts as the writer', () => {
+  for (const nodename of ['postgres-orders-1', 'node-1']) {
+    const health = {
+      report: report([
+        nodeHealth(nodename, { reported_state: 'primary' }),
+        nodeHealth('postgres-orders-2'),
+      ]),
+    }
+    const lost = { ...dataNode(1), live_state: 'lost' }
+    expect(clusterHasNoWritablePrimary(health, [lost, dataNode(2)])).toBe(true)
+    expect(
+      clusterHasNoWritablePrimary(health, [dataNode(1), dataNode(2)])
+    ).toBe(false)
+  }
 })

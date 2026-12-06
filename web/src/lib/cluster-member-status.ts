@@ -282,20 +282,34 @@ export function memberOnLostNode(
 
 /**
  * Whether `member` protects nothing, as the server's `in_quorum` says: its
- * node is lost, or a readable monitor (`report`) has stopped hearing from
- * it for a minute or no longer lists it.
+ * node failed over (lost, and its members marked `unreachable` by the node
+ * failover) while a readable monitor does not hear it serving writes, or a
+ * readable monitor (`report`) has stopped hearing from it for a minute or
+ * no longer lists it. Missed heartbeats alone never count.
  */
 function outOfQuorum(
   member: RemovalMember,
   nodes: ReadonlyArray<NodeState> | undefined,
   report: ClusterHealthReportResponse | undefined
 ): boolean {
-  if (memberOnLostNode(member, nodes)) return true
-  if (!report || report.monitor_error) return false
-  const entry = report.members.find((candidate) =>
-    isMemberNode(candidate.nodename, member)
-  )
-  return !entry || monitorLostRow(entry)
+  const readable = report !== undefined && !report.monitor_error
+  const entry = readable
+    ? report.members.find((candidate) =>
+        isMemberNode(candidate.nodename, member)
+      )
+    : undefined
+  const serving =
+    entry !== undefined &&
+    isFreshRow(entry) &&
+    WRITABLE_STATES.includes(entry.reported_state)
+  if (
+    member.status === 'unreachable' &&
+    memberOnLostNode(member, nodes) &&
+    !serving
+  ) {
+    return true
+  }
+  return readable && (!entry || monitorLostRow(entry))
 }
 
 /**
@@ -303,7 +317,7 @@ function outOfQuorum(
  * server decides it: two data members are needed, and neither members
  * already being removed nor members that protect nothing (see
  * `outOfQuorum`) count. A member that protects nothing itself may go as
- * long as one data member stays: its node is lost and the monitor
+ * long as one data member stays: its node failed over and the monitor
  * (`health`, unless its last refresh failed) confirms that another data
  * member is the sole writer, or the monitor answered and counts it out
  * (dropping it is what lets a failover waiting on it finish). With the
@@ -329,7 +343,10 @@ export function memberRemovalBreaksQuorum(
           !outOfQuorum(candidate, nodes, report)))
   )
   const writer = confirmedWriter(report)
+  // As on the server, only a member whose node failed over (marked
+  // `unreachable`) may lean on a replacement.
   const replaced =
+    member.status === 'unreachable' &&
     memberOnLostNode(member, nodes) &&
     writer !== undefined &&
     counted.some(
@@ -451,7 +468,11 @@ export function describeClusterMember(
       const lost = monitorLostRow(entry)
       return {
         role: unreachableRole(entry.reported_state),
-        status: BUCKET_STATUS.unreachable,
+        // A container that is not running says so; the monitor's silence
+        // is the news only while it runs.
+        status: containerRunning
+          ? BUCKET_STATUS.unreachable
+          : containerStatus(member.status),
         registered: true,
         isPrimary: false,
         lost,
@@ -504,7 +525,9 @@ export function describeClusterMember(
       registered: true,
       isPrimary: false,
       lost: false,
-      confirmedNotPrimary: true,
+      // A silent writer reads `unreachable` too, and the server still
+      // protects it as the primary: wait for the monitor's answer.
+      confirmedNotPrimary: false,
     }
   }
   if (member.live_state) {
@@ -532,17 +555,25 @@ export function describeClusterMember(
  * every linked app's writes fail, whatever the service's own status says
  * (F-ui-4). An answer listing no member at all has no writer either.
  * `false` while the current answer is unknown: no report, a monitor error,
- * or a failed request whose last report may be stale.
+ * or a failed request whose last report may be stale. A row of one of
+ * `members` the server reports lost never counts as a writer.
  */
 export function clusterHasNoWritablePrimary(
-  health: ClusterHealthInput
+  health: ClusterHealthInput,
+  members: ReadonlyArray<
+    Pick<Member, 'container_name' | 'ordinal' | 'live_state'>
+  > = []
 ): boolean {
   const report = health.report
   if (!report || report.monitor_error || health.failed) {
     return false
   }
+  // A member the server reports lost is no writer, whatever its row says,
+  // under its container name or its legacy `node-N` name.
+  const lost = members.filter((member) => member.live_state === LOST_LIVE_STATE)
   return !report.members.some(
     (member) =>
+      !lost.some((candidate) => isMemberNode(member.nodename, candidate)) &&
       member.health !== 0 &&
       (member.seconds_since_report ?? 0) < KEEPER_SILENT_AFTER_SECONDS &&
       WRITABLE_STATES.includes(member.reported_state)

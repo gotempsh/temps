@@ -41,6 +41,13 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
     Some(&candidate.nodename)
 }
 
+/// The monitor heard from this row recently, its health check passes, and
+/// it reports a writable primary state: whatever Temps thinks of its node,
+/// it is serving writes, so it is never taken for lost.
+pub(crate) fn monitor_row_is_healthy_writer(row: &ClusterMemberHealth) -> bool {
+    monitor_row_is_fresh(row) && live_state_is_writable_primary(Some(&row.reported_state))
+}
+
 /// Seconds without a report after which the monitor's row for a node is
 /// stale: what it last reported no longer says what the node is now.
 const STALE_MONITOR_REPORT_SECS: i64 = 30;
@@ -234,6 +241,8 @@ pub(crate) struct ClusterNodeState {
     pub state: String,
     /// Monitor's own health check: -1 not yet checked, 0 failing, 1 responding.
     pub health: i32,
+    /// Seconds since the node's keeper last reported to the monitor.
+    pub seconds_since_report: i64,
 }
 
 impl ClusterNodeState {
@@ -249,9 +258,21 @@ impl ClusterNodeState {
         cluster_states::WRITABLE.contains(&self.state.as_str()) && self.health != 0
     }
 
+    /// Whether the monitor still hears this node: its check is not failing
+    /// and its keeper reported within [`STALE_MONITOR_REPORT_SECS`]. A node
+    /// silent longer is not trusted to be in the state it last reported.
+    fn is_reachable(&self) -> bool {
+        self.health != 0 && self.seconds_since_report < STALE_MONITOR_REPORT_SECS
+    }
+
     fn label(&self) -> String {
         if self.health == 0 {
             format!("{}={} (unreachable)", self.name, self.state)
+        } else if !self.is_reachable() {
+            format!(
+                "{}={} (silent for {}s)",
+                self.name, self.state, self.seconds_since_report
+            )
         } else {
             format!("{}={}", self.name, self.state)
         }
@@ -290,11 +311,11 @@ pub(crate) fn classify_cluster_states(
     // `wait_primary` and `single` are writable, so treating those as
     // leaderless would cry wolf on a cluster that is merely unprotected.
     if !has_writer {
-        // Only a node the monitor still reaches can be failing over: a dead
-        // node's last state stays whatever it was, forever.
+        // Only a node the monitor still hears can be failing over: a dead
+        // or silent node's last state stays whatever it was, forever.
         let failing_over = states
             .iter()
-            .any(|n| n.health != 0 && cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
+            .any(|n| n.is_reachable() && cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
 
         // A failover in flight passes through `prepare_promotion` /
         // `stop_replication` / `demoted` for a few seconds. Saying "no leader,
@@ -840,6 +861,7 @@ mod tests {
                 name: n.to_string(),
                 state: s.to_string(),
                 health: *h,
+                seconds_since_report: 0,
             })
             .collect()
     }
@@ -1213,6 +1235,30 @@ mod tests {
             ]),
         );
         assert_eq!(status, HealthProbeStatus::Degraded);
+    }
+
+    /// CodeRabbit on #2306: a keeper silent for 30s or more, though the
+    /// monitor's check of it has not failed yet, is not trusted to be failing
+    /// over: with no writer and only silent transitional members, the
+    /// cluster is down. A member that reported a moment ago still is.
+    #[test]
+    fn a_silent_keepers_transitional_state_is_not_a_failover_in_progress() {
+        let aged = |secs| {
+            let mut states = st(&[("node-1", "demoted"), ("node-2", "prepare_promotion")]);
+            for state in &mut states {
+                state.seconds_since_report = secs;
+            }
+            states
+        };
+        let (status, msg) = classify_cluster_states(1, &aged(45));
+        assert_eq!(status, HealthProbeStatus::Down, "{msg:?}");
+        assert!(
+            msg.as_deref().is_some_and(|m| m.contains("silent for 45s")),
+            "{msg:?}"
+        );
+        let (status, msg) = classify_cluster_states(1, &aged(2));
+        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert!(msg.is_some_and(|m| m.contains(FAILOVER_WITHOUT_WRITER)));
     }
 
     /// A healthy pair stays quiet — no warning fatigue.

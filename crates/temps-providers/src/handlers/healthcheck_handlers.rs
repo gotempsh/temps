@@ -137,6 +137,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }

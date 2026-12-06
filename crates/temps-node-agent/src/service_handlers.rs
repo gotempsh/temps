@@ -1274,6 +1274,18 @@ pub async fn start_service(
     }
 }
 
+/// Whether removing a container failed only because Docker has no such
+/// container.
+fn container_already_absent(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
+
 /// Remove a service container and optionally its volumes.
 #[utoipa::path(
     tag = "Services",
@@ -1281,7 +1293,7 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent", body = AgentResponse<String>),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Remove failed")
     ),
@@ -1350,6 +1362,12 @@ pub async fn remove_service(
     {
         Ok(()) => {
             tracing::info!(service = %name, "Service container removed");
+            state.lifecycle_fence.forget(&name);
+        }
+        // Already gone: removal is idempotent, so the control plane can tell
+        // a container that is absent from one that could not be removed.
+        Err(e) if container_already_absent(&e) => {
+            tracing::info!(service = %name, "Service container was already absent");
             state.lifecycle_fence.forget(&name);
         }
         Err(e) => {
@@ -4380,5 +4398,24 @@ mod failed_create_cleanup_tests {
             }
             server.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod remove_service_tests {
+    use super::container_already_absent;
+
+    /// CodeRabbit on #2306: a container Docker no longer has counts as
+    /// removed, so the control plane can force a member's monitor drop
+    /// once it is gone; any other failure still fails the removal.
+    #[test]
+    fn only_a_missing_container_counts_as_already_removed() {
+        let error = |status_code| bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        };
+        assert!(container_already_absent(&error(404)));
+        assert!(!container_already_absent(&error(409)));
+        assert!(!container_already_absent(&error(500)));
     }
 }

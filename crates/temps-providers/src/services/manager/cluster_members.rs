@@ -8,7 +8,6 @@ use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
-use super::lost_members::standing_of;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -1741,14 +1740,12 @@ impl ExternalServiceManager {
             .all(self.db.as_ref())
             .await?;
         let standings = self.cluster_standings(&all_members, &health).await?;
-        let lost_node = match member.node_id {
-            Some(node_id) => self.lost_node(node_id).await?,
-            None => None,
-        };
-        let standing = standings
-            .get(&member.id)
-            .copied()
-            .unwrap_or_else(|| standing_of(&member, lost_node.is_some(), &health));
+        // The target's own standing from its node read now, after the
+        // others': one row decides both whether it is lost and whether its
+        // container can be reached, so a worker recovering meanwhile is
+        // contacted and its member judged as it is now.
+        let (lost_node, node_failed_over) = self.member_node_state(&member).await?;
+        let standing = super::lost_members::standing_of(&member, node_failed_over, &health);
         if standing.live_primary {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
@@ -1770,15 +1767,26 @@ impl ExternalServiceManager {
         // monitor) do not count for the others either. The hold checks all
         // of it under the lock, against the rows as they are then.
         let quorum = RemovalQuorum {
-            lost_replacement: lost_node
-                .as_ref()
-                .and_then(|_| Self::confirmed_replacement(&health, &monitor_names(&member))),
+            // Only a member that is lost (its node failed over, the monitor
+            // not hearing it write) may lean on a replacement: missed
+            // heartbeats alone are not a failover.
+            lost_replacement: standing
+                .lost
+                .then(|| Self::confirmed_replacement(&health, &monitor_names(&member)))
+                .flatten(),
             member_out_of_quorum: !standing.in_quorum && health.monitor_error.is_none(),
             not_protecting: standings
                 .iter()
                 .filter(|(_, standing)| !standing.in_quorum)
                 .map(|(id, _)| *id)
                 .collect(),
+            protecting: health.monitor_error.is_none().then(|| {
+                standings
+                    .iter()
+                    .filter(|(_, standing)| standing.in_quorum)
+                    .map(|(id, _)| *id)
+                    .collect()
+            }),
         };
 
         // Mark the member as being removed, unless a Stop, Start or member
@@ -1826,18 +1834,20 @@ impl ExternalServiceManager {
         // it any more, so it is forced. With the container possibly still
         // running, the registration stays rather than the monitor forgetting
         // a member that may still serve.
-        if let Err(e) = &drop_result {
-            if !may_force_drop_after_failed_drop(container_gone, standing.lost) {
+        let final_drop = match drop_result {
+            Ok(()) => Ok(()),
+            Err(e) if !may_force_drop_after_failed_drop(container_gone, standing.lost) => {
                 warn!(
                     service_id,
                     member_id,
                     container = %member.container_name,
                     error = %e,
                     "The member did not confirm its drop from the pg_auto_failover monitor and \
-                     its container could not be confirmed removed; leaving it registered. \
-                     Remove the container, then run `pg_autoctl drop node --force` on the monitor"
+                     its container could not be confirmed removed; leaving it registered"
                 );
-            } else {
+                Err(e)
+            }
+            Err(e) => {
                 warn!(
                     service_id,
                     member_id,
@@ -1845,26 +1855,47 @@ impl ExternalServiceManager {
                     "The member did not confirm its drop from the pg_auto_failover monitor; \
                      forcing it now that it can no longer confirm"
                 );
-                if let Err(e) = self
-                    .drop_member_from_monitor(
-                        service_id,
-                        &primary_name,
-                        &legacy_name,
-                        MonitorDrop::Force,
-                    )
-                    .await
-                {
-                    warn!(
-                        service_id,
-                        member_id,
-                        primary_name = %primary_name,
-                        legacy_name = %legacy_name,
-                        error = %e,
-                        "Failed to drop node from pg_auto_failover monitor; cluster may need \
-                         manual `pg_autoctl drop node --force` after cleanup"
-                    );
-                }
+                self.drop_member_from_monitor(
+                    service_id,
+                    &primary_name,
+                    &legacy_name,
+                    MonitorDrop::Force,
+                )
+                .await
             }
+        };
+        // While a monitor that answered still lists the member, its row
+        // stays (`removing`) so a retried removal finishes the drop: deleting
+        // it would leave a registration Temps no longer tracks, which the
+        // other members may wait on in a failover. With the monitor down
+        // from the start, cleanup stays best-effort.
+        if let Some(reason) = removal_left_registered(&final_drop, health.monitor_error.is_none()) {
+            warn!(
+                service_id,
+                member_id,
+                primary_name = %primary_name,
+                legacy_name = %legacy_name,
+                reason = %reason,
+                "The pg_auto_failover monitor still lists the member; keeping it as being \
+                 removed so a retry can finish"
+            );
+            return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
+                service_id,
+                member_id,
+                container_name: member.container_name.clone(),
+                reason,
+            });
+        }
+        if let Err(e) = &final_drop {
+            warn!(
+                service_id,
+                member_id,
+                primary_name = %primary_name,
+                legacy_name = %legacy_name,
+                error = %e,
+                "Failed to drop node from pg_auto_failover monitor, which could not be read; \
+                 the cluster may need a manual `pg_autoctl drop node --force` after cleanup"
+            );
         }
 
         // 3. Delete the service_members row.
@@ -2348,6 +2379,20 @@ fn local_container_gone<T>(removal: &Result<T, bollard::errors::Error>) -> bool 
     }
 }
 
+/// Why a removal must stop and keep the member's row: its last monitor
+/// drop failed while the monitor answered the removal's health read, so the
+/// monitor still lists it. `None` once it is dropped (or absent), or when
+/// the monitor could not be read at all.
+pub(super) fn removal_left_registered(
+    final_drop: &Result<(), ExternalServiceError>,
+    monitor_readable: bool,
+) -> Option<String> {
+    match final_drop {
+        Err(error) if monitor_readable => Some(error.to_string()),
+        _ => None,
+    }
+}
+
 /// After a graceful drop failed, whether a member may be dropped with
 /// `--force`: only once nothing can serve under its registration, its
 /// container known gone or its node lost. Otherwise the registration stays,
@@ -2371,7 +2416,7 @@ pub(crate) struct MonitorView<'a> {
 const KEEPER_SILENT_AFTER_SECS: i64 = 30;
 
 /// The `live_state` the API reports for a data member (F-ui-4): `lost` on a
-/// node Temps has given up, `unreachable` while the monitor's health checks
+/// node Temps has given up (unless the monitor hears it serving writes), `unreachable` while the monitor's health checks
 /// of it fail or its keeper has gone silent (a dead primary keeps reporting
 /// `primary` there), otherwise the state the monitor last heard, and `None`
 /// when the monitor does not list it (or could not be read).
@@ -2379,7 +2424,17 @@ pub(crate) fn live_member_state(
     node_lost: bool,
     monitor: Option<MonitorView<'_>>,
 ) -> Option<String> {
-    if node_lost {
+    // A member the monitor hears serving writes is reported as such even
+    // on a node marked lost: its worker's agent may only have stopped
+    // reporting.
+    let serving = monitor.as_ref().is_some_and(|row| {
+        row.health == 1
+            && row.seconds_since_report < KEEPER_SILENT_AFTER_SECS
+            && crate::services::cluster_state::live_state_is_writable_primary(Some(
+                row.reported_state,
+            ))
+    });
+    if node_lost && !serving {
         return Some(MEMBER_LIVE_STATE_LOST.to_string());
     }
     let row = monitor?;
@@ -2480,6 +2535,11 @@ pub(super) struct RemovalQuorum<'a> {
     /// Members that protect nothing, by id; they do not count for the
     /// others' quorum.
     pub not_protecting: std::collections::HashSet<i32>,
+    /// With the monitor answered, the members it showed protecting the
+    /// cluster, by id: only those count, so a member added after that read
+    /// (not registered yet) never does. `None` with the monitor unreadable,
+    /// when every member not in `not_protecting` counts.
+    pub protecting: Option<std::collections::HashSet<i32>>,
 }
 
 #[cfg(test)]
@@ -2491,6 +2551,7 @@ impl<'a> RemovalQuorum<'a> {
             lost_replacement: replacement,
             member_out_of_quorum: false,
             not_protecting: std::collections::HashSet::new(),
+            protecting: None,
         }
     }
 }
@@ -2509,7 +2570,10 @@ pub(super) fn protecting_data_members(
             !is_role_monitor(&m.role)
                 && (m.id == member_id
                     || (m.status != MEMBER_REMOVING_STATUS
-                        && !quorum.not_protecting.contains(&m.id)))
+                        && match &quorum.protecting {
+                            Some(protecting) => protecting.contains(&m.id),
+                            None => !quorum.not_protecting.contains(&m.id),
+                        }))
         })
         .count()
 }

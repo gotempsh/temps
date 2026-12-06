@@ -403,7 +403,10 @@ impl ExternalServiceManager {
                 // leaves the last reported states in place and a dead cluster
                 // still reads as `primary`/`secondary`. Only `health` reveals
                 // it. (-1 = not yet checked, 0 = failing, 1 = responding.)
-                "SELECT nodename::text, nodehost::text, reportedstate::text, health \
+                // The report's age tells a keeper that went silent from one
+                // that answers: only the latter can be failing over.
+                "SELECT nodename::text, nodehost::text, reportedstate::text, health, \
+                 EXTRACT(EPOCH FROM (now() - reporttime))::int8 \
                  FROM pgautofailover.node",
                 &[],
             ),
@@ -453,6 +456,7 @@ impl ExternalServiceManager {
                 name: row.get::<_, &str>(0).to_string(),
                 state: row.get::<_, &str>(2).to_string(),
                 health: row.get::<_, i32>(3),
+                seconds_since_report: row.get::<_, Option<i64>>(4).unwrap_or(0),
             })
             .collect();
 

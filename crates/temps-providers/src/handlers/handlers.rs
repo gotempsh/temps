@@ -214,6 +214,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
@@ -285,6 +286,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
@@ -314,6 +316,8 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterMemberProvisioning { .. } => "Cluster Member Still Provisioning",
         E::ClusterNotSettled { .. } => "Cluster Not Ready",
         E::ClusterBusy { .. } => "Cluster Busy",
+        // The monitor still lists the member: retrying finishes it.
+        E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
         E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
         E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
         E::LockTimeout { .. } => "Service Busy",

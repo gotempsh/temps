@@ -1492,9 +1492,12 @@ impl ExternalServiceHealthMonitor {
     /// [`LOST_MEMBER_SWEEP_TIMEOUT`]: a stuck sweep never holds up the
     /// health check, and what it did not finish is retried next time.
     async fn sweep_lost_members(&self, service: &external_services::Model) -> Vec<FailedDrop> {
+        // The drops share the budget and report what they had no time for;
+        // the outer bound only catches a stuck read before them.
         let sweep = match tokio::time::timeout(
-            LOST_MEMBER_SWEEP_TIMEOUT,
-            self.manager.drop_lost_cluster_members(service),
+            LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE,
+            self.manager
+                .drop_lost_cluster_members(service, LOST_MEMBER_SWEEP_TIMEOUT),
         )
         .await
         {
@@ -1514,7 +1517,13 @@ impl ExternalServiceHealthMonitor {
                     "The sweep for cluster members lost with their node did not finish in \
                      time; probing the cluster anyway and retrying on the next check"
                 );
-                return Vec::new();
+                return vec![FailedDrop {
+                    member: "(not yet identified)".to_string(),
+                    error: format!(
+                        "the sweep for lost members did not finish within {}s",
+                        (LOST_MEMBER_SWEEP_TIMEOUT + LOST_MEMBER_SWEEP_GRACE).as_secs()
+                    ),
+                }];
             }
         };
         if let Some(error) = &sweep.monitor_error {
@@ -2225,8 +2234,13 @@ pub(crate) fn ends_outage(status: HealthProbeStatus, message: Option<&str>) -> b
             .is_some_and(|message| message.contains(crate::services::FAILOVER_WITHOUT_WRITER))
 }
 
-/// How long the lost-member sweep may hold up a cluster's health check.
+/// How long the lost-member sweep's drops may hold up a cluster's health
+/// check.
 const LOST_MEMBER_SWEEP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Beyond [`LOST_MEMBER_SWEEP_TIMEOUT`], how long the sweep's reads may take
+/// before the health check gives up on it.
+const LOST_MEMBER_SWEEP_GRACE: Duration = Duration::from_secs(5);
 
 /// A lost member the sweep could not drop from the monitor, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]

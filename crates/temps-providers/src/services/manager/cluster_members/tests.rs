@@ -1306,11 +1306,21 @@ fn a_dead_member_is_never_reported_as_primary() {
         })
     };
     assert_eq!(
-        live_member_state(true, view("primary", 1, 0)).as_deref(),
+        live_member_state(true, view("secondary", 1, 0)).as_deref(),
         Some("lost"),
         "its node was given up"
     );
     assert_eq!(live_member_state(true, None).as_deref(), Some("lost"));
+    // Greptile on #2306: on a node marked lost, a member the monitor hears
+    // serving writes is reported as the primary it is.
+    assert_eq!(
+        live_member_state(true, view("primary", 1, 2)).as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        live_member_state(true, view("primary", 1, 45)).as_deref(),
+        Some("lost")
+    );
     assert_eq!(
         live_member_state(false, view("primary", 0, 2)).as_deref(),
         Some("unreachable")
@@ -1460,6 +1470,7 @@ fn a_member_out_of_quorum_never_counts() {
         lost_replacement: None,
         member_out_of_quorum,
         not_protecting: not_protecting.iter().copied().collect(),
+        protecting: None,
     };
 
     // Removing healthy member 3: the lost member 4 and the departing 5 do
@@ -1486,6 +1497,20 @@ fn a_member_out_of_quorum_never_counts() {
         2,
         lost_of_pair.member_out_of_quorum
     ));
+
+    // CodeRabbit on #2306: with the monitor answered, only members it
+    // showed protecting count. Member 6, added after that read and not
+    // registered yet, does not let the healthy member 3 go.
+    let mut later = members.clone();
+    later.push(member(6, "replica", "creating"));
+    let read = RemovalQuorum {
+        protecting: Some([2, 3].into_iter().collect()),
+        ..quorum(&[4], false)
+    };
+    assert_eq!(protecting_data_members(&later, 3, &read), 2);
+    assert!(member_removal_breaks_quorum(2, read.member_out_of_quorum));
+    // With the monitor unreadable, it would count.
+    assert_eq!(protecting_data_members(&later, 3, &quorum(&[4], false)), 3);
 }
 
 /// A member registered under the legacy `node-N` name is dropped under it
@@ -1662,4 +1687,18 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         .is_none(),
         "two writers are ambiguous"
     );
+}
+
+/// CodeRabbit on #2306: while a monitor that answered still lists the
+/// member, the removal keeps its row for a retry instead of deleting it.
+#[test]
+fn a_removal_keeps_the_member_while_the_monitor_still_lists_it() {
+    use super::removal_left_registered;
+    let failed = Err(ExternalServiceError::InternalError {
+        reason: "drop node timed out".to_string(),
+    });
+    assert!(removal_left_registered(&failed, true).is_some_and(|r| r.contains("timed out")));
+    // Monitor down from the start: cleanup stays best-effort.
+    assert_eq!(removal_left_registered(&failed, false), None);
+    assert_eq!(removal_left_registered(&Ok(()), true), None);
 }

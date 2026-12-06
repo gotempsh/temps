@@ -11,10 +11,13 @@
 //! primary again until they are dropped from the monitor, and a plain
 //! `pg_autoctl drop node` waits for a confirmation a lost member never sends.
 //!
-//! A member is **lost** once its node is lost (see `node_loss`: the node
-//! failover marks its members `unreachable`, and `lost_node` judges the
-//! node as it is now) or the monitor has heard nothing from it for
-//! [`MEMBER_SILENT_AFTER_SECS`] while failing its health checks. Then:
+//! A member is **lost** once its node failed over (lost by `node_loss`'s
+//! rule, judged now, *and* given up by the node failover, `failover_at`
+//! set; a deleted node row counts too) and the monitor does not report it
+//! as a healthy primary, or once the monitor has heard nothing from it for
+//! [`MEMBER_SILENT_AFTER_SECS`] while failing its health checks. Missed
+//! worker heartbeats alone never make it lost, and neither does anything
+//! while the monitor hears it serving writes. Then:
 //!
 //! * [`ExternalServiceManager::drop_lost_cluster_members`], run by the health
 //!   monitor, drops a member marked `unreachable` whose node is still lost
@@ -82,9 +85,10 @@ fn marked_lost(member: &service_members::Model) -> bool {
 }
 
 /// The data members of a cluster to drop from its monitor: marked lost with
-/// a node that is still lost (`lost_nodes`, read now, as the mark lags a
-/// returning node), still listed by the monitor, and not reported healthy
-/// by it (a member the monitor still reaches is left alone).
+/// a node that still failed over (`lost_nodes`, read now, as the mark lags a
+/// returning node; see [`failed_over_node`]), still listed by the monitor,
+/// and not reported healthy by it (a member the monitor still reaches, a
+/// serving primary above all, is never force-dropped).
 pub(crate) fn members_to_drop(
     members: &[service_members::Model],
     lost_nodes: &HashSet<i32>,
@@ -121,26 +125,34 @@ pub(crate) struct MemberStanding {
     pub in_quorum: bool,
 }
 
-/// [`MemberStanding`] of `member` from one monitor read, `node_lost` judged
-/// by its node now. Whether it is the primary is the monitor's answer (a
-/// former primary the monitor replaced is not), or with the monitor
-/// unreadable the stored role; a lost member never is.
+/// [`MemberStanding`] of `member` from one monitor read, `node_failed_over`
+/// judged by its node now (see [`failed_over_node`]). Whether it is the
+/// primary is the monitor's answer (a former primary the monitor replaced
+/// is not), or with the monitor unreadable the stored role; a lost member
+/// never is. A member the monitor reports as a healthy, recently heard
+/// writer is not lost, whatever its node's heartbeat says: its worker's
+/// agent may have stopped reporting while PostgreSQL keeps serving.
 pub(crate) fn standing_of(
     member: &service_members::Model,
-    node_lost: bool,
+    node_failed_over: bool,
     health: &ClusterHealthReport,
 ) -> MemberStanding {
     let readable = health.monitor_error.is_none();
     let row = readable
         .then(|| monitor_row(member, &health.members))
         .flatten();
+    let serving = row.is_some_and(crate::services::cluster_state::monitor_row_is_healthy_writer);
+    let node_lost = node_failed_over && !serving;
     let lost = node_lost || row.is_some_and(monitor_lost_member);
-    // A failed health check alone is not proof the member stopped being the
-    // writer: until it counts as lost, a member reporting a primary state
-    // keeps the primary's protection.
+    // Silence alone is not proof the member stopped being the writer: with
+    // its node still up, a primary cut off from the monitor keeps taking
+    // writes while a standby stays connected. Until its node failed over
+    // or the monitor confirms another writer (`member_is_primary_in`), a
+    // member reporting a primary state keeps the primary's protection, so
+    // nothing force-drops it or deletes its container.
     MemberStanding {
         lost,
-        live_primary: !lost && ExternalServiceManager::member_is_primary_in(health, member),
+        live_primary: !node_lost && ExternalServiceManager::member_is_primary_in(health, member),
         in_quorum: !lost && (!readable || row.is_some()),
     }
 }
@@ -149,6 +161,16 @@ pub(crate) fn standing_of(
 /// does not wait for the member, so only a stuck monitor reaches this; the
 /// sweep runs inline in the health check and must not hold it up.
 pub(crate) const MONITOR_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long one drop may take with the sweep's `deadline` at hand: up to
+/// [`MONITOR_DROP_TIMEOUT`], `None` once under a second is left.
+pub(crate) fn drop_attempt_within(
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Option<std::time::Duration> {
+    let left = deadline.saturating_duration_since(now);
+    (left >= std::time::Duration::from_secs(1)).then(|| left.min(MONITOR_DROP_TIMEOUT))
+}
 
 /// Run one monitor drop within `deadline`: its error, or a timeout, as the
 /// reason it failed.
@@ -199,7 +221,52 @@ pub struct LostMemberSweep {
     pub monitor_error: Option<String>,
 }
 
+/// Whether `node` (`None`: its row no longer exists) failed over: lost by
+/// `node_loss`'s rule now, and given up by the node failover
+/// (`failover_at`, set once the grace period passed and cleared only by a
+/// heartbeat). A node that only missed heartbeats, or that is offline
+/// without a failover, has not: its members may still be serving.
+pub(crate) fn failed_over_node(
+    node: Option<&temps_entities::nodes::Model>,
+    now: chrono::DateTime<chrono::Utc>,
+    watching_since: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    match node {
+        None => true,
+        Some(node) => {
+            node.failover_at.is_some()
+                && super::node_loss::lost_node_of(node, now, watching_since).is_some()
+        }
+    }
+}
+
 impl ExternalServiceManager {
+    /// The nodes among `node_ids` that failed over (see
+    /// [`failed_over_node`]), in one query.
+    pub(crate) async fn failed_over_nodes(
+        &self,
+        node_ids: impl IntoIterator<Item = i32>,
+    ) -> Result<HashSet<i32>, ExternalServiceError> {
+        let ids: std::collections::BTreeSet<i32> = node_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let now = chrono::Utc::now();
+        let watching_since = temps_core::node_liveness::process_watching_since();
+        let found: HashMap<i32, temps_entities::nodes::Model> =
+            temps_entities::nodes::Entity::find()
+                .filter(temps_entities::nodes::Column::Id.is_in(ids.iter().copied()))
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .map(|node| (node.id, node))
+                .collect();
+        Ok(ids
+            .into_iter()
+            .filter(|id| failed_over_node(found.get(id), now, watching_since))
+            .collect())
+    }
+
     /// [`MemberStanding`] of `member` of cluster `service`: one nodes query
     /// for a member on a worker, and one monitor read.
     pub(crate) async fn member_standing(
@@ -207,12 +274,12 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         member: &service_members::Model,
     ) -> Result<MemberStanding, ExternalServiceError> {
-        let node_lost = match member.node_id {
-            Some(node_id) => self.lost_node(node_id).await?.is_some(),
+        let node_failed_over = match member.node_id {
+            Some(node_id) => self.failed_over_nodes([node_id]).await?.contains(&node_id),
             None => false,
         };
         let health = self.cluster_health(service).await;
-        Ok(standing_of(member, node_lost, &health))
+        Ok(standing_of(member, node_failed_over, &health))
     }
 
     /// [`MemberStanding`] of every data member among `members`, by member
@@ -226,30 +293,52 @@ impl ExternalServiceManager {
             .iter()
             .filter(|m| !is_role_monitor(&m.role))
             .collect();
-        let lost_nodes = self
-            .lost_nodes(data_members.iter().filter_map(|m| m.node_id))
+        let failed_over = self
+            .failed_over_nodes(data_members.iter().filter_map(|m| m.node_id))
             .await?;
         Ok(data_members
             .into_iter()
             .map(|member| {
-                let node_lost = member
-                    .node_id
-                    .is_some_and(|id| lost_nodes.contains_key(&id));
-                (member.id, standing_of(member, node_lost, health))
+                let node_failed_over = member.node_id.is_some_and(|id| failed_over.contains(&id));
+                (member.id, standing_of(member, node_failed_over, health))
             })
             .collect())
     }
 
-    /// The nodes among `members`' that are lost now (see `lost_nodes`).
+    /// The node of `member`, read once: lost by `node_loss`'s rule (where its
+    /// container cannot be reached), and whether it failed over (see
+    /// [`failed_over_node`]). Both come from the same row, so a node that
+    /// recovers mid-removal is never judged two ways.
+    pub(crate) async fn member_node_state(
+        &self,
+        member: &service_members::Model,
+    ) -> Result<(Option<super::node_loss::LostNode>, bool), ExternalServiceError> {
+        let Some(node_id) = member.node_id else {
+            return Ok((None, false));
+        };
+        let node = temps_entities::nodes::Entity::find_by_id(node_id)
+            .one(self.db.as_ref())
+            .await?;
+        let now = chrono::Utc::now();
+        let watching_since = temps_core::node_liveness::process_watching_since();
+        let lost = match &node {
+            Some(node) => super::node_loss::lost_node_of(node, now, watching_since),
+            None => Some(super::node_loss::LostNode {
+                node_id,
+                node_name: format!("node-{node_id}"),
+            }),
+        };
+        Ok((lost, failed_over_node(node.as_ref(), now, watching_since)))
+    }
+
+    /// The nodes among `members`' that failed over now (see
+    /// [`failed_over_node`]).
     async fn lost_node_ids<'a>(
         &self,
         members: impl Iterator<Item = &'a service_members::Model>,
     ) -> Result<HashSet<i32>, ExternalServiceError> {
-        Ok(self
-            .lost_nodes(members.filter_map(|m| m.node_id))
-            .await?
-            .into_keys()
-            .collect())
+        self.failed_over_nodes(members.filter_map(|m| m.node_id))
+            .await
     }
 
     /// Drop from the monitor, with `--force`, every data member of running
@@ -265,7 +354,9 @@ impl ExternalServiceManager {
     pub async fn drop_lost_cluster_members(
         &self,
         service: &external_services::Model,
+        budget: std::time::Duration,
     ) -> Result<LostMemberSweep, ExternalServiceError> {
+        let deadline = tokio::time::Instant::now() + budget;
         if service.topology != "cluster" || service.status != "running" {
             return Ok(LostMemberSweep::default());
         }
@@ -308,8 +399,21 @@ impl ExternalServiceManager {
             .filter(|lost| still_lost.contains(&lost.node_id))
             .collect();
         for lost in selected {
+            // Whatever this sweep has no time left for is reported as not
+            // attempted, beside the failures already recorded, and retried
+            // on the next check.
+            let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
+                sweep.failed.push((
+                    lost,
+                    format!(
+                        "not attempted: the sweep's {}s budget ran out",
+                        budget.as_secs()
+                    ),
+                ));
+                continue;
+            };
             match bounded_drop(
-                MONITOR_DROP_TIMEOUT,
+                attempt,
                 self.drop_node_from_monitor(service.id, &lost.monitor_name, MonitorDrop::Force),
             )
             .await
@@ -418,13 +522,30 @@ mod tests {
         let member = on_node(1, 11);
         let dead = report(vec![row("postgres-ha-1", 0, 300)], None);
         assert_eq!(
-            standing_of(&member, false, &dead),
+            standing_of(&member, true, &dead),
             MemberStanding {
                 lost: true,
                 live_primary: false,
                 in_quorum: false
             }
         );
+        // CodeRabbit on #2306: silent to the monitor with its node still up,
+        // it may be a primary cut off from the monitor only, still writing
+        // with a standby attached: lost, yet still protected as the primary.
+        assert_eq!(
+            standing_of(&member, false, &dead),
+            MemberStanding {
+                lost: true,
+                live_primary: true,
+                in_quorum: false
+            }
+        );
+        // Once the monitor confirms another writer, it is a former primary.
+        let mut promoted = row("postgres-ha-2", 1, 0);
+        promoted.reported_state = "wait_primary".to_string();
+        promoted.goal_state = "wait_primary".to_string();
+        let replaced = report(vec![row("postgres-ha-1", 0, 300), promoted], None);
+        assert!(!standing_of(&member, false, &replaced).live_primary);
 
         let mut live_row = row("postgres-ha-1", 1, 0);
         live_row.goal_state = "primary".to_string();
@@ -437,15 +558,42 @@ mod tests {
                 in_quorum: true
             }
         );
-        // Its node given up: lost, whatever the monitor last heard.
+        // Greptile on #2306: its node failed over, yet the monitor hears it
+        // serving writes (its worker's agent stopped reporting, PostgreSQL
+        // did not): still the protected primary, never lost or dropped.
         assert_eq!(
             standing_of(&member, true, &live),
             MemberStanding {
-                lost: true,
-                live_primary: false,
-                in_quorum: false
+                lost: false,
+                live_primary: true,
+                in_quorum: true
             }
         );
+        assert!(
+            members_to_drop(
+                &[marked_on_node(1, 11)],
+                &HashSet::from([11]),
+                &live.members
+            )
+            .is_empty(),
+            "a healthy primary is never force-dropped"
+        );
+        // Its node failed over and the monitor no longer hears it write
+        // (stale, failing, or unreadable): lost.
+        for gone in [
+            report(vec![row("postgres-ha-1", 1, 45)], None),
+            report(vec![row("postgres-ha-1", 0, 5)], None),
+            report(Vec::new(), Some("connection refused")),
+        ] {
+            assert_eq!(
+                standing_of(&member, true, &gone),
+                MemberStanding {
+                    lost: true,
+                    live_primary: false,
+                    in_quorum: false
+                }
+            );
+        }
         // Just failing checks (a restart, a brief network fault): not lost,
         // and still the primary, so its removal stays refused.
         let blip = report(vec![row("postgres-ha-1", 0, 10)], None);
@@ -457,6 +605,63 @@ mod tests {
                 in_quorum: true
             }
         );
+    }
+
+    /// CodeRabbit on #2306: a sweep never outlives its budget, and what it
+    /// has no time left for is reported, not silently skipped.
+    #[test]
+    fn each_drop_fits_in_what_is_left_of_the_sweep() {
+        let now = tokio::time::Instant::now();
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(
+            drop_attempt_within(now + secs(90), now),
+            Some(MONITOR_DROP_TIMEOUT)
+        );
+        assert_eq!(drop_attempt_within(now + secs(12), now), Some(secs(12)));
+        assert_eq!(drop_attempt_within(now + secs(90), now + secs(90)), None);
+        assert_eq!(
+            drop_attempt_within(now + secs(1) / 2, now),
+            None,
+            "no attempt with under a second left"
+        );
+    }
+
+    /// Greptile on #2306: missed worker heartbeats are not a failover. A node
+    /// counts only once the node failover gave it up (`failover_at`) and it
+    /// is still lost; a deleted node row counts too.
+    #[test]
+    fn only_a_node_given_up_by_the_failover_makes_its_members_lost() {
+        let now = Utc::now();
+        let watching_since = now - chrono::Duration::hours(1);
+        let node = |status: &str, failover: bool| {
+            let mut node = crate::services::test_support::nodes_test_model(11);
+            node.status = status.to_string();
+            node.last_heartbeat = Some(now - chrono::Duration::minutes(10));
+            node.failover_at = failover.then_some(now);
+            node
+        };
+        assert!(!failed_over_node(
+            Some(&node("offline", false)),
+            now,
+            watching_since
+        ));
+        assert!(failed_over_node(
+            Some(&node("offline", true)),
+            now,
+            watching_since
+        ));
+        assert!(failed_over_node(
+            Some(&node("drained", true)),
+            now,
+            watching_since
+        ));
+        // Back online: the failover no longer stands.
+        assert!(!failed_over_node(
+            Some(&node("active", true)),
+            now,
+            watching_since
+        ));
+        assert!(failed_over_node(None, now, watching_since));
     }
 
     /// A member the monitor answered without listing (dropped by the sweep,
