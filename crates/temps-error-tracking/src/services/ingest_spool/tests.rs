@@ -204,8 +204,11 @@ async fn an_exhausted_inflight_budget_refuses_the_append() {
     assert_eq!(spool.status().rejected_saturated, 1);
 }
 
+/// A store outage is what the spool is for: appends keep being accepted
+/// (up to the spool's own caps) while the digester waits, and everything
+/// lands once the store is back.
 #[tokio::test]
-async fn an_unreachable_database_refuses_appends_until_it_is_back() {
+async fn an_unreachable_database_still_accepts_appends_into_the_spool() {
     let dir = tempfile::tempdir().unwrap();
     let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
     let writer = Arc::new(RecordingWriter::default());
@@ -217,22 +220,21 @@ async fn an_unreachable_database_refuses_appends_until_it_is_back() {
     let report = digester.drain_once().await;
     assert!(report.stalled);
     assert_eq!(report.dead_lettered, 0, "an outage never dead-letters");
-
-    let rejection = spool.append(&record(&["refused"])).await.unwrap_err();
-    assert!(matches!(
-        rejection,
-        SpoolRejection::DatabaseUnavailable { project_id: 1 }
-    ));
-    assert_eq!(rejection.retry_after_secs(), 30);
     assert!(!spool.status().database_available);
 
-    // The acknowledged event is still on disk and lands once the store is back.
+    spool
+        .append(&record(&["still accepted"]))
+        .await
+        .expect("the spool absorbs an outage");
+    spool.seal().await;
+    assert!(digester.drain_once().await.stalled);
+
+    // Both acknowledged events are on disk and land once the store is back.
     writer.down.store(false, Ordering::SeqCst);
     let report = digester.drain_once().await;
     assert!(!report.stalled);
-    assert_eq!(writer.stored(), vec!["during outage"]);
+    assert_eq!(writer.stored(), vec!["during outage", "still accepted"]);
     assert!(spool.status().database_available);
-    spool.append(&record(&["accepted again"])).await.unwrap();
 }
 
 #[tokio::test]
@@ -702,4 +704,21 @@ async fn an_older_event_counted_late_moves_first_seen_back() {
         "last_seen {}",
         group.last_seen
     );
+}
+
+/// A segment is sealed once it is full or old enough, whichever comes
+/// first, also when the writer never runs out of appends to take.
+#[test]
+fn a_segment_is_due_when_full_or_old_enough() {
+    let max = 1024;
+    let age = Duration::from_millis(500);
+    assert!(!super::segment_due(10, Duration::from_millis(10), max, age));
+    assert!(super::segment_due(
+        1024,
+        Duration::from_millis(10),
+        max,
+        age
+    ));
+    assert!(super::segment_due(10, Duration::from_millis(500), max, age));
+    assert!(super::segment_due(10, Duration::from_secs(5), max, age));
 }

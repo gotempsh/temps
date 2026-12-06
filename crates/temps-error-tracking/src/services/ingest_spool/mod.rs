@@ -145,8 +145,6 @@ impl SpoolRecord {
 /// answered 503 with [`SpoolRejection::retry_after_secs`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpoolRejection {
-    #[error("error ingest spool for project {project_id} is refusing events: the database is unavailable to the digester")]
-    DatabaseUnavailable { project_id: i32 },
     #[error("error ingest spool for project {project_id} is refusing events: {available_bytes} bytes free on disk, below the {min_free_bytes}-byte floor")]
     DiskLow {
         project_id: i32,
@@ -178,7 +176,7 @@ impl SpoolRejection {
         match self {
             Self::Saturated { .. } | Self::AckTimeout { .. } => 1,
             Self::SpoolFull { .. } => 10,
-            Self::DatabaseUnavailable { .. } | Self::WriterStopped { .. } => 30,
+            Self::WriterStopped { .. } => 30,
             Self::WriteFailed { .. } | Self::Encode { .. } => 30,
             Self::DiskLow { .. } => 60,
         }
@@ -189,8 +187,7 @@ impl SpoolRejection {
     pub fn is_fault(&self) -> bool {
         match self {
             Self::WriterStopped { .. } | Self::WriteFailed { .. } | Self::Encode { .. } => true,
-            Self::DatabaseUnavailable { .. }
-            | Self::DiskLow { .. }
+            Self::DiskLow { .. }
             | Self::SpoolFull { .. }
             | Self::Saturated { .. }
             | Self::AckTimeout { .. } => false,
@@ -228,7 +225,6 @@ pub struct SpoolStats {
     pub rejected_saturated: AtomicU64,
     pub rejected_spool_full: AtomicU64,
     pub rejected_disk_low: AtomicU64,
-    pub rejected_database: AtomicU64,
     pub rejected_write_failed: AtomicU64,
     pub written_events: AtomicU64,
     pub duplicate_events: AtomicU64,
@@ -249,8 +245,9 @@ pub struct SpoolStatus {
     pub spool_max_bytes: u64,
     /// Bytes of appends waiting for their fsync.
     pub inflight_bytes: u64,
-    /// Whether the digester can reach the database. Ingest answers 503 while
-    /// it cannot.
+    /// Whether the digester can reach the database. While it cannot, ingest
+    /// keeps accepting events into the spool, up to its caps, and they are
+    /// stored once the database is back.
     pub database_available: bool,
     /// Whether free disk is below the configured floor. Ingest answers 503
     /// while it is.
@@ -260,7 +257,6 @@ pub struct SpoolStatus {
     pub rejected_saturated: u64,
     pub rejected_spool_full: u64,
     pub rejected_disk_low: u64,
-    pub rejected_database: u64,
     pub rejected_write_failed: u64,
     pub written_events: u64,
     pub duplicate_events: u64,
@@ -412,10 +408,6 @@ impl ErrorSpool {
         let shared = self.shared.as_ref();
         let project_id = record.project_id;
         let stats = &shared.stats;
-        if !shared.database_available.load(Ordering::Acquire) {
-            stats.rejected_database.fetch_add(1, Ordering::Relaxed);
-            return Err(SpoolRejection::DatabaseUnavailable { project_id });
-        }
         if shared.disk_low.load(Ordering::Acquire) {
             stats.rejected_disk_low.fetch_add(1, Ordering::Relaxed);
             return Err(SpoolRejection::DiskLow {
@@ -534,7 +526,6 @@ pub(crate) fn status_of(shared: &SpoolShared) -> SpoolStatus {
         rejected_saturated: read(&stats.rejected_saturated),
         rejected_spool_full: read(&stats.rejected_spool_full),
         rejected_disk_low: read(&stats.rejected_disk_low),
-        rejected_database: read(&stats.rejected_database),
         rejected_write_failed: read(&stats.rejected_write_failed),
         written_events: read(&stats.written_events),
         duplicate_events: read(&stats.duplicate_events),
@@ -596,8 +587,12 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
                         continue;
                     }
                     if active.is_none() {
+                        // The directory is synced before the first append is
+                        // acknowledged, so a host crash cannot lose the new
+                        // segment's entry with acknowledged events in it.
                         let opened = segment::write_high_water(&shared.dir, next_seq)
-                            .and_then(|()| segment::open_for_append(&shared.dir, next_seq));
+                            .and_then(|()| segment::open_for_append(&shared.dir, next_seq))
+                            .and_then(|file| segment::sync_dir(&shared.dir).map(|()| file));
                         match opened {
                             Ok(file) => {
                                 active = Some(ActiveSegment {
@@ -665,17 +660,29 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
             }
         }
         // A failed write may leave a torn frame: start a new segment so
-        // later records never sit behind it.
-        let over_size = active
-            .as_ref()
-            .is_some_and(|segment| segment.bytes >= segment_max);
-        if failure.is_some() || over_size || !seal_acks.is_empty() {
+        // later records never sit behind it. Age is checked here too: under
+        // a queue that is never empty the receive above never times out.
+        let due = active.as_ref().is_some_and(|segment| {
+            segment_due(
+                segment.bytes,
+                segment.opened_at.elapsed(),
+                segment_max,
+                seal_age,
+            )
+        });
+        if failure.is_some() || due || !seal_acks.is_empty() {
             seal_active(&shared, &mut active);
         }
         for ack in seal_acks {
             let _ = ack.send(());
         }
     }
+}
+
+/// Whether a segment of `bytes`, open for `age`, is sealed now: when it is
+/// full, or old enough that its events must reach the digester.
+fn segment_due(bytes: u64, age: Duration, segment_max: u64, seal_age: Duration) -> bool {
+    bytes >= segment_max || age >= seal_age
 }
 
 fn seal_active(shared: &SpoolShared, active: &mut Option<ActiveSegment>) {

@@ -2569,9 +2569,10 @@ mod tests {
 
         // The report commits at ingest; the error is only spooled, so a
         // failing error store no longer fails the envelope. The digester
-        // keeps the event until the store is back, then ingest reopens. The
-        // store fails as a server refusing connections does (57P03); a lost
-        // race (40001) is retried instead and never stalls ingest.
+        // keeps the event until the store is back, and ingest keeps
+        // accepting meanwhile. The store fails as a server refusing
+        // connections does (57P03); a lost race (40001) is retried instead
+        // and never stalls ingest.
         let mixed = format!("{{\"event_id\":\"4234567890abcdef1234567890abcdef\"}}\n{report}{{\"type\":\"event\"}}\n{{\"message\":\"Synthetic partial outcome\",\"platform\":\"javascript\",\"level\":\"error\"}}\n");
         ctx._db.connection().execute_unprepared("CREATE FUNCTION synthetic_error_after_outcome() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Synthetic error abort' USING ERRCODE='57P03'; END $$; CREATE TRIGGER synthetic_error_after_outcome BEFORE INSERT ON error_events FOR EACH STATEMENT EXECUTE FUNCTION synthetic_error_after_outcome()").await.unwrap();
         let accepted = server.post(&url).text(mixed.clone()).await;
@@ -2585,11 +2586,19 @@ mod tests {
             ctx.digest().await.stalled,
             "the failing store stalls the digester"
         );
-        let refused = server.post(&url).text(mixed.clone()).await;
-        assert_eq!(refused.status_code(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.header("retry-after"), "30");
+        let repeated = server.post(&url).text(mixed.clone()).await;
+        repeated.assert_status_ok();
+        assert_eq!(
+            repeated.header("x-temps-sentry-client-outcomes-duplicates"),
+            "1"
+        );
         ctx._db.connection().execute_unprepared("DROP TRIGGER synthetic_error_after_outcome ON error_events; DROP FUNCTION synthetic_error_after_outcome()").await.unwrap();
-        assert_eq!(ctx.digest().await.written, 1);
+        let digested = ctx.digest().await;
+        assert_eq!(digested.written, 1);
+        assert_eq!(
+            digested.duplicates, 1,
+            "the repeat sent during the outage is the same event"
+        );
         let retried = server.post(&url).text(mixed).await;
         retried.assert_status_ok();
         assert_eq!(
@@ -4610,7 +4619,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn an_unreachable_database_answers_503_until_the_digester_reaches_it() {
+    async fn an_unreachable_database_is_absorbed_by_the_spool_until_the_digester_reaches_it() {
         use sea_orm::ConnectionTrait;
         let ctx = create_test_context().await;
         let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
@@ -4626,24 +4635,20 @@ mod tests {
         assert!(stalled.stalled);
         assert_eq!(stalled.dead_lettered, 0, "an outage never dead-letters");
 
-        let refused = server
-            .post(&url)
-            .text(spool_test_envelope("9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e"))
-            .await;
-        assert_eq!(refused.status_code(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.header("retry-after"), "30");
-
-        ctx._db.connection().execute_unprepared("DROP TRIGGER synthetic_admin_shutdown ON error_events; DROP FUNCTION synthetic_admin_shutdown()").await.unwrap();
-        assert_eq!(
-            ctx.digest().await.written,
-            1,
-            "the acknowledged event survived the outage"
-        );
+        // Still accepted: the spool absorbs the outage within its caps.
         server
             .post(&url)
             .text(spool_test_envelope("9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e"))
             .await
             .assert_status_ok();
+
+        ctx._db.connection().execute_unprepared("DROP TRIGGER synthetic_admin_shutdown ON error_events; DROP FUNCTION synthetic_admin_shutdown()").await.unwrap();
+        assert_eq!(
+            ctx.digest().await.written,
+            2,
+            "both acknowledged events survived the outage"
+        );
+        assert_eq!(error_event_count(&ctx).await, 2);
     }
 
     #[tokio::test]
