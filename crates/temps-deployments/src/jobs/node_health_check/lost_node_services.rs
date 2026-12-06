@@ -21,7 +21,7 @@
 use std::sync::Arc;
 use temps_entities::alarms;
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
-use temps_providers::{ExternalServiceManager, ServiceOnLostNode};
+use temps_providers::{ExternalServiceManager, ServiceOnLostNode, LOST_NODE_ALARM_REASON};
 
 /// The alarms raised for the services in `lost` on the lost node
 /// `node_id`: one per standalone service, and one per cluster naming every
@@ -34,19 +34,18 @@ pub(super) fn lost_service_alarms(
     lost: &[ServiceOnLostNode],
 ) -> Vec<FireAlarmRequest> {
     let mut alarms = Vec::new();
-    let mut clusters: Vec<(&ServiceOnLostNode, Vec<&str>)> = Vec::new();
+    let mut clusters: Vec<(&ServiceOnLostNode, Vec<&ServiceOnLostNode>)> = Vec::new();
     for service in lost {
-        match &service.member_container {
-            None => alarms.push(standalone_alarm(node_id, node_name, service)),
-            Some(container) => {
-                match clusters
-                    .iter_mut()
-                    .find(|(cluster, _)| cluster.service_id == service.service_id)
-                {
-                    Some((_, members)) => members.push(container),
-                    None => clusters.push((service, vec![container])),
-                }
-            }
+        if service.member_container.is_none() {
+            alarms.push(standalone_alarm(node_id, node_name, service));
+            continue;
+        }
+        match clusters
+            .iter_mut()
+            .find(|(cluster, _)| cluster.service_id == service.service_id)
+        {
+            Some((_, members)) => members.push(service),
+            None => clusters.push((service, vec![service])),
         }
     }
     alarms.extend(
@@ -89,22 +88,64 @@ fn standalone_alarm(
             "service_type": service.service_type,
             "node_id": node_id,
             "node_name": node_name,
-            "reason": "node_lost",
+            "reason": LOST_NODE_ALARM_REASON,
         })),
     }
+}
+
+/// `'a', 'b'`: the containers of `members`, quoted.
+fn quoted_containers(members: &[&ServiceOnLostNode]) -> String {
+    members
+        .iter()
+        .filter_map(|member| member.member_container.as_deref())
+        .map(|container| format!("'{container}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What the operator can do about the lost members of one cluster. A data
+/// member can be removed once the monitor confirms another primary; the
+/// monitor itself is never removed, and while it is lost nothing confirms a
+/// primary, so the way out is the node or a restore.
+fn members_guidance(members: &[&ServiceOnLostNode]) -> String {
+    let (monitor, data): (Vec<&ServiceOnLostNode>, Vec<&ServiceOnLostNode>) =
+        members.iter().partition(|member| member.member_is_monitor);
+    let mut guidance = String::from(
+        "Check the cluster's health to see whether pg_auto_failover promoted another member and \
+         the cluster is still serving.",
+    );
+    if !monitor.is_empty() {
+        guidance.push_str(&format!(
+            " The cluster's monitor {} is on this node: a monitor cannot be removed, and without \
+             it no failover happens and no member can be removed, so bring the node back or \
+             restore the cluster from a backup onto healthy nodes.",
+            quoted_containers(&monitor)
+        ));
+    } else if !data.is_empty() {
+        let pronoun = if data.len() == 1 {
+            "it"
+        } else {
+            "each of them"
+        };
+        guidance.push_str(&format!(
+            " If the node is gone for good, remove {pronoun} once the monitor confirms another \
+             member as the primary, add replicas on healthy nodes, then remove the node."
+        ));
+    }
+    guidance
 }
 
 fn members_alarm(
     node_id: i32,
     node_name: &str,
     cluster: &ServiceOnLostNode,
-    members: &[&str],
+    members: &[&ServiceOnLostNode],
 ) -> FireAlarmRequest {
-    let named = members
+    let named = quoted_containers(members);
+    let containers: Vec<&str> = members
         .iter()
-        .map(|member| format!("'{member}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .filter_map(|member| member.member_container.as_deref())
+        .collect();
     let (noun, verb) = if members.len() == 1 {
         ("member", "is")
     } else {
@@ -125,18 +166,19 @@ fn members_alarm(
         message: format!(
             "Cluster {noun} {named} of cluster service '{}' (id {}) {verb} on node '{}' (id {}), \
              which has sent no heartbeat past the failover grace period, so they cannot be \
-             reached. Check the cluster's health to see whether pg_auto_failover promoted another \
-             member and the cluster is still serving. If the node is gone for good, remove each \
-             of them (allowed once the monitor confirms another primary), add replicas on \
-             healthy nodes, then remove the node.",
-            cluster.service_name, cluster.service_id, node_name, node_id
+             reached. {}",
+            cluster.service_name,
+            cluster.service_id,
+            node_name,
+            node_id,
+            members_guidance(members)
         ),
         metadata: Some(serde_json::json!({
             "node_id": node_id,
             "node_name": node_name,
             "service_name": cluster.service_name,
-            "members": members,
-            "reason": "node_lost",
+            "members": containers,
+            "reason": LOST_NODE_ALARM_REASON,
         })),
     }
 }
@@ -155,7 +197,7 @@ pub(super) fn lost_service_alarm_is_open(
         };
         alarm.alarm_type == request.alarm_type.as_str()
             && alarm.service_id == request.service_id
-            && metadata.get("reason").and_then(|r| r.as_str()) == Some("node_lost")
+            && metadata.get("reason").and_then(|r| r.as_str()) == Some(LOST_NODE_ALARM_REASON)
             && metadata.get("node_id").and_then(|n| n.as_i64()) == Some(i64::from(node_id))
     })
 }
@@ -187,9 +229,23 @@ pub(super) async fn mark_lost_node_services(
             return false;
         }
     };
-    let Some(alarm_service) = alarm_service else {
-        return true;
-    };
+    match alarm_service {
+        Some(alarm_service) => {
+            raise_lost_service_alarms(node_id, node_name, &lost, alarm_service).await
+        }
+        None => true,
+    }
+}
+
+/// Raise each alarm for the services in `lost` (on the lost node `node_id`)
+/// that is not open yet. `false` when one was not recorded, failed or
+/// suppressed, so the pass is retried.
+pub(super) async fn raise_lost_service_alarms(
+    node_id: i32,
+    node_name: &str,
+    lost: &[ServiceOnLostNode],
+    alarm_service: &Arc<AlarmService>,
+) -> bool {
     if lost.is_empty() {
         return true;
     }
@@ -211,7 +267,7 @@ pub(super) async fn mark_lost_node_services(
         }
     }
     let mut complete = true;
-    for request in lost_service_alarms(node_id, node_name, &lost)
+    for request in lost_service_alarms(node_id, node_name, lost)
         .into_iter()
         .filter(|request| !lost_service_alarm_is_open(&open, node_id, request))
     {
@@ -223,14 +279,29 @@ pub(super) async fn mark_lost_node_services(
             title = %request.title,
             "Failover: managed service on the lost node can no longer be reached"
         );
-        if let Err(e) = alarm_service.fire_alarm(request).await {
-            tracing::error!(
-                node_id,
-                service_id = ?service_id,
-                "Failed to fire the lost-node service alarm; retrying next health check: {}",
-                e
-            );
-            complete = false;
+        match alarm_service.fire_alarm(request).await {
+            Ok(Some(_)) => {}
+            // Suppressed by the cooldown or a silence of another alarm of the
+            // same scope (an ordinary down alarm of the service, say): this
+            // one was not recorded, so the pass is retried until it is.
+            Ok(None) => {
+                tracing::warn!(
+                    node_id,
+                    service_id = ?service_id,
+                    "The lost-node service alarm was suppressed by another alarm's cooldown or \
+                     silence; retrying next health check"
+                );
+                complete = false;
+            }
+            Err(e) => {
+                tracing::error!(
+                    node_id,
+                    service_id = ?service_id,
+                    "Failed to fire the lost-node service alarm; retrying next health check: {}",
+                    e
+                );
+                complete = false;
+            }
         }
     }
     complete
@@ -265,6 +336,7 @@ mod tests {
             service_name: "orders-db".to_string(),
             service_type: "postgres".to_string(),
             member_container: None,
+            member_is_monitor: false,
             project_id: Some(3),
         }
     }
@@ -275,6 +347,7 @@ mod tests {
             service_name: format!("orders-ha-{service_id}"),
             service_type: "postgres".to_string(),
             member_container: Some(container.to_string()),
+            member_is_monitor: false,
             project_id: None,
         }
     }
@@ -362,6 +435,46 @@ mod tests {
         );
         assert!(alarms.iter().any(|a| a.service_id == Some(13)));
         assert!(alarms.iter().any(|a| a.service_id == Some(11)));
+    }
+
+    /// CodeRabbit on #2287: Temps never removes a cluster's monitor, so an
+    /// alarm naming a lost monitor must not tell the operator to remove it;
+    /// data members alone are told when they can be removed.
+    #[test]
+    fn a_lost_monitor_is_not_offered_for_removal() {
+        let mut monitor = member(12, "orders-ha-0");
+        monitor.member_is_monitor = true;
+        let alarms = lost_service_alarms(4, "worker-4", &[monitor, member(12, "orders-ha-1")]);
+        let [alarm] = alarms.as_slice() else {
+            panic!("one alarm: {alarms:?}");
+        };
+        assert!(
+            alarm
+                .message
+                .contains("monitor 'orders-ha-0' is on this node")
+                && alarm.message.contains("a monitor cannot be removed")
+                && alarm.message.contains("restore the cluster from a backup"),
+            "{}",
+            alarm.message
+        );
+        assert!(!alarm.message.contains("remove each"), "{}", alarm.message);
+
+        let alarms = lost_service_alarms(4, "worker-4", &[member(12, "orders-ha-1")]);
+        let [alarm] = alarms.as_slice() else {
+            panic!("one alarm: {alarms:?}");
+        };
+        assert!(
+            alarm
+                .message
+                .contains("remove it once the monitor confirms another member as the primary"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            !alarm.message.contains("cannot be removed"),
+            "{}",
+            alarm.message
+        );
     }
 
     /// The restore waits for a heartbeat as recent as the one that keeps a

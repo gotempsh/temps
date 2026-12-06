@@ -18,7 +18,8 @@
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
-    sea_query::Expr, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    sea_query::Expr, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use temps_entities::{external_services, nodes, project_services, service_members};
@@ -45,6 +46,11 @@ const NODE_STATUS_OFFLINE: &str = "offline";
 /// `temps-deployments`).
 pub const LOST_NODE_RECOVERY_HEARTBEAT_SECS: i64 = 90;
 
+/// `metadata.reason` of the alarms raised for services on a lost node. The
+/// health monitor closes a standalone service's one by this reason when the
+/// service answers again, whichever project it was scoped to.
+pub const LOST_NODE_ALARM_REASON: &str = "node_lost";
+
 /// A managed service affected by a lost (or recovered) node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceOnLostNode {
@@ -54,6 +60,10 @@ pub struct ServiceOnLostNode {
     /// The cluster member's container on the node; `None` for a standalone
     /// service, which is entirely on it.
     pub member_container: Option<String>,
+    /// The member is the cluster's pg_auto_failover monitor, which Temps
+    /// never removes: it is brought back with its node, or the cluster is
+    /// restored elsewhere.
+    pub member_is_monitor: bool,
     /// The project the service's health alarms are scoped to: its first
     /// linked project (lowest id), `None` when it is linked to none.
     pub project_id: Option<i32>,
@@ -309,6 +319,7 @@ impl ExternalServiceManager {
                 service_name: s.name.clone(),
                 service_type: s.service_type.clone(),
                 member_container: None,
+                member_is_monitor: false,
                 project_id: None,
             })
             .collect();
@@ -321,6 +332,7 @@ impl ExternalServiceManager {
                 service_name: cluster.name.clone(),
                 service_type: cluster.service_type.clone(),
                 member_container: Some(member.container_name.clone()),
+                member_is_monitor: is_role_monitor(&member.role),
                 project_id: None,
             });
         }
@@ -342,22 +354,31 @@ impl ExternalServiceManager {
     /// heartbeated since its outage: not offline, its failover stamp
     /// cleared (only a heartbeat clears it), and a heartbeat within
     /// [`LOST_NODE_RECOVERY_HEARTBEAT_SECS`]. A status change alone (an
-    /// operator draining an offline node) restores nothing.
+    /// operator draining an offline node) restores nothing. Which nodes are
+    /// back is read once, and both updates use that list, so a node going
+    /// offline meanwhile cannot leave its services restored and its members
+    /// not (or the reverse).
     pub async fn restore_services_on_recovered_nodes(
         &self,
     ) -> Result<RestoredLostServices, ExternalServiceError> {
         let now = Utc::now();
-        let online_nodes = sea_orm::sea_query::Query::select()
+        let txn = self.db.begin().await?;
+        let online_nodes: Vec<i32> = nodes::Entity::find()
+            .select_only()
             .column(nodes::Column::Id)
-            .from(nodes::Entity)
-            .and_where(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
-            .and_where(nodes::Column::FailoverAt.is_null())
-            .and_where(
+            .filter(nodes::Column::Status.ne(NODE_STATUS_OFFLINE))
+            .filter(nodes::Column::FailoverAt.is_null())
+            .filter(
                 nodes::Column::LastHeartbeat
                     .gte(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)),
             )
-            .to_owned();
-        let txn = self.db.begin().await?;
+            .into_tuple()
+            .all(&txn)
+            .await?;
+        if online_nodes.is_empty() {
+            txn.commit().await?;
+            return Ok(RestoredLostServices::default());
+        }
         let services = external_services::Entity::update_many()
             .col_expr(external_services::Column::Status, Expr::value("running"))
             .col_expr(
@@ -373,7 +394,7 @@ impl ExternalServiceManager {
             )
             .col_expr(external_services::Column::UpdatedAt, Expr::value(now))
             .filter(external_services::Column::Status.eq(SERVICE_STATUS_UNAVAILABLE))
-            .filter(external_services::Column::NodeId.in_subquery(online_nodes.clone()))
+            .filter(external_services::Column::NodeId.is_in(online_nodes.clone()))
             .exec(&txn)
             .await?
             .rows_affected;
@@ -381,7 +402,7 @@ impl ExternalServiceManager {
             .col_expr(service_members::Column::Status, Expr::value("running"))
             .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
             .filter(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
-            .filter(service_members::Column::NodeId.in_subquery(online_nodes))
+            .filter(service_members::Column::NodeId.is_in(online_nodes))
             .exec(&txn)
             .await?
             .rows_affected;
@@ -686,13 +707,18 @@ mod tests {
     }
 
     /// Both updates run in one transaction, only for rows on nodes that
-    /// heartbeated since their outage, and the failure counter is raised to
-    /// the alert threshold (not reset) so the health monitor's next probe
-    /// closes the alarm only if the service is really back.
+    /// heartbeated since their outage (read once, so both updates use the
+    /// same nodes), and the failure counter is raised to the alert
+    /// threshold (not reset) so the health monitor's next probe closes the
+    /// alarm only if the service is really back.
     #[tokio::test]
     async fn a_recovered_node_puts_its_services_and_members_back_to_running() {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "id",
+                    sea_orm::Value::Int(Some(4)),
+                )])]])
                 .append_exec_results([exec(1), exec(2)])
                 .into_connection(),
         );
@@ -726,20 +752,34 @@ mod tests {
             .filter(|sql| sql.starts_with("UPDATE"))
             .collect();
         assert_eq!(updates.len(), 2, "{statements:?}");
+        let online = statements
+            .iter()
+            .find(|sql| sql.starts_with("SELECT"))
+            .expect("the recovered nodes are read first");
+        assert!(
+            online.contains("FROM \"nodes\"")
+                && online.contains("\"status\" <>")
+                && online.contains("offline")
+                && online.contains("\"failover_at\" IS NULL")
+                && online.contains("\"last_heartbeat\" >="),
+            "{online}"
+        );
         assert!(
             updates[0].contains("UPDATE \"external_services\"")
                 && updates[0].contains("GREATEST(\"consecutive_health_failures\"")
-                && updates[0].contains("\"status\" <>")
-                && updates[0].contains("offline")
-                && updates[0].contains("\"failover_at\" IS NULL")
-                && updates[0].contains("\"last_heartbeat\" >="),
+                && updates[0].contains("\"node_id\" IN ($"),
             "{}",
             updates[0]
         );
         assert!(
-            updates[1].contains("UPDATE \"service_members\"") && updates[1].contains("offline"),
+            updates[1].contains("UPDATE \"service_members\"")
+                && updates[1].contains("\"node_id\" IN ($"),
             "{}",
             updates[1]
+        );
+        assert!(
+            !updates.iter().any(|sql| sql.contains("FROM \"nodes\"")),
+            "both updates use the nodes read once: {updates:?}"
         );
     }
 

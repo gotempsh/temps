@@ -1308,10 +1308,10 @@ fn the_primary_guard_knows_a_member_by_its_legacy_monitor_name() {
     assert!(ExternalServiceManager::member_is_primary_in(
         &health, &member
     ));
-    assert!(!ExternalServiceManager::primary_confirmed_elsewhere(
-        &health,
-        &monitor_names(&member)
-    ));
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(&health, &monitor_names(&member)),
+        None
+    );
 }
 
 /// Greptile and CodeRabbit on #2287: a lost member may go with one data
@@ -1333,31 +1333,34 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         members,
     };
 
-    assert!(ExternalServiceManager::primary_confirmed_elsewhere(
-        &report(vec![dead.clone(), promoted.clone()], None),
-        &names
-    ));
-    assert!(
-        !ExternalServiceManager::primary_confirmed_elsewhere(
-            &report(vec![], Some("connection refused".to_string())),
+    assert_eq!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![dead.clone(), promoted.clone()], None),
             &names
         ),
+        Some("orders-2")
+    );
+    assert!(
+        ExternalServiceManager::confirmed_replacement(
+            &report(vec![], Some("connection refused".to_string())),
+            &names
+        )
+        .is_none(),
         "an unreadable monitor confirms nothing"
     );
     assert!(
-        !ExternalServiceManager::primary_confirmed_elsewhere(
-            &report(vec![dead.clone()], None),
-            &names
-        ),
+        ExternalServiceManager::confirmed_replacement(&report(vec![dead.clone()], None), &names)
+            .is_none(),
         "no other writer: the lost member may be the last primary"
     );
     let mut second = cluster_member_health("orders-3", "primary");
     second.nodename = "orders-3".to_string();
     assert!(
-        !ExternalServiceManager::primary_confirmed_elsewhere(
+        ExternalServiceManager::confirmed_replacement(
             &report(vec![dead, promoted, second], None),
             &names
-        ),
+        )
+        .is_none(),
         "two writers are ambiguous"
     );
 }

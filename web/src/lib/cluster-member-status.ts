@@ -64,7 +64,10 @@ type Member = Pick<
  * `node-{ordinal}` for clusters created before members registered under
  * their container names.
  */
-function isMemberNode(nodename: string, member: Member): boolean {
+function isMemberNode(
+  nodename: string,
+  member: Pick<Member, 'container_name' | 'ordinal'>
+): boolean {
   return (
     nodename === member.container_name || nodename === `node-${member.ordinal}`
   )
@@ -166,6 +169,23 @@ type QuorumMember = Pick<
   ServiceMemberInfo,
   'id' | 'role' | 'status' | 'node_id'
 >
+type RemovalMember = QuorumMember &
+  Pick<ServiceMemberInfo, 'container_name' | 'ordinal'>
+
+/**
+ * The monitor name of the sole fresh writer the monitor reports, as the
+ * server's `healthy_writable_primary_nodename`: nothing while the monitor
+ * cannot be read or more than one row claims to take writes.
+ */
+function confirmedWriter(
+  report: ClusterHealthReportResponse | undefined
+): string | undefined {
+  if (!report || report.monitor_error) return undefined
+  const writers = report.members.filter(
+    (entry) => isFreshRow(entry) && isWritableState(entry.reported_state)
+  )
+  return writers.length === 1 ? writers[0].nodename : undefined
+}
 
 /**
  * Whether `member` runs on a node the server counts as lost: one that is
@@ -186,22 +206,35 @@ export function memberOnLostNode(
 
 /**
  * Whether removing `member` would leave the cluster without HA, as the
- * server decides it: two data members are needed, members already being
- * removed do not count, and a member on a lost node, which protects
- * nothing, may go as long as one data member stays.
+ * server decides it: two data members are needed and members already being
+ * removed do not count. A member on a lost node, which protects nothing,
+ * may go as long as one data member stays, but only once the monitor
+ * (`report`) confirms that another data member, not itself being removed,
+ * is the sole writer: with the monitor unreadable, or no such writer, the
+ * usual floor applies.
  */
 export function memberRemovalBreaksQuorum(
-  member: QuorumMember,
-  members: ReadonlyArray<QuorumMember>,
-  nodes: ReadonlyArray<NodeState> | undefined
+  member: RemovalMember,
+  members: ReadonlyArray<RemovalMember>,
+  nodes: ReadonlyArray<NodeState> | undefined,
+  report: ClusterHealthReportResponse | undefined
 ): boolean {
   if (member.role === 'monitor') return false
-  const remaining = members.filter(
+  const counted = members.filter(
     (candidate) =>
       candidate.role !== 'monitor' &&
       (candidate.id === member.id || candidate.status !== 'removing')
-  ).length
-  return memberOnLostNode(member, nodes) ? remaining < 2 : remaining <= 2
+  )
+  const writer = confirmedWriter(report)
+  const replaced =
+    writer !== undefined &&
+    counted.some(
+      (candidate) =>
+        candidate.id !== member.id && isMemberNode(writer, candidate)
+    )
+  return memberOnLostNode(member, nodes) && replaced
+    ? counted.length < 2
+    : counted.length <= 2
 }
 
 function roleFromState(state: string): MemberBadge {

@@ -310,14 +310,19 @@ impl ExternalServiceManager {
         })
     }
 
-    /// Whether the monitor confirms that a member other than the one known
-    /// by `names` is now the primary: the sole healthy, recently reporting
-    /// writer. `false` while the monitor cannot be read or the report is
-    /// ambiguous, so nothing that depends on it is granted on the stored
-    /// role alone (every data member is stored as `replica`).
-    fn primary_confirmed_elsewhere(health: &ClusterHealthReport, names: &[String]) -> bool {
+    /// The monitor name of the member the monitor confirms is now the
+    /// primary, when it is not the member known by `names`: the sole
+    /// healthy, recently reporting writer. `None` while the monitor cannot
+    /// be read or the report is ambiguous, so nothing that depends on it is
+    /// granted on the stored role alone (every data member is stored as
+    /// `replica`). Whether that name is a member Temps tracks is for the
+    /// caller to check against the stored rows.
+    fn confirmed_replacement<'a>(
+        health: &'a ClusterHealthReport,
+        names: &[String],
+    ) -> Option<&'a str> {
         healthy_writable_primary_nodename(health)
-            .is_some_and(|primary| !names.iter().any(|name| name == primary))
+            .filter(|primary| !names.iter().any(|name| name == primary))
     }
 
     /// Same shape as `get_service_members`, but for cluster topologies
@@ -1496,15 +1501,20 @@ impl ExternalServiceManager {
     /// for HA. Members already being removed do not count, and the count is
     /// taken under the lock, so two concurrent removals are serialized: the
     /// second sees the first's mark and is refused if too few would remain.
-    /// `lost_and_replaced` (its node is offline and the monitor confirms
-    /// another primary) lowers the floor to one remaining data member. A
-    /// member already being removed was admitted before: a retry finishes
-    /// it without being admitted again, even if its node has come back.
+    /// `lost_replacement` is the monitor name of the primary that replaced
+    /// `member`, given only when `member`'s node is offline. It lowers the
+    /// floor to one remaining data member, but only if it names another
+    /// stored data member that is not itself being removed, judged under
+    /// the lock: a writer Temps does not track, or one a concurrent removal
+    /// already holds, would leave a cluster whose remaining member was never
+    /// confirmed as the primary. A member already being removed was
+    /// admitted before: a retry finishes it without being admitted again,
+    /// even if its node has come back.
     pub(super) async fn hold_member_for_removal(
         &self,
         service_id: i32,
         member: &service_members::Model,
-        lost_and_replaced: bool,
+        lost_replacement: Option<&str>,
     ) -> Result<(), ExternalServiceError> {
         let txn = self.db.begin().await?;
         let held: Result<(), ExternalServiceError> = async {
@@ -1537,6 +1547,14 @@ impl ExternalServiceManager {
                         && (m.id == member.id || m.status != MEMBER_REMOVING_STATUS)
                 })
                 .count();
+            let lost_and_replaced = lost_replacement.is_some_and(|primary| {
+                members.iter().any(|m| {
+                    m.id != member.id
+                        && !is_role_monitor(&m.role)
+                        && m.status != MEMBER_REMOVING_STATUS
+                        && monitor_names(m).iter().any(|name| name == primary)
+                })
+            });
             if !already_admitted && member_removal_breaks_quorum(data_members, lost_and_replaced) {
                 return Err(ExternalServiceError::ParameterValidationFailed {
                     service_id,
@@ -1706,9 +1724,11 @@ impl ExternalServiceManager {
         // but only once the monitor confirms another member is the primary:
         // with the monitor unreadable the stored role (`replica` for every
         // data member) cannot tell, and the lost member may be the last
-        // primary.
-        let lost_and_replaced = lost_node.is_some()
-            && Self::primary_confirmed_elsewhere(&health, &monitor_names(&member));
+        // primary. The hold checks, under the lock, that the confirmed
+        // primary is a member it still counts.
+        let lost_replacement = lost_node
+            .as_ref()
+            .and_then(|_| Self::confirmed_replacement(&health, &monitor_names(&member)));
 
         // Mark the member as being removed, unless a Stop, Start or member
         // restart holds the cluster: the health monitor's restart re-reads
@@ -1716,7 +1736,7 @@ impl ExternalServiceManager {
         // so a container this removal fails to delete is never started
         // again by name after its row is gone. The quorum check runs under
         // the same lock, so concurrent removals cannot both pass it.
-        self.hold_member_for_removal(service_id, &member, lost_and_replaced)
+        self.hold_member_for_removal(service_id, &member, lost_replacement)
             .await?;
 
         // 1. Drop the node from pg_auto_failover *first*. If we delete the

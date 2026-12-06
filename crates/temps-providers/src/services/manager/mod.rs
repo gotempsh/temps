@@ -56,7 +56,7 @@ pub use member_watch::{
 };
 pub use node_loss::{
     ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
-    ServiceDeletion, ServiceOnLostNode, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use restored_databases::{

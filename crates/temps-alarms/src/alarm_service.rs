@@ -1002,6 +1002,35 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
+    /// service `service_id` whose `metadata.reason` is `reason`, whichever
+    /// project they were scoped to. For a condition raised by another
+    /// component and ended by the service's own recovery: the project a
+    /// service's alarms are scoped to can change while the alarm is open (a
+    /// link removed), and an operator acknowledging it does not end the
+    /// condition. Returns the IDs this call closed.
+    pub async fn resolve_service_alarms_with_reason(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+        reason: &str,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ServiceId.eq(service_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "metadata->>'reason' = $1",
+                [reason.to_string()],
+            ))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
     /// no project, when there is one: for instance-wide conditions a monitor
     /// raises once and reads back, not on every pass.
@@ -2730,6 +2759,56 @@ mod tests {
         assert!(
             format!("{:?}", log[0]).contains("acknowledged"),
             "acknowledged alarms close too"
+        );
+    }
+
+    /// A lost-node alarm closes on the service's recovery whichever project
+    /// it was scoped to and even once acknowledged.
+    #[tokio::test]
+    async fn test_resolve_service_alarms_with_reason_ignores_project_and_acknowledgement() {
+        let mut alarm = sample_alarm(12, "external_service_down", "critical", "acknowledged");
+        alarm.service_id = Some(7);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm]])
+                .append_query_results([closed_ids(&[12])])
+                .into_connection(),
+        );
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            job_queue.clone(),
+        );
+
+        let resolved = service
+            .resolve_service_alarms_with_reason(7, AlarmType::ExternalServiceDown, "node_lost")
+            .await
+            .expect("resolve succeeds");
+
+        assert_eq!(resolved, vec![12]);
+        assert_eq!(job_queue.send_count(), 1, "one AlarmResolved job");
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let statement = &log[0].statements()[0];
+        let select = &statement.sql;
+        let values = format!("{:?}", statement.values);
+        for expected in [
+            r#""alarms"."service_id" = "#,
+            r#""alarms"."alarm_type" = "#,
+            "metadata->>'reason' = ",
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        for expected in ["node_lost", "acknowledged", "firing"] {
+            assert!(values.contains(expected), "{expected} not in: {values}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."project_id" ="#)
+                && !select.contains(r#""alarms"."project_id" IS"#),
+            "whichever project: {select}"
         );
     }
 

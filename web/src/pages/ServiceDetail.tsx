@@ -12,6 +12,7 @@ import {
   memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
+import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
   adminListNodesOptions,
@@ -299,12 +300,14 @@ export function ServiceDetail() {
     isPostgres && service?.service?.topology === 'cluster'
   // Whether a member's node is lost decides how many data members its
   // removal must leave, as on the server. Without access to the node list
-  // the member's own `unreachable` mark stands in.
+  // (it needs SettingsRead) the member's own `unreachable` mark stands in,
+  // so a refusal is expected and not reported as a page failure.
   const { data: nodeList } = useQuery({
     ...adminListNodesOptions(),
     enabled: !!id && isPostgresCluster,
     retry: false,
     refetchInterval: 15000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE_REFUSAL },
   })
   const clusterHealthQuery = useQuery({
     ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
@@ -695,10 +698,7 @@ export function ServiceDetail() {
     )
   }
 
-  const deletionPlan = serviceDeletionPlan(
-    service?.service.status ?? '',
-    linkedProjectsResponse?.length ?? 0
-  )
+  const deletionPlan = serviceDeletionPlan(service?.service.status ?? '')
   const handleDelete = () => {
     deleteService.mutate({
       path: { id: parseInt(id!) },
@@ -1316,11 +1316,13 @@ export function ServiceDetail() {
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
                         // 400. A member whose node is lost protects nothing,
-                        // so removing it only needs one data member left.
+                        // so once the monitor confirms another member as
+                        // the primary, it only needs one data member left.
                         const wouldBreakQuorum = memberRemovalBreaksQuorum(
                           member,
                           service.service.members ?? [],
-                          nodeList?.nodes
+                          nodeList?.nodes,
+                          clusterHealth.report
                         )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role

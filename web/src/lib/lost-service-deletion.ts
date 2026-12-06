@@ -14,25 +14,28 @@ export interface ServiceDeletionPlan {
 /**
  * How the console deletes a service. A service on a lost node cannot be
  * unlinked on its own (a storage service's credentials are revoked through
- * its node's agent), so its deletion takes the project links with it, and
- * says so; its container on the lost node is recorded as orphaned. Any
- * other service is deleted as before, refused while it is still linked.
+ * its node's agent), so its deletion always takes every project link with
+ * it (none is fine; the server lists the links itself, so a partial or
+ * failed read here cannot leave one behind). Nothing on the lost node is
+ * reached: its container and data stay there, recorded as orphaned, and the
+ * confirmation says so instead of promising erasure. Any other service is
+ * deleted as before, refused while it is still linked.
  */
-export function serviceDeletionPlan(
-  status: string,
-  linkedProjects: number
-): ServiceDeletionPlan {
-  const removed =
-    'All data associated with this service will be permanently removed.'
-  if (status !== LOST_SERVICE_STATUS || linkedProjects === 0) {
-    return { unlink: false, consequences: removed }
+export function serviceDeletionPlan(status: string): ServiceDeletionPlan {
+  if (status !== LOST_SERVICE_STATUS) {
+    return {
+      unlink: false,
+      consequences:
+        'All data associated with this service will be permanently removed.',
+    }
   }
-  const projects =
-    linkedProjects === 1 ? 'the 1 project' : `the ${linkedProjects} projects`
   return {
     unlink: true,
     consequences:
-      `${removed} Its node is lost, so it is also unlinked from ${projects} ` +
-      'linked to it, and its container on that node is recorded as orphaned.',
+      'Its node is lost, so the service is deleted from Temps without ' +
+      'reaching that node: it is also unlinked from every project linked to ' +
+      'it, and its container and data stay on the lost node, recorded as ' +
+      'orphaned in the audit log, for you to clean up there if the node ' +
+      'comes back.',
   }
 }

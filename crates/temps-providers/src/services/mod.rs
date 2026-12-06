@@ -60,7 +60,7 @@ pub use manager::{
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{
     ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
-    ServiceDeletion, ServiceOnLostNode, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use manager::{

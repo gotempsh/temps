@@ -1454,7 +1454,28 @@ impl ExternalServiceHealthMonitor {
         }
     }
 
+    /// Close the service's down alarms: the ones scoped like the health
+    /// monitor raises them, and the lost-node one whichever project it was
+    /// scoped to and even once acknowledged (a link can change, and an
+    /// acknowledgement does not end the outage). `false` when either could
+    /// not be closed, so the recovery marker stays and the next probe
+    /// retries.
     async fn send_recovered_alert(&self, service: &external_services::Model) -> bool {
+        if let Err(e) = self
+            .alarm_service
+            .resolve_service_alarms_with_reason(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                crate::services::LOST_NODE_ALARM_REASON,
+            )
+            .await
+        {
+            error!(
+                "Failed to resolve the lost-node alarm of recovered service {}: {}",
+                service.id, e
+            );
+            return false;
+        }
         let project_id = self.resolve_project_id(service.id).await;
         if let Err(e) = self
             .alarm_service

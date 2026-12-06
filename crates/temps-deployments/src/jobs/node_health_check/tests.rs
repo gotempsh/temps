@@ -1076,3 +1076,47 @@ async fn a_failed_lost_service_marking_leaves_the_failover_pass_incomplete() {
     settle_failover_pass(&node, &mut untouched, None, None).await;
     assert!(untouched.complete);
 }
+
+/// CodeRabbit on #2287: a lost-node alarm suppressed by the cooldown or a
+/// silence of another alarm of the same scope (an ordinary down alarm of
+/// the service) was not recorded, so the pass is retried until it is.
+#[tokio::test]
+async fn a_suppressed_lost_service_alarm_leaves_the_pass_to_retry() {
+    let db = std::sync::Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // No open lost-node alarm of either type.
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            // The cooldown finds an alarm of the same scope.
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "num_items",
+                sea_orm::Value::BigInt(Some(1)),
+            )])]])
+            .into_connection(),
+    );
+    let alarms = std::sync::Arc::new(AlarmService::new(
+        db.clone(),
+        std::sync::Arc::new(NoNotifications),
+        std::sync::Arc::new(NoQueue),
+    ));
+    let lost = [temps_providers::ServiceOnLostNode {
+        service_id: 11,
+        service_name: "orders-db".to_string(),
+        service_type: "postgres".to_string(),
+        member_container: None,
+        member_is_monitor: false,
+        project_id: Some(3),
+    }];
+    assert!(
+        !lost_node_services::raise_lost_service_alarms(4, "worker-4", &lost, &alarms).await,
+        "a suppressed alarm was not recorded"
+    );
+    drop(alarms);
+    let log = std::sync::Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert!(
+        !format!("{log:?}").contains("INSERT"),
+        "nothing was inserted: {log:?}"
+    );
+}

@@ -978,9 +978,9 @@ mod docker {
             member_at(&manager, lost, 2).await,
         );
         manager
-            .hold_member_for_removal(lost, &first, true)
+            .hold_member_for_removal(lost, &first, Some(&second.container_name))
             .await
-            .expect("a lost member of two may go");
+            .expect("a lost member of two may go once the other is the primary");
         // A provisioning task failing late must not hand the reserved
         // member back to the count.
         manager
@@ -990,7 +990,9 @@ mod docker {
             member_at(&manager, lost, 1).await.status,
             MEMBER_REMOVING_STATUS
         );
-        let refused = manager.hold_member_for_removal(lost, &second, true).await;
+        let refused = manager
+            .hold_member_for_removal(lost, &second, Some(&first.container_name))
+            .await;
         assert!(
             matches!(
                 &refused,
@@ -1001,7 +1003,7 @@ mod docker {
         );
         assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
         manager
-            .hold_member_for_removal(lost, &first, false)
+            .hold_member_for_removal(lost, &first, None)
             .await
             .expect("a retried removal finishes, even once its node is back");
 
@@ -1018,11 +1020,11 @@ mod docker {
         )
         .await;
         manager
-            .hold_member_for_removal(live, &member_at(&manager, live, 0).await, false)
+            .hold_member_for_removal(live, &member_at(&manager, live, 0).await, None)
             .await
             .expect("one of three may go");
         let refused = manager
-            .hold_member_for_removal(live, &member_at(&manager, live, 1).await, false)
+            .hold_member_for_removal(live, &member_at(&manager, live, 1).await, None)
             .await;
         assert!(
             matches!(
@@ -1031,6 +1033,65 @@ mod docker {
             ),
             "a second removal would leave one: {refused:?}"
         );
+    }
+
+    /// CodeRabbit on #2287: the lowered floor for a lost member rests on the
+    /// primary that replaced it. A writer Temps does not track, or one a
+    /// concurrent removal already holds, confirms nothing about the member
+    /// that would remain, so the usual floor applies.
+    #[tokio::test]
+    async fn the_lowered_floor_needs_a_tracked_replacement_not_being_removed() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("quorum-replacement");
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("monitor", "running"),
+                ("replica", "unreachable"),
+                ("replica", "running"),
+                ("replica", "running"),
+            ],
+        )
+        .await;
+        let lost = member_at(&manager, service_id, 1).await;
+        let promoted = member_at(&manager, service_id, 2).await;
+        manager
+            .hold_member_for_removal(service_id, &promoted, None)
+            .await
+            .expect("one of three data members may go");
+
+        for (replacement, why) in [
+            (promoted.container_name.as_str(), "is itself being removed"),
+            ("postgres-untracked-9", "is not a member Temps tracks"),
+        ] {
+            let refused = manager
+                .hold_member_for_removal(service_id, &lost, Some(replacement))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                        if reason.contains("2 data member(s) not already being removed")
+                ),
+                "a replacement that {why} keeps the usual floor: {refused:?}"
+            );
+            assert_eq!(
+                member_at(&manager, service_id, 1).await.status,
+                "unreachable"
+            );
+        }
+
+        let remaining = member_at(&manager, service_id, 3).await;
+        manager
+            .hold_member_for_removal(
+                service_id,
+                &lost,
+                Some(&format!("node-{}", remaining.ordinal)),
+            )
+            .await
+            .expect("a tracked replacement, known by its legacy monitor name, lowers the floor");
     }
 
     async fn only_member(
@@ -1426,7 +1487,7 @@ mod docker {
             .expect("the replica");
 
         manager
-            .hold_member_for_removal(service_id, &replica, false)
+            .hold_member_for_removal(service_id, &replica, None)
             .await
             .unwrap();
         assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
@@ -1906,7 +1967,7 @@ mod docker {
             .unwrap()
             .expect("claim");
         let refused = manager
-            .hold_member_for_removal(service_id, &member, false)
+            .hold_member_for_removal(service_id, &member, None)
             .await;
         assert!(
             matches!(
@@ -1922,7 +1983,7 @@ mod docker {
         assert!(manager.release_member_restart_claim(&claim).await.unwrap());
 
         manager
-            .hold_member_for_removal(service_id, &member, false)
+            .hold_member_for_removal(service_id, &member, None)
             .await
             .expect("removal may begin on a running cluster");
         let mut claim = manager

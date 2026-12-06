@@ -335,6 +335,8 @@ const onNode = (id: number, nodeId: number, status = 'running') => ({
   role: 'replica',
   status,
   node_id: nodeId,
+  container_name: `postgres-orders-${id}`,
+  ordinal: id,
 })
 
 // CodeRabbit on #2287: the server judges a lost member by its node, not by
@@ -362,17 +364,78 @@ test('removing a member keeps two data members, or one when its node is lost', (
   ]
   const lost = onNode(1, 4)
   const live = onNode(2, 5)
-  const monitorMember = { id: 3, role: 'monitor', status: 'running' }
+  const monitorMember = {
+    id: 3,
+    role: 'monitor',
+    status: 'running',
+    container_name: 'postgres-orders-monitor',
+    ordinal: 0,
+  }
   const pair = [lost, live, monitorMember]
-  expect(memberRemovalBreaksQuorum(lost, pair, nodes)).toBe(false)
-  expect(memberRemovalBreaksQuorum(live, pair, nodes)).toBe(true)
-  expect(memberRemovalBreaksQuorum(monitorMember, pair, nodes)).toBe(false)
-  // A member already being removed does not count toward what is left.
+  const stale = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 600,
+  })
+  const promotedLive = report([
+    stale,
+    nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
+  ])
+  expect(memberRemovalBreaksQuorum(lost, pair, nodes, promotedLive)).toBe(false)
+  expect(memberRemovalBreaksQuorum(live, pair, nodes, promotedLive)).toBe(true)
+  expect(
+    memberRemovalBreaksQuorum(monitorMember, pair, nodes, promotedLive)
+  ).toBe(false)
+  // A member already being removed does not count toward what is left,
+  // and cannot be the replacement either.
   expect(
     memberRemovalBreaksQuorum(
       lost,
       [lost, { ...live, status: 'removing' }],
-      nodes
+      nodes,
+      promotedLive
     )
   ).toBe(true)
+})
+
+// CodeRabbit on #2287: the server lowers the floor for a lost member only
+// once a readable monitor confirms another tracked data member as the sole
+// writer; the console must not offer a removal the server refuses.
+test('a lost member keeps the usual floor until another member is confirmed as the writer', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const lost = onNode(1, 4)
+  const pair = [lost, onNode(2, 5)]
+  const stale = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 600,
+  })
+  for (const [why, health] of [
+    ['no report yet', undefined],
+    ['the monitor cannot be read', report([], 'connection refused')],
+    ['no other writer', report([stale, nodeHealth('postgres-orders-2')])],
+    [
+      'the writer is not a member Temps tracks',
+      report([
+        stale,
+        nodeHealth('postgres-untracked-9', { reported_state: 'primary' }),
+      ]),
+    ],
+  ] as const) {
+    expect([why, memberRemovalBreaksQuorum(lost, pair, nodes, health)]).toEqual(
+      [why, true]
+    )
+  }
+  // Known to the monitor by its legacy name.
+  expect(
+    memberRemovalBreaksQuorum(
+      lost,
+      pair,
+      nodes,
+      report([stale, nodeHealth('node-2', { reported_state: 'primary' })])
+    )
+  ).toBe(false)
 })
