@@ -62040,6 +62040,90 @@
         ],
         "type": "object"
       },
+      "PrimaryEndpointResponse": {
+        "description": "One cluster's stable primary endpoint as a worker serves it.",
+        "properties": {
+          "listen_port": {
+            "description": "The fixed port the endpoint listens on, on every node.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "upstream": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PrimaryUpstreamResponse",
+                "description": "`null` while the cluster has no writable primary."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "listen_port"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointsResponse": {
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/PrimaryEndpointResponse"
+            },
+            "type": "array"
+          },
+          "loaded": {
+            "description": "`false` until the control plane has started every cluster's\nreconciler since it started: the worker changes nothing meanwhile.",
+            "type": "boolean"
+          },
+          "pending": {
+            "description": "Clusters whose primary is not known yet: the worker keeps the\nendpoint it has for each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "loaded",
+          "endpoints",
+          "pending"
+        ],
+        "type": "object"
+      },
+      "PrimaryUpstreamResponse": {
+        "description": "Where one cluster's connections go from a worker.",
+        "properties": {
+          "host": {
+            "description": "The address a worker dials: the member's node address.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The primary member's container name.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The member's published port.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "member",
+          "host",
+          "port"
+        ],
+        "type": "object"
+      },
       "PrincipalKind": {
         "description": "What a `tailnet_users` entry names (ADR 065 D6).",
         "enum": [
@@ -139350,6 +139434,65 @@
           }
         },
         "summary": "`PUT /internal/nodes/{node_id}/network/wireguard/handshakes`",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/postgres/primary-endpoints": {
+      "get": {
+        "operationId": "list_primary_endpoints",
+        "parameters": [
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The endpoint ports the worker listens on now, comma-separated. A\ncluster whose port is not listed is not served by this worker.",
+            "in": "query",
+            "name": "listening",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrimaryEndpointsResponse"
+                }
+              }
+            },
+            "description": "Every cluster's endpoint port and current primary"
+          },
+          "400": {
+            "description": "A listening port is not a port number"
+          },
+          "401": {
+            "description": "Missing or invalid node token"
+          },
+          "404": {
+            "description": "Node not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Where this worker's PostgreSQL HA primary endpoints forward to",
         "tags": [
           "Nodes"
         ]

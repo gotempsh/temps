@@ -122,6 +122,11 @@ impl DeploymentsPlugin {
                      Docker's embedded DNS even when cluster DNS is enabled"
                 ),
             }
+            // The same host entries the legacy deployer gives its containers
+            // (the PostgreSQL HA primary endpoint).
+            config.node_hosts = context
+                .get_service::<temps_workload::HostsSource>()
+                .map(|hosts| hosts.as_ref().clone());
         }
         let placement = context.get_service::<crate::services::WorkloadPlacementService>();
 
@@ -684,12 +689,14 @@ impl TempsPlugin for DeploymentsPlugin {
             // compose executor as "nothing Compose-managed to sweep" and
             // skips it, rather than needing an `Option` threaded through.
             if let Some(docker) = docker_handle.cloned() {
-                deployment_service.set_compose_executor(Arc::new(
-                    temps_deployer::compose::ComposeExecutor::new(
-                        docker,
-                        config_service.data_dir(),
-                    ),
-                ));
+                let mut executor = temps_deployer::compose::ComposeExecutor::new(
+                    docker,
+                    config_service.data_dir(),
+                );
+                if let Some(hosts) = context.get_service::<temps_workload::HostsSource>() {
+                    executor = executor.with_node_hosts(hosts.as_ref().clone());
+                }
+                deployment_service.set_compose_executor(Arc::new(executor));
             } else {
                 tracing::info!(
                     "local workloads are disabled for this process; Compose-managed \
@@ -1674,6 +1681,9 @@ impl TempsPlugin for DeploymentsPlugin {
         nodes_schema
             .merge(<handlers::node_operations::NodeOperationsApiDoc as UtoimaOpenApi>::openapi());
         nodes_schema.merge(<handlers::cluster_dns::ClusterDnsApiDoc as UtoimaOpenApi>::openapi());
+        nodes_schema.merge(
+            <handlers::primary_endpoints::PrimaryEndpointsApiDoc as UtoimaOpenApi>::openapi(),
+        );
         let node_state_schema = <handlers::node_state::NodeStateApiDoc as UtoimaOpenApi>::openapi();
         let deployment_tokens_schema =
             <handlers::deployment_tokens::DeploymentTokensApiDoc as UtoimaOpenApi>::openapi();

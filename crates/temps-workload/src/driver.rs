@@ -188,6 +188,11 @@ pub struct NetworkAttachment {
     pub optional: Vec<String>,
     /// Resolvers. `None` keeps the runtime's default.
     pub dns: Option<Vec<String>>,
+    /// Node-local `/etc/hosts` entries (`name:address`) a deployment gets,
+    /// such as the node's PostgreSQL HA primary endpoint. Filled on the node
+    /// at create time ([`HostsSource`]); ignored for every other profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// Answers the resolvers a new instance should use, read at each create:
@@ -220,6 +225,64 @@ impl fmt::Debug for ResolverSource {
         f.debug_tuple("ResolverSource")
             .field(&self.resolvers())
             .finish()
+    }
+}
+
+/// Answers the node-local host entries a new instance should get, read at
+/// each create: the name of this node's PostgreSQL HA primary endpoint where
+/// the node serves it. Asynchronous so a create on a node that is still
+/// starting can wait (bounded) to learn whether it does.
+#[derive(Clone)]
+pub struct HostsSource(
+    std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<String>> + Send + Sync>,
+);
+
+impl HostsSource {
+    pub fn new<F, Fut>(hosts: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<String>> + Send + 'static,
+    {
+        Self(std::sync::Arc::new(move || Box::pin(hosts())))
+    }
+
+    pub async fn hosts(&self) -> Vec<String> {
+        (self.0)().await
+    }
+
+    /// Add this node's entries to `network.hosts` of an instance with
+    /// `security`, keeping any the template carries. An instance that takes
+    /// no host entries (see [`takes_host_entries`]) is left as it is,
+    /// without waiting on the source.
+    pub async fn apply(&self, security: SecurityProfile, network: &mut NetworkAttachment) {
+        if !takes_host_entries(security, network) {
+            return;
+        }
+        for entry in self.hosts().await {
+            if !network.hosts.contains(&entry) {
+                network.hosts.push(entry);
+            }
+        }
+    }
+}
+
+/// Whether a container with `security` on `network` gets `/etc/hosts`
+/// entries: only a trusted one with a network namespace of its own. The
+/// Docker driver adds none to the others, so a host source is not asked.
+pub fn takes_host_entries(security: SecurityProfile, network: &NetworkAttachment) -> bool {
+    let shares_namespace = network
+        .primary
+        .as_deref()
+        .is_some_and(|mode| mode.starts_with("container:"));
+    match security {
+        SecurityProfile::Trusted | SecurityProfile::HostPrivileged => !shares_namespace,
+        SecurityProfile::Untrusted | SecurityProfile::Data => false,
+    }
+}
+
+impl fmt::Debug for HostsSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostsSource(..)")
     }
 }
 
@@ -475,6 +538,40 @@ pub trait RuntimeDriver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a trusted instance with a network namespace of its own gets the
+    /// node's host entries; for the others the source is not even asked,
+    /// so a node still starting does not hold up their creation.
+    #[tokio::test]
+    async fn only_instances_that_take_host_entries_ask_the_source() {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hosts = HostsSource::new({
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { vec!["temps-node.internal:172.18.0.1".to_string()] }
+            }
+        });
+        let shared = NetworkAttachment {
+            primary: Some("container:app".to_string()),
+            ..Default::default()
+        };
+        for (security, network) in [
+            (SecurityProfile::Untrusted, NetworkAttachment::default()),
+            (SecurityProfile::Data, NetworkAttachment::default()),
+            (SecurityProfile::Trusted, shared),
+        ] {
+            let mut network = network;
+            hosts.apply(security, &mut network).await;
+            assert!(network.hosts.is_empty(), "{security:?}");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let mut network = NetworkAttachment::default();
+        hosts.apply(SecurityProfile::Trusted, &mut network).await;
+        assert_eq!(network.hosts, ["temps-node.internal:172.18.0.1"]);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn secret_values_never_appear_in_debug_output() {

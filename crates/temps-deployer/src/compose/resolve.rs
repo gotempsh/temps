@@ -752,6 +752,7 @@ impl ComposeExecutor {
             policy: self.policy.clone(),
             policy_authoritative: self.policy_authoritative,
             published_host_ip: self.published_host_ip,
+            node_hosts: self.node_hosts.clone(),
         }
     }
 
