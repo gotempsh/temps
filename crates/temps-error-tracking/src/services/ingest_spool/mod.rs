@@ -290,6 +290,11 @@ enum WriterCommand {
     Append {
         payload: Vec<u8>,
         ack: oneshot::Sender<Result<(), String>>,
+        /// The append's memory and disk reservations. They travel with the
+        /// queued record, so an append that times out or is cancelled while
+        /// the record waits for the writer still holds its share of the caps
+        /// until the writer has handled it.
+        reservation: Reservation,
     },
     Seal {
         ack: oneshot::Sender<()>,
@@ -303,35 +308,26 @@ pub struct ErrorSpool {
     sender: SyncSender<WriterCommand>,
 }
 
-/// Returns the reserved in-flight bytes when the append finishes, whatever
-/// the outcome.
-struct InflightGuard<'a> {
-    shared: &'a SpoolShared,
-    bytes: usize,
+/// An append's share of the in-flight memory budget and of the spool's disk
+/// cap, returned when it is dropped: by the writer once it has handled the
+/// record, or by `append` when the record never reached the writer's queue.
+/// On success the writer has already counted the bytes in `bytes_on_disk`,
+/// so for that moment they count twice: the caps err on the side of
+/// refusing, never of passing.
+struct Reservation {
+    shared: Arc<SpoolShared>,
+    memory: usize,
+    disk: u64,
 }
 
-impl Drop for InflightGuard<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.shared
             .inflight_bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
-/// Returns an append's reserved disk bytes when it finishes, whatever the
-/// outcome. On success the writer has already counted the bytes in
-/// `bytes_on_disk`, so for that moment they count twice: the cap errs on
-/// the side of refusing, never of passing.
-struct DiskReservation<'a> {
-    shared: &'a SpoolShared,
-    bytes: u64,
-}
-
-impl Drop for DiskReservation<'_> {
-    fn drop(&mut self) {
+            .fetch_sub(self.memory, Ordering::AcqRel);
         self.shared
             .reserved_disk_bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+            .fetch_sub(self.disk, Ordering::AcqRel);
     }
 }
 
@@ -468,9 +464,10 @@ impl ErrorSpool {
                 record_bytes,
             });
         }
-        let _disk = DiskReservation {
-            shared,
-            bytes: record_bytes,
+        let mut reservation = Reservation {
+            shared: self.shared.clone(),
+            memory: 0,
+            disk: record_bytes,
         };
         // Reserve the bytes only if they fit, in one atomic step, so a
         // refused append never makes a concurrent one look over the budget.
@@ -493,12 +490,13 @@ impl ErrorSpool {
         {
             return Err(saturated());
         }
-        let _guard = InflightGuard {
-            shared,
-            bytes: reserve,
-        };
+        reservation.memory = reserve;
         let (ack, acked) = oneshot::channel();
-        match self.sender.try_send(WriterCommand::Append { payload, ack }) {
+        match self.sender.try_send(WriterCommand::Append {
+            payload,
+            ack,
+            reservation,
+        }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => return Err(saturated()),
             Err(TrySendError::Disconnected(_)) => {
@@ -617,12 +615,19 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
             }
         }
         let mut acks = Vec::with_capacity(commands.len());
+        let mut held = Vec::with_capacity(commands.len());
         let mut seal_acks = Vec::new();
         let mut failure: Option<String> = None;
         for command in commands {
             match command {
                 WriterCommand::Seal { ack } => seal_acks.push(ack),
-                WriterCommand::Append { payload, ack } => {
+                WriterCommand::Append {
+                    payload,
+                    ack,
+                    reservation,
+                } => {
+                    // Returned once this group's acks are sent.
+                    held.push(reservation);
                     if let Some(reason) = &failure {
                         let _ = ack.send(Err(reason.clone()));
                         continue;
@@ -717,6 +722,7 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
         for ack in seal_acks {
             let _ = ack.send(());
         }
+        drop(held);
     }
 }
 

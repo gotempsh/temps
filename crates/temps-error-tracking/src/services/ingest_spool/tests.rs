@@ -232,6 +232,57 @@ async fn a_concurrent_burst_stays_within_the_spool_cap() {
     spool.append(&record(&["after"])).await.unwrap();
 }
 
+/// An append that is cancelled (or times out) while its record waits for
+/// the writer keeps its share of the caps until the writer handles the
+/// record: a retry cannot reuse the space while the original is still
+/// queued, and the share comes back once the writer is done with it.
+#[tokio::test]
+async fn a_cancelled_append_keeps_its_reservation_while_its_record_is_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = record(&["event 00"]);
+    let record_bytes =
+        serde_json::to_vec(&sample).unwrap().len() as u64 + segment::FRAME_HEADER_BYTES;
+    let small = SpoolLimits {
+        max_spool_bytes: record_bytes,
+        ..limits()
+    };
+    let (spool, _digester) = ErrorSpool::open(dir.path(), small).unwrap();
+    // A handle whose writer queue nobody reads: the writer is stalled.
+    let (sender, stalled) = std::sync::mpsc::sync_channel(8);
+    let stuck = ErrorSpool {
+        shared: spool.shared.clone(),
+        sender,
+    };
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(50),
+        stuck.append(&record(&["event 00"])),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the append waits for the stalled writer"
+    );
+    assert_eq!(
+        spool.shared.reserved_disk_bytes.load(Ordering::Acquire),
+        record_bytes,
+        "the queued record still holds its disk reservation"
+    );
+    assert!(spool.shared.inflight_bytes.load(Ordering::Acquire) > 0);
+
+    // A retry does not fit while the original is queued.
+    let retry = stuck.append(&record(&["event 00"])).await.unwrap_err();
+    assert!(
+        matches!(retry, SpoolRejection::SpoolFull { .. }),
+        "{retry:?}"
+    );
+
+    // Once the writer has handled the record, the share comes back.
+    drop(stalled.recv().unwrap());
+    assert_eq!(spool.shared.reserved_disk_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(spool.shared.inflight_bytes.load(Ordering::Acquire), 0);
+}
+
 #[tokio::test]
 async fn an_exhausted_inflight_budget_refuses_the_append() {
     let dir = tempfile::tempdir().unwrap();
