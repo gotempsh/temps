@@ -577,23 +577,7 @@ impl WireguardMeshService {
                 let (key_a, key_b) = ml::pair(&a.key, &b.key);
                 let link = links.get(&(key_a.to_string(), key_b.to_string()));
                 let state = ml::state(link, a, b, now);
-                let detail = match state {
-                    LinkState::Direct => None,
-                    LinkState::ViaHub => Some(match hub_member {
-                        Some(hub) => format!("relayed by {}", hub.name),
-                        None => "relayed by a hub that is no longer on the mesh".to_string(),
-                    }),
-                    LinkState::Connecting => Some(if hub.is_some() {
-                        "trying the direct path; if it does not come up, the hub carries it"
-                            .to_string()
-                    } else {
-                        "trying the direct path".to_string()
-                    }),
-                    LinkState::Unreachable => Some(
-                        offline_detail(a, b, offline)
-                            .unwrap_or_else(|| unreachable_detail(a, b, &members, hub, now)),
-                    ),
-                };
+                let detail = link_detail(state, a, b, offline, &members, hub, hub_member, now);
                 view.push(WireguardMeshLink {
                     a: a.name.clone(),
                     b: b.name.clone(),
@@ -929,13 +913,58 @@ fn offline_detail(a: &Member, b: &Member, offline: &HashSet<i32>) -> Option<Stri
     match down.as_slice() {
         [] => None,
         [name] => Some(format!(
-            "{name} is offline, so its link is down until its agent reports again. Bring              `temps agent` back on {name}, or remove the node if it is gone."
+            "{name} is offline, so its link is down until its agent reports again. Bring \
+             `temps agent` back on {name}, or remove the node if it is gone."
         )),
         _ => Some(format!(
             "{} are offline, so their link is down until their agents report again.",
             down.join(" and ")
         )),
     }
+}
+
+/// What a pair's link row explains beside its state. A pair with an
+/// offline end names that node whatever the state says short of direct: the
+/// state comes from the link row and handshakes, which a node going offline
+/// does not change at once, so a relayed or connecting pair would otherwise
+/// suggest the hub or the direct path for a node that is simply down. A
+/// direct pair explains nothing: a recent direct handshake is fresher than
+/// the node's offline status.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pair, its context and the clock; grouping them would only rename them"
+)]
+fn link_detail(
+    state: LinkState,
+    a: &Member,
+    b: &Member,
+    offline: &HashSet<i32>,
+    members: &[Member],
+    hub: Option<Hub>,
+    hub_member: Option<&Member>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if state == LinkState::Direct {
+        return None;
+    }
+    if let Some(down) = offline_detail(a, b, offline) {
+        return Some(down);
+    }
+    Some(match state {
+        LinkState::Direct => return None,
+        LinkState::ViaHub => match hub_member {
+            Some(hub) => format!("relayed by {}", hub.name),
+            None => "relayed by a hub that is no longer on the mesh".to_string(),
+        },
+        LinkState::Connecting => {
+            if hub.is_some() {
+                "trying the direct path; if it does not come up, the hub carries it".to_string()
+            } else {
+                "trying the direct path".to_string()
+            }
+        }
+        LinkState::Unreachable => unreachable_detail(a, b, members, hub, now),
+    })
 }
 
 /// Why a pair stays disconnected, and what fixes it.
@@ -1543,6 +1572,60 @@ mod tests {
         assert_eq!(offline_detail(&a, &b, &HashSet::new()), None);
         let cp = member("control-plane", None);
         assert_eq!(offline_detail(&cp, &a, &HashSet::from([4])), None);
+        assert!(!detail.contains("  "), "one sentence, no gap: {detail}");
+    }
+
+    /// Going offline does not change a pair's link row at once, so a pair
+    /// with an offline end may still read relayed or connecting: it names
+    /// the offline node in every state short of direct, and the hub and
+    /// direct-path explanations stay for pairs whose ends are both online.
+    #[test]
+    fn every_state_short_of_direct_names_an_offline_end() {
+        let member = |name: &str, node_id: Option<i32>| Member {
+            key: format!("key-{name}"),
+            name: name.into(),
+            node_id,
+            address: std::net::Ipv4Addr::new(10, 201, 0, 2),
+            endpoint: None,
+            handshakes: None,
+            reported_at: None,
+        };
+        let (a, b) = (member("worker-1", Some(1)), member("worker-4", Some(4)));
+        let hub_member = member("worker-9", Some(9));
+        let members = vec![a.clone(), b.clone(), hub_member.clone()];
+        let now = chrono::Utc::now();
+        let detail = |state, offline: &HashSet<i32>| {
+            link_detail(
+                state,
+                &a,
+                &b,
+                offline,
+                &members,
+                Some(Hub::Node(9)),
+                Some(&hub_member),
+                now,
+            )
+        };
+        let down = HashSet::from([4]);
+        for state in [
+            LinkState::ViaHub,
+            LinkState::Connecting,
+            LinkState::Unreachable,
+        ] {
+            let text = detail(state, &down).expect("explained");
+            assert!(text.starts_with("worker-4 is offline"), "{state:?}: {text}");
+        }
+        assert_eq!(detail(LinkState::Direct, &down), None);
+
+        let up = HashSet::new();
+        assert_eq!(
+            detail(LinkState::ViaHub, &up).as_deref(),
+            Some("relayed by worker-9")
+        );
+        assert!(detail(LinkState::Connecting, &up)
+            .expect("explained")
+            .contains("the hub carries it"));
+        assert_eq!(detail(LinkState::Direct, &up), None);
     }
 
     #[test]
