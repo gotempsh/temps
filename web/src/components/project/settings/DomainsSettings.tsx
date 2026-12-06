@@ -233,6 +233,7 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
           domains={customDomains ? domains : undefined}
           domainsPending={isPending}
           domainMenu={domainMenu}
+          onAddDomain={() => setIsAddDialogOpen(true)}
         />
       ) : isPending ? (
         <Skeleton className="h-24 w-full" />

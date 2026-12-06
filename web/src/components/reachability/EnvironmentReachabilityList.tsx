@@ -33,6 +33,7 @@ import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
+import { isLocalOnlyAddress } from '@/lib/reach-summary'
 import { addressAccessLabel } from '@/lib/reachability'
 import {
   isEnvironmentSettled,
@@ -59,6 +60,18 @@ const STATE_BADGES: Record<
   unknown: { label: 'Unknown', variant: 'neutral-subtle' },
 }
 
+/**
+ * An address that only opens on this computer and that nobody was given a
+ * way into is not a failure: nothing was set up yet.
+ */
+const LOCAL_ONLY_BADGE = {
+  label: 'This computer only',
+  variant: 'neutral-subtle',
+} as const
+
+const isLocalOnly = (address: AddressReachability) =>
+  address.state !== 'reachable' && isLocalOnlyAddress(address.address)
+
 const LIST = 'divide-y rounded-lg border'
 
 export function EnvironmentReachabilityList({
@@ -67,9 +80,15 @@ export function EnvironmentReachabilityList({
   domains: projectDomains,
   domainsPending = false,
   domainMenu,
+  onAddDomain,
 }: {
   projectId: number
   projectSlug: string
+  /**
+   * Opens the page's Add domain form, from an environment whose only
+   * address opens on this computer.
+   */
+  onAddDomain?: () => void
   /**
    * The project's custom domains, each shown on the address it is. Leave it
    * out while they are unknown (their request failed): every address then
@@ -117,6 +136,7 @@ export function EnvironmentReachabilityList({
           domainsKnown={projectDomains !== undefined}
           domainsPending={domainsPending}
           domainMenu={domainMenu}
+          onAddDomain={onAddDomain}
         />
       ))}
       {elsewhere.length > 0 && (
@@ -152,6 +172,7 @@ function EnvironmentAddresses({
   domainsKnown,
   domainsPending,
   domainMenu,
+  onAddDomain,
 }: {
   projectId: number
   projectSlug: string
@@ -161,6 +182,7 @@ function EnvironmentAddresses({
   domainsKnown: boolean
   domainsPending: boolean
   domainMenu?: DomainMenu
+  onAddDomain?: () => void
 }) {
   const href = reachabilityPath(projectSlug, environment.id)
   const runs = useQuery({
@@ -200,6 +222,13 @@ function EnvironmentAddresses({
     : domains.filter((domain) => !shown.has(domain.id))
   const runNeedsAttention =
     newestRun && newestRun.state !== 'succeeded' && newestRun.state !== 'undone'
+  // No custom domain, and every address it has only opens on this computer:
+  // the page says what it has, what is missing, and offers the next step.
+  const onlyThisComputer =
+    domainsKnown &&
+    domains.length === 0 &&
+    addresses.length > 0 &&
+    addresses.every(isLocalOnly)
   const headingId = `environment-${environment.id}-addresses`
   return (
     <section className="space-y-2" aria-labelledby={headingId}>
@@ -276,6 +305,22 @@ function EnvironmentAddresses({
           </p>
         )
       )}
+      {onlyThisComputer && (
+        <div
+          data-onboarding="domains"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5 text-sm"
+        >
+          <p className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+            {addresses[0].address} opens on this computer only. No domain is set
+            up for anyone else to get in.
+          </p>
+          {onAddDomain && (
+            <Button size="sm" variant="outline" onClick={onAddDomain}>
+              Add domain
+            </Button>
+          )}
+        </div>
+      )}
       {runNeedsAttention && (
         <p className="text-sm text-muted-foreground">
           {isUnfinishedRun(newestRun.state) ? 'Setup in progress' : 'Setup'} for{' '}
@@ -334,7 +379,9 @@ function AddressRow({
   domainMenu?: DomainMenu
   makeReachableHref: string
 }) {
-  const badge = STATE_BADGES[address.state]
+  const badge = isLocalOnly(address)
+    ? LOCAL_ONLY_BADGE
+    : STATE_BADGES[address.state]
   return (
     <li className="flex items-start gap-3 px-3 py-2.5 text-sm">
       <div className="min-w-0 flex-1 space-y-1">

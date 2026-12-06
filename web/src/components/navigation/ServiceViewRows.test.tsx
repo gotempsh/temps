@@ -18,10 +18,14 @@ afterEach(() => {
   window.localStorage.clear()
 })
 
-/** What the service holds: page views, and its custom domains. */
+/**
+ * What the service holds: page views, its custom domains, and what
+ * reachability last said about whether visitors can get to it.
+ */
 function mockUse(use: {
   analytics?: boolean
   domains?: { domain: string; status: string }[]
+  reach?: { state: string; reachable: number; total: number }
 }) {
   return mockApi({
     'GET /projects/7/has-events': () =>
@@ -29,6 +33,16 @@ function mockUse(use: {
     'GET /projects/7/custom-domains': () =>
       jsonResponse({
         domains: (use.domains ?? []).map((domain, id) => ({ id, ...domain })),
+      }),
+    'GET /monitors-health/projects': () =>
+      jsonResponse({
+        projects: {
+          '7': {
+            project_id: 7,
+            status: 'operational',
+            reachable: use.reach ?? null,
+          },
+        },
       }),
   })
 }
@@ -60,11 +74,19 @@ function renderRows(route: string, sourceType = 'git') {
   return { view, navigated, list: view.getByRole('list') }
 }
 
-/** The view rows; a service's domains are listed after them. */
+/** The view rows; the service's Domains row is listed after them. */
 const titles = (list: HTMLElement) =>
   [...list.querySelectorAll('a[data-view]')].map((a) => a.textContent)
 
-test("a service's views are the everyday rows under it, Settings last", () => {
+/** The Domains row, name and state, once it says `text`. */
+const domainsRow = (list: HTMLElement, text: string) =>
+  waitFor(() => {
+    const row = list.querySelector('a[data-view="domains"]')
+    expect(row?.textContent).toBe(text)
+    return row as HTMLElement
+  })
+
+test("a service's views are the everyday rows under it, then Settings and Domains", () => {
   mockUse({ analytics: true })
   const { list } = renderRows('deployments')
   expect(titles(list)).toEqual([
@@ -75,6 +97,7 @@ test("a service's views are the everyday rows under it, Settings last", () => {
     'Variables',
     'Analytics',
     'Settings',
+    'Domains',
   ])
   expect(list.querySelector('[aria-current="page"]')?.textContent).toBe(
     'Deployments'
@@ -86,7 +109,6 @@ test('a page of a view held by another marks the view holding it', () => {
   for (const [route, row] of [
     ['metrics/dashboards', 'Overview'],
     ['monitors', 'Overview'],
-    ['domains', 'Overview'],
     ['traces', 'Logs'],
   ]) {
     const { list } = renderRows(route)
@@ -152,6 +174,7 @@ test('a service with custom domains has one Domains row, last, saying how many a
     ],
   })
   const { list } = renderRows('deployments')
+  // Reachability has not judged it yet: the domains' own states answer.
   await waitFor(() => expect(titles(list)).toContain('Domains2 pending'))
   // One row, whatever the number of domains, after the views; no
   // hostname that would not fit.
@@ -175,25 +198,75 @@ test('the Domains row keeps the environment chosen in the bar', async () => {
 test('the Domains row carries the mark on its page, not the Overview', async () => {
   mockUse({ domains: [{ domain: 'shop.example.test', status: 'active' }] })
   const { list } = renderRows('domains')
-  const row = await waitFor(() => {
-    const found = list.querySelector('a[data-view="domains"]')
-    expect(found).toBeTruthy()
-    return found
-  })
-  expect(row?.getAttribute('aria-current')).toBe('page')
+  const row = await domainsRow(list, 'DomainsActive')
+  expect(row.getAttribute('aria-current')).toBe('page')
   expect(
     [...list.querySelectorAll('[aria-current]')].map((a) => a.textContent)
   ).toEqual(['DomainsActive'])
 })
 
-test('a service with no custom domain has no Domains row, and its page marks the Overview', async () => {
+test('the Domains row says whether visitors can get to the service', async () => {
+  for (const [reach, text] of [
+    [{ state: 'reachable', reachable: 2, total: 2 }, 'DomainsReachable'],
+    [
+      { state: 'partly_reachable', reachable: 1, total: 2 },
+      'Domains1 of 2 reachable',
+    ],
+    [
+      { state: 'not_reachable', reachable: 0, total: 2 },
+      'DomainsNot reachable',
+    ],
+  ] as const) {
+    // Its domains' certificates are fine: the row is about getting in.
+    mockUse({
+      reach,
+      domains: [{ domain: 'shop.example.test', status: 'active' }],
+    })
+    const { list } = renderRows('deployments')
+    await domainsRow(list, text)
+    cleanup()
+  }
+})
+
+test('a service whose only address is local keeps its Domains row: "This computer only"', async () => {
+  // No custom domain, a `localho.st` address: the row is there, says what
+  // the app has, and opens the page where a domain is added.
+  const api = mockUse({
+    domains: [],
+    reach: { state: 'local_only', reachable: 0, total: 1 },
+  })
+  const { list } = renderRows('deployments')
+  const row = await domainsRow(list, 'DomainsThis computer only')
+  expect(row.getAttribute('href')).toBe('/projects/synthetic-api/domains')
+  // In words, not a dot a colour would have to explain, and not as trouble.
+  const said = [...row.querySelectorAll('span')].find(
+    (span) => span.textContent === 'This computer only'
+  )
+  expect(said?.className).not.toContain('sr-only')
+  expect(said?.className).not.toContain('text-red')
+  expect(api.called('GET', '/projects/7/custom-domains')).toBe(true)
+})
+
+test('with no custom domain and nothing judged yet, the Domains row is still there, and marks its page', async () => {
   const api = mockUse({ domains: [] })
   const { list } = renderRows('domains')
   await waitFor(() =>
     expect(api.called('GET', '/projects/7/custom-domains')).toBe(true)
   )
+  // Never hidden for missing configuration; it claims nothing it was not told.
+  const row = await domainsRow(list, 'Domains')
+  expect(row.getAttribute('aria-current')).toBe('page')
+  expect(
+    [...list.querySelectorAll('[aria-current]')].map((a) => a.textContent)
+  ).toEqual(['Domains'])
+})
+
+test('an app hosted elsewhere has no addresses here, so no Domains row', async () => {
+  const api = mockUse({})
+  const { list } = renderRows('project', 'external')
+  await waitFor(() => expect(titles(list).length).toBeGreaterThan(0))
   expect(titles(list)).not.toContain('Domains')
-  expect(list.querySelector('[aria-current]')?.textContent).toBe('Overview')
+  expect(api.called('GET', '/monitors-health/projects')).toBe(false)
 })
 
 test('the quick tour points at the views, so each is a row while it runs', async () => {

@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
@@ -16,7 +23,7 @@ const address = (host: string, state: string, wayIn: string | null) => ({
   address: host,
   audience: 'public',
   source: 'custom_domain',
-  custom_domain_id: 1,
+  custom_domain_id: 1 as number | null,
   way_in: wayIn,
   state,
   reason:
@@ -40,6 +47,12 @@ const domain = (id: number, host: string, environmentId: number | null) => ({
     environmentId === null ? null : { id: environmentId, slug: 'production' },
   redirect_to: id === 1 ? 'https://www.example.test' : null,
   status_code: id === 1 ? 301 : null,
+})
+
+/** What is asked of the page from an environment's onboarding line. */
+const added: string[] = []
+afterEach(() => {
+  added.length = 0
 })
 
 function renderList(
@@ -79,6 +92,7 @@ function renderList(
           domainMenu={(d) => (
             <button type="button">Actions for {d.domain}</button>
           )}
+          onAddDomain={() => added.push('add domain')}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -317,4 +331,62 @@ test('domains that failed to load never make an environment read as empty', asyn
   // Known to have none: now it is empty.
   view.rerender(list([]))
   await view.findByText(/No address yet/)
+})
+
+/** The address a local install gives an app: it opens on this computer only. */
+const localAddress = (host: string) => ({
+  ...address(host, 'not_reachable', null),
+  source: 'generated',
+  custom_domain_id: null,
+  reason: `${host} only resolves to this computer.`,
+})
+
+test('an app with only a local address and no domain shows what it has, what is missing, and Add domain', async () => {
+  const view = renderList([localAddress('shop-production.localho.st')], [], [])
+
+  // The address it has, not as a failure.
+  await view.findByText('This computer only')
+  expect(
+    view.getByRole('link', { name: 'shop-production.localho.st' })
+  ).toBeTruthy()
+  expect(view.queryByText('Not reachable')).toBeNull()
+  // What is missing, in words.
+  const onboarding = view.container.querySelector('[data-onboarding="domains"]')
+  expect(onboarding?.textContent).toContain(
+    'shop-production.localho.st opens on this computer only. No domain is set up for anyone else to get in.'
+  )
+  // The next step, where the gap is said.
+  fireEvent.click(
+    within(onboarding as HTMLElement).getByRole('button', {
+      name: 'Add domain',
+    })
+  )
+  expect(added).toEqual(['add domain'])
+})
+
+test('with a custom domain the page is past onboarding, and a local address is still not a failure', async () => {
+  const view = renderList(
+    [
+      address('app.example.test', 'reachable', 'direct:control-plane'),
+      localAddress('shop-production.localho.st'),
+    ],
+    [],
+    [domain(1, 'app.example.test', 3)]
+  )
+
+  await view.findByText('This computer only')
+  expect(view.container.querySelector('[data-onboarding="domains"]')).toBeNull()
+  expect(view.queryByText('Not reachable')).toBeNull()
+})
+
+test('an address that broke is still a failure, local or not', async () => {
+  const view = renderList(
+    [address('app.example.test', 'not_reachable', null)],
+    [],
+    [domain(1, 'app.example.test', 3)]
+  )
+
+  await view.findByText('Not reachable')
+  expect(view.queryByText('This computer only')).toBeNull()
+  expect(view.container.querySelector('[data-onboarding="domains"]')).toBeNull()
 })

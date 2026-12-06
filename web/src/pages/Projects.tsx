@@ -13,6 +13,7 @@ import { SIMULATE_EMPTY_INSTALL } from '@/lib/devSimulate'
 import { markReadFailureHandled } from '@/lib/route-query-failures'
 import { ProjectCard } from '@/components/dashboard/ProjectCard'
 import { PROJECT_GRID_CLASS } from '@/components/dashboard/project-grid'
+import { StatusMeaningNote } from '@/components/dashboard/StatusMeaningNote'
 import { WorkerNodeRequiredBanner } from '@/components/nodes/WorkerNodeRequiredBanner'
 import { ProjectCardSkeleton } from '@/components/skeletons/ProjectCardSkeleton'
 import { Button } from '@/components/ui/button'
@@ -420,6 +421,9 @@ export function Projects() {
 
       {/* Nothing here can be built or deployed until something can run it. */}
       <WorkerNodeRequiredBanner />
+
+      {/* Once: what "Down" means now that a broken route is its own status. */}
+      <StatusMeaningNote show={serviceTotal > 0} />
 
       {groupsQuery.isError && (
         <div
