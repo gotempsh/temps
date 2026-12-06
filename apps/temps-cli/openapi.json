@@ -90412,10 +90412,14 @@
       "UpdateDsnForwardingRequest": {
         "properties": {
           "forward_dsn": {
-            "description": "The other tracker's DSN (`https://<key>@<host>/<project id>`), on a\npublic host; `null` or empty stops forwarding.",
-            "type": [
-              "string",
-              "null"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "The other tracker's DSN (`https://<key>@<host>/<project id>`), on a\npublic host; `null` or empty stops forwarding. Its key is a\ncredential for the other tracker, so it is never echoed back."
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         },

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
+use temps_core::secret_string::SecretString;
 use temps_core::RequestMetadata;
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
@@ -123,8 +124,9 @@ impl From<ForwardingSetting> for DsnForwardingResponse {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateDsnForwardingRequest {
     /// The other tracker's DSN (`https://<key>@<host>/<project id>`), on a
-    /// public host; `null` or empty stops forwarding.
-    pub forward_dsn: Option<String>,
+    /// public host; `null` or empty stops forwarding. Its key is a
+    /// credential for the other tracker, so it is never echoed back.
+    pub forward_dsn: Option<SecretString>,
 }
 
 impl From<DsnForwardingError> for Problem {
@@ -227,7 +229,11 @@ async fn update_dsn_forwarding(
     project_access_guard!(auth, project_id, state.project_access_checker);
     let setting = state
         .forwarding
-        .set(project_id, dsn_id, request.forward_dsn.as_deref())
+        .set(
+            project_id,
+            dsn_id,
+            request.forward_dsn.as_ref().map(SecretString::expose),
+        )
         .await?;
     let audit = DsnForwardingUpdatedAudit {
         context: audit_context(&auth, &metadata),
@@ -834,7 +840,9 @@ mod tests {
                 State(state.clone()),
                 Path((project.id, dsn.id)),
                 Extension(metadata()),
-                Json(UpdateDsnForwardingRequest { forward_dsn }),
+                Json(UpdateDsnForwardingRequest {
+                    forward_dsn: forward_dsn.map(SecretString::new),
+                }),
             )
         };
 

@@ -43518,11 +43518,7 @@ export type UpdateDnsProviderRequest = {
 };
 
 export type UpdateDsnForwardingRequest = {
-    /**
-     * The other tracker's DSN (`https://<key>@<host>/<project id>`), on a
-     * public host; `null` or empty stops forwarding.
-     */
-    forward_dsn?: string | null;
+    forward_dsn?: SecretString | null;
 };
 
 /**

@@ -149,6 +149,17 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_error_group_issues",
     "get_error_group_suspect_commits",
     "list_error_ownership_rules",
+    // Project error-tracking settings and status: the auto-resolve window,
+    // the issue template, performance thresholds, the ingest spool's
+    // counters, and a DSN's forwarding with the target's key masked
+    // (`https://***@host/<id>`). An event looked up by its SDK id is the
+    // same data `get_error_event` returns.
+    "getErrorAutoResolve",
+    "getErrorIssueTemplate",
+    "getPerformanceThresholds",
+    "get_error_ingest_status",
+    "getDsnForwarding",
+    "getErrorEventBySdkId",
     "list_alert_rules",
     "get_alert_rule",
     // ── Metric alert rules (OTel) — the rules themselves, so the AI can
