@@ -139,6 +139,11 @@ pub struct RetentionCell {
 pub struct RetentionMatrix {
     pub sizes: Vec<RetentionCohortSize>,
     pub cells: Vec<RetentionCell>,
+    /// Visitors who joined a cohort, before any sampling.
+    pub visitors_total: i64,
+    /// A split read only a sample of `split_visitor_cap` of them: `sizes`
+    /// and `cells` count the sample.
+    pub sampled: bool,
 }
 
 impl RetentionMatrix {

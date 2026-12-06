@@ -48,7 +48,9 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// to 12, default 8; period 0 is the cohort's own week). Split each cohort
 /// by the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by
 /// whether they hit an error in their first session
-/// (`split=error_in_first_session`, PostgreSQL events only). A project in
+/// (`split=error_in_first_session`, PostgreSQL events only). A split reads
+/// at most 50,000 cohort visitors: past that, a fixed sample of them, with
+/// `sampled: true` and `visitors_total` counting all of them. A project in
 /// cookieless mode gets 422 with type
 /// `https://temps.sh/probs/retention-unavailable-cookieless`: a visitor
 /// there lasts one day. Example:

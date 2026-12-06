@@ -428,7 +428,12 @@ its method and a stable hash, never by its path.
   never exposed form their own row. The error split reads `error_events`,
   which only PostgreSQL holds, so on ClickHouse events it is
   `not_supported_on_backend`. A cookieless project gets 422 with type
-  `https://temps.sh/probs/retention-unavailable-cookieless`.
+  `https://temps.sh/probs/retention-unavailable-cookieless`. A split joins
+  each cohort visitor to their exposures or errors, so it reads at most
+  50,000 cohort visitors: past that, a sample ordered by a multiplicative
+  hash of the visitor id that both backends compute identically, so the
+  same visitors are read on every call and on either backend. The response
+  says `sampled: true` and `visitors_total` counts every cohort visitor.
 - **Saved insights:** a name and a typed query definition (retention,
   impact, what-changed, funnel drop-off, breakdown), per project, API only.
   *Implemented:* `list_saved_insights`, `get_saved_insight`

@@ -1212,7 +1212,10 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         &self,
         q: crate::services::queries::RetentionSpec,
     ) -> Result<crate::types::RetentionMatrix, EventsError> {
-        use crate::services::queries::{RetentionSplit, RETENTION_PERIOD_SECS};
+        use crate::services::queries::{
+            RetentionSplit, RETENTION_PERIOD_SECS, RETENTION_SAMPLE_MODULUS,
+            RETENTION_SAMPLE_MULTIPLIER,
+        };
         q.validate().map_err(EventsError::Validation)?;
         let flag_key =
             match &q.split {
@@ -1235,7 +1238,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         let start_named: i32 = i32::from(q.start_event.is_some());
         let return_named: i32 = i32::from(q.return_event.is_some());
         // `uniqExact` and `min`, so the counts match Timescale's.
-        let cohort_sql = format!(
+        let all_cohort_sql = format!(
             "SELECT assumeNotNull(visitor_id) AS vid, min(timestamp) AS first_at, \
                     intDiv(toInt64(toUnixTimestamp(min(timestamp))) - {t0}, {week}) AS cohort \
              FROM events FINAL \
@@ -1245,6 +1248,16 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                AND ((? = 0 AND event_type = 'page_view') OR (? = 1 AND event_name = ?)) \
              GROUP BY vid"
         );
+        // A split reads at most `split_visitor_cap` visitors, in the hash
+        // order the Timescale backend also uses (the same integers).
+        let cohort_sql = match q.sample_limit() {
+            Some(cap) => format!(
+                "SELECT * FROM ({all_cohort_sql}) \
+                 ORDER BY (toInt64(vid) * {RETENTION_SAMPLE_MULTIPLIER}) % {RETENTION_SAMPLE_MODULUS}, vid \
+                 LIMIT {cap}"
+            ),
+            None => all_cohort_sql.clone(),
+        };
         let (segment_join, segment_expr) = if flag_key.is_some() {
             (
                 "LEFT JOIN ( \
@@ -1329,7 +1342,25 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         .await
         .map_err(|e| ch_err("query_retention cells", e))?;
 
+        let visitors_total = match q.sample_limit() {
+            Some(_) => {
+                let total = bind_cohort(
+                    self.client
+                        .query(&format!("SELECT count() FROM ({all_cohort_sql})")),
+                )
+                .fetch_one::<u64>()
+                .await
+                .map_err(|e| ch_err("query_retention total", e))?;
+                i64::try_from(total).unwrap_or(i64::MAX)
+            }
+            None => sizes.iter().map(|r| r.visitors as i64).sum(),
+        };
+        let sampled = q
+            .sample_limit()
+            .is_some_and(|cap| visitors_total > i64::from(cap));
         Ok(crate::types::RetentionMatrix {
+            visitors_total,
+            sampled,
             sizes: sizes
                 .into_iter()
                 .map(|r| crate::types::RetentionCohortSize {
@@ -3154,6 +3185,7 @@ mod tests {
             return_event: None,
             split,
             end: now,
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
         };
         let plain = backend
             .query_retention(spec(None))
@@ -3166,6 +3198,16 @@ mod tests {
             .await
             .expect("split retention");
         assert_retention_expectations(&plain, &split);
+        let sampled = backend
+            .query_retention(RetentionSpec {
+                split_visitor_cap: 2,
+                ..spec(Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }))
+            })
+            .await
+            .expect("sampled split");
+        crate::services::events_service::tests::assert_sampled_retention(&sampled);
         let errors = backend
             .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
             .await;

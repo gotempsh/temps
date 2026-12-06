@@ -266,6 +266,15 @@ pub const RETENTION_PERIOD_SECS: i64 = 604_800;
 /// Most cohorts, and most periods after a cohort's week, one query reads.
 pub const MAX_RETENTION_COHORTS: u32 = 12;
 pub const MAX_RETENTION_PERIODS: u32 = 12;
+/// Most cohort visitors a split retention reads (ADR-126 Footprint); past
+/// it, a deterministic sample of this many.
+pub const MAX_RETENTION_SPLIT_VISITORS: u32 = 50_000;
+
+/// The order a split retention samples visitors in: a multiplicative hash of
+/// the visitor id, then the id. Both backends compute the same integers, so
+/// they sample the same visitors, and the same ones on every call.
+pub const RETENTION_SAMPLE_MULTIPLIER: i64 = 2_654_435_761;
+pub const RETENTION_SAMPLE_MODULUS: i64 = 4_294_967_296;
 
 /// Weekly retention (ADR-126 D10): a visitor joins the cohort of the week
 /// of their first `start_event` in the cohort range
@@ -284,6 +293,10 @@ pub struct RetentionSpec {
     pub split: Option<RetentionSplit>,
     /// Nothing at or after this instant is read (normally now).
     pub end: UtcDateTime,
+    /// With a split, at most this many cohort visitors are read, sampled in
+    /// [`RETENTION_SAMPLE_MULTIPLIER`] order. Normally
+    /// [`MAX_RETENTION_SPLIT_VISITORS`].
+    pub split_visitor_cap: u32,
 }
 
 impl RetentionSpec {
@@ -302,7 +315,18 @@ impl RetentionSpec {
         .min(self.end)
     }
 
+    /// How many cohort visitors to sample, when the split is capped.
+    pub fn sample_limit(&self) -> Option<u32> {
+        self.split.as_ref().map(|_| self.split_visitor_cap)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if !(1..=MAX_RETENTION_SPLIT_VISITORS).contains(&self.split_visitor_cap) {
+            return Err(format!(
+                "split_visitor_cap must be between 1 and {MAX_RETENTION_SPLIT_VISITORS} (got {})",
+                self.split_visitor_cap
+            ));
+        }
         if !(1..=MAX_RETENTION_COHORTS).contains(&self.cohorts) {
             return Err(format!(
                 "cohorts must be between 1 and {MAX_RETENTION_COHORTS} (got {})",

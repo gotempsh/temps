@@ -5,7 +5,10 @@
 //! reads PostgreSQL or ClickHouse like every other event aggregate.
 //!
 //! Cost: one lookup of the project's identity mode, then one bounded query
-//! (at most 12 cohorts and 12 weeks after them, 24 weeks of events).
+//! (at most 12 cohorts and 12 weeks after them, 24 weeks of events). A
+//! split joins each cohort visitor to their flag exposures or errors, so it
+//! reads at most [`MAX_RETENTION_SPLIT_VISITORS`] of them, sampled, and
+//! says so.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +17,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
 use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsScope, EventsError, RetentionSpec, RetentionSplit,
-    MAX_RETENTION_COHORTS, MAX_RETENTION_PERIODS,
+    MAX_RETENTION_COHORTS, MAX_RETENTION_PERIODS, MAX_RETENTION_SPLIT_VISITORS,
 };
 use temps_analytics_events::types::RetentionMatrix;
 
@@ -211,6 +214,7 @@ impl RetentionService {
                 return_event: return_event.clone(),
                 split,
                 end: now,
+                split_visitor_cap: MAX_RETENTION_SPLIT_VISITORS,
             })
             .await
             .map_err(|e| match e {
@@ -233,6 +237,8 @@ impl RetentionService {
             window_start: start,
             window_end: now,
             cohorts: assemble(&matrix, start, periods, now),
+            visitors_total: matrix.visitors_total,
+            sampled: matrix.sampled,
             definition: DEFINITION.to_string(),
         })
     }
@@ -303,6 +309,7 @@ mod tests {
                     visitors: 1,
                 },
             ],
+            ..Default::default()
         };
         let cohorts = assemble(&matrix, start, 8, now);
         let periods: Vec<(u32, i64, f64, bool)> = cohorts[0]

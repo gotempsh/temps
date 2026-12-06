@@ -2895,7 +2895,9 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
         &self,
         q: crate::services::queries::RetentionSpec,
     ) -> Result<crate::types::RetentionMatrix, EventsError> {
-        use crate::services::queries::RetentionSplit;
+        use crate::services::queries::{
+            RetentionSplit, RETENTION_SAMPLE_MODULUS, RETENTION_SAMPLE_MULTIPLIER,
+        };
         q.validate().map_err(EventsError::Validation)?;
         #[derive(FromQueryResult)]
         struct Row {
@@ -2935,8 +2937,21 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                 ) b"#
                 .to_string(),
         };
+        // A split reads at most `split_visitor_cap` visitors, in the hash
+        // order the ClickHouse backend also uses. The cap is a validated
+        // integer, so it is inlined.
+        let sample = match q.sample_limit() {
+            Some(cap) => format!(
+                "SELECT * FROM firsts \
+                 ORDER BY (visitor_id::bigint * {RETENTION_SAMPLE_MULTIPLIER}) \
+                          % {RETENTION_SAMPLE_MODULUS}, visitor_id \
+                 LIMIT {cap}"
+            ),
+            None => "SELECT * FROM firsts".to_string(),
+        };
         // Cohort and period are computed in CTEs, so the final GROUP BY
-        // only sees plain integers.
+        // only sees plain integers. The row with cohort -1 counts every
+        // cohort visitor before sampling.
         let sql = format!(
             r#"
             WITH firsts AS (
@@ -2947,10 +2962,11 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                   AND ($4::int IS NULL OR environment_id = $4)
                   AND (($7::text IS NULL AND event_type = 'page_view') OR event_name = $7::text)
                 ORDER BY visitor_id, timestamp
+            ), sampled AS ({sample}
             ), cohort AS (
                 SELECT visitor_id, first_at, session_id,
                        floor(extract(epoch FROM (first_at - $2)) / 604800)::int AS cohort
-                FROM firsts
+                FROM sampled
             ), seg AS ({segment}
             ), returns AS (
                 SELECT DISTINCT c.visitor_id, c.cohort,
@@ -2970,6 +2986,8 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
             FROM returns r LEFT JOIN seg s ON s.visitor_id = r.visitor_id
             WHERE r.period BETWEEN 0 AND $6
             GROUP BY r.cohort, s.segment, r.period
+            UNION ALL
+            SELECT -1, NULL::text, NULL::int, COUNT(*)::bigint FROM firsts
             "#
         );
         let flag_key = match &q.split {
@@ -2995,7 +3013,11 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
         .await?;
         let mut matrix = crate::types::RetentionMatrix::default();
         for row in rows {
-            let cohort = row.cohort.max(0) as u32;
+            if row.cohort < 0 {
+                matrix.visitors_total = row.visitors;
+                continue;
+            }
+            let cohort = row.cohort as u32;
             match row.period {
                 None => matrix.sizes.push(crate::types::RetentionCohortSize {
                     cohort,
@@ -3010,6 +3032,9 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                 }),
             }
         }
+        matrix.sampled = q
+            .sample_limit()
+            .is_some_and(|cap| matrix.visitors_total > i64::from(cap));
         Ok(matrix.sorted())
     }
 
@@ -7785,6 +7810,8 @@ pub(crate) mod tests {
             period,
             visitors,
         };
+        assert_eq!((plain.visitors_total, plain.sampled), (3, false));
+        assert_eq!((split.visitors_total, split.sampled), (3, false));
         assert_eq!(plain.sizes, vec![size(0, None, 2), size(1, None, 1)]);
         assert_eq!(
             plain.cells,
@@ -7815,6 +7842,22 @@ pub(crate) mod tests {
                 cell(1, None, 1, 1),
             ]
         );
+    }
+
+    /// The seed of `assert_retention_expectations` split with a cap of 2
+    /// of its 3 cohort visitors: a sample of exactly 2, reported as such.
+    pub(crate) fn assert_sampled_retention(sampled: &crate::types::RetentionMatrix) {
+        assert_eq!((sampled.visitors_total, sampled.sampled), (3, true));
+        let read: i64 = sampled.sizes.iter().map(|s| s.visitors).sum();
+        assert_eq!(read, 2, "{sampled:?}");
+        for cell in &sampled.cells {
+            let size = sampled
+                .sizes
+                .iter()
+                .find(|s| s.cohort == cell.cohort && s.segment == cell.segment)
+                .map_or(0, |s| s.visitors);
+            assert!(cell.visitors <= size, "{sampled:?}");
+        }
     }
 
     #[tokio::test]
@@ -8005,6 +8048,7 @@ pub(crate) mod tests {
             return_event: None,
             split,
             end: now,
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
         };
         let plain = service
             .query_retention(spec(None))
@@ -8017,6 +8061,16 @@ pub(crate) mod tests {
             .await
             .expect("split retention");
         assert_retention_expectations(&plain, &split);
+        let sampled = service
+            .query_retention(RetentionSpec {
+                split_visitor_cap: 2,
+                ..spec(Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }))
+            })
+            .await
+            .expect("sampled split");
+        assert_sampled_retention(&sampled);
 
         // The error split reads PostgreSQL error events: nobody here had one.
         let errors = service

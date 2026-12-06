@@ -78,6 +78,13 @@ pub struct RetentionResponse {
     /// Oldest first, then by segment. Weeks without a new visitor are left
     /// out.
     pub cohorts: Vec<RetentionCohort>,
+    /// Visitors who joined a cohort, before any sampling.
+    pub visitors_total: i64,
+    /// A split reads at most 50,000 cohort visitors. When more joined, it
+    /// reads a fixed sample of 50,000 (the same visitors on every call), the
+    /// counts in `cohorts` are the sample's and the rates estimate the
+    /// whole. Always false without a split.
+    pub sampled: bool,
     /// What a cohort and a return mean, for a caller reading the numbers.
     pub definition: String,
 }
