@@ -138,6 +138,8 @@ pub struct SandboxAppState {
         sandboxes::CreateSandboxBody,
         sandboxes::SourceBody,
         sandboxes::SandboxResponse,
+        sandboxes::SandboxAccessResponse,
+        crate::services::sandbox_service::SandboxAction,
         sandboxes::ListSandboxesResponse,
         sandboxes::ExtendTimeoutBody,
         sandboxes::ExecBody,

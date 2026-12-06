@@ -157,9 +157,12 @@ impl SandboxService {
     pub async fn destroy_sandbox(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
     ) -> Result<(), SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        let row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Manage)
+            .await?
+            .row;
         self.destroy_row(
             row,
             false,

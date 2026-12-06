@@ -65,6 +65,11 @@ const DEPLOYER_ADDITIONS: &[Permission] = &[
     Permission::WorkflowRunsCreate,
     Permission::WorkflowRunsWrite,
     Permission::WorkflowEventsCreate,
+    // Work inside the project's shared workspaces: edit their files, run
+    // commands, pause and resume them. Destroying a workspace someone else
+    // created stays with project admins (it needs `ProjectsWrite`).
+    Permission::SandboxesWrite,
+    Permission::SandboxesExec,
 ];
 
 /// `deployer` plus full operational control of a project — every
@@ -104,8 +109,6 @@ const ADMIN_ADDITIONS: &[Permission] = &[
     Permission::KvDelete,
     Permission::StacksCreate,
     Permission::StacksDelete,
-    Permission::SandboxesWrite,
-    Permission::SandboxesExec,
     Permission::DeploymentTokensWrite,
     Permission::DeploymentTokensCreate,
     Permission::DeploymentTokensDelete,
@@ -211,6 +214,26 @@ mod tests {
         assert!(!as_set(TeamRole::Deployer).contains(&Permission::EdgeRulesWrite));
         assert!(as_set(TeamRole::Admin).contains(&Permission::EdgeRulesWrite));
         assert!(as_set(TeamRole::Owner).contains(&Permission::EdgeRulesWrite));
+    }
+
+    /// Shared workspaces: a viewer reads them, a deployer works in them, and
+    /// destroying one someone else created needs `ProjectsWrite`, which
+    /// only project admins and owners hold.
+    #[test]
+    fn sandbox_permissions_follow_the_shared_workspace_tiers() {
+        let viewer = as_set(TeamRole::Viewer);
+        let deployer = as_set(TeamRole::Deployer);
+        assert!(viewer.contains(&Permission::SandboxesRead));
+        assert!(!viewer.contains(&Permission::SandboxesWrite));
+        assert!(!viewer.contains(&Permission::SandboxesExec));
+        assert!(deployer.contains(&Permission::SandboxesWrite));
+        assert!(deployer.contains(&Permission::SandboxesExec));
+        assert!(!deployer.contains(&Permission::ProjectsWrite));
+        for role in [TeamRole::Admin, TeamRole::Owner] {
+            let perms = as_set(role);
+            assert!(perms.contains(&Permission::SandboxesWrite), "{role:?}");
+            assert!(perms.contains(&Permission::ProjectsWrite), "{role:?}");
+        }
     }
 
     #[test]

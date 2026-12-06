@@ -469,7 +469,11 @@ pub async fn terminal(
     // opens a terminal on it.
     let (row, internal_id) = state
         .sandbox_service
-        .resolve_id(&id, auth.user_id())
+        .resolve_for(
+            &id,
+            crate::handlers::sandboxes::sandbox_caller(&auth),
+            crate::services::sandbox_service::SandboxAction::Exec,
+        )
         .await?;
 
     // A VM that is down surfaces as a 409 naming the sandbox, its backend and
