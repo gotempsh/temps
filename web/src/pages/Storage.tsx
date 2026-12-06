@@ -313,7 +313,7 @@ function ServiceStatusDot({ status }: { status: string }) {
   const tone =
     status === 'running' || status === 'active' || status === 'ready'
       ? 'bg-success'
-      : status === 'error' || status === 'failed'
+      : status === 'error' || status === 'failed' || status === 'unavailable'
         ? 'bg-destructive'
         : status === 'pending' ||
             status === 'initializing' ||

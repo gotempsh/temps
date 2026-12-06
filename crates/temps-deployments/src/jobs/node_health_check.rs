@@ -27,7 +27,12 @@ use crate::services::node_service::{
 use crate::services::{DeploymentError, RecoveryPlacement, MAX_REDEPLOY_PLAN_BATCH};
 use crate::DeploymentService;
 
+mod lost_node_services;
 mod pinned_recovery;
+pub use lost_node_services::{
+    mark_services_on_silent_drained_nodes, reconcile_failed_over_node_services,
+    restore_services_on_recovered_nodes,
+};
 mod replica_return;
 use pinned_recovery::{
     blocked_recovery_alarm, failover_alarm_text, unavailable_pins, BlockedRecovery, FailoverSummary,
@@ -717,12 +722,18 @@ fn effective_failover_after_secs(configured: u64) -> i64 {
 /// idempotent (see [`failover_node`]); stamping first would instead strand the
 /// workloads for the rest of the outage, since only a heartbeat clears the stamp.
 ///
+/// The node's managed services are marked lost too (standalone services
+/// `unavailable`, cluster members `unreachable`), with an alarm naming each;
+/// see [`lost_node_services`]. `external_services` is `None` only where no
+/// service manager is registered.
+///
 /// Returns the node IDs whose failover completed this tick.
 pub async fn failover_due_nodes(
     failover_after_secs: u64,
     watching_since: chrono::DateTime<chrono::Utc>,
     node_service: &NodeService,
     deployment_service: &DeploymentService,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
     alarm_service: Option<&std::sync::Arc<AlarmService>>,
 ) -> Vec<i32> {
     let after_secs = effective_failover_after_secs(failover_after_secs);
@@ -761,9 +772,7 @@ pub async fn failover_due_nodes(
             chrono::Utc::now(),
         )
         .await;
-        if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
-            pass.complete = false;
-        }
+        settle_failover_pass(node, &mut pass, external_services, alarm_service).await;
 
         if record_failover_outcome(node, &pass, after_secs, node_service, alarm_service).await {
             failed_over.push(node.id);
@@ -771,6 +780,34 @@ pub async fn failover_due_nodes(
     }
 
     failed_over
+}
+
+/// What a node's failover pass does after its deployments were handled:
+/// mark the node's managed services lost (with their alarms) and raise the
+/// alarms of recoveries it could not queue. Either failing leaves the pass
+/// incomplete, so the node stays unstamped and the next tick retries.
+async fn settle_failover_pass(
+    node: &nodes::Model,
+    pass: &mut FailoverPass,
+    external_services: Option<&temps_providers::ExternalServiceManager>,
+    alarm_service: Option<&std::sync::Arc<AlarmService>>,
+) {
+    if let Some(services) = external_services {
+        if !lost_node_services::mark_lost_node_services(
+            node.id,
+            &node.name,
+            node.last_heartbeat,
+            services,
+            alarm_service,
+        )
+        .await
+        {
+            pass.complete = false;
+        }
+    }
+    if !raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await {
+        pass.complete = false;
+    }
 }
 
 /// Raise one alarm per environment failover could not redeploy. Returns

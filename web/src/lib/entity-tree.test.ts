@@ -114,6 +114,9 @@ describe('states', () => {
     expect(databaseState('failed')?.tone).toBe('bad')
     expect(databaseState('creating')?.tone).toBe('warn')
     expect(databaseState('stopped')?.tone).toBe('idle')
+    expect(databaseState('unavailable')).toEqual(
+      expect.objectContaining({ tone: 'bad', label: 'Node lost' })
+    )
     expect(domainState('active_renewal_failed')).toEqual({
       tone: 'warn',
       label: 'Renewal failed',

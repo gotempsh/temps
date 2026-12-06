@@ -192,6 +192,40 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// Whether revoking a link's credentials on `service` goes through the
+    /// agent of the node it runs on (see
+    /// [`Self::revoke_managed_s3_credentials`]): a remote S3, Blob or Rustfs
+    /// service whose backend mints credentials per link.
+    pub(super) async fn managed_s3_revocation_needs_agent(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<bool, ExternalServiceError> {
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            ExternalServiceError::InvalidServiceType {
+                id: service.id,
+                service_type: service.service_type.clone(),
+            }
+        })?;
+        if !matches!(
+            service_type,
+            ServiceType::S3 | ServiceType::Blob | ServiceType::Rustfs
+        ) || matches!(
+            service_execution_route(service.node_id),
+            ServiceExecutionRoute::Local
+        ) {
+            return Ok(false);
+        }
+        let config = self.get_service_config(service.id).await?;
+        let selection =
+            ManagedS3BackendSelection::from_parameters(&config.parameters).map_err(|e| {
+                ExternalServiceError::ParameterValidationFailed {
+                    service_id: service.id,
+                    reason: e.to_string(),
+                }
+            })?;
+        Ok(selection.backend != ManagedS3BackendKind::Minio)
+    }
+
     /// Revoke the credentials a project link provisioned for its
     /// environments, locally or through the agent that owns a remote service.
     /// Scopes still shared by another link are kept.
