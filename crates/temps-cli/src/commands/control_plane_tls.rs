@@ -25,9 +25,7 @@ basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth`. Then re
 pub fn refused_certificate_hint(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     let mut current = Some(error);
     while let Some(error) = current {
-        // rustls reports it as `CertificateError::Other` wrapping webpki's
-        // error, so the variant is only reachable by its name.
-        if format!("{error:?}").contains("CaUsedAsEndEntity") {
+        if rustls_error(error).is_some_and(is_ca_used_as_end_entity) {
             return Some(CA_AS_SERVER_CERTIFICATE);
         }
         current = error.source();
@@ -35,12 +33,55 @@ pub fn refused_certificate_hint(error: &(dyn std::error::Error + 'static)) -> Op
     None
 }
 
+/// The rustls error `error` is, or wraps. A TLS failure reaches reqwest
+/// inside one or more `io::Error`s, whose `source()` skips the error each
+/// wraps, so they are unwrapped here.
+fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut current: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if let Some(rustls) = current.downcast_ref::<rustls::Error>() {
+            return Some(rustls);
+        }
+        let inner = current.downcast_ref::<std::io::Error>()?.get_ref()?;
+        current = inner;
+    }
+}
+
+/// Whether rustls refused a CA certificate presented as the server's own.
+/// webpki's error reaches rustls as `CertificateError::Other`, whose only
+/// public face is its `Debug`; that holds the certificate error alone,
+/// never the request's URL.
+fn is_ca_used_as_end_entity(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))
+            if format!("{other:?}").contains("CaUsedAsEndEntity")
+    )
+}
+
 /// `error` from a request to the control plane at `url`, explained when
-/// [`refused_certificate_hint`] knows the cause, as it was otherwise.
+/// [`refused_certificate_hint`] knows the cause, as it was otherwise. The
+/// explanation names `url` without any credentials it carries.
 pub fn control_plane_request_error(url: &str, error: reqwest::Error) -> anyhow::Error {
     match refused_certificate_hint(&error) {
-        Some(hint) => anyhow::anyhow!("{hint}\n\nThe request to {url} failed: {}", chain(&error)),
+        Some(hint) => anyhow::anyhow!(
+            "{hint}\n\nThe request to {} failed: {}",
+            without_credentials(url),
+            chain(&error.without_url())
+        ),
         None => anyhow::Error::new(error),
+    }
+}
+
+/// `url` with any user name and password removed.
+fn without_credentials(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Err(_) => "the control plane".to_string(),
     }
 }
 
@@ -114,13 +155,21 @@ mod tests {
         address: std::net::SocketAddr,
         trusted: &rcgen::Certificate,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        request_path(address, trusted, "/").await
+    }
+
+    async fn request_path(
+        address: std::net::SocketAddr,
+        trusted: &rcgen::Certificate,
+        path: &str,
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let client = reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_der(trusted.der()).unwrap())
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
         client
-            .get(format!("https://localhost:{}/", address.port()))
+            .get(format!("https://localhost:{}{path}", address.port()))
             .send()
             .await
     }
@@ -142,13 +191,18 @@ mod tests {
             Some(CA_AS_SERVER_CERTIFICATE),
             "{error:?}"
         );
-        let explained = control_plane_request_error("https://localhost/api", error).to_string();
+        let explained =
+            control_plane_request_error("https://node:secret@localhost/api", error).to_string();
         assert!(
             explained.starts_with(CA_AS_SERVER_CERTIFICATE),
             "{explained}"
         );
         assert!(explained.contains("The request to https://localhost/api failed"));
         assert!(explained.contains("CaUsedAsEndEntity"), "{explained}");
+        assert!(
+            !explained.contains("secret") && !explained.contains("node@"),
+            "{explained}"
+        );
     }
 
     /// What the fix suggests: the same self-signed certificate marked as a
@@ -186,11 +240,14 @@ mod tests {
             .expect("the CA-signed leaf is accepted");
         assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
 
-        // Nothing listens on the port any more: a plain connection error.
+        // Nothing listens on the port any more: a plain connection error,
+        // not explained even though its URL names the certificate error.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = closed.local_addr().unwrap();
         drop(closed);
-        let error = request(address, &ca).await.expect_err("nothing listens");
+        let error = request_path(address, &ca, "/CaUsedAsEndEntity")
+            .await
+            .expect_err("nothing listens");
         assert_eq!(refused_certificate_hint(&error), None, "{error:?}");
         let unexplained = control_plane_request_error("https://localhost/api", error);
         assert!(unexplained.downcast_ref::<reqwest::Error>().is_some());
