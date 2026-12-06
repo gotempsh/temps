@@ -338,6 +338,12 @@ impl SandboxService {
                 ),
             });
         }
+        // A stopped sandbox can be resized, and the stopped-sandbox retention
+        // destroys stopped sandboxes while holding this lock: holding it for
+        // the whole resize keeps the retention from deleting the VM's files
+        // mid-resize, and the activity the resize records afterwards takes
+        // the sandbox out of the retention's reach.
+        let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         ensure_not_agent_run(&row)?;
         if row.backend.as_deref() != Some("firecracker") {
@@ -407,6 +413,14 @@ impl SandboxService {
                 ),
             });
         }
+        // The stopped-sandbox retention destroys a sandbox while holding its
+        // start lock. Taking it here makes an extension that lands during
+        // that destroy wait for its outcome: the sandbox is gone, or the
+        // removal failed and the sandbox stays. A worker that does not
+        // answer within the retention's deadline releases the lock with
+        // its removal still possibly in flight, the same window a user's
+        // own destroy of a sandbox on an unresponsive worker has.
+        let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         let sandbox_id = row.id;
         let new_expires = row.expires_at + chrono::Duration::seconds(extra_secs as i64);

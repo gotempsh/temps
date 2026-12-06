@@ -328,6 +328,7 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
 fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     let health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -343,6 +344,7 @@ fn primary_member_from_health_blocks_deletion_of_a_wait_primary_member() {
     // and a name absent from the health report must never match.
     let secondary_health = ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,

@@ -33117,7 +33117,9 @@ export const listEventsQueryKey = (options: Options<ListEventsData>) => createQu
 
 /**
  * The operations timeline for a sandbox (lifecycle events only — never
- * shell/exec activity), newest first.
+ * shell/exec activity), newest first. Still readable by its owner after the
+ * sandbox is destroyed, so the last event (`destroyed` or
+ * `destroyed_by_retention`) says why it is gone.
  */
 export const listEventsOptions = (options: Options<ListEventsData>) => queryOptions<ListEventsResponse, DefaultError, ListEventsResponse, ReturnType<typeof listEventsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {

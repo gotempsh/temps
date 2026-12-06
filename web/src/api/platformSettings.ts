@@ -95,6 +95,9 @@ export interface AgentSandboxSettings {
   max_memory_limit_mb?: number | null
   max_pids_limit?: number | null
   max_sandboxes_per_user?: number | null
+  /// Days a stopped ephemeral sandbox is kept before it is destroyed;
+  /// `null` = the default (7), `0` = keep stopped sandboxes forever.
+  stopped_sandbox_retention_days?: number | null
 }
 
 export interface PreviewGatewaySettings {

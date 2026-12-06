@@ -1255,6 +1255,20 @@ export type AgentSandboxSettings = {
      * available — otherwise Docker is used.
      */
     sandbox_backend?: string | null;
+    /**
+     * Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+     * counted from when it stopped (idle expiry, or a pause through
+     * `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+     * destroys a sandbox at once). A sandbox paused before its idle deadline
+     * is also kept until that deadline is this many days old, so it can stay
+     * stopped longer than the period. An ephemeral sandbox cannot be used
+     * while stopped, only resumed, so one left stopped keeps its container,
+     * volumes and work directory for nothing. Workspace sandboxes, AI
+     * application workspaces and agent-run sandboxes are never destroyed by
+     * this. Omitted from a settings save, the stored value is kept; `null`
+     * means the default of 7 days; `0` keeps stopped sandboxes forever.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 /**
@@ -1293,6 +1307,12 @@ export type AgentSandboxSettingsMasked = {
     };
     runtime: string;
     sandbox_backend: string;
+    /**
+     * Days a stopped ephemeral sandbox is kept before it is destroyed;
+     * `null` = the default (7), `0` = keep stopped sandboxes forever.
+     * Workspace sandboxes are never destroyed by this.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 export type AggregateResponse = {
@@ -35193,7 +35213,9 @@ export type SandboxEvent = {
      * Machine-readable operation (`created`, `stopped`, `resumed`,
      * `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
      * `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-     * `destroyed`).
+     * `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+     * stopped-sandbox retention pass, not a user; its detail carries
+     * `stopped_at` and `idle_deadline`.
      */
     event_type: string;
 };
@@ -35345,6 +35367,20 @@ export type SandboxInner = {
      * Creation time as Unix epoch milliseconds.
      */
     requestedAt: number;
+    /**
+     * When this sandbox becomes eligible to be destroyed, with its files,
+     * because it has stayed stopped for the stopped-sandbox retention
+     * period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+     * resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+     * after that time: passes run every 15 minutes and take at most 25
+     * sandboxes each, and a worker that does not answer delays it further.
+     * `null` when the retention will not destroy it (it is running, a
+     * workspace, an agent run's or an AI application workspace, or the
+     * retention is set to 0), and also when the date could not be worked
+     * out because the retention setting or its start could not be read; in
+     * that case `null` does not mean the sandbox is kept.
+     */
+    retention_destroys_at?: string | null;
     runtime: string;
     /**
      * Repo the work dir was seeded from. Never carries credentials.
