@@ -335,7 +335,26 @@ impl ErrorSpool {
             path: dir.clone(),
             source,
         })?;
-        let mut next_seq = 1_u64;
+        let orphans =
+            segment::remove_orphan_cursors(&dir).map_err(|source| SpoolError::Directory {
+                path: dir.clone(),
+                source,
+            })?;
+        if orphans > 0 {
+            tracing::warn!(
+                spool_dir = %dir.display(),
+                cursors = orphans,
+                "Removed error spool cursors left without their segment by a crash"
+            );
+        }
+        // Numbers are never reused, even once the spool is empty: an old
+        // cursor or dead letter never names a new segment.
+        let mut next_seq = segment::highest_used_seq(&dir)
+            .map_err(|source| SpoolError::Directory {
+                path: dir.clone(),
+                source,
+            })?
+            .saturating_add(1);
         let mut replayed = 0_u64;
         for (seq, suffix, path) in &segments {
             next_seq = next_seq.max(seq + 1);
@@ -577,7 +596,9 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
                         continue;
                     }
                     if active.is_none() {
-                        match segment::open_for_append(&shared.dir, next_seq) {
+                        let opened = segment::write_high_water(&shared.dir, next_seq)
+                            .and_then(|()| segment::open_for_append(&shared.dir, next_seq));
+                        match opened {
                             Ok(file) => {
                                 active = Some(ActiveSegment {
                                     seq: next_seq,

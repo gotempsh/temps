@@ -335,11 +335,19 @@ impl SpoolDigester {
             }
         }
         let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        // The cursor goes first. A crash between the two deletes then leaves
+        // a segment without a cursor, replayed in full and deduplicated,
+        // never a cursor that would make a later segment skip records.
+        if let Err(error) = std::fs::remove_file(&cursor_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(segment = seq, %error, "Could not remove a digested error spool segment's cursor");
+                return FlushResult::Stalled;
+            }
+        }
         if let Err(error) = std::fs::remove_file(path) {
             tracing::error!(segment = seq, %error, "Could not remove a digested error spool segment");
             return FlushResult::Stalled;
         }
-        let _ = std::fs::remove_file(&cursor_path);
         self.shared.bytes_on_disk.fetch_sub(
             size.min(self.shared.bytes_on_disk.load(Ordering::Acquire)),
             Ordering::AcqRel,
@@ -474,8 +482,8 @@ pub(super) fn disk_is_low(available: u64, min_free: u64) -> bool {
     available < min_free
 }
 
-fn cursor_path(dir: &Path, seq: u64) -> std::path::PathBuf {
-    dir.join(format!("{seq:016}.cursor"))
+pub(super) fn cursor_path(dir: &Path, seq: u64) -> std::path::PathBuf {
+    dir.join(format!("{seq:016}.{}", segment::CURSOR_SUFFIX))
 }
 
 /// The index of the first record of segment `seq` not yet written.

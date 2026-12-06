@@ -20,6 +20,12 @@ pub(super) const OPEN_SUFFIX: &str = "open";
 pub(super) const SEALED_SUFFIX: &str = "seg";
 /// Directory, inside the spool, of records that kept failing.
 pub(super) const DEAD_LETTER_DIR: &str = "dead-letter";
+/// Suffix of the file holding the digester's progress through a segment.
+pub(super) const CURSOR_SUFFIX: &str = "cursor";
+/// File holding the highest segment number ever used, so a number is never
+/// reused once the spool is empty: an old cursor or dead letter must never
+/// be taken for a new segment's.
+pub(super) const HIGH_WATER_FILE: &str = "high-water";
 /// Bytes of framing in front of each payload.
 pub(super) const FRAME_HEADER_BYTES: u64 = 8;
 /// Largest payload a frame may carry. Larger lengths are a torn or corrupt
@@ -168,6 +174,82 @@ pub(super) fn segment_bytes(dir: &Path) -> io::Result<u64> {
         total = total.saturating_add(fs::metadata(&path)?.len());
     }
     Ok(total)
+}
+
+/// Record that segment numbers up to `seq` are used. Durable before the
+/// segment receives its first acknowledged record.
+pub(super) fn write_high_water(dir: &Path, seq: u64) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dir.join(HIGH_WATER_FILE))?;
+    file.write_all(seq.to_string().as_bytes())?;
+    file.sync_data()
+}
+
+/// The highest segment number in use anywhere in the spool: segments,
+/// cursors, dead letters and the high-water file. The next segment takes
+/// the number after it.
+pub(super) fn highest_used_seq(dir: &Path) -> io::Result<u64> {
+    let mut highest = std::fs::read_to_string(dir.join(HIGH_WATER_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let leading_seq = |name: &str| -> Option<u64> {
+        let digits = name.get(..16)?;
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(seq) = entry.file_name().to_str().and_then(leading_seq) {
+            highest = highest.max(seq);
+        }
+    }
+    let letters = dir.join(DEAD_LETTER_DIR);
+    if letters.is_dir() {
+        for entry in std::fs::read_dir(letters)? {
+            let entry = entry?;
+            if let Some(seq) = entry.file_name().to_str().and_then(leading_seq) {
+                highest = highest.max(seq);
+            }
+        }
+    }
+    Ok(highest)
+}
+
+/// Remove cursors whose segment is gone: left by a crash between the two
+/// deletes of an older version, they would otherwise apply to nothing, or,
+/// worse, to a new segment given the same number.
+pub(super) fn remove_orphan_cursors(dir: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((stem, suffix)) = name.split_once('.') else {
+            continue;
+        };
+        if suffix != CURSOR_SUFFIX || stem.len() != 16 {
+            continue;
+        }
+        let Ok(seq) = stem.parse::<u64>() else {
+            continue;
+        };
+        let has_segment = [SEALED_SUFFIX, OPEN_SUFFIX]
+            .iter()
+            .any(|suffix| segment_path(dir, seq, suffix).exists());
+        if !has_segment {
+            std::fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

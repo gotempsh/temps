@@ -385,3 +385,73 @@ async fn concurrent_appends_share_fsyncs_and_all_land() {
     assert_eq!(report.written, 200);
     assert_eq!(spool.status().inflight_bytes, 0);
 }
+
+#[tokio::test]
+async fn a_cursor_left_without_its_segment_never_skips_a_new_record() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+        let writer = Arc::new(RecordingWriter::default());
+        let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+        spool.append(&record(&["old 1"])).await.unwrap();
+        spool.append(&record(&["old 2"])).await.unwrap();
+        spool.seal().await;
+        assert_eq!(digester.drain_once().await.written, 2);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The crash state of the old delete order: segment 1 is gone, but its
+    // cursor, two records in, survived.
+    let orphan = digester::cursor_path(dir.path(), 1);
+    std::fs::write(&orphan, "2").unwrap();
+
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    assert!(!orphan.exists(), "the orphan cursor is removed at startup");
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["new 1"])).await.unwrap();
+    spool.append(&record(&["new 2"])).await.unwrap();
+    spool.append(&record(&["new 3"])).await.unwrap();
+    spool.seal().await;
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 3);
+    assert_eq!(writer.stored(), vec!["new 1", "new 2", "new 3"]);
+}
+
+#[tokio::test]
+async fn segment_numbers_are_not_reused_once_the_spool_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let used = {
+        let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+        let writer = Arc::new(RecordingWriter::default());
+        let mut digester = digester.with_writer(writer).with_options(fast());
+        spool.append(&record(&["first"])).await.unwrap();
+        let used = segment::list_segments(dir.path()).unwrap()[0].0;
+        spool.seal().await;
+        digester.drain_once().await;
+        assert!(segment::list_segments(dir.path()).unwrap().is_empty());
+        used
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (spool, _digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    spool.append(&record(&["second"])).await.unwrap();
+    let next = segment::list_segments(dir.path()).unwrap()[0].0;
+    assert!(
+        next > used,
+        "segment {next} reuses a number at or below {used}"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_letter_is_never_overwritten_by_a_later_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    // A dead letter of segment 7 from a previous run, the spool otherwise
+    // empty and without a high-water file.
+    let letters = dir.path().join(segment::DEAD_LETTER_DIR);
+    std::fs::create_dir_all(&letters).unwrap();
+    std::fs::write(letters.join("0000000000000007-000000-0.json"), "{}").unwrap();
+
+    let (spool, _digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    spool.append(&record(&["after"])).await.unwrap();
+    assert_eq!(segment::list_segments(dir.path()).unwrap()[0].0, 8);
+}
