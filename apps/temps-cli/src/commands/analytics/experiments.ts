@@ -34,7 +34,7 @@ import { newline, header, json, colors, info, success } from '../../ui/output.js
 import { promptConfirm } from '../../ui/prompts.js'
 import { parsePositive } from './persons.js'
 
-const STATUSES: ExperimentStatus[] = ['draft', 'running', 'stopped', 'completed']
+const STATUSES: ExperimentStatus[] = ['draft', 'running', 'stopping', 'stopped', 'completed']
 
 interface ProjectOptions {
   project?: string

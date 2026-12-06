@@ -11655,7 +11655,7 @@
             "type": "number"
           },
           "method": {
-            "description": "`normal_approximation`, `poisson` or `compound_poisson`.",
+            "description": "`normal_approximation` (a difference of two proportions) or\n`seasonal_baseline` (a 95% prediction interval from the spread of the\nsame clock hours on earlier periods, never narrower than chance).",
             "type": "string"
           },
           "upper": {
@@ -36889,11 +36889,14 @@
             "type": "integer"
           },
           "replaced_rules": {
-            "description": "Rules a stop replaced to serve the control, per environment.",
+            "description": "Rules a stop replaced to serve the control, per environment. They\nare the flag's targeting rules, so a read without `flags:read` gets\n`null` here (an empty list means nothing was replaced).",
             "items": {
               "$ref": "#/components/schemas/ReplacedEnvironment"
             },
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "results_path": {
             "description": "Where the results are.",
@@ -36952,7 +36955,6 @@
           "secondary_goal_ids",
           "exposure_sample_rate",
           "planned_days",
-          "replaced_rules",
           "created_at",
           "updated_at",
           "results_path"
@@ -36971,7 +36973,7 @@
             "type": "integer"
           },
           "exposures_dropped": {
-            "description": "Exposures this server dropped because the recording queue was full,\nfor every experiment since it started. Non-zero means exposure counts\nare low.",
+            "description": "Exposures this server lost because the recording queue was full or\na batch failed to insert, for every experiment since it started.\nNon-zero means exposure counts are low.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -37081,6 +37083,7 @@
         "enum": [
           "draft",
           "running",
+          "stopping",
           "stopped",
           "completed"
         ],
@@ -45435,8 +45438,16 @@
               "null"
             ]
           },
+          "baseline": {
+            "description": "For `visitors` and `revenue`: the same clock hours on each earlier\nperiod (one day back each, or the window's length in whole days for\nlonger windows), newest first. Empty for the other metrics.",
+            "items": {
+              "$ref": "#/components/schemas/ImpactWindow"
+            },
+            "type": "array"
+          },
           "before": {
-            "$ref": "#/components/schemas/ImpactWindow"
+            "$ref": "#/components/schemas/ImpactWindow",
+            "description": "The window compared with. For `visitors` and `revenue` it spans the\nearlier periods in `baseline`, and its value is their mean."
           },
           "currency": {
             "description": "ISO 4217 code of a `revenue` comparison.",
@@ -45491,6 +45502,7 @@
           "unit",
           "before",
           "after",
+          "baseline",
           "verdict",
           "verdict_reason"
         ],
@@ -62479,6 +62491,11 @@
       },
       "PersonDeletionResponse": {
         "properties": {
+          "ai_usage_untagged": {
+            "description": "AI usage rows whose `user:<user id>` tag was removed; token counts\nand cost stay.",
+            "format": "int64",
+            "type": "integer"
+          },
           "attempts": {
             "format": "int32",
             "type": "integer"
@@ -62494,6 +62511,20 @@
             "format": "date-time",
             "type": "string"
           },
+          "emails_deleted": {
+            "description": "Sent emails addressed only to the person, deleted with their opens\nand clicks.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "emails_redacted": {
+            "description": "Sent emails also addressed to others: the person's address and their\nopens and clicks were removed, the email kept for the others.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "error_events_deleted": {
+            "format": "int64",
+            "type": "integer"
+          },
           "events_deleted": {
             "format": "int64",
             "type": "integer"
@@ -62508,12 +62539,45 @@
               "null"
             ]
           },
+          "performance_metrics_deleted": {
+            "description": "Web-vitals samples deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
           "project_id": {
             "format": "int32",
             "type": "integer"
           },
           "replays_deleted": {
             "format": "int32",
+            "type": "integer"
+          },
+          "replica_visitors_pending": {
+            "description": "Visitors already deleted from PostgreSQL whose ClickHouse replica\ncopies are still to be purged. A completed job always has 0.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "request_logs_deleted": {
+            "description": "Request logs deleted (PostgreSQL `proxy_logs` and `request_logs`;\nthe ClickHouse copies are purged with the events).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "retry_after": {
+            "description": "When a `pending` job that failed a pass is tried again. Each failure\ndoubles the wait, from 30 seconds up to one hour.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revenue_events_anonymized": {
+            "description": "Revenue records kept for accounting (amount, currency, time,\nproduct) with the customer and subscription references, trace id and\nraw provider payload removed.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "sessions_deleted": {
+            "description": "Request sessions deleted (IP address, user agent, referrer).",
+            "format": "int64",
             "type": "integer"
           },
           "started_at": {
@@ -62548,7 +62612,16 @@
           "visitors_deleted",
           "events_deleted",
           "replays_deleted",
+          "error_events_deleted",
+          "request_logs_deleted",
+          "sessions_deleted",
+          "performance_metrics_deleted",
+          "emails_deleted",
+          "emails_redacted",
+          "revenue_events_anonymized",
+          "ai_usage_untagged",
           "attempts",
+          "replica_visitors_pending",
           "created_at"
         ],
         "type": "object"
@@ -62685,7 +62758,7 @@
             "type": "array"
           },
           "total": {
-            "description": "Persons matching, across pages. Matching stops at 5,000 visitors.",
+            "description": "Persons matching, across pages. Matching reads the 5,000 most\nrecently seen matching visitors.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -62694,6 +62767,10 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "truncated": {
+            "description": "More than 5,000 visitors matched: the persons of the less recently\nseen ones are left out. Narrow the query (an exact email, user id or\ncustomer reference) to reach them. False on a page past the end.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -62701,7 +62778,8 @@
           "total",
           "page",
           "page_size",
-          "total_pages"
+          "total_pages",
+          "truncated"
         ],
         "type": "object"
       },
@@ -73671,6 +73749,10 @@
           "return_event": {
             "type": "string"
           },
+          "sampled": {
+            "description": "A split reads at most 50,000 cohort visitors. When more joined, it\nreads a fixed sample of 50,000 (the same visitors on every call), the\ncounts in `cohorts` are the sample's and the rates estimate the\nwhole. Always false without a split.",
+            "type": "boolean"
+          },
           "split": {
             "oneOf": [
               {
@@ -73684,6 +73766,11 @@
           "start_event": {
             "description": "`page_view` or the event name.",
             "type": "string"
+          },
+          "visitors_total": {
+            "description": "Visitors who joined a cohort, before any sampling.",
+            "format": "int64",
+            "type": "integer"
           },
           "window_end": {
             "format": "date-time",
@@ -73702,6 +73789,8 @@
           "window_start",
           "window_end",
           "cohorts",
+          "visitors_total",
+          "sampled",
           "definition"
         ],
         "type": "object"
@@ -97668,7 +97757,7 @@
             "type": "number"
           },
           "rate_lower": {
-            "description": "95% Wilson interval of the rate.",
+            "description": "95% Wilson score interval of the rate (frequentist; not the\nposterior's credible interval, which `probability_best` uses).",
             "format": "double",
             "type": [
               "number",
@@ -165662,7 +165751,7 @@
     },
     "/projects/{project_id}/analytics/persons": {
       "get": {
-        "description": "Answers \"who is ada@example.com?\" or \"which users are on the pro plan?\".\nMatches the app's `user_id` (exact or prefix), the `email` trait\n(case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and\n`name` (substring, identified visitors only). Visitors sharing a `user_id`\ncome back as one person with their visitor count. Example:\n`GET /projects/12/analytics/persons?q=ada@example.com&field=email`.",
+        "description": "Answers \"who is ada@example.com?\" or \"which users are on the pro plan?\".\nMatches the app's `user_id` (exact or prefix), the `email` trait\n(case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and\n`name` (substring, identified visitors only). Visitors sharing a `user_id`\ncome back as one person with their visitor count. Matching reads the\n5,000 most recently seen matching visitors; `truncated` says more matched\n(narrow the query to reach the rest). Example:\n`GET /projects/12/analytics/persons?q=ada@example.com&field=email`.",
         "operationId": "search_analytics_persons",
         "parameters": [
           {
@@ -165819,7 +165908,7 @@
         ]
       },
       "post": {
-        "description": "For a data-subject request: deletes every visitor carrying the `user_id`\n(or the one `visitor_id`), their events and their session replays, in the\nbackground. Error events and request logs stay, with the visitor link\ncleared. Returns `202` with a deletion whose status to poll with\n`get_analytics_person_deletion`. Irreversible: an assistant must get a\nperson's confirmation first. Example body: `{\"user_id\": \"u_123\"}`.",
+        "description": "For a data-subject request, in the background. The person is every\nvisitor carrying the `user_id`; a `visitor_id` that carries a `user_id`\nstands for that whole person, an anonymous one for itself. Deleted: the\nvisitors, their events, session replays, error events, request logs\n(PostgreSQL and ClickHouse), request sessions, web-vitals samples, and\nsent emails addressed only to their `email` trait. Redacted: shared\nemails lose their address and their opens and clicks. Anonymised and\nkept for accounting: revenue records of their `customer_ref` trait keep\namount, currency and time without any customer reference or payload; AI\nusage keeps its cost without their `user:` tag. Returns `202` with a\ndeletion whose counts and status to poll with\n`get_analytics_person_deletion`. Irreversible: an assistant must get a\nperson's confirmation first. Example body: `{\"user_id\": \"u_123\"}`.",
         "operationId": "delete_analytics_person",
         "parameters": [
           {
@@ -165883,7 +165972,7 @@
     },
     "/projects/{project_id}/analytics/persons/deletions/{deletion_id}": {
       "get": {
-        "description": "Answers \"is the deletion done?\": `pending`, `running`, `completed` or\n`failed` (with `last_error`), and how many visitors, events and replays\nit deleted. Example: `GET /projects/12/analytics/persons/deletions/7`.",
+        "description": "Answers \"is the deletion done?\": `pending`, `running`, `completed` or\n`failed` (with `last_error`), how many visitors, events and replays it\ndeleted, and when a `pending` job that failed a pass is retried\n(`retry_after`). Example: `GET /projects/12/analytics/persons/deletions/7`.",
         "operationId": "get_analytics_person_deletion",
         "parameters": [
           {
@@ -166017,7 +166106,7 @@
     },
     "/projects/{project_id}/analytics/persons/timeline": {
       "get": {
-        "description": "Answers \"what did this user do before they churned / hit the error /\npaid?\": page views labelled by device, custom events, conversions, survey\nresponses, flag evaluations, errors, replays, emails sent, opened and\nclicked, and revenue, newest first. Bounded to a window (default the last\n90 days, at most 366) and paginated with `cursor`. Sources that cannot be\nlinked (no goals defined, no `email` or `customer_ref` trait) are listed\nin `unavailable_sources` with the reason. Example:\n`GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.",
+        "description": "Answers \"what did this user do before they churned / hit the error /\npaid?\": page views labelled by device, custom events, conversions, survey\nresponses, flag evaluations, errors, replays, emails sent, opened and\nclicked, and revenue, newest first. Bounded to a window (default the last\n90 days, at most 366) and paginated with `cursor`. Sources that cannot be\nlinked (no goals defined, no `email` or `customer_ref` trait) are listed\nin `unavailable_sources` with the reason. Called by the assistant, the\ntimeline leaves out payments (listed in `unavailable_sources`): the\nrevenue tools it can use show totals only. Example:\n`GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.",
         "operationId": "get_analytics_person_timeline",
         "parameters": [
           {
@@ -184421,7 +184510,7 @@
         ]
       },
       "get": {
-        "description": "Example: `GET /projects/12/experiments/5`.",
+        "description": "`replaced_rules` (the flag rules a stop replaced) is `null` unless the\ncaller can also read the project's flags (`flags:read`). Example:\n`GET /projects/12/experiments/5`.",
         "operationId": "get_experiment",
         "parameters": [
           {
@@ -184882,7 +184971,7 @@
     },
     "/projects/{project_id}/exports/events.csv": {
       "get": {
-        "description": "One row per event, oldest first, in pages of 5,000, over at most 366\ndays (default the last 30) and at most `max_rows` events (default and\nmost 1,000,000). If the file has exactly `max_rows` rows, more events\nremain: export again from the last row's timestamp. Columns: id,\ntimestamp, environment_id, session_id, visitor_id, event_type,\nevent_name, pathname, page_title, referrer_hostname, channel,\nutm_source, utm_medium, utm_campaign, browser, operating_system,\ndevice_type, country, language, properties (JSON). Query strings, full\nURLs and user agents are left out. Text a spreadsheet would run as a\nformula is prefixed with `'`. Two exports run at once per server; a\nthird gets 429. A failure after the first page ends the body early\ninstead of finishing it. Example:\n`GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.",
+        "description": "One row per event, oldest first, in pages of 5,000, over at most 366\ndays (default the last 30) and at most `max_rows` events (default and\nmost 1,000,000). When `max_rows` leaves matching events out, the\n`X-Temps-Export-Truncated` header is `true` and the last row's first\ncell starts with `#truncated` and names the timestamp and id to resume\nfrom; otherwise the header is `false`. Columns: id,\ntimestamp, environment_id, session_id, visitor_id, event_type,\nevent_name, pathname, page_title, referrer_hostname, channel,\nutm_source, utm_medium, utm_campaign, browser, operating_system,\ndevice_type, country, language, properties (JSON). Query strings, full\nURLs and user agents are left out. Text a spreadsheet would run as a\nformula is prefixed with `'`. Two exports run at once per server; a\nthird gets 429. A client that takes no data for 60 seconds, or an\nexport running over 30 minutes, is cut off and frees its slot. A\nfailure after the first page ends the body early instead of finishing\nit. Example:\n`GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.",
         "operationId": "export_events_csv",
         "parameters": [
           {
@@ -184963,7 +185052,15 @@
                 }
               }
             },
-            "description": "The events, as CSV"
+            "description": "The events, as CSV",
+            "headers": {
+              "X-Temps-Export-Truncated": {
+                "description": "`true` when max_rows left matching events out (the last row is then a `#truncated` marker), else `false`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid window, max_rows or event_name"
@@ -184978,7 +185075,7 @@
             "description": "Project not found"
           },
           "429": {
-            "description": "Two event exports are already running on this server"
+            "description": "Two event exports are already running on this server; a stalled one frees its slot within a minute"
           },
           "500": {
             "description": "Internal server error"
@@ -188870,7 +188967,7 @@
     },
     "/projects/{project_id}/insights/impact": {
       "get": {
-        "description": "Compares a window before a change with a window after it, for a\ndeployment (`change_kind=deployment&change_id=<deployment id>`), a feature\nflag change (`flag_change` with the audit log id), an alarm (`alarm`, the\nafter window is the time it fired until it resolved) or any instant\n(`instant&at=<ISO 8601>`). Each metric comes back with both windows'\nvalues and sample sizes, the change, a 95% interval and a verdict:\n`improved`, `regressed`, `no_significant_change` or `not_enough_data`\nwith the reason. Metrics the project cannot answer (no goal, no revenue\nintegration) are listed under `unavailable` with where to set them up.\nExample: `GET /projects/12/insights/impact?change_kind=deployment&change_id=345&metrics=error_rate,p95_latency`.",
+        "description": "Compares a window before a change with a window after it, for a\ndeployment (`change_kind=deployment&change_id=<deployment id>`), a feature\nflag change (`flag_change` with the audit log id), an alarm (`alarm`, the\nafter window is the time it fired until it resolved) or any instant\n(`instant&at=<ISO 8601>`). Each metric comes back with both windows'\nvalues and sample sizes, the change, a 95% interval and a verdict:\n`improved`, `regressed`, `no_significant_change` or `not_enough_data`\nwith the reason. Visitors and revenue are compared with the same clock\nhours on earlier days (listed under `baseline`), not with the hours just\nbefore, so a deploy at night is not read as a drop. Metrics the project\ncannot answer (no goal, no revenue integration) are listed under\n`unavailable` with where to set them up.\nExample: `GET /projects/12/insights/impact?change_kind=deployment&change_id=345&metrics=error_rate,p95_latency`.",
         "operationId": "get_change_impact",
         "parameters": [
           {
@@ -189183,7 +189280,7 @@
     },
     "/projects/{project_id}/insights/retention": {
       "get": {
-        "description": "Weekly cohorts (1 to 12, default 8) of visitors by the week of their first\nstart event (default a page view, or any event name such as `signup`),\nand for each the share that did the return event in each later week (1\nto 12, default 8; period 0 is the cohort's own week). Split each cohort\nby the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by\nwhether they hit an error in their first session\n(`split=error_in_first_session`, PostgreSQL events only). A project in\ncookieless mode gets 422 with type\n`https://temps.sh/probs/retention-unavailable-cookieless`: a visitor\nthere lasts one day. Example:\n`GET /projects/12/insights/retention?start_event=signup&cohorts=6&periods=6`.",
+        "description": "Weekly cohorts (1 to 12, default 8) of visitors by the week of their first\nstart event (default a page view, or any event name such as `signup`),\nand for each the share that did the return event in each later week (1\nto 12, default 8; period 0 is the cohort's own week). Split each cohort\nby the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by\nwhether they hit an error in their first session\n(`split=error_in_first_session`, PostgreSQL events only). A split reads\nat most 50,000 cohort visitors: past that, a fixed sample of them, with\n`sampled: true` and `visitors_total` counting all of them. A project in\ncookieless mode gets 422 with type\n`https://temps.sh/probs/retention-unavailable-cookieless`: a visitor\nthere lasts one day. Example:\n`GET /projects/12/insights/retention?start_event=signup&cohorts=6&periods=6`.",
         "operationId": "get_retention",
         "parameters": [
           {
@@ -189316,7 +189413,7 @@
     },
     "/projects/{project_id}/insights/what-changed": {
       "get": {
-        "description": "Compares the metric in a window (default the last 24 hours, 1 hour to 7\ndays) with the window of the same length before it, then lists candidate\ncauses ranked by a deterministic score (no model call; `scoring` says\nhow): deployments, flag changes and experiments in or just before the\nwindow, each with its own before/after impact on the metric; uptime\nincidents overlapping it; error groups that are new or fire more; routes\nwhose mean latency or error rate shifted; and channels whose visitors\nshifted. Each cause carries its evidence and the API path to read more.\nRequest paths are written by whoever sends a request, so an assistant\ngets a route as its method and a stable hash, with the routes listing a\nperson can read.\nSources that could not be read are listed under `unavailable`. Example:\n`GET /projects/12/insights/what-changed?metric=conversion&start=2026-12-05T00:00:00Z&end=2026-12-06T00:00:00Z`.",
+        "description": "Compares the metric in a window (default the last 24 hours, 1 hour to 7\ndays) with the window of the same length before it (visitors and revenue\nwith the same clock hours on earlier days), then lists candidate\ncauses ranked by a deterministic score (no model call; `scoring` says\nhow): deployments, flag changes and experiments in or just before the\nwindow, each with its own before/after impact on the metric; uptime\nincidents overlapping it; error groups that are new or fire more; routes\nwhose mean latency or error rate shifted; and channels whose visitors\nshifted. Each cause carries its evidence and the API path to read more.\nRequest paths are written by whoever sends a request, so an assistant\ngets a route as its method and a stable hash, with the routes listing a\nperson can read.\nSources that could not be read are listed under `unavailable`. Example:\n`GET /projects/12/insights/what-changed?metric=conversion&start=2026-12-05T00:00:00Z&end=2026-12-06T00:00:00Z`.",
         "operationId": "explain_what_changed",
         "parameters": [
           {

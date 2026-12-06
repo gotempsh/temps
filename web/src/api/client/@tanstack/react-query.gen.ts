@@ -19586,7 +19586,9 @@ export const searchAnalyticsPersonsQueryKey = (options: Options<SearchAnalyticsP
  * Matches the app's `user_id` (exact or prefix), the `email` trait
  * (case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and
  * `name` (substring, identified visitors only). Visitors sharing a `user_id`
- * come back as one person with their visitor count. Example:
+ * come back as one person with their visitor count. Matching reads the
+ * 5,000 most recently seen matching visitors; `truncated` says more matched
+ * (narrow the query to reach the rest). Example:
  * `GET /projects/12/analytics/persons?q=ada@example.com&field=email`.
  */
 export const searchAnalyticsPersonsOptions = (options: Options<SearchAnalyticsPersonsData>) => queryOptions<SearchAnalyticsPersonsResponse, DefaultError, SearchAnalyticsPersonsResponse, ReturnType<typeof searchAnalyticsPersonsQueryKey>>({
@@ -19611,7 +19613,9 @@ export const searchAnalyticsPersonsInfiniteQueryKey = (options: Options<SearchAn
  * Matches the app's `user_id` (exact or prefix), the `email` trait
  * (case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and
  * `name` (substring, identified visitors only). Visitors sharing a `user_id`
- * come back as one person with their visitor count. Example:
+ * come back as one person with their visitor count. Matching reads the
+ * 5,000 most recently seen matching visitors; `truncated` says more matched
+ * (narrow the query to reach the rest). Example:
  * `GET /projects/12/analytics/persons?q=ada@example.com&field=email`.
  */
 export const searchAnalyticsPersonsInfiniteOptions = (options: Options<SearchAnalyticsPersonsData>) => {
@@ -19698,10 +19702,17 @@ export const listAnalyticsPersonDeletionsInfiniteOptions = (options: Options<Lis
 /**
  * Delete a person and all their analytics data.
  *
- * For a data-subject request: deletes every visitor carrying the `user_id`
- * (or the one `visitor_id`), their events and their session replays, in the
- * background. Error events and request logs stay, with the visitor link
- * cleared. Returns `202` with a deletion whose status to poll with
+ * For a data-subject request, in the background. The person is every
+ * visitor carrying the `user_id`; a `visitor_id` that carries a `user_id`
+ * stands for that whole person, an anonymous one for itself. Deleted: the
+ * visitors, their events, session replays, error events, request logs
+ * (PostgreSQL and ClickHouse), request sessions, web-vitals samples, and
+ * sent emails addressed only to their `email` trait. Redacted: shared
+ * emails lose their address and their opens and clicks. Anonymised and
+ * kept for accounting: revenue records of their `customer_ref` trait keep
+ * amount, currency and time without any customer reference or payload; AI
+ * usage keeps its cost without their `user:` tag. Returns `202` with a
+ * deletion whose counts and status to poll with
  * `get_analytics_person_deletion`. Irreversible: an assistant must get a
  * person's confirmation first. Example body: `{"user_id": "u_123"}`.
  */
@@ -19725,8 +19736,9 @@ export const getAnalyticsPersonDeletionQueryKey = (options: Options<GetAnalytics
  * Read one person deletion.
  *
  * Answers "is the deletion done?": `pending`, `running`, `completed` or
- * `failed` (with `last_error`), and how many visitors, events and replays
- * it deleted. Example: `GET /projects/12/analytics/persons/deletions/7`.
+ * `failed` (with `last_error`), how many visitors, events and replays it
+ * deleted, and when a `pending` job that failed a pass is retried
+ * (`retry_after`). Example: `GET /projects/12/analytics/persons/deletions/7`.
  */
 export const getAnalyticsPersonDeletionOptions = (options: Options<GetAnalyticsPersonDeletionData>) => queryOptions<GetAnalyticsPersonDeletionResponse, DefaultError, GetAnalyticsPersonDeletionResponse, ReturnType<typeof getAnalyticsPersonDeletionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -19777,7 +19789,9 @@ export const getAnalyticsPersonTimelineQueryKey = (options: Options<GetAnalytics
  * clicked, and revenue, newest first. Bounded to a window (default the last
  * 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
  * linked (no goals defined, no `email` or `customer_ref` trait) are listed
- * in `unavailable_sources` with the reason. Example:
+ * in `unavailable_sources` with the reason. Called by the assistant, the
+ * timeline leaves out payments (listed in `unavailable_sources`): the
+ * revenue tools it can use show totals only. Example:
  * `GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.
  */
 export const getAnalyticsPersonTimelineOptions = (options: Options<GetAnalyticsPersonTimelineData>) => queryOptions<GetAnalyticsPersonTimelineResponse, DefaultError, GetAnalyticsPersonTimelineResponse, ReturnType<typeof getAnalyticsPersonTimelineQueryKey>>({
@@ -19804,7 +19818,9 @@ export const getAnalyticsPersonTimelineInfiniteQueryKey = (options: Options<GetA
  * clicked, and revenue, newest first. Bounded to a window (default the last
  * 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
  * linked (no goals defined, no `email` or `customer_ref` trait) are listed
- * in `unavailable_sources` with the reason. Example:
+ * in `unavailable_sources` with the reason. Called by the assistant, the
+ * timeline leaves out payments (listed in `unavailable_sources`): the
+ * revenue tools it can use show totals only. Example:
  * `GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.
  */
 export const getAnalyticsPersonTimelineInfiniteOptions = (options: Options<GetAnalyticsPersonTimelineData>) => {
@@ -25071,7 +25087,9 @@ export const getExperimentQueryKey = (options: Options<GetExperimentData>) => cr
 /**
  * One experiment, its definition and state.
  *
- * Example: `GET /projects/12/experiments/5`.
+ * `replaced_rules` (the flag rules a stop replaced) is `null` unless the
+ * caller can also read the project's flags (`flags:read`). Example:
+ * `GET /projects/12/experiments/5`.
  */
 export const getExperimentOptions = (options: Options<GetExperimentData>) => queryOptions<GetExperimentResponse, DefaultError, GetExperimentResponse, ReturnType<typeof getExperimentQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -25240,16 +25258,20 @@ export const exportEventsCsvQueryKey = (options: Options<ExportEventsCsvData>) =
  *
  * One row per event, oldest first, in pages of 5,000, over at most 366
  * days (default the last 30) and at most `max_rows` events (default and
- * most 1,000,000). If the file has exactly `max_rows` rows, more events
- * remain: export again from the last row's timestamp. Columns: id,
+ * most 1,000,000). When `max_rows` leaves matching events out, the
+ * `X-Temps-Export-Truncated` header is `true` and the last row's first
+ * cell starts with `#truncated` and names the timestamp and id to resume
+ * from; otherwise the header is `false`. Columns: id,
  * timestamp, environment_id, session_id, visitor_id, event_type,
  * event_name, pathname, page_title, referrer_hostname, channel,
  * utm_source, utm_medium, utm_campaign, browser, operating_system,
  * device_type, country, language, properties (JSON). Query strings, full
  * URLs and user agents are left out. Text a spreadsheet would run as a
  * formula is prefixed with `'`. Two exports run at once per server; a
- * third gets 429. A failure after the first page ends the body early
- * instead of finishing it. Example:
+ * third gets 429. A client that takes no data for 60 seconds, or an
+ * export running over 30 minutes, is cut off and frees its slot. A
+ * failure after the first page ends the body early instead of finishing
+ * it. Example:
  * `GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.
  */
 export const exportEventsCsvOptions = (options: Options<ExportEventsCsvData>) => queryOptions<ExportEventsCsvResponse, DefaultError, ExportEventsCsvResponse, ReturnType<typeof exportEventsCsvQueryKey>>({
@@ -25272,16 +25294,20 @@ export const exportEventsCsvInfiniteQueryKey = (options: Options<ExportEventsCsv
  *
  * One row per event, oldest first, in pages of 5,000, over at most 366
  * days (default the last 30) and at most `max_rows` events (default and
- * most 1,000,000). If the file has exactly `max_rows` rows, more events
- * remain: export again from the last row's timestamp. Columns: id,
+ * most 1,000,000). When `max_rows` leaves matching events out, the
+ * `X-Temps-Export-Truncated` header is `true` and the last row's first
+ * cell starts with `#truncated` and names the timestamp and id to resume
+ * from; otherwise the header is `false`. Columns: id,
  * timestamp, environment_id, session_id, visitor_id, event_type,
  * event_name, pathname, page_title, referrer_hostname, channel,
  * utm_source, utm_medium, utm_campaign, browser, operating_system,
  * device_type, country, language, properties (JSON). Query strings, full
  * URLs and user agents are left out. Text a spreadsheet would run as a
  * formula is prefixed with `'`. Two exports run at once per server; a
- * third gets 429. A failure after the first page ends the body early
- * instead of finishing it. Example:
+ * third gets 429. A client that takes no data for 60 seconds, or an
+ * export running over 30 minutes, is cut off and frees its slot. A
+ * failure after the first page ends the body early instead of finishing
+ * it. Example:
  * `GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.
  */
 export const exportEventsCsvInfiniteOptions = (options: Options<ExportEventsCsvData>) => {
@@ -26726,8 +26752,11 @@ export const getChangeImpactQueryKey = (options: Options<GetChangeImpactData>) =
  * (`instant&at=<ISO 8601>`). Each metric comes back with both windows'
  * values and sample sizes, the change, a 95% interval and a verdict:
  * `improved`, `regressed`, `no_significant_change` or `not_enough_data`
- * with the reason. Metrics the project cannot answer (no goal, no revenue
- * integration) are listed under `unavailable` with where to set them up.
+ * with the reason. Visitors and revenue are compared with the same clock
+ * hours on earlier days (listed under `baseline`), not with the hours just
+ * before, so a deploy at night is not read as a drop. Metrics the project
+ * cannot answer (no goal, no revenue integration) are listed under
+ * `unavailable` with where to set them up.
  * Example: `GET /projects/12/insights/impact?change_kind=deployment&change_id=345&metrics=error_rate,p95_latency`.
  */
 export const getChangeImpactOptions = (options: Options<GetChangeImpactData>) => queryOptions<GetChangeImpactResponse, DefaultError, GetChangeImpactResponse, ReturnType<typeof getChangeImpactQueryKey>>({
@@ -26890,7 +26919,9 @@ export const getRetentionQueryKey = (options: Options<GetRetentionData>) => crea
  * to 12, default 8; period 0 is the cohort's own week). Split each cohort
  * by the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by
  * whether they hit an error in their first session
- * (`split=error_in_first_session`, PostgreSQL events only). A project in
+ * (`split=error_in_first_session`, PostgreSQL events only). A split reads
+ * at most 50,000 cohort visitors: past that, a fixed sample of them, with
+ * `sampled: true` and `visitors_total` counting all of them. A project in
  * cookieless mode gets 422 with type
  * `https://temps.sh/probs/retention-unavailable-cookieless`: a visitor
  * there lasts one day. Example:
@@ -26920,7 +26951,9 @@ export const getRetentionInfiniteQueryKey = (options: Options<GetRetentionData>)
  * to 12, default 8; period 0 is the cohort's own week). Split each cohort
  * by the flag variant a visitor saw (`split=flag_variant&flag_key=..`) or by
  * whether they hit an error in their first session
- * (`split=error_in_first_session`, PostgreSQL events only). A project in
+ * (`split=error_in_first_session`, PostgreSQL events only). A split reads
+ * at most 50,000 cohort visitors: past that, a fixed sample of them, with
+ * `sampled: true` and `visitors_total` counting all of them. A project in
  * cookieless mode gets 422 with type
  * `https://temps.sh/probs/retention-unavailable-cookieless`: a visitor
  * there lasts one day. Example:
@@ -26958,7 +26991,8 @@ export const explainWhatChangedQueryKey = (options: Options<ExplainWhatChangedDa
  * yesterday?".
  *
  * Compares the metric in a window (default the last 24 hours, 1 hour to 7
- * days) with the window of the same length before it, then lists candidate
+ * days) with the window of the same length before it (visitors and revenue
+ * with the same clock hours on earlier days), then lists candidate
  * causes ranked by a deterministic score (no model call; `scoring` says
  * how): deployments, flag changes and experiments in or just before the
  * window, each with its own before/after impact on the metric; uptime
@@ -26991,7 +27025,8 @@ export const explainWhatChangedInfiniteQueryKey = (options: Options<ExplainWhatC
  * yesterday?".
  *
  * Compares the metric in a window (default the last 24 hours, 1 hour to 7
- * days) with the window of the same length before it, then lists candidate
+ * days) with the window of the same length before it (visitors and revenue
+ * with the same clock hours on earlier days), then lists candidate
  * causes ranked by a deterministic score (no model call; `scoring` says
  * how): deployments, flag changes and experiments in or just before the
  * window, each with its own before/after impact on the metric; uptime

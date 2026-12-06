@@ -655,7 +655,7 @@ List experiments, newest first
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--status <status>` | Only one state: draft, running, stopped, completed | - | No |
+| `--status <status>` | Only one state: draft, running, stopping, stopped, completed | - | No |
 | `--page <n>` | Page, from 1 | - | No |
 | `--page-size <n>` | Per page (default 20, at most 100) | - | No |
 | `--json` | Output in JSON format | - | No |

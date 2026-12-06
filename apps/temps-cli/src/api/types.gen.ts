@@ -5536,7 +5536,9 @@ export type ChangeEvent = {
 export type ChangeInterval = {
     lower: number;
     /**
-     * `normal_approximation`, `poisson` or `compound_poisson`.
+     * `normal_approximation` (a difference of two proportions) or
+     * `seasonal_baseline` (a 95% prediction interval from the spread of the
+     * same clock hours on earlier periods, never narrower than chance).
      */
     method: string;
     upper: number;
@@ -17476,9 +17478,11 @@ export type ExperimentResponse = {
     primary_goal_id?: number | null;
     project_id: number;
     /**
-     * Rules a stop replaced to serve the control, per environment.
+     * Rules a stop replaced to serve the control, per environment. They
+     * are the flag's targeting rules, so a read without `flags:read` gets
+     * `null` here (an empty list means nothing was replaced).
      */
-    replaced_rules: Array<ReplacedEnvironment>;
+    replaced_rules?: Array<ReplacedEnvironment> | null;
     /**
      * Where the results are.
      */
@@ -17499,9 +17503,9 @@ export type ExperimentResultsResponse = {
      */
     exposed_total: number;
     /**
-     * Exposures this server dropped because the recording queue was full,
-     * for every experiment since it started. Non-zero means exposure counts
-     * are low.
+     * Exposures this server lost because the recording queue was full or
+     * a batch failed to insert, for every experiment since it started.
+     * Non-zero means exposure counts are low.
      */
     exposures_dropped: number;
     /**
@@ -17547,7 +17551,7 @@ export type ExperimentSafetySettings = {
 /**
  * Where an experiment is in its life.
  */
-export type ExperimentStatus = 'draft' | 'running' | 'stopped' | 'completed';
+export type ExperimentStatus = 'draft' | 'running' | 'stopping' | 'stopped' | 'completed';
 
 export type ExpirationRule = {
     field: ResponseField;
@@ -21403,6 +21407,16 @@ export type ImpactComparison = {
      * Set when the value is an approximation (p95 from bucket percentiles).
      */
     approximation?: string | null;
+    /**
+     * For `visitors` and `revenue`: the same clock hours on each earlier
+     * period (one day back each, or the window's length in whole days for
+     * longer windows), newest first. Empty for the other metrics.
+     */
+    baseline: Array<ImpactWindow>;
+    /**
+     * The window compared with. For `visitors` and `revenue` it spans the
+     * earlier periods in `baseline`, and its value is their mean.
+     */
     before: ImpactWindow;
     /**
      * ISO 4217 code of a `revenue` comparison.
@@ -29197,14 +29211,59 @@ export type PersonDeletionListResponse = {
 };
 
 export type PersonDeletionResponse = {
+    /**
+     * AI usage rows whose `user:<user id>` tag was removed; token counts
+     * and cost stay.
+     */
+    ai_usage_untagged: number;
     attempts: number;
     completed_at?: string | null;
     created_at: string;
+    /**
+     * Sent emails addressed only to the person, deleted with their opens
+     * and clicks.
+     */
+    emails_deleted: number;
+    /**
+     * Sent emails also addressed to others: the person's address and their
+     * opens and clicks were removed, the email kept for the others.
+     */
+    emails_redacted: number;
+    error_events_deleted: number;
     events_deleted: number;
     id: number;
     last_error?: string | null;
+    /**
+     * Web-vitals samples deleted.
+     */
+    performance_metrics_deleted: number;
     project_id: number;
     replays_deleted: number;
+    /**
+     * Visitors already deleted from PostgreSQL whose ClickHouse replica
+     * copies are still to be purged. A completed job always has 0.
+     */
+    replica_visitors_pending: number;
+    /**
+     * Request logs deleted (PostgreSQL `proxy_logs` and `request_logs`;
+     * the ClickHouse copies are purged with the events).
+     */
+    request_logs_deleted: number;
+    /**
+     * When a `pending` job that failed a pass is tried again. Each failure
+     * doubles the wait, from 30 seconds up to one hour.
+     */
+    retry_after?: string | null;
+    /**
+     * Revenue records kept for accounting (amount, currency, time,
+     * product) with the customer and subscription references, trace id and
+     * raw provider payload removed.
+     */
+    revenue_events_anonymized: number;
+    /**
+     * Request sessions deleted (IP address, user agent, referrer).
+     */
+    sessions_deleted: number;
     started_at?: string | null;
     status: PersonDeletionStatus;
     /**
@@ -29267,10 +29326,17 @@ export type PersonSearchResponse = {
     page_size: number;
     persons: Array<PersonSummary>;
     /**
-     * Persons matching, across pages. Matching stops at 5,000 visitors.
+     * Persons matching, across pages. Matching reads the 5,000 most
+     * recently seen matching visitors.
      */
     total: number;
     total_pages: number;
+    /**
+     * More than 5,000 visitors matched: the persons of the less recently
+     * seen ones are left out. Narrow the query (an exact email, user id or
+     * customer reference) to reach them. False on a page past the end.
+     */
+    truncated: boolean;
 };
 
 /**
@@ -34734,11 +34800,22 @@ export type RetentionResponse = {
     flag_key?: string | null;
     project_id: number;
     return_event: string;
+    /**
+     * A split reads at most 50,000 cohort visitors. When more joined, it
+     * reads a fixed sample of 50,000 (the same visitors on every call), the
+     * counts in `cohorts` are the sample's and the rates estimate the
+     * whole. Always false without a split.
+     */
+    sampled: boolean;
     split?: RetentionSplitKind | null;
     /**
      * `page_view` or the event name.
      */
     start_event: string;
+    /**
+     * Visitors who joined a cohort, before any sampling.
+     */
+    visitors_total: number;
     window_end: string;
     /**
      * Monday of the first cohort.
@@ -45756,7 +45833,8 @@ export type VariantResult = {
      */
     probability_best: number;
     /**
-     * 95% Wilson interval of the rate.
+     * 95% Wilson score interval of the rate (frequentist; not the
+     * posterior's credible interval, which `probability_best` uses).
      */
     rate_lower?: number | null;
     rate_upper?: number | null;
@@ -97909,7 +97987,7 @@ export type ExportEventsCsvErrors = {
      */
     404: unknown;
     /**
-     * Two event exports are already running on this server
+     * Two event exports are already running on this server; a stalled one frees its slot within a minute
      */
     429: unknown;
     /**
