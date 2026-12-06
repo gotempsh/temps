@@ -11,6 +11,7 @@ use temps_core::{
 use utoipa::ToSchema;
 
 mod env_migration;
+mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use env_migration::{
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
     ENV_MIGRATION_LEDGER_KEY,
 };
+pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,

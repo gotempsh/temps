@@ -19,7 +19,7 @@ use chrono::Utc;
 use futures::future::join_all;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::Value;
 
@@ -56,6 +56,7 @@ use tracing::{info, warn};
 
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
+use super::certificate_check;
 use super::compute::{
     address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
     summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
@@ -137,6 +138,8 @@ pub enum ReachabilityError {
     Database(#[from] sea_orm::DbErr),
     #[error("Could not read the settings: {0}")]
     Settings(String),
+    #[error("Could not read the settings: {0}")]
+    Config(#[from] temps_config::ConfigServiceError),
     #[error("Could not read this Temps install's id, which marks what it owns: {0}")]
     InstallId(String),
     /// The plan no longer matches the cluster: nothing was created, and
@@ -174,6 +177,7 @@ impl From<ReachabilityError> for temps_core::problemdetails::Problem {
             | ReachabilityError::Stale { .. }
             | ReachabilityError::Database(_)
             | ReachabilityError::Settings(_)
+            | ReachabilityError::Config(_)
             | ReachabilityError::InstallId(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Reachability Error")
             }
@@ -540,11 +544,7 @@ impl ReachabilityService {
     }
 
     pub(super) async fn settings(&self) -> Result<temps_config::AppSettings, ReachabilityError> {
-        self.deps
-            .config
-            .get_settings()
-            .await
-            .map_err(|e| ReachabilityError::Settings(e.to_string()))
+        Ok(self.deps.config.get_settings().await?)
     }
 
     /// Every address attached to the environment: the generated hostname,
@@ -1080,7 +1080,7 @@ impl ReachabilityService {
         // another's DNS before its gate or plain-HTTP check.
         let gates = self.signed_in_gates(&hosts).await;
         let policies = self.http_policies(&hosts).await;
-        join_all(addresses.iter().map(|input| {
+        let judged = join_all(addresses.iter().map(|input| {
             let tunnel = tunnels.get(&input.address).cloned();
             let temps_managed_dns = managed.contains(&input.address);
             let private = privates.get(&input.address).cloned();
@@ -1154,10 +1154,92 @@ impl ReachabilityService {
                     };
                     verdict = super::http_check::judged(verdict, policy, probe);
                 }
-                verdict
+                (verdict, facts.resolution)
             }
         }))
-        .await
+        .await;
+        self.judge_certificates(environment_id, judged, directs)
+            .await
+    }
+
+    /// The last word on the addresses Temps serves over HTTPS itself:
+    /// whether the certificate it answers with lets a visitor in
+    /// ([`super::certificate_check`]). Read from what is stored, in one
+    /// query, and only when some address is served that way. When it cannot
+    /// be read, an address whose certificate would have been judged is one
+    /// Temps cannot tell about just now: a database blip neither turns it
+    /// not reachable nor ends an outage its certificate opened.
+    async fn judge_certificates(
+        &self,
+        environment_id: i32,
+        judged: Vec<(AddressReachability, Resolution)>,
+        directs: &[DirectIngress],
+    ) -> Vec<AddressReachability> {
+        let unjudged = |judged: Vec<(AddressReachability, Resolution)>| {
+            judged.into_iter().map(|(verdict, _)| verdict).collect()
+        };
+        if !certificate_check::served_by_temps(&judged) {
+            return unjudged(judged);
+        }
+        let install = match self.certificate_install(environment_id).await {
+            Ok(install) => install,
+            Err(error) => {
+                warn!(%error, "could not tell who ends TLS; certificates were not judged");
+                return certificate_check::unread(judged, None, directs);
+            }
+        };
+        let hosts: Vec<String> = judged
+            .iter()
+            .map(|(verdict, _)| verdict.address.clone())
+            .collect();
+        let db = self.deps.db.as_ref();
+        let customs = certificate_check::custom_domains_judged(&judged, &install);
+        let read = async {
+            Ok::<_, sea_orm::DbErr>((
+                certificate_check::stored_certificates(db, &hosts).await?,
+                certificate_check::custom_domains_added(db, &customs).await?,
+            ))
+        };
+        match read.await {
+            Ok((rows, added)) => {
+                certificate_check::judge_all(judged, &install, directs, &rows, &added, Utc::now())
+            }
+            Err(error) => {
+                warn!(%error, "could not read the stored certificates; they were not judged");
+                certificate_check::unread(judged, Some(&install), directs)
+            }
+        }
+    }
+
+    /// Who ends TLS on this install, and how the environment's generated
+    /// hosts are served.
+    async fn certificate_install(
+        &self,
+        environment_id: i32,
+    ) -> Result<certificate_check::Install, ReachabilityError> {
+        let settings = self.settings().await?;
+        let external_tls = self.deps.config.external_tls_enabled().await?;
+        let external_url = settings.external_url.as_deref();
+        // Only an install that links its apps over plain HTTP has to ask
+        // the environment whether it redirects to HTTPS all the same.
+        let generated_links_https = certificate_check::generated_hosts_use_https(external_url);
+        let force_https = if generated_links_https {
+            None
+        } else {
+            environments::Entity::find_by_id(environment_id)
+                .select_only()
+                .column(environments::Column::ForceHttps)
+                .into_tuple::<Option<bool>>()
+                .one(self.deps.db.as_ref())
+                .await?
+                .flatten()
+        };
+        Ok(certificate_check::Install {
+            external_tls,
+            on_demand: settings.on_demand_zone().ok(),
+            generated: certificate_check::generated_hosts(external_url, force_https),
+            generated_links_https,
+        })
     }
 
     /// The recorded HTTPS-only choice of each of `hosts` that has one
@@ -3803,9 +3885,7 @@ impl RunOps for LiveOps {
 
     async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
         let mut names = vec![host.to_string()];
-        if let Some((_, parent)) = host.split_once('.') {
-            names.push(format!("*.{parent}"));
-        }
+        names.extend(domains::wildcard_covering(host));
         Ok(domains::Entity::find()
             .filter(domains::Column::Domain.is_in(names))
             .filter(domains::Column::Status.starts_with("active"))

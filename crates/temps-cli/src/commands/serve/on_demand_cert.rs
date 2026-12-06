@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use temps_config::AppSettings;
+use temps_config::{AppSettings, OnDemandZoneUnavailable};
 use temps_core::EncryptionService;
 use temps_database::DbConnection;
 use temps_domains::{DefaultCertificateRepository, DomainService, LetsEncryptProvider};
@@ -186,123 +186,6 @@ fn map_provision_error(err: temps_domains::DomainServiceError) -> CertProvisionF
     }
 }
 
-/// Returns true if `external_url` resolves to a loopback host (local mode).
-/// On-demand TLS is purposeless there — Let's Encrypt cannot reach `127.0.0.1`
-/// for the HTTP-01 challenge (ADR §6).
-fn external_url_is_loopback(external_url: &str) -> bool {
-    let trimmed = external_url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    // Prefer the typed `url::Host` so a bracketed IPv6 literal (`[::1]`) parses as
-    // an address rather than a string with brackets. Fall back to a best-effort
-    // substring check on the raw input if URL parsing fails entirely.
-    if let Ok(parsed) = url::Url::parse(trimmed) {
-        match parsed.host() {
-            Some(url::Host::Ipv4(addr)) => return addr.is_loopback(),
-            Some(url::Host::Ipv6(addr)) => return addr.is_loopback(),
-            Some(url::Host::Domain(host)) => {
-                let host_lc = host.to_ascii_lowercase();
-                if host_lc == "localhost" || host_lc.ends_with(".localhost") {
-                    return true;
-                }
-                // 127.0.0.1.sslip.io and friends — local-mode sslip.io maps to
-                // loopback (both dotted and dashed sslip.io encodings).
-                return host_lc.starts_with("127.0.0.1") || host_lc.contains("127-0-0-1");
-            }
-            None => {}
-        }
-    }
-
-    let host_lc = trimmed.to_ascii_lowercase();
-    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
-        return true;
-    }
-    if host_lc.starts_with("127.0.0.1") || host_lc.contains("127-0-0-1") {
-        return true;
-    }
-    host_lc
-        .parse::<std::net::IpAddr>()
-        .map(|addr| addr.is_loopback())
-        .unwrap_or(false)
-}
-
-/// Derive the on-demand zone (the allowlist suffix the gate matches direct
-/// subdomains against). Resolution order (ADR §2 / §6):
-///   1. explicit `settings.on_demand_tls.zone` (operator opt-in for custom
-///      domains, or a precomputed sslip.io zone written by `temps setup`);
-///   2. auto-derived `<ip>.sslip.io` suffix from a `*.sslip.io` `external_url`;
-///   3. the `preview_domain`, when it is a public name. Environment URLs are
-///      direct subdomains of it, so a custom base domain works without a
-///      separate zone setting. Loopback names (`localho.st`, `localhost`,
-///      `127.0.0.1…`) never qualify: Let's Encrypt cannot reach them.
-///
-/// Returns `None` when no zone can be derived — the caller then disables the
-/// feature (an empty zone makes the gate reject all SNI anyway).
-fn derive_zone(settings: &OnDemandZoneInputs) -> Option<String> {
-    if let Some(zone) = settings
-        .configured_zone
-        .as_ref()
-        .map(|z| z.trim().trim_end_matches('.'))
-        .filter(|z| !z.is_empty())
-    {
-        return Some(zone.to_ascii_lowercase());
-    }
-
-    // Auto-derive from external_url when it is a sslip.io URL.
-    if let Some(zone) = sslip_zone_from_external_url(settings.external_url.as_deref()) {
-        return Some(zone);
-    }
-
-    public_preview_domain(settings.preview_domain.as_deref())
-}
-
-/// The console/base host on a sslip.io install IS the zone itself
-/// (`<ip>.sslip.io`), e.g. external_url `https://1.2.3.4.sslip.io` → zone
-/// `1.2.3.4.sslip.io`. App hostnames are `<app>.1.2.3.4.sslip.io`.
-fn sslip_zone_from_external_url(external_url: Option<&str>) -> Option<String> {
-    let external = external_url?.trim();
-    if external.is_empty() {
-        return None;
-    }
-    let host = match url::Url::parse(external) {
-        Ok(u) => u.host_str().map(|h| h.to_string()),
-        Err(_) => Some(external.to_string()),
-    }?;
-    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
-    host_lc.ends_with("sslip.io").then_some(host_lc)
-}
-
-/// The preview domain as a zone, or `None` when it cannot be a public one.
-fn public_preview_domain(preview_domain: Option<&str>) -> Option<String> {
-    let domain = preview_domain?
-        .trim()
-        .trim_start_matches("*.")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let is_loopback = domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain == "localho.st"
-        || domain.ends_with(".localho.st")
-        || domain.starts_with("127.")
-        || domain.contains("127-0-0-1");
-    let is_bare_dns_name = domain.contains('.')
-        && !domain.is_empty()
-        && domain.split('.').all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-    (is_bare_dns_name && !is_loopback).then_some(domain)
-}
-
-/// Inputs to [`derive_zone`], extracted so zone derivation is unit-testable
-/// without an `AppSettings` value.
-struct OnDemandZoneInputs {
-    configured_zone: Option<String>,
-    external_url: Option<String>,
-    preview_domain: Option<String>,
-}
-
 /// Derive the conventional console host (`console.<zone>`) for the gate's
 /// console exemption.
 ///
@@ -340,31 +223,20 @@ pub async fn build_on_demand_cert_manager(
     encryption_service: Arc<EncryptionService>,
     route_table: Arc<CachedPeerTable>,
 ) -> Option<Arc<OnDemandCertManager>> {
-    let cfg = &settings.on_demand_tls;
-    if !cfg.enabled {
-        return None;
-    }
-
-    // Local-mode guard (ADR §6): refuse to enable on loopback and warn.
-    if let Some(external) = settings.external_url.as_deref() {
-        if external_url_is_loopback(external) {
+    let zone = match settings.on_demand_zone() {
+        Ok(zone) => zone,
+        Err(OnDemandZoneUnavailable::Disabled) => return None,
+        Err(OnDemandZoneUnavailable::LoopbackExternalUrl) => {
+            // Local-mode guard (ADR §6): refuse to enable on loopback and warn.
             warn!(
-                external_url = %external,
+                external_url = settings.external_url.as_deref().unwrap_or_default(),
                 "on-demand TLS is enabled but external_url is loopback (local mode); \
                  Let's Encrypt cannot reach 127.0.0.1 for the HTTP-01 challenge. \
                  Disabling on-demand TLS for this process."
             );
             return None;
         }
-    }
-
-    let zone = match derive_zone(&OnDemandZoneInputs {
-        configured_zone: cfg.zone.clone(),
-        external_url: settings.external_url.clone(),
-        preview_domain: Some(settings.preview_domain.clone()),
-    }) {
-        Some(zone) => zone,
-        None => {
+        Err(OnDemandZoneUnavailable::NoZone) => {
             warn!(
                 "on-demand TLS is enabled but no zone could be derived \
                  (set on_demand_tls.zone, use a *.sslip.io external_url, or set a public \
@@ -374,6 +246,7 @@ pub async fn build_on_demand_cert_manager(
             return None;
         }
     };
+    let cfg = &settings.on_demand_tls;
 
     let email = settings
         .letsencrypt
@@ -619,117 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn loopback_detection() {
-        assert!(external_url_is_loopback("http://127.0.0.1.sslip.io"));
-        assert!(external_url_is_loopback("https://127.0.0.1.sslip.io:8080"));
-        assert!(external_url_is_loopback("http://localhost"));
-        assert!(external_url_is_loopback("http://localhost:3000"));
-        assert!(external_url_is_loopback("http://127.0.0.1"));
-        assert!(external_url_is_loopback("http://127.0.0.1:8080"));
-        assert!(external_url_is_loopback("http://[::1]:8080"));
-
-        assert!(!external_url_is_loopback("https://1.2.3.4.sslip.io"));
-        assert!(!external_url_is_loopback("https://paas.example.com"));
-        assert!(!external_url_is_loopback(""));
-    }
-
-    #[test]
-    fn zone_from_explicit_setting_wins() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: Some("  Apps.Example.COM. ".to_string()),
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        // Trimmed, trailing-dot-stripped, lowercased.
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
-    fn zone_auto_derived_from_sslip_external_url() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_auto_derived_strips_port_and_lowercases() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("http://1.2.3.4.SSLIP.IO:8080".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_none_for_custom_domain_without_explicit_setting() {
-        // A custom domain with no explicit zone cannot be auto-derived — the
-        // operator must opt in. The caller disables the feature in this case.
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://paas.example.com".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone, None);
-    }
-
-    #[test]
-    fn zone_falls_back_to_a_public_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://paas.example.com".to_string()),
-            preview_domain: Some(" Apps.Example.com ".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
-    fn zone_prefers_sslip_external_url_over_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: Some("https://1.2.3.4.sslip.io".to_string()),
-            preview_domain: Some("apps.example.com".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("1.2.3.4.sslip.io"));
-    }
-
-    #[test]
-    fn zone_never_derived_from_a_loopback_preview_domain() {
-        for preview in [
-            "localho.st",
-            "apps.localho.st",
-            "localhost",
-            "app.localhost",
-            "127.0.0.1.sslip.io",
-            "127-0-0-1.sslip.io",
-            "",
-            "no-dot",
-            "bad host.example.com",
-            "https://apps.example.com",
-        ] {
-            let zone = derive_zone(&OnDemandZoneInputs {
-                configured_zone: None,
-                external_url: None,
-                preview_domain: Some(preview.to_string()),
-            });
-            assert_eq!(zone, None, "preview domain {preview:?} must not be a zone");
-        }
-    }
-
-    #[test]
-    fn zone_strips_wildcard_prefix_from_preview_domain() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: None,
-            preview_domain: Some("*.apps.example.com".to_string()),
-        });
-        assert_eq!(zone.as_deref(), Some("apps.example.com"));
-    }
-
-    #[test]
     fn console_host_derived_from_zone() {
         assert_eq!(
             derive_console_host("1.2.3.4.sslip.io").as_deref(),
@@ -749,28 +511,6 @@ mod tests {
     fn console_host_none_for_empty_zone() {
         assert_eq!(derive_console_host("   "), None);
         assert_eq!(derive_console_host(""), None);
-    }
-
-    #[test]
-    fn zone_none_when_nothing_configured() {
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: None,
-            external_url: None,
-            preview_domain: None,
-        });
-        assert_eq!(zone, None);
-    }
-
-    #[test]
-    fn zone_empty_explicit_falls_through_to_external_url() {
-        // An empty/whitespace explicit zone is treated as "not set", so a
-        // sslip.io external_url still auto-derives.
-        let zone = derive_zone(&OnDemandZoneInputs {
-            configured_zone: Some("   ".to_string()),
-            external_url: Some("https://5.6.7.8.sslip.io".to_string()),
-            preview_domain: None,
-        });
-        assert_eq!(zone.as_deref(), Some("5.6.7.8.sslip.io"));
     }
 
     #[test]
