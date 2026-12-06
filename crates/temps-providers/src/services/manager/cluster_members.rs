@@ -1857,7 +1857,7 @@ impl ExternalServiceManager {
         // is read again before the container step, so a returning node's
         // container is removed rather than left running without a row.
         if let Some(retiring_node) = only_on_lost_node {
-            if member.node_id != Some(retiring_node) || lost_node.is_none() || !standing.lost {
+            if member.node_id != Some(retiring_node) || lost_node.is_none() {
                 return Err(ExternalServiceError::DataSafetyRefusal {
                     service_id,
                     name: service.name.clone(),

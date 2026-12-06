@@ -17,6 +17,8 @@ import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerifi
 import { problemDetail } from '@/lib/api-problem'
 import { describeUpdatedPlacements } from '@/lib/node-placements'
 import {
+  type GoneHostRetirement,
+  hostsManagedServicesRefusal,
   servingOnUnreachableNode,
   type ServingOnUnreachableNode,
   unremovedNodeContainers,
@@ -30,7 +32,8 @@ import {
 export function removeNodeConsequences(
   pinnedPlacements: NodePlacementReference[] | null,
   unremovedContainers: UnremovedNodeContainers | null,
-  servingOnGoneNode: ServingOnUnreachableNode | null
+  servingOnGoneNode: ServingOnUnreachableNode | null,
+  retiring: GoneHostRetirement | null = null
 ): ReactNode {
   if (pinnedPlacements) {
     const targets = pinnedPlacements
@@ -41,6 +44,23 @@ export function removeNodeConsequences(
       )
       .join(', ')
     return `The node was not removed: it is the only target node of ${targets}. Removing it would leave them with no target, so they could run on any node. Change their target nodes in each environment’s settings, then remove the node.`
+  }
+  if (retiring) {
+    return (
+      <>
+        This node stopped sending heartbeats, so its cluster members cannot be
+        moved:{' '}
+        <span className="break-words">
+          {retiring.members.map((member) => member.description).join(', ')}
+        </span>
+        . If the host still exists, start its agent and move them instead. If it
+        is gone for good, remove it anyway: each member is dropped from its
+        cluster’s failover monitor and its container recorded as orphaned
+        {retiring.servingContainers > 0 &&
+          `, as are the ${retiring.servingContainers} container(s) live deployments still have on it`}
+        .
+      </>
+    )
   }
   if (servingOnGoneNode) {
     return (
@@ -87,6 +107,12 @@ export interface UseNodeRemovalOptions {
   /** Called after the node is removed (e.g. to leave its detail page). */
   onRemoved?: () => void
   /**
+   * What a forced removal retires when the node is a gone host
+   * ([`goneHostRetirement`]): when the server refuses the removal because of
+   * those members, the dialog names them and offers to remove anyway.
+   */
+  goneHost?: GoneHostRetirement | null
+  /**
    * Offered as the action of the "hosts sandboxes" refusal toast. Without it,
    * the toast still explains the refusal but offers no shortcut.
    */
@@ -116,6 +142,7 @@ export function useNodeRemoval({
   nodeName,
   onRemoved,
   onShowSandboxes,
+  goneHost,
 }: UseNodeRemovalOptions): NodeRemovalFlow {
   const queryClient = useQueryClient()
   // Removing a node changes what this installation can schedule, so the
@@ -137,11 +164,15 @@ export function useNodeRemoval({
   // removal. While set, the dialog names them and offers to remove anyway.
   const [servingOnGoneNode, setServingOnGoneNode] =
     useState<ServingOnUnreachableNode | null>(null)
+  // Cluster members of a gone host, from a refused removal. While set, the
+  // dialog names them and offers the forced removal that retires them.
+  const [retiring, setRetiring] = useState<GoneHostRetirement | null>(null)
 
   const resetRefusals = () => {
     setUnremovedContainers(null)
     setPinnedPlacements(null)
     setServingOnGoneNode(null)
+    setRetiring(null)
   }
 
   const handleRemove = async (force = false) => {
@@ -163,6 +194,12 @@ export function useNodeRemoval({
         const pinned = (resp.error as { placements?: unknown }).placements
         if (Array.isArray(pinned) && pinned.length > 0) {
           setPinnedPlacements(pinned as NodePlacementReference[])
+          keepDialogOpen = true
+          setOpen(true)
+          return
+        }
+        if (!force && goneHost && hostsManagedServicesRefusal(resp.error)) {
+          setRetiring(goneHost)
           keepDialogOpen = true
           setOpen(true)
           return
@@ -243,7 +280,10 @@ export function useNodeRemoval({
     }
   }
 
-  const forceable = unremovedContainers !== null || servingOnGoneNode !== null
+  const forceable =
+    unremovedContainers !== null ||
+    servingOnGoneNode !== null ||
+    retiring !== null
 
   const dialog = (
     <>
@@ -261,7 +301,8 @@ export function useNodeRemoval({
         consequences={removeNodeConsequences(
           pinnedPlacements,
           unremovedContainers,
-          servingOnGoneNode
+          servingOnGoneNode,
+          retiring
         )}
         isPending={pending}
         onConfirm={() => void handleRemove(forceable)}

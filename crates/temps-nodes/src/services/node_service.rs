@@ -1889,9 +1889,18 @@ impl NodeService {
                 // otherwise inherit that node's ID, placements and records.
                 // Liveness does not matter: a dead node stays dead until it is
                 // removed, and the machine joins as a new node.
-                let proven = request.prior_token_hash.as_ref().is_some_and(|hash| {
+                //
+                // The current token proves it whether it comes as the prior
+                // token or as the token itself: a join whose answer was lost
+                // after this control plane stored its new token retries with
+                // that same token (`temps join` stages it on disk first),
+                // while `agent.json` still holds the one it replaced. Both
+                // hashes are of raw tokens the handler received.
+                let holds = |hash: &str| {
                     constant_time_eq(hash.as_bytes(), existing_node.token_hash.as_bytes())
-                });
+                };
+                let proven = request.prior_token_hash.as_deref().is_some_and(holds)
+                    || holds(&request.token_hash);
                 if !proven {
                     let suggested_name = self.free_node_name(&existing_node.name).await?;
                     tracing::warn!(
@@ -3157,6 +3166,7 @@ impl NodeService {
             .await?;
 
         Self::remove_service_access_on(&txn, node_id).await?;
+        Self::reanchor_clusters_off(&txn, node_id).await?;
         nodes::Entity::delete_by_id(node_id).exec(&txn).await?;
         txn.commit().await?;
 
@@ -3731,6 +3741,40 @@ impl NodeService {
 
     /// Managed services placed on `node_id`, or with a cluster member there,
     /// in id order. One query.
+    /// Move the anchor (`external_services.node_id`) of every cluster
+    /// service created on `node_id` to the node of one of its members, so
+    /// the node's deletion does not set it to NULL, which means the control
+    /// plane. The guard above admitted the removal, so no member is on the
+    /// node: the cluster lives on its members' nodes, and with every member
+    /// on the control plane the anchor is NULL, rightly.
+    async fn reanchor_clusters_off<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        node_id: i32,
+    ) -> Result<u64, NodeError> {
+        let moved = db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "UPDATE external_services s \
+                 SET node_id = (SELECT m.node_id FROM service_members m \
+                                WHERE m.service_id = s.id AND m.node_id IS NOT NULL \
+                                  AND m.node_id <> $1 \
+                                ORDER BY m.id LIMIT 1), \
+                     updated_at = NOW() \
+                 WHERE s.node_id = $1 AND s.topology = 'cluster'",
+                [node_id.into()],
+            ))
+            .await?
+            .rows_affected();
+        if moved > 0 {
+            tracing::info!(
+                node_id,
+                services = moved,
+                "Re-anchored cluster services created on a removed node onto their members' nodes"
+            );
+        }
+        Ok(moved)
+    }
+
     async fn managed_services_on<C: sea_orm::ConnectionTrait>(
         db: &C,
         node_id: i32,
@@ -3740,10 +3784,24 @@ impl NodeService {
             .from(service_members::Entity)
             .and_where(service_members::Column::NodeId.eq(node_id))
             .to_owned();
+        // A cluster with members anywhere is held by its members only, not
+        // by the node it was created on (see `hosted_services`); the node's
+        // removal re-anchors it.
+        let any_member = sea_orm::sea_query::Query::select()
+            .column(service_members::Column::ServiceId)
+            .from(service_members::Entity)
+            .to_owned();
+        let anchored_here = Condition::all()
+            .add(external_services::Column::NodeId.eq(node_id))
+            .add(
+                Condition::any()
+                    .add(external_services::Column::Topology.ne("cluster"))
+                    .add(external_services::Column::Id.not_in_subquery(any_member)),
+            );
         let services = external_services::Entity::find()
             .filter(
                 Condition::any()
-                    .add(external_services::Column::NodeId.eq(node_id))
+                    .add(anchored_here)
                     .add(external_services::Column::Id.in_subquery(members_here)),
             )
             .order_by_asc(external_services::Column::Id)
@@ -5061,6 +5119,11 @@ mod tests {
                 };
                 4
             ])
+            // re-anchor clusters created on the node (none here)
+            .append_exec_results(vec![sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -6547,6 +6610,143 @@ mod tests {
         let result = service.register(request).await;
 
         assert_eq!(result.expect("rebound with proof").name, "worker-1");
+    }
+
+    /// Against the real schema: a cluster created on node A whose members
+    /// all run elsewhere does not hold A (inventory and removal guard), while
+    /// a standalone service and a member-less cluster still do; removing A
+    /// re-anchors the cluster onto a member's node instead of letting the
+    /// foreign key set it to NULL (the control plane).
+    #[tokio::test]
+    async fn a_cluster_created_on_a_node_its_members_left_does_not_hold_it() {
+        use sea_orm::{FromQueryResult, Statement};
+        use temps_test_utils::TestDatabase;
+
+        #[derive(FromQueryResult)]
+        struct Id {
+            id: i32,
+        }
+        #[derive(FromQueryResult)]
+        struct Anchor {
+            node_id: Option<i32>,
+        }
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) => {
+                eprintln!("test database unavailable, skipping: {error}");
+                return;
+            }
+        };
+        let conn = database.connection_arc();
+        let c = conn.as_ref();
+        let insert = |sql: String| async move {
+            Id::find_by_statement(Statement::from_string(DatabaseBackend::Postgres, sql))
+                .one(c)
+                .await
+                .expect("insert")
+                .expect("returned id")
+                .id
+        };
+        let node = |name: &'static str, address: &'static str| {
+            insert(format!(
+                "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+                     labels, capacity, created_at, updated_at) \
+                 VALUES ('{name}', 'hash-{name}', 'https://{address}:3100', '{address}', \
+                     'worker', 'offline', '{{}}'::jsonb, '{{}}'::jsonb, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let gone = node("gone-1", "10.100.0.11").await;
+        let other = node("other-1", "10.100.0.12").await;
+        let service = |name: &'static str, topology: &'static str, node_id: i32| {
+            insert(format!(
+                "INSERT INTO external_services (name, service_type, status, topology, node_id, \
+                     created_at, updated_at) \
+                 VALUES ('{name}', 'postgres', 'running', '{topology}', {node_id}, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let moved = service("orders", "cluster", gone).await;
+        let empty_cluster = service("ledger", "cluster", gone).await;
+        let standalone = service("cache", "standalone", gone).await;
+        insert(format!(
+            "INSERT INTO service_members (service_id, role, container_name, status, ordinal, \
+                 node_id, created_at, updated_at) \
+             VALUES ({moved}, 'replica', 'orders-node-2', 'running', 2, {other}, NOW(), NOW()) \
+             RETURNING id"
+        ))
+        .await;
+
+        let hosted: Vec<i32> = crate::services::hosted_services::hosted_services_on(c, gone)
+            .await
+            .expect("inventory")
+            .into_iter()
+            .map(|h| h.service_id)
+            .collect();
+        assert_eq!(hosted, vec![empty_cluster, standalone]);
+        let on_other = crate::services::hosted_services::hosted_services_on(c, other)
+            .await
+            .expect("inventory");
+        assert_eq!(on_other.len(), 1);
+        assert_eq!(on_other[0].member.as_deref(), Some("orders-node-2"));
+
+        let guarded: Vec<i32> = NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .into_iter()
+            .map(|s| s.service_id)
+            .collect();
+        assert_eq!(guarded, vec![empty_cluster, standalone]);
+
+        // Once the blocking ones are gone, the removal re-anchors the cluster.
+        c.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DELETE FROM external_services WHERE id IN ({empty_cluster}, {standalone})"),
+        ))
+        .await
+        .expect("delete");
+        assert!(NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .is_empty());
+        assert_eq!(
+            NodeService::reanchor_clusters_off(c, gone)
+                .await
+                .expect("re-anchor"),
+            1
+        );
+        let anchor = Anchor::find_by_statement(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT node_id FROM external_services WHERE id = {moved}"),
+        ))
+        .one(c)
+        .await
+        .expect("read")
+        .expect("row");
+        assert_eq!(anchor.node_id, Some(other));
+    }
+
+    /// F-node-9: a join whose answer was lost after the control plane
+    /// stored its new token retries with that token, from a changed address
+    /// and with the replaced token as its prior one: holding the stored
+    /// token proves it is the node.
+    #[tokio::test]
+    async fn a_retry_with_the_token_already_stored_is_proven() {
+        let mut node = sample_node();
+        node.token_hash = "token-b-hash".to_string();
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![node]]) // find by name
+            .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+            .append_query_results(vec![vec![sample_node()]]) // update
+            .into_connection();
+        let service = NodeService::new(Arc::new(db));
+
+        let mut request = register_req("worker-1", "token-b-hash", "https://10.100.0.9:3100");
+        request.prior_token_hash = Some("token-a-hash".to_string());
+        let result = service.register(request).await;
+
+        assert_eq!(result.expect("proven by the stored token").name, "worker-1");
     }
 
     /// F-node-9: a new machine with a dead node's hostname never takes over

@@ -366,6 +366,44 @@ export function nodeRemoval(
     : { kind: 'none' }
 }
 
+/**
+ * What a forced removal of a gone host retires with it (F-node-8): the
+ * cluster data members on a node the control plane stopped hearing from, and
+ * how many containers live deployments still have there. `null` for a
+ * reachable node, or one with no data member: its removal retires nothing.
+ */
+export interface GoneHostRetirement {
+  members: HostedServiceFacts[]
+  servingContainers: number
+}
+
+export function goneHostRetirement(
+  node: NodeRemovalFacts,
+  now: number = Date.now()
+): GoneHostRetirement | null {
+  if (node.role === 'control-plane' || node.id === CONTROL_PLANE_NODE_ID) {
+    return null
+  }
+  if (!nodeIsUnreachable(node, now) && node.status !== 'offline') return null
+  const members = (node.hosted_services ?? []).filter(
+    (service) => service.member != null && service.member_role !== 'monitor'
+  )
+  return members.length > 0
+    ? { members, servingContainers: node.serving_containers ?? 0 }
+    : null
+}
+
+/** The refusal `DELETE /internal/nodes/{id}` answers while managed services or cluster members are on the node. */
+export const NODE_HOSTS_MANAGED_SERVICES_TITLE = 'Node Hosts Managed Services'
+
+export function hostsManagedServicesRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { title?: unknown }).title === NODE_HOSTS_MANAGED_SERVICES_TITLE
+  )
+}
+
 function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`
 }

@@ -54,8 +54,12 @@ pub const MAX_NAMED_HOSTED_SERVICES: usize = 10;
 
 /// The services on one node, or on every node, each listed once: a cluster
 /// member on the node, or a service whose own `node_id` is the node and that
-/// has no member there (a cluster service anchored on a node is named by its
-/// member when it has one). Every status counts: any row holds the node.
+/// has no member there. A cluster service with members anywhere is held only
+/// by them: its own `node_id` is where it was created, which its members may
+/// all have left (the node's last member removed, or retired with the node),
+/// and removing the node re-anchors it on a member's node
+/// ([`super::node_service::NodeService`]'s removal). Every status counts: any
+/// row holds the node.
 fn hosted_services_statement(node_id: Option<i32>) -> Statement {
     let (service_filter, member_filter, values) = match node_id {
         Some(node_id) => (
@@ -75,6 +79,9 @@ fn hosted_services_statement(node_id: Option<i32>) -> Statement {
              WHERE {service_filter} \
                AND NOT EXISTS (SELECT 1 FROM service_members here \
                                WHERE here.service_id = s.id AND here.node_id = s.node_id) \
+               AND NOT (s.topology = 'cluster' \
+                        AND EXISTS (SELECT 1 FROM service_members anywhere \
+                                    WHERE anywhere.service_id = s.id)) \
              UNION ALL \
              SELECT m.node_id AS node_id, s.id AS service_id, s.name AS service_name, \
                     s.service_type AS service_type, m.container_name AS member, \

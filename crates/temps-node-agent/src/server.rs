@@ -1065,107 +1065,120 @@ fn spawn_heartbeat_loop(
                     .send()
                     .await
                 {
-                    Ok(response) if response.status().is_success() => {
-                        removal_watch.observe(response.status().as_u16(), b"");
-                        if consecutive_failures > 0 {
-                            tracing::info!(
-                                node_id = node_id,
-                                previous_failures = consecutive_failures,
-                                "Heartbeat recovered after {} consecutive failure(s)",
-                                consecutive_failures
-                            );
-                        }
-                        consecutive_failures = 0;
-                        succeeded = true;
-                        if body.get("containers").is_some() {
-                            inventory_sent = true;
-                        }
-                        let ack = match response.bytes().await {
-                            Ok(bytes) => heartbeat_ack(&bytes),
-                            Err(e) => {
-                                tracing::warn!(
-                                    node_id = node_id,
-                                    error = %e,
-                                    "Failed to read the heartbeat response; instance reports will be resent"
-                                );
-                                None
-                            }
-                        };
-                        if let (Some(runtime), Some(_)) = (&node_runtime, body.get("instances")) {
-                            // The runtime suppresses a report it believes
-                            // delivered until it changes, so only a server
-                            // that says it recorded them makes them sent;
-                            // otherwise they ride the next beat again.
-                            let accepted = ack.as_ref().is_some_and(|ack| ack.instances_accepted);
-                            if accepted {
-                                runtime.mark_sent(&instance_reports);
-                            } else {
-                                tracing::debug!(
+                    Ok(response) => {
+                        let status = response.status();
+                        // Every answer goes through the removal watch, a
+                        // retryable server error included (F-node-7).
+                        let answer_body = response.bytes().await;
+                        let answer = removal_watch.answer(
+                            status.as_u16(),
+                            answer_body.as_deref().unwrap_or_default(),
+                            attempt < HEARTBEAT_MAX_RETRIES,
+                        );
+                        match answer {
+                            crate::node_removed::HeartbeatAnswer::Accepted => {
+                                if consecutive_failures > 0 {
+                                    tracing::info!(
+                                        node_id = node_id,
+                                        previous_failures = consecutive_failures,
+                                        "Heartbeat recovered after {} consecutive failure(s)",
+                                        consecutive_failures
+                                    );
+                                }
+                                consecutive_failures = 0;
+                                succeeded = true;
+                                if body.get("containers").is_some() {
+                                    inventory_sent = true;
+                                }
+                                let ack = match &answer_body {
+                                    Ok(bytes) => heartbeat_ack(bytes),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            node_id = node_id,
+                                            error = %e,
+                                            "Failed to read the heartbeat response; instance reports will be resent"
+                                        );
+                                        None
+                                    }
+                                };
+                                if let (Some(runtime), Some(_)) =
+                                    (&node_runtime, body.get("instances"))
+                                {
+                                    // The runtime suppresses a report it believes
+                                    // delivered until it changes, so only a server
+                                    // that says it recorded them makes them sent;
+                                    // otherwise they ride the next beat again.
+                                    let accepted =
+                                        ack.as_ref().is_some_and(|ack| ack.instances_accepted);
+                                    if accepted {
+                                        runtime.mark_sent(&instance_reports);
+                                    } else {
+                                        tracing::debug!(
                                     node_id = node_id,
                                     count = instance_reports.len(),
                                     "Control plane did not acknowledge the instance reports; resending them next heartbeat"
                                 );
+                                    }
+                                }
+                                if let Some(ranges) = occupied_to_send.clone() {
+                                    occupied_sent = Some(ranges);
+                                }
+                                if let Some(addresses) = addresses_to_send.clone() {
+                                    addresses_sent = Some(addresses);
+                                    beats_since_addresses_sent = 0;
+                                }
+                                if let Some(ack) = &ack {
+                                    if let Some(reason) = &ack.labels_refused {
+                                        tracing::warn!(node_id, %reason, "the control plane refuses these labels");
+                                    }
+                                    let answer = crate::labels::LabelsAnswer {
+                                        awaiting_approval: ack.labels_pending,
+                                        refused: ack.labels_refused.clone(),
+                                    };
+                                    accepted_labels.accepted(&labels, answer).await;
+                                }
+                                tracing::debug!(
+                                    node_id = node_id,
+                                    "Heartbeat sent to control plane"
+                                );
+                                break;
+                            }
+                            crate::node_removed::HeartbeatAnswer::Retry => {
+                                // Server errors are retryable
+                                attempt += 1;
+                                let delay = std::cmp::min(
+                                    HEARTBEAT_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1),
+                                    HEARTBEAT_RETRY_MAX_DELAY,
+                                );
+                                tracing::warn!(
+                                    node_id = node_id,
+                                    attempt = attempt,
+                                    status = %status,
+                                    retry_in_ms = delay.as_millis() as u64,
+                                    "Heartbeat failed with server error, retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                            }
+                            crate::node_removed::HeartbeatAnswer::NodeRemoved => {
+                                stop_for_removed_node(
+                                    node_id,
+                                    &control_plane_url,
+                                    marker_dir.as_deref(),
+                                    node_removed.as_ref(),
+                                );
+                                return;
+                            }
+                            crate::node_removed::HeartbeatAnswer::Failed => {
+                                // Client error (4xx) or exhausted retries — don't retry
+                                tracing::warn!(
+                                    node_id = node_id,
+                                    status = %status,
+                                    "Heartbeat failed with status {}",
+                                    status
+                                );
+                                break;
                             }
                         }
-                        if let Some(ranges) = occupied_to_send.clone() {
-                            occupied_sent = Some(ranges);
-                        }
-                        if let Some(addresses) = addresses_to_send.clone() {
-                            addresses_sent = Some(addresses);
-                            beats_since_addresses_sent = 0;
-                        }
-                        if let Some(ack) = &ack {
-                            if let Some(reason) = &ack.labels_refused {
-                                tracing::warn!(node_id, %reason, "the control plane refuses these labels");
-                            }
-                            let answer = crate::labels::LabelsAnswer {
-                                awaiting_approval: ack.labels_pending,
-                                refused: ack.labels_refused.clone(),
-                            };
-                            accepted_labels.accepted(&labels, answer).await;
-                        }
-                        tracing::debug!(node_id = node_id, "Heartbeat sent to control plane");
-                        break;
-                    }
-                    Ok(response)
-                        if response.status().is_server_error()
-                            && attempt < HEARTBEAT_MAX_RETRIES =>
-                    {
-                        // Server errors are retryable
-                        attempt += 1;
-                        let delay = std::cmp::min(
-                            HEARTBEAT_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1),
-                            HEARTBEAT_RETRY_MAX_DELAY,
-                        );
-                        tracing::warn!(
-                            node_id = node_id,
-                            attempt = attempt,
-                            status = %response.status(),
-                            retry_in_ms = delay.as_millis() as u64,
-                            "Heartbeat failed with server error, retrying"
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
-                    Ok(response) => {
-                        // Client error (4xx) or exhausted retries — don't retry
-                        let status = response.status();
-                        let answer = response.bytes().await.unwrap_or_default();
-                        if removal_watch.observe(status.as_u16(), &answer) {
-                            stop_for_removed_node(
-                                node_id,
-                                &control_plane_url,
-                                marker_dir.as_deref(),
-                                node_removed.as_ref(),
-                            );
-                            return;
-                        }
-                        tracing::warn!(
-                            node_id = node_id,
-                            status = %status,
-                            "Heartbeat failed with status {}",
-                            status
-                        );
-                        break;
                     }
                     Err(e) if attempt < HEARTBEAT_MAX_RETRIES => {
                         // Network errors are retryable

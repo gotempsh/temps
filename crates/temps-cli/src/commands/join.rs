@@ -699,6 +699,26 @@ fn saved_config_for_reenrollment<'a>(
     (saved.node_name == node_name && same_control_plane).then_some(saved)
 }
 
+/// The name a join without `--name` uses: the saved node's, when this
+/// machine is already a node of this control plane (a name the control
+/// plane chose for it, such as `web-1-2` when another node held `web-1`,
+/// stays its name), else the hostname.
+fn default_join_name(
+    saved: Option<&temps_node_agent::AgentConfig>,
+    control_plane_url: &str,
+    plane: PlaneMatch,
+    hostname: Option<String>,
+) -> String {
+    saved
+        .filter(|saved| !saved.node_name.is_empty() && !saved.token.is_empty())
+        .and_then(|saved| {
+            saved_config_for_reenrollment(Some(saved), &saved.node_name, control_plane_url, plane)
+        })
+        .map(|saved| saved.node_name.clone())
+        .or(hostname)
+        .unwrap_or_else(|| "worker".to_string())
+}
+
 fn prior_token_for_reenrollment(
     saved: Option<&temps_node_agent::AgentConfig>,
     node_name: &str,
@@ -1069,13 +1089,20 @@ impl JoinCommand {
         // F-node-9: a name the operator chose is kept as given; a hostname we
         // picked may be replaced by a free one when a dead node holds it.
         let name_was_given = self.name.is_some();
-        let node_name = self
-            .name
-            .take()
-            .unwrap_or_else(|| gethostname().unwrap_or_else(|| "worker".to_string()));
+        let given_name = self.name.take();
+        // Whether the saved node is of this control plane is known after the
+        // preflight; a default name follows it.
+        self.preflight().await?;
+        let node_name = given_name.unwrap_or_else(|| {
+            default_join_name(
+                load_saved_agent_config().as_ref(),
+                self.target(),
+                self.plane_match,
+                gethostname(),
+            )
+        });
 
         println!("Joining Temps cluster as '{}'...", node_name);
-        self.preflight().await?;
         self.configure_docker_address_pools().await?;
 
         // Report the container platform at join time so the control plane can
@@ -1311,6 +1338,15 @@ impl JoinCommand {
         // labels` and `temps agent ingress` take, so an edit overlapping
         // this join cannot write the old enrollment back over the new one.
         super::agent_labels::replace_agent_config(&config_path, &json)?;
+        // F-node-9: agent.json holds the registered token now.
+        if let Err(error) = super::join_staged_token::clear_staged_token(&temps_dir) {
+            eprintln!(
+                "Warning: could not remove {}: {error}. Remove it by hand.",
+                temps_dir
+                    .join(super::join_staged_token::STAGED_TOKEN_FILE)
+                    .display()
+            );
+        }
         // F-node-7: a node removed earlier no longer stops the agent; this
         // join enrolled it again.
         if let Err(error) = temps_node_agent::node_removed::clear(&temps_dir) {
@@ -1452,8 +1488,24 @@ impl JoinCommand {
             private_address
         );
 
-        // Generate a node token for agent authentication
-        let agent_token = generate_token();
+        // The node token for agent authentication: the one an earlier join of
+        // this node sent, if its answer never arrived, else a new one; on
+        // disk before the request goes out (F-node-9, see
+        // `join_staged_token`).
+        let data_dir = crate::commands::agent::agent_data_dir();
+        let agent_token =
+            super::join_staged_token::staged_token(&data_dir, node_name, self.target())
+                .unwrap_or_else(generate_token);
+        super::join_staged_token::stage_token(&data_dir, node_name, self.target(), &agent_token)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "could not write {} before registering node '{node_name}': {error}. Without \
+                     it a registration whose answer is lost could not be retried",
+                    data_dir
+                        .join(super::join_staged_token::STAGED_TOKEN_FILE)
+                        .display()
+                )
+            })?;
 
         // Register with the control plane.
         //
@@ -2667,7 +2719,7 @@ mod tests {
         assert_eq!(problem_detail("bad gateway"), "bad gateway");
     }
     use super::{
-        agent_listen_port, apply_saved_public_ingress_settings, find_pinned_ca,
+        agent_listen_port, apply_saved_public_ingress_settings, default_join_name, find_pinned_ca,
         generate_public_ingress_key, pinned_client_for, pinned_cluster_ca,
         prior_token_for_reenrollment, prior_token_may_follow, public_ingress_listener_settings,
         read_code, rejoin_proof_for, relay_registration_trust, require_https_relay,
@@ -3165,6 +3217,61 @@ mod tests {
             )
             .as_deref(),
             Some("existing-agent-token")
+        );
+    }
+
+    /// A join without `--name` to the control plane this machine is already
+    /// a node of keeps the node's saved name, such as one the control plane
+    /// chose when another node held the hostname; anywhere else it is the
+    /// hostname.
+    #[test]
+    fn a_default_name_rejoin_keeps_the_saved_node_name() {
+        let mut saved = saved_config();
+        saved.node_name = "web-1-2".to_string();
+        let host = || Some("web-1".to_string());
+
+        for plane in [PlaneMatch::Same, PlaneMatch::Unknown] {
+            assert_eq!(
+                default_join_name(Some(&saved), "https://control.example.com", plane, host()),
+                "web-1-2"
+            );
+        }
+        assert_eq!(
+            default_join_name(
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Different,
+                host()
+            ),
+            "web-1"
+        );
+        assert_eq!(
+            default_join_name(
+                Some(&saved),
+                "https://other.example.com",
+                PlaneMatch::Unknown,
+                host()
+            ),
+            "web-1"
+        );
+        assert_eq!(
+            default_join_name(
+                None,
+                "https://control.example.com",
+                PlaneMatch::Same,
+                host()
+            ),
+            "web-1"
+        );
+        saved.token.clear();
+        assert_eq!(
+            default_join_name(
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Same,
+                None
+            ),
+            "worker"
         );
     }
 

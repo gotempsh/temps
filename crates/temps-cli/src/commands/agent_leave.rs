@@ -49,6 +49,7 @@ const AGENT_FILES: &[&str] = &[
     "shield.json",
     "labels-status.json",
     temps_node_agent::node_removed::MARKER_FILE,
+    super::join_staged_token::STAGED_TOKEN_FILE,
 ];
 
 /// Directories in the data directory a control plane on the same machine
@@ -94,6 +95,11 @@ pub enum LeaveStep {
     DockerNetwork(String),
     /// A network interface (`ip link delete`).
     Interface(String),
+    /// An interface of the overlay Docker network `network` (its VXLAN
+    /// device and the bridge it is pinned to): removed only once that
+    /// network is gone, or the containers still attached to it would lose
+    /// their network.
+    OverlayInterface { name: String, network: String },
     /// An nftables table, as `family name`.
     NftTable { family: String, name: String },
     /// The firewalld zone the mesh opened.
@@ -109,7 +115,9 @@ impl std::fmt::Display for LeaveStep {
         match self {
             Self::AgentService => write!(f, "the temps-agent systemd service"),
             Self::DockerNetwork(name) => write!(f, "Docker network '{name}'"),
-            Self::Interface(name) => write!(f, "network interface '{name}'"),
+            Self::Interface(name) | Self::OverlayInterface { name, .. } => {
+                write!(f, "network interface '{name}'")
+            }
             Self::NftTable { family, name } => write!(f, "nftables table {family} {name}"),
             Self::FirewalldZone(zone) => write!(f, "firewalld zone '{zone}'"),
             Self::Path(path) => write!(f, "{}", path.display()),
@@ -145,6 +153,9 @@ pub struct LeaveReport {
 /// testable without a host to change.
 pub trait LeaveHost {
     fn uninstall_service(&mut self) -> StepOutcome;
+    /// The agent still running on this machine, described, if one is:
+    /// checked after its service is removed, whatever that step reported.
+    fn running_agent(&mut self) -> Option<String>;
     /// `nft list tables` output, or `None` without nftables.
     fn nft_tables(&mut self) -> Option<String>;
     fn remove(&mut self, step: &LeaveStep) -> StepOutcome;
@@ -232,9 +243,15 @@ pub fn leave_plan(
     let overlay = overlay_names(data_dir);
     let mut steps = vec![
         LeaveStep::AgentService,
-        shared(LeaveStep::DockerNetwork(overlay.docker_network)),
-        shared(LeaveStep::Interface(overlay.vxlan)),
-        shared(LeaveStep::Interface(overlay.bridge)),
+        shared(LeaveStep::DockerNetwork(overlay.docker_network.clone())),
+        shared(LeaveStep::OverlayInterface {
+            name: overlay.vxlan,
+            network: overlay.docker_network.clone(),
+        }),
+        shared(LeaveStep::OverlayInterface {
+            name: overlay.bridge,
+            network: overlay.docker_network,
+        }),
         shared(LeaveStep::Interface(
             temps_wireguard::mesh::MESH_INTERFACE.to_string(),
         )),
@@ -273,18 +290,38 @@ fn is_agent_config(step: &LeaveStep) -> bool {
 }
 
 /// Run `steps` on `host`, saying what happened to each. If the agent cannot
-/// be stopped nothing else is tried; `agent.json` is kept when anything
-/// before it failed.
+/// be stopped, or is still running afterwards, nothing else is tried; an
+/// overlay Docker network that could not be removed keeps its interfaces;
+/// `agent.json` is kept when anything before it failed.
 pub fn run_plan(
     host: &mut dyn LeaveHost,
     steps: &[LeaveStep],
     out: &mut dyn std::io::Write,
 ) -> LeaveReport {
     let mut report = LeaveReport::default();
+    let mut networks_left: Vec<&str> = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let outcome = match step {
-            LeaveStep::AgentService => host.uninstall_service(),
+            LeaveStep::AgentService => {
+                let outcome = host.uninstall_service();
+                let stopped = matches!(outcome, StepOutcome::Removed | StepOutcome::Absent);
+                match stopped.then(|| host.running_agent()).flatten() {
+                    Some(running) => StepOutcome::Failed(format!(
+                        "the agent is still running ({running}); stop it (`sudo systemctl stop \
+                         temps-agent`, or end that process) and run `sudo temps agent leave` again"
+                    )),
+                    None => outcome,
+                }
+            }
             LeaveStep::Shared(_) => StepOutcome::Kept(USED_BY_CONTROL_PLANE.to_string()),
+            LeaveStep::OverlayInterface { network, .. }
+                if networks_left.contains(&network.as_str()) =>
+            {
+                StepOutcome::Kept(format!(
+                    "Docker network '{network}' is still there and uses it; its containers \
+                     would lose their network"
+                ))
+            }
             config if is_agent_config(config) && report.failed > 0 => StepOutcome::Kept(
                 "something above was not removed, and it records this worker's overlay network \
                  name for the next `sudo temps agent leave`"
@@ -292,6 +329,9 @@ pub fn run_plan(
             ),
             other => host.remove(other),
         };
+        if let (LeaveStep::DockerNetwork(network), StepOutcome::Failed(_)) = (step, &outcome) {
+            networks_left.push(network);
+        }
         let line = match &outcome {
             StepOutcome::Removed => format!("Removed {step}."),
             StepOutcome::Absent => format!("No {step} to remove."),
@@ -411,6 +451,38 @@ impl LeaveHost for SystemHost {
         }
     }
 
+    fn running_agent(&mut self) -> Option<String> {
+        if run(
+            "systemctl",
+            &["is-active", "--quiet", super::agent_service::SERVICE_NAME],
+        )
+        .is_ok()
+        {
+            return Some(format!(
+                "{} is still active",
+                super::agent_service::SERVICE_NAME
+            ));
+        }
+        let own = std::process::id().to_string();
+        std::fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().into_string().ok()?;
+                if pid == own || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+                let args: Vec<String> = cmdline
+                    .split(|byte| *byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect();
+                is_agent_command(&args).then(|| format!("process {pid}: {}", args.join(" ")))
+            })
+            .next()
+    }
+
     fn nft_tables(&mut self) -> Option<String> {
         run("nft", &["list", "tables"]).ok()
     }
@@ -436,7 +508,7 @@ impl LeaveHost for SystemHost {
                     },
                 }
             }
-            LeaveStep::Interface(name) => {
+            LeaveStep::Interface(name) | LeaveStep::OverlayInterface { name, .. } => {
                 if run("ip", &["link", "show", name]).is_err() {
                     return StepOutcome::Absent;
                 }
@@ -472,6 +544,38 @@ impl LeaveHost for SystemHost {
             LeaveStep::Shared(_) => StepOutcome::Kept(USED_BY_CONTROL_PLANE.to_string()),
         }
     }
+}
+
+/// `temps agent` subcommands that are not the agent itself.
+const AGENT_SUBCOMMANDS: [&str; 7] = [
+    "service",
+    "ingress",
+    "labels",
+    "leave",
+    "edge",
+    "dns-standby",
+    "help",
+];
+
+/// Whether `args`, a process's command line, runs the node agent: the
+/// `temps` binary (any path or name starting with `temps`) with `agent` and
+/// none of the agent's other subcommands, as its systemd unit and a
+/// foreground run both start it.
+fn is_agent_command(args: &[String]) -> bool {
+    let Some((program, rest)) = args.split_first() else {
+        return false;
+    };
+    let is_temps = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("temps"));
+    let Some(position) = rest.iter().position(|arg| arg == "agent") else {
+        return false;
+    };
+    is_temps
+        && !rest[position + 1..]
+            .iter()
+            .any(|arg| AGENT_SUBCOMMANDS.contains(&arg.as_str()))
 }
 
 fn remove_path(path: &Path) -> StepOutcome {
@@ -556,8 +660,20 @@ mod tests {
 
         assert_eq!(steps[0], LeaveStep::AgentService);
         assert_eq!(steps[1], LeaveStep::DockerNetwork("tnet1".to_string()));
-        assert_eq!(steps[2], LeaveStep::Interface("vxlan-tnet1".to_string()));
-        assert_eq!(steps[3], LeaveStep::Interface("br-tnet1".to_string()));
+        assert_eq!(
+            steps[2],
+            LeaveStep::OverlayInterface {
+                name: "vxlan-tnet1".to_string(),
+                network: "tnet1".to_string()
+            }
+        );
+        assert_eq!(
+            steps[3],
+            LeaveStep::OverlayInterface {
+                name: "br-tnet1".to_string(),
+                network: "tnet1".to_string()
+            }
+        );
         assert_eq!(steps[4], LeaveStep::Interface("temps-wg0".to_string()));
         assert!(steps.contains(&table("inet", "temps_mesh")));
         assert!(steps.contains(&table("ip", "temps_internal_proxy")));
@@ -581,7 +697,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let steps = leave_plan(dir.path(), None, false);
         assert_eq!(steps[1], LeaveStep::DockerNetwork("temps0".to_string()));
-        assert_eq!(steps[3], LeaveStep::Interface("br-temps0".to_string()));
+        assert_eq!(
+            steps[3],
+            LeaveStep::OverlayInterface {
+                name: "br-temps0".to_string(),
+                network: "temps0".to_string()
+            }
+        );
         assert!(!steps
             .iter()
             .any(|s| matches!(s, LeaveStep::NftTable { .. })));
@@ -626,6 +748,8 @@ mod tests {
         fail_interface: Option<String>,
         fail_network: bool,
         fail_service: bool,
+        service_absent: bool,
+        running: Option<String>,
     }
 
     impl LeaveHost for FakeHost {
@@ -633,9 +757,14 @@ mod tests {
             self.done.push("service".to_string());
             if self.fail_service {
                 StepOutcome::Failed("unit is not Temps' own".to_string())
+            } else if self.service_absent {
+                StepOutcome::Absent
             } else {
                 StepOutcome::Removed
             }
+        }
+        fn running_agent(&mut self) -> Option<String> {
+            self.running.clone()
         }
         fn nft_tables(&mut self) -> Option<String> {
             None
@@ -648,8 +777,9 @@ mod tests {
                 }
                 LeaveStep::DockerNetwork(_) => StepOutcome::NotOurs,
                 LeaveStep::Interface(interface)
-                    if self.fail_interface.as_deref() == Some(interface) =>
-                {
+                | LeaveStep::OverlayInterface {
+                    name: interface, ..
+                } if self.fail_interface.as_deref() == Some(interface) => {
                     StepOutcome::Failed("Operation not permitted".to_string())
                 }
                 LeaveStep::Path(path) => remove_path(path),
@@ -715,6 +845,83 @@ mod tests {
             report.contains("  - network interface 'temps-wg0'"),
             "{report}"
         );
+    }
+
+    /// An agent still running after its service step, whether the unit's
+    /// stop failed unnoticed or it was started by hand with no unit, keeps
+    /// everything, as one that cannot be stopped does.
+    #[test]
+    fn an_agent_still_running_after_its_service_step_stops_the_plan() {
+        for service_absent in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::write(dir.path().join("agent.json"), "{}").expect("agent.json");
+            let steps = leave_plan(dir.path(), Some(NFT_LISTING), false);
+            let mut host = FakeHost {
+                service_absent,
+                running: Some("process 812: /usr/local/bin/temps agent".to_string()),
+                ..FakeHost::default()
+            };
+            let mut out = Vec::new();
+
+            let report = run_plan(&mut host, &steps, &mut out);
+
+            assert_eq!(report.failed, 1);
+            assert_eq!(report.not_attempted, steps.len() - 1);
+            assert_eq!(host.done, vec!["service".to_string()], "nothing else ran");
+            assert!(dir.path().join("agent.json").exists());
+            let printed = String::from_utf8(out).expect("utf-8");
+            assert!(
+                printed.contains("the agent is still running (process 812"),
+                "{printed}"
+            );
+        }
+    }
+
+    /// The overlay's VXLAN device and bridge stay while its Docker network
+    /// could not be removed: containers still attached to it keep their
+    /// network. The mesh interface and the rest are still removed.
+    #[test]
+    fn an_overlay_network_that_stays_keeps_its_interfaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = leave_plan(dir.path(), None, false);
+        let mut host = FakeHost {
+            fail_network: true,
+            ..FakeHost::default()
+        };
+        let mut out = Vec::new();
+
+        let report = run_plan(&mut host, &steps, &mut out);
+
+        assert_eq!(report.failed, 1);
+        assert!(!host.done.iter().any(|d| d.contains("vxlan-temps0")));
+        assert!(!host.done.iter().any(|d| d.contains("br-temps0")));
+        assert!(host.done.iter().any(|d| d.contains("temps-wg0")));
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(
+            printed.contains(
+                "Left network interface 'br-temps0': Docker network 'temps0' is still there"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn only_the_running_agent_is_taken_for_the_agent() {
+        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert!(is_agent_command(&args("/usr/local/bin/temps agent")));
+        assert!(is_agent_command(&args(
+            "temps agent --data-dir /var/lib/temps"
+        )));
+        assert!(is_agent_command(&args(
+            "/opt/temps-1.4 --log-level debug agent"
+        )));
+        assert!(!is_agent_command(&args("/usr/local/bin/temps agent leave")));
+        assert!(!is_agent_command(&args("temps agent labels set zone=a")));
+        assert!(!is_agent_command(&args("temps agent dns-standby")));
+        assert!(!is_agent_command(&args("temps serve")));
+        assert!(!is_agent_command(&args("/usr/bin/vim agent")));
+        assert!(!is_agent_command(&args("temps")));
+        assert!(!is_agent_command(&[]));
     }
 
     /// A run that fails partway keeps `agent.json`, so the next run still

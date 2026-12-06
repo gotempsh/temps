@@ -68,6 +68,7 @@ import {
 } from '@/hooks/useNodeCapability'
 import {
   canAddWorkerNode,
+  goneHostRetirement,
   nodeIsUnreachable,
   nodeRemoval,
   nodeRemovalBlocker,
@@ -1143,6 +1144,7 @@ function NodeDetail({
     nodeId,
     nodeName: node?.name ?? '',
     onRemoved: onBack,
+    goneHost: node ? goneHostRetirement(node) : null,
     // Live sandboxes block removal and draining doesn't move them: point
     // straight at the tab that can destroy them.
     onShowSandboxes: () =>

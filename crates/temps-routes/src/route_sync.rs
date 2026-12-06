@@ -746,7 +746,7 @@ pub async fn worker_route_policy(
     db: &DatabaseConnection,
     custom_request_policy: bool,
 ) -> Result<WorkerRoutePolicy, (&'static str, sea_orm::DbErr)> {
-    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    use sea_orm::PaginatorTrait;
     use temps_entities::{ip_access_control, settings};
     let app_settings = settings::Entity::find()
         .one(db)
@@ -762,9 +762,7 @@ pub async fn worker_route_policy(
         .await
         .map_err(|source| ("inspect per-project request policies", source))?;
     let registered_worker_addresses: std::collections::HashSet<std::net::IpAddr> =
-        nodes::Entity::find()
-            .filter(nodes::Column::Role.eq("worker"))
-            .filter(nodes::Column::Status.eq("active"))
+        public_backend_workers()
             .all(db)
             .await
             .map_err(|source| ("load registered worker backend addresses", source))?
@@ -1733,6 +1731,21 @@ pub async fn authenticate_node(
         ));
     }
     Ok(node)
+}
+
+/// Statuses of the workers whose addresses public backends may be on. A
+/// draining worker still runs the containers being moved off it, and it keeps
+/// syncing routes ([`node_may_sync`]): a route to one of those containers must
+/// stay in its snapshot until the move finishes, or traffic to it breaks
+/// mid-drain. A drained worker runs no workloads any more.
+const PUBLIC_BACKEND_WORKER_STATUSES: [&str; 2] = ["active", "draining"];
+
+/// The workers whose addresses public backends may be on.
+fn public_backend_workers() -> sea_orm::Select<nodes::Entity> {
+    use sea_orm::{ColumnTrait, QueryFilter};
+    nodes::Entity::find()
+        .filter(nodes::Column::Role.eq("worker"))
+        .filter(nodes::Column::Status.is_in(PUBLIC_BACKEND_WORKER_STATUSES))
 }
 
 /// Whether a node in `status` may pull routes and network policy and report
@@ -2722,6 +2735,21 @@ pub(crate) mod tests {
             format!("Bearer {token}").parse().expect("header value"),
         );
         headers
+    }
+
+    /// A route to a container still on a draining worker stays in the
+    /// worker snapshots; a drained worker runs nothing, so it is not a
+    /// public backend.
+    #[test]
+    fn a_draining_worker_stays_a_public_backend_until_drained() {
+        use sea_orm::QueryTrait;
+        let sql = public_backend_workers()
+            .build(DatabaseBackend::Postgres)
+            .to_string();
+        assert!(sql.contains("'active'"), "{sql}");
+        assert!(sql.contains("'draining'"), "{sql}");
+        assert!(!sql.contains("'drained'"), "{sql}");
+        assert!(sql.contains("'worker'"), "{sql}");
     }
 
     /// F-node-6: a draining or drained node keeps syncing routes and policy;

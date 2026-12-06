@@ -6,6 +6,8 @@ import type { NodeCapabilityResponse as NodeCapability } from '@/api/client/type
 import {
   canAddWorkerNode,
   CLUSTER_DNS_URL,
+  goneHostRetirement,
+  hostsManagedServicesRefusal,
   nodesAdvancedSection,
   isWorkerNodeRequiredProblem,
   NODE_CAPABILITY_POLL_MS,
@@ -462,6 +464,59 @@ describe('nodeRemoval', () => {
           now
         )
       ).toEqual({ kind: 'services', services: [monitor, standalone] })
+    })
+
+    test('a forced removal of a gone host retires its data members, with its serving count', () => {
+      expect(
+        goneHostRetirement(
+          worker({
+            last_heartbeat: stale,
+            serving_containers: 2,
+            hosted_services: [replica, monitor, standalone],
+          }),
+          now
+        )
+      ).toEqual({ members: [replica], servingContainers: 2 })
+      expect(
+        goneHostRetirement(
+          worker({ status: 'offline', hosted_services: [replica] }),
+          now
+        )
+      ).toEqual({ members: [replica], servingContainers: 0 })
+    })
+
+    test('a reachable node, or one without data members, retires nothing', () => {
+      expect(
+        goneHostRetirement(worker({ hosted_services: [replica] }), now)
+      ).toBeNull()
+      expect(
+        goneHostRetirement(
+          worker({ last_heartbeat: stale, hosted_services: [monitor] }),
+          now
+        )
+      ).toBeNull()
+      expect(
+        goneHostRetirement(
+          worker({ last_heartbeat: stale, hosted_services: null }),
+          now
+        )
+      ).toBeNull()
+    })
+
+    test('the managed-services refusal is told from the others', () => {
+      expect(
+        hostsManagedServicesRefusal({
+          title: 'Node Hosts Managed Services',
+          status: 409,
+        })
+      ).toBe(true)
+      expect(
+        hostsManagedServicesRefusal({ title: 'Node Has Active Containers' })
+      ).toBe(false)
+      expect(hostsManagedServicesRefusal(null)).toBe(false)
+      expect(hostsManagedServicesRefusal('Node Hosts Managed Services')).toBe(
+        false
+      )
     })
 
     test('a server that does not report them changes nothing', () => {

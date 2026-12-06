@@ -53,6 +53,37 @@ impl RemovalWatch {
         }
         self.consecutive >= REMOVED_AFTER_ANSWERS
     }
+
+    /// What one heartbeat answer of `status` with `body` means for the
+    /// heartbeat loop, `may_retry` whether attempts remain this beat. Every
+    /// answer goes through [`Self::observe`] first, a retryable server error
+    /// included: it interrupts a run of not-found answers, so the agent stops
+    /// only after [`REMOVED_AFTER_ANSWERS`] of them with nothing in between.
+    /// A network error is no answer and is not seen here.
+    pub fn answer(&mut self, status: u16, body: &[u8], may_retry: bool) -> HeartbeatAnswer {
+        if self.observe(status, body) {
+            return HeartbeatAnswer::NodeRemoved;
+        }
+        match status {
+            200..=299 => HeartbeatAnswer::Accepted,
+            500..=599 if may_retry => HeartbeatAnswer::Retry,
+            _ => HeartbeatAnswer::Failed,
+        }
+    }
+}
+
+/// What one heartbeat answer means for the heartbeat loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatAnswer {
+    /// The control plane recorded the beat.
+    Accepted,
+    /// A server error, with attempts left this beat.
+    Retry,
+    /// The control plane said it does not know this node,
+    /// [`REMOVED_AFTER_ANSWERS`] times in a row: stop.
+    NodeRemoved,
+    /// Any other answer: give up this beat, try again next one.
+    Failed,
 }
 
 /// Whether an answer of `status` with `body` is the control plane saying it
@@ -164,6 +195,31 @@ mod tests {
         assert!(!watch.observe(404, NOT_FOUND));
         assert!(!watch.observe(404, NOT_FOUND));
         assert!(watch.observe(404, NOT_FOUND));
+    }
+
+    /// A server error between not-found answers interrupts the run, even
+    /// when the beat retries it: the agent does not stop on the next 404.
+    #[test]
+    fn a_retried_server_error_interrupts_a_run_of_not_found_answers() {
+        let mut watch = RemovalWatch::default();
+        assert_eq!(watch.answer(404, NOT_FOUND, true), HeartbeatAnswer::Failed);
+        assert_eq!(watch.answer(404, NOT_FOUND, true), HeartbeatAnswer::Failed);
+        assert_eq!(watch.answer(503, b"", true), HeartbeatAnswer::Retry);
+        assert_eq!(watch.answer(404, NOT_FOUND, false), HeartbeatAnswer::Failed);
+        assert_eq!(watch.answer(404, NOT_FOUND, true), HeartbeatAnswer::Failed);
+        assert_eq!(
+            watch.answer(404, NOT_FOUND, true),
+            HeartbeatAnswer::NodeRemoved
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_answer_is_accepted_retried_or_given_up() {
+        let mut watch = RemovalWatch::default();
+        assert_eq!(watch.answer(200, b"{}", true), HeartbeatAnswer::Accepted);
+        assert_eq!(watch.answer(502, b"", true), HeartbeatAnswer::Retry);
+        assert_eq!(watch.answer(502, b"", false), HeartbeatAnswer::Failed);
+        assert_eq!(watch.answer(401, b"", true), HeartbeatAnswer::Failed);
     }
 
     /// A 404 from something other than the control plane's node lookup (a

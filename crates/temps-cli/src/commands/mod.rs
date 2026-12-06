@@ -29,6 +29,7 @@ pub mod edge;
 pub mod firecracker;
 pub mod host_preflight;
 pub mod join;
+pub mod join_staged_token;
 pub mod mac_worker;
 pub mod microsandbox;
 pub mod migrate;
