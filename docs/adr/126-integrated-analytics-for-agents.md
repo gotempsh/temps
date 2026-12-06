@@ -93,7 +93,10 @@ features reuse the exact matching the Conversions card uses.
   (`idx_visitor_project_email`, `idx_visitor_project_customer_ref`, built
   `CONCURRENTLY` after boot with the other deferred indexes), and `name` and
   `plan` (substring) among the project's identified visitors. The set stays
-  small and fixed: an arbitrary trait would need an arbitrary index.
+  small and fixed: an arbitrary trait would need an arbitrary index. A
+  search reads the 5,000 most recently seen matching visitors (ties by id),
+  so a query reads the same visitors on every page, and says `truncated`
+  when more matched.
 - **Timeline.** One time-ordered, cursor-paginated list of what happened to
   the person: session starts and page views (each labelled with the device,
   browser and visitor they came from), custom events, conversions (the goals

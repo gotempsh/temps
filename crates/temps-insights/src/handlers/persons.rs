@@ -104,7 +104,9 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// Matches the app's `user_id` (exact or prefix), the `email` trait
 /// (case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and
 /// `name` (substring, identified visitors only). Visitors sharing a `user_id`
-/// come back as one person with their visitor count. Example:
+/// come back as one person with their visitor count. Matching reads the
+/// 5,000 most recently seen matching visitors; `truncated` says more matched
+/// (narrow the query to reach the rest). Example:
 /// `GET /projects/12/analytics/persons?q=ada@example.com&field=email`.
 #[utoipa::path(
     tag = "Persons",
