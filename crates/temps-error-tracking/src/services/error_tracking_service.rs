@@ -18,6 +18,8 @@ use super::group_workflow::{
 use super::source_map_service::SourceMapService;
 use super::types::*;
 
+mod ingest;
+
 /// Callback for sending alert notifications through the notification system
 pub type NotificationCallback =
     Arc<dyn Fn(AlertNotification) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
@@ -550,133 +552,14 @@ impl ErrorTrackingService {
         &self,
         error_data: CreateErrorEventData,
     ) -> Result<super::types::ErrorIngestReceipt, ErrorTrackingError> {
-        let mut error_data = error_data.without_nul();
-        // Artifact availability and symbolication admission must never change
-        // the identity of the same SDK-submitted stack.
-        let submitted_fingerprint = match error_data.grouping_key.as_deref() {
-            Some(key) => Some((
-                super::error_ingestion_service::keyed_hex(&format!("group:{key}")),
-                None,
-            )),
-            None => (error_data.source.as_deref() == Some("sentry"))
-                .then(|| self.ingestion.generate_fingerprint_versions(&error_data)),
-        };
-        // Symbolicate stack traces if source maps are available
-        if let Some(sm_service) = self.source_map_service.get() {
-            if let Err(e) = sm_service.symbolicate_error_event(&mut error_data).await {
-                tracing::warn!(
-                    "Source map symbolication failed (continuing without): {}",
-                    e
-                );
-            }
-        }
-
-        let has_user_context = error_data.user_id.is_some()
-            || error_data.user_email.is_some()
-            || error_data.visitor_id.is_some();
-
-        let project_id = error_data.project_id;
-        let event_release = error_data.release_version.clone();
-        // The event's level, for rules that filter on it; an event without
-        // one is an error, as SDKs send it.
-        let event_level = error_data
-            .raw_sentry_event
-            .as_ref()
-            .and_then(|event| event.get("level"))
-            .and_then(|level| level.as_str())
-            .map(str::to_string);
-        let outcome = match submitted_fingerprint {
-            Some((fingerprint, previous)) => {
-                self.ingestion
-                    .process_with_fingerprint(error_data, fingerprint, previous)
-                    .await?
-            }
-            None => self.ingestion.process_with_outcome(error_data).await?,
-        };
-        let group_id = outcome.group_id;
-        // An ownership rule matched the event that created the group
-        // (ADR 111, D5): assign it, unless someone already did.
-        if let Some(owner) = outcome.owner.as_ref() {
-            if let Err(error) = self
-                .source_control
-                .ownership
-                .assign_matched(project_id, group_id, owner)
-                .await
-            {
-                tracing::warn!(project_id, group_id, %error, "Ownership rules could not assign a new error group");
-            }
-        }
-        if !outcome.inserted {
-            return Ok(super::types::ErrorIngestReceipt {
-                group_id,
-                stored: false,
-            });
-        }
-        // A group that stays ignored (its ignore conditions are not met yet,
-        // ADR 111 D1.3) or stays resolved is silent: counting the event is
-        // all that happens. Alerts and the regression announcement are for
-        // groups that are open after this event.
-        if outcome.current_status == "ignored" || outcome.current_status == "resolved" {
-            return Ok(super::types::ErrorIngestReceipt {
-                group_id,
-                stored: true,
-            });
-        }
-        let reopened = outcome.previous_status != outcome.current_status;
-        let pre_ingestion_status = if reopened {
-            outcome.previous_status
-        } else {
-            outcome.current_status
-        };
-
-        // Evaluate alert rules (fire-and-forget, don't fail the ingestion)
-        if let Some(group) = self.load_group(group_id).await {
-            let is_new_group = outcome.created;
-            let is_regression = reopened
-                && (pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored");
-
-            tracing::debug!(
-                "Evaluating alert rules for group {} (project={}, is_new={}, is_regression={})",
-                group_id,
-                group.project_id,
-                is_new_group,
-                is_regression
-            );
-
-            // Ingestion reopens regressions in the same transaction as the
-            // event and count, so concurrent requests cannot each claim one.
-            if is_new_group || is_regression {
-                self.announce_group_opened(&group, is_regression).await;
-            }
-            if is_regression {
-                self.record_regression(project_id, group_id, &pre_ingestion_status, event_release)
-                    .await;
-            }
-
-            let notifications = if is_new_group {
-                self.alerts
-                    .evaluate_new_group(&group, has_user_context, event_level.as_deref())
-                    .await
-            } else {
-                self.alerts
-                    .evaluate_event_added_with_status(
-                        &group,
-                        has_user_context,
-                        &pre_ingestion_status,
-                        event_level.as_deref(),
-                    )
-                    .await
-            };
-
-            // Enrich notifications with project/environment names and send
-            let enriched = self.enrich_notifications(notifications, project_id).await;
-            self.send_alert_notifications(enriched).await;
-        }
-
-        Ok(super::types::ErrorIngestReceipt {
-            group_id,
-            stored: true,
-        })
+        let (event, facts) = self.prepare_event(error_data).await;
+        let outcome = self
+            .ingestion
+            .process_with_fingerprint(event.data, event.fingerprint, event.previous_fingerprint)
+            .await?;
+        Ok(self
+            .finish_event(&facts, outcome, &mut ingest::FinishMemo::default())
+            .await)
     }
 
     /// List error groups (delegates to CRUD service).

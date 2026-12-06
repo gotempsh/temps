@@ -22,6 +22,7 @@ mod debug_ids;
 pub mod decode;
 /// ProGuard and R8 deobfuscation (ADR 111, D7).
 pub mod proguard;
+mod release_index;
 pub use artifacts::{ArtifactAssembly, ArtifactUploadError, ARTIFACT_WORKERS, CHUNK_BYTES};
 pub use build_credentials::{BuildCredentialError, ProjectBuildCredential};
 
@@ -134,6 +135,8 @@ pub struct SourceMapService {
     db: Arc<DatabaseConnection>,
     /// Parsed ProGuard mappings.
     proguard: Arc<proguard::ProguardCache>,
+    /// The source map paths of each release, read once per release.
+    release_index: release_index::ReleaseMapIndex,
 }
 
 impl SourceMapService {
@@ -141,6 +144,7 @@ impl SourceMapService {
         Self {
             db,
             proguard: Arc::default(),
+            release_index: release_index::ReleaseMapIndex::default(),
         }
     }
 
@@ -216,6 +220,7 @@ impl SourceMapService {
         };
 
         let model = new_map.insert(self.db.as_ref()).await?;
+        self.release_index.forget(project_id, release).await;
         Ok(SourceMapInfo::from(model))
     }
 
@@ -306,6 +311,7 @@ impl SourceMapService {
             .filter(source_maps::Column::Release.eq(release))
             .exec(self.db.as_ref())
             .await?;
+        self.release_index.forget(project_id, release).await;
 
         debug!(
             "Deleted {} source maps for project_id={} release='{}'",
@@ -370,6 +376,7 @@ impl SourceMapService {
             .await?;
 
         if result.rows_affected > 0 {
+            self.release_index.forget_all();
             debug!(
                 "Cleaned up {} stale source map(s) for project {} (keeping releases: {:?})",
                 result.rows_affected, project_id, keep_releases
@@ -397,6 +404,7 @@ impl SourceMapService {
         source_maps::Entity::delete_by_id(map.id)
             .exec(self.db.as_ref())
             .await?;
+        self.release_index.forget(project_id, &map.release).await;
 
         Ok(())
     }
@@ -745,6 +753,15 @@ impl SourceMapService {
         lineno: u32,
         colno: u32,
     ) -> FrameLookup {
+        // The release's maps are listed once and matched here; a release
+        // without any, most of them, costs nothing per frame.
+        let paths = self
+            .release_index
+            .paths(self.db.as_ref(), project_id, release)
+            .await;
+        if paths.is_empty() {
+            return FrameLookup::NotFound;
+        }
         // Try multiple path normalizations to find a matching source map
         let candidates = generate_lookup_paths(filename);
         // A map that matched but could not be used, reported when no other
@@ -758,10 +775,10 @@ impl SourceMapService {
 
         // Phase 1: Exact match against candidate paths
         for candidate in &candidates {
-            match self
-                .try_source_map(project_id, release, filename, candidate, lineno, colno)
-                .await
-            {
+            let Some(path) = release_index::exact(&paths, candidate) else {
+                continue;
+            };
+            match self.try_source_map(path.id, filename, lineno, colno).await {
                 FrameLookup::Resolved(resolved) => {
                     debug!(
                         "resolve_frame: MATCHED candidate '{}' → {}:{}:{}",
@@ -779,23 +796,9 @@ impl SourceMapService {
         // Phase 2: Suffix-based match as fallback (handles bare filenames like "route.js")
         // Only attempt if the filename looks like a bare basename (no path separators, no scheme)
         if !filename.contains('/') && !filename.contains("://") {
-            let suffix_pattern = format!("%/{}", escape_like(filename));
-            debug!(
-                "resolve_frame: trying suffix match with pattern '{}'",
-                suffix_pattern
-            );
-            let source_map = source_maps::Entity::find()
-                .filter(source_maps::Column::ProjectId.eq(project_id))
-                .filter(source_maps::Column::Release.eq(release))
-                .filter(source_maps::Column::FilePath.like(&suffix_pattern))
-                .one(self.db.as_ref())
-                .await
-                .ok()
-                .flatten();
-
-            if let Some(map) = source_map {
-                debug!("resolve_frame: suffix match found: '{}'", map.file_path);
-                match self.apply_source_map(&map, filename, lineno, colno) {
+            if let Some(path) = release_index::by_basename(&paths, filename) {
+                debug!("resolve_frame: suffix match found: '{}'", path.file_path);
+                match self.try_source_map(path.id, filename, lineno, colno).await {
                     FrameLookup::NotFound => {}
                     found => return found,
                 }
@@ -809,20 +812,15 @@ impl SourceMapService {
         unusable.unwrap_or(FrameLookup::NotFound)
     }
 
-    /// Try to find and apply a source map for a specific candidate path.
+    /// Load the source map `id` and apply it to the frame.
     async fn try_source_map(
         &self,
-        project_id: i32,
-        release: &str,
+        id: i32,
         original_filename: &str,
-        candidate: &str,
         lineno: u32,
         colno: u32,
     ) -> FrameLookup {
-        let source_map = source_maps::Entity::find()
-            .filter(source_maps::Column::ProjectId.eq(project_id))
-            .filter(source_maps::Column::Release.eq(release))
-            .filter(source_maps::Column::FilePath.eq(candidate))
+        let source_map = source_maps::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await
             .ok()
@@ -897,23 +895,27 @@ impl SourceMapService {
     /// Whether native source-context resolution is enabled for this project.
     /// Off by default; a single query per event keeps this off the per-frame path.
     pub async fn source_context_enabled(&self, project_id: i32) -> bool {
-        match projects::Entity::find_by_id(project_id)
-            .select_only()
-            .column(projects::Column::ErrorSourceContextEnabled)
-            .into_tuple::<bool>()
-            .one(self.db.as_ref())
-            .await
-        {
-            Ok(Some(enabled)) => enabled,
-            Ok(None) => false,
-            Err(e) => {
-                warn!(
-                    "Failed to read error_source_context_enabled for project {}: {}",
-                    project_id, e
-                );
-                false
+        let read = async {
+            match projects::Entity::find_by_id(project_id)
+                .select_only()
+                .column(projects::Column::ErrorSourceContextEnabled)
+                .into_tuple::<bool>()
+                .one(self.db.as_ref())
+                .await
+            {
+                Ok(enabled) => Some(enabled.unwrap_or(false)),
+                Err(e) => {
+                    warn!(
+                        "Failed to read error_source_context_enabled for project {}: {}",
+                        project_id, e
+                    );
+                    None
+                }
             }
-        }
+        };
+        self.release_index
+            .source_context_enabled(project_id, read)
+            .await
     }
 
     /// Upload a raw source file for a release. Upserts on (project, release, file_path).
@@ -1860,6 +1862,9 @@ mod tests {
         // Default: off.
         assert!(!service.source_context_enabled(project_id).await);
         set_source_context(&db, project_id, true).await;
+        // The flag is written by the project settings, not this service: a
+        // running service reads it again within `INDEX_TTL`; a new one at once.
+        let service = SourceMapService::new(db.clone());
         assert!(service.source_context_enabled(project_id).await);
     }
 

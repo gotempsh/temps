@@ -14,6 +14,9 @@ use temps_entities::{error_events, error_groups};
 use super::types::{CreateErrorEventData, ErrorTrackingError};
 use crate::tokenizer::{create_embedding_from_tokens, HashTokenizer};
 
+mod batch;
+pub(super) use batch::PreparedEvent;
+
 /// Pull a 32-hex-char OTel trace_id out of an error event's JSONB `data`
 /// blob. Probes both the Sentry layout (`contexts.trace.trace_id`) and our
 /// internal layout (`trace.trace_id`). Returns `None` when no valid
@@ -185,7 +188,7 @@ struct ErrorChunkRange {
     range_end: DateTime<Utc>,
 }
 
-pub(super) struct IngestedError {
+pub(in crate::services) struct IngestedError {
     pub group_id: i32,
     pub created: bool,
     pub previous_status: String,
@@ -919,6 +922,21 @@ impl ErrorIngestionService {
         fingerprint: &str,
         event_time: DateTime<Utc>,
     ) -> Result<i64, ErrorTrackingError> {
+        let event = error_event_model(error_data, group_id, fingerprint, event_time)
+            .insert(db)
+            .await?;
+        Ok(event.id)
+    }
+}
+
+/// The row an error event is stored as, without its id.
+fn error_event_model(
+    error_data: &CreateErrorEventData,
+    group_id: i32,
+    fingerprint: &str,
+    event_time: DateTime<Utc>,
+) -> error_events::ActiveModel {
+    {
         // Populate native typed context for every source, while retaining the
         // original Sentry document for wire fields without a native equivalent.
         let data_json = {
@@ -1039,7 +1057,7 @@ impl ErrorIngestionService {
         // before persisting.
         let trace_id_indexed = extract_trace_id_from_data(&data_json);
 
-        let new_event = error_events::ActiveModel {
+        error_events::ActiveModel {
             error_group_id: Set(group_id),
             fingerprint_hash: Set(fingerprint.to_string()),
             timestamp: Set(event_time),
@@ -1055,10 +1073,7 @@ impl ErrorIngestionService {
             trace_id_indexed: Set(trace_id_indexed),
             created_at: Set(Utc::now()),
             ..Default::default()
-        };
-
-        let event = new_event.insert(db).await?;
-        Ok(event.id)
+        }
     }
 }
 

@@ -496,20 +496,41 @@ impl ErrorAlertService {
         has_user_context: bool,
         event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
-        let mut notifications = Vec::new();
+        let Some(rules) = self.enabled_rules(group.project_id).await else {
+            return Vec::new();
+        };
+        self.evaluate_new_group_with_rules(&rules, group, has_user_context, event_level)
+            .await
+    }
 
-        let rules = match self.get_enabled_rules(group.project_id).await {
-            Ok(rules) => rules,
+    /// The project's enabled rules, loaded once for several evaluations;
+    /// `None` (logged) when they cannot be read, as no rule then fires.
+    pub(crate) async fn enabled_rules(
+        &self,
+        project_id: i32,
+    ) -> Option<Vec<error_alert_rules::Model>> {
+        match self.get_enabled_rules(project_id).await {
+            Ok(rules) => Some(rules),
             Err(e) => {
                 error!(
                     "Failed to load alert rules for project {}: {}",
-                    group.project_id, e
+                    project_id, e
                 );
-                return notifications;
+                None
             }
-        };
+        }
+    }
 
-        for rule in &rules {
+    /// [`Self::evaluate_new_group`] against rules already loaded.
+    pub(crate) async fn evaluate_new_group_with_rules(
+        &self,
+        rules: &[error_alert_rules::Model],
+        group: &error_groups::Model,
+        has_user_context: bool,
+        event_level: Option<&str>,
+    ) -> Vec<AlertNotification> {
+        let mut notifications = Vec::new();
+        for rule in rules {
             if !self.matches_filters(rule, group, event_level) {
                 continue;
             }
@@ -549,20 +570,31 @@ impl ErrorAlertService {
         pre_ingestion_status: &str,
         event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
-        let mut notifications = Vec::new();
-
-        let rules = match self.get_enabled_rules(group.project_id).await {
-            Ok(rules) => rules,
-            Err(e) => {
-                error!(
-                    "Failed to load alert rules for project {}: {}",
-                    group.project_id, e
-                );
-                return notifications;
-            }
+        let Some(rules) = self.enabled_rules(group.project_id).await else {
+            return Vec::new();
         };
+        self.evaluate_event_added_with_rules(
+            &rules,
+            group,
+            has_user_context,
+            pre_ingestion_status,
+            event_level,
+        )
+        .await
+    }
 
-        for rule in &rules {
+    /// [`Self::evaluate_event_added_with_status`] against rules already
+    /// loaded.
+    pub(crate) async fn evaluate_event_added_with_rules(
+        &self,
+        rules: &[error_alert_rules::Model],
+        group: &error_groups::Model,
+        has_user_context: bool,
+        pre_ingestion_status: &str,
+        event_level: Option<&str>,
+    ) -> Vec<AlertNotification> {
+        let mut notifications = Vec::new();
+        for rule in rules {
             if !self.matches_filters(rule, group, event_level) {
                 continue;
             }

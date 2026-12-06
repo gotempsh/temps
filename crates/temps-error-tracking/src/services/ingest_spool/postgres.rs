@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The Postgres [`ErrorEventWriter`]: enrich each event with its client's
-//! geolocation and visitor, then store it through the normal ingestion path
-//! (grouping, regression, alerts).
+//! geolocation and visitor, then store the batch through the normal
+//! ingestion path (grouping, regression, alerts) in one transaction.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -40,6 +41,85 @@ impl PostgresErrorEventWriter {
         }
     }
 
+    fn outcome(&self, receipt: crate::services::types::ErrorIngestReceipt) -> WriteOutcome {
+        if !receipt.stored {
+            return WriteOutcome::Duplicate;
+        }
+        // Once-per-instance: "error tracking is in use here".
+        self.telemetry.report_once(
+            "error_tracking_first_error",
+            temps_core::telemetry::TelemetryEvent::new(
+                temps_core::telemetry::TelemetryEventKind::ErrorTrackingFirstError,
+            ),
+        );
+        WriteOutcome::Stored
+    }
+
+    /// The batch's events with their clients' geolocation and visitor,
+    /// looked up once per client address and project.
+    async fn enrich_batch(&self, events: &[SpooledEvent]) -> Vec<CreateErrorEventData> {
+        let keys: HashSet<(String, i32)> = events
+            .iter()
+            .filter_map(|spooled| {
+                client_address(spooled).map(|ip| (ip.to_string(), spooled.event.project_id))
+            })
+            .collect();
+        let clients: HashMap<(String, i32), ClientFacts> = futures::stream::iter(keys)
+            .map(|(ip, project_id)| async move {
+                let facts = lookup_client(
+                    &ip,
+                    project_id,
+                    self.ip_address_service.as_ref(),
+                    Some(&self.db),
+                )
+                .await;
+                ((ip, project_id), facts)
+            })
+            .buffer_unordered(self.concurrency)
+            .collect()
+            .await;
+        events
+            .iter()
+            .map(|spooled| {
+                let mut event = spooled.event.clone();
+                if let Some(facts) = client_address(spooled)
+                    .and_then(|ip| clients.get(&(ip.to_string(), event.project_id)))
+                {
+                    facts.apply(&mut event);
+                }
+                event
+            })
+            .collect()
+    }
+
+    /// Store each event alone, `concurrency` at a time.
+    async fn write_each(
+        &self,
+        events: &[SpooledEvent],
+    ) -> Vec<Result<WriteOutcome, EventWriteError>> {
+        type Indexed<'a> = std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = (usize, Result<WriteOutcome, EventWriteError>)>
+                    + Send
+                    + 'a,
+            >,
+        >;
+        let writes: Vec<Indexed<'_>> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| -> Indexed<'_> {
+                Box::pin(async move { (index, self.write_one(event).await) })
+            })
+            .collect();
+        let mut results: Vec<(usize, Result<WriteOutcome, EventWriteError>)> =
+            futures::stream::iter(writes)
+                .buffer_unordered(self.concurrency)
+                .collect()
+                .await;
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
+
     async fn write_one(&self, spooled: &SpooledEvent) -> Result<WriteOutcome, EventWriteError> {
         let mut event = spooled.event.clone();
         let project_id = event.project_id;
@@ -51,17 +131,7 @@ impl PostgresErrorEventWriter {
         )
         .await;
         match self.tracking.process_error_event_with_receipt(event).await {
-            Ok(receipt) if receipt.stored => {
-                // Once-per-instance: "error tracking is in use here".
-                self.telemetry.report_once(
-                    "error_tracking_first_error",
-                    temps_core::telemetry::TelemetryEvent::new(
-                        temps_core::telemetry::TelemetryEventKind::ErrorTrackingFirstError,
-                    ),
-                );
-                Ok(WriteOutcome::Stored)
-            }
-            Ok(_) => Ok(WriteOutcome::Duplicate),
+            Ok(receipt) => Ok(self.outcome(receipt)),
             Err(error) => Err(classify(project_id, error)),
         }
     }
@@ -142,31 +212,52 @@ fn failure_kind(error: &sea_orm::DbErr) -> FailureKind {
 
 #[async_trait::async_trait]
 impl ErrorEventWriter for PostgresErrorEventWriter {
+    /// Store the batch in one transaction ([`ErrorTrackingService::process_error_events_batch`]).
+    /// An outage or a lost race fails every event, so the batch is retried
+    /// as it is; a batch the store refused for another reason is stored
+    /// event by event, so one bad event is the only one refused.
     async fn write_batch(
         &self,
         events: &[SpooledEvent],
     ) -> Vec<Result<WriteOutcome, EventWriteError>> {
-        type Indexed<'a> = std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = (usize, Result<WriteOutcome, EventWriteError>)>
-                    + Send
-                    + 'a,
-            >,
-        >;
-        let writes: Vec<Indexed<'_>> = events
-            .iter()
-            .enumerate()
-            .map(|(index, event)| -> Indexed<'_> {
-                Box::pin(async move { (index, self.write_one(event).await) })
-            })
-            .collect();
-        let mut results: Vec<(usize, Result<WriteOutcome, EventWriteError>)> =
-            futures::stream::iter(writes)
-                .buffer_unordered(self.concurrency)
-                .collect()
-                .await;
-        results.sort_by_key(|(index, _)| *index);
-        results.into_iter().map(|(_, result)| result).collect()
+        let enriched = self.enrich_batch(events).await;
+        match self.tracking.process_error_events_batch(enriched).await {
+            Ok(receipts) => receipts
+                .into_iter()
+                .zip(events)
+                .map(|(receipt, spooled)| match receipt {
+                    Ok(receipt) => Ok(self.outcome(receipt)),
+                    Err(error) => Err(classify(spooled.event.project_id, error)),
+                })
+                .collect(),
+            Err(error) => {
+                let reason = error.to_string();
+                match classify(0, error) {
+                    EventWriteError::Rejected { .. } => {
+                        tracing::warn!(events = events.len(), %reason, "Error event batch refused; storing its events one by one");
+                        self.write_each(events).await
+                    }
+                    EventWriteError::Unavailable { .. } => events
+                        .iter()
+                        .map(|spooled| {
+                            Err(EventWriteError::Unavailable {
+                                project_id: spooled.event.project_id,
+                                reason: reason.clone(),
+                            })
+                        })
+                        .collect(),
+                    EventWriteError::Contended { .. } => events
+                        .iter()
+                        .map(|spooled| {
+                            Err(EventWriteError::Contended {
+                                project_id: spooled.event.project_id,
+                                reason: reason.clone(),
+                            })
+                        })
+                        .collect(),
+                }
+            }
+        }
     }
 
     async fn is_available(&self) -> bool {
@@ -189,35 +280,76 @@ pub async fn enrich_error_event(
         Some(ip) if !ip.is_empty() => ip.to_string(),
         _ => return,
     };
+    lookup_client(&ip, error_data.project_id, ip_address_service, db)
+        .await
+        .apply(error_data);
+}
+
+/// The address an event's client is located by: the connection's, else the
+/// one the SDK reported.
+fn client_address(spooled: &SpooledEvent) -> Option<&str> {
+    spooled
+        .client_ip
+        .as_deref()
+        .or(spooled.event.user_ip_address.as_deref())
+        .filter(|ip| !ip.is_empty())
+}
+
+/// Where a client address is, and the project's latest visitor from it.
+#[derive(Debug, Default, Clone, Copy)]
+struct ClientFacts {
+    geolocation_id: Option<i32>,
+    visitor_id: Option<i32>,
+}
+
+impl ClientFacts {
+    fn apply(self, error_data: &mut CreateErrorEventData) {
+        if let Some(geolocation_id) = self.geolocation_id {
+            error_data.ip_geolocation_id = Some(geolocation_id);
+        }
+        if let Some(visitor_id) = self.visitor_id {
+            error_data.visitor_id = Some(visitor_id);
+        }
+    }
+}
+
+async fn lookup_client(
+    ip: &str,
+    project_id: i32,
+    ip_address_service: Option<&Arc<IpAddressService>>,
+    db: Option<&Arc<DatabaseConnection>>,
+) -> ClientFacts {
+    let mut facts = ClientFacts::default();
     let Some(ip_service) = ip_address_service else {
-        return;
+        return facts;
     };
-    match ip_service.get_or_create_ip(&ip).await {
+    match ip_service.get_or_create_ip(ip).await {
         Ok(ip_info) => {
             let geo_id = ip_info.id;
-            error_data.ip_geolocation_id = Some(geo_id);
+            facts.geolocation_id = Some(geo_id);
             if let Some(db) = db {
                 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
                 use temps_entities::visitor;
                 match visitor::Entity::find()
-                    .filter(visitor::Column::ProjectId.eq(error_data.project_id))
+                    .filter(visitor::Column::ProjectId.eq(project_id))
                     .filter(visitor::Column::IpAddressId.eq(geo_id))
                     .order_by_desc(visitor::Column::LastSeen)
                     .one(db.as_ref())
                     .await
                 {
-                    Ok(Some(found)) => error_data.visitor_id = Some(found.id),
+                    Ok(Some(found)) => facts.visitor_id = Some(found.id),
                     Ok(None) => {}
                     Err(error) => {
-                        tracing::debug!(project_id = error_data.project_id, %error, "Failed to look up visitor by IP");
+                        tracing::debug!(project_id, %error, "Failed to look up visitor by IP");
                     }
                 }
             }
         }
         Err(error) => {
-            tracing::debug!(project_id = error_data.project_id, %error, "Failed to resolve IP geolocation");
+            tracing::debug!(project_id, %error, "Failed to resolve IP geolocation");
         }
     }
+    facts
 }
 
 #[cfg(test)]

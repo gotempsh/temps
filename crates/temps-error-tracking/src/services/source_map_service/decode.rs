@@ -251,6 +251,9 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("store a legacy map");
+        // Written behind the service's back, as a map stored by an older
+        // release would have been before this process listed the release.
+        service.release_index.forget(project_id, "r1").await;
         let mut data = stored_event("app:///static/chunk.js", 1, 0);
         service
             .symbolicate_stored_event(project_id, &mut data)
