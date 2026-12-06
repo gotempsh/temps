@@ -185,6 +185,53 @@ async fn a_full_spool_refuses_the_append() {
     assert_eq!(spool.status().rejected_spool_full, 1);
 }
 
+/// A burst of concurrent appends never takes the spool past its cap: each
+/// append reserves its bytes before it is queued, so appends waiting for
+/// the writer cannot all pass against the same free space.
+#[tokio::test]
+async fn a_concurrent_burst_stays_within_the_spool_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = record(&["event 00"]);
+    let record_bytes =
+        serde_json::to_vec(&sample).unwrap().len() as u64 + segment::FRAME_HEADER_BYTES;
+    let cap = record_bytes * 3;
+    let small = SpoolLimits {
+        max_spool_bytes: cap,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(dir.path(), small).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    let mut tasks = Vec::new();
+    for index in 0..64 {
+        let spool = spool.clone();
+        tasks.push(tokio::spawn(async move {
+            spool.append(&record(&[&format!("event {index:02}")])).await
+        }));
+    }
+    let mut accepted = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(()) => accepted += 1,
+            Err(SpoolRejection::SpoolFull { .. }) => {}
+            Err(other) => panic!("expected SpoolFull, got {other:?}"),
+        }
+    }
+    let status = spool.status();
+    assert!(
+        status.spool_bytes <= cap,
+        "{} bytes on disk with a cap of {cap}",
+        status.spool_bytes
+    );
+    assert_eq!(accepted, 3);
+    assert_eq!(status.rejected_spool_full, 61);
+    // Every reservation was returned: once the spool drains, appends fit
+    // again.
+    spool.seal().await;
+    assert_eq!(digester.drain_once().await.written, 3);
+    spool.append(&record(&["after"])).await.unwrap();
+}
+
 #[tokio::test]
 async fn an_exhausted_inflight_budget_refuses_the_append() {
     let dir = tempfile::tempdir().unwrap();

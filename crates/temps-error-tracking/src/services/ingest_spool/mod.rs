@@ -273,6 +273,10 @@ pub(crate) struct SpoolShared {
     pub(crate) dir: PathBuf,
     pub(crate) limits: SpoolLimits,
     pub(crate) bytes_on_disk: AtomicU64,
+    /// Disk bytes of appends accepted but not yet acknowledged, reserved
+    /// against `max_spool_bytes` so concurrent appends cannot all fit into
+    /// the same remaining space.
+    pub(crate) reserved_disk_bytes: AtomicU64,
     pub(crate) inflight_bytes: AtomicUsize,
     pub(crate) database_available: AtomicBool,
     pub(crate) disk_low: AtomicBool,
@@ -310,6 +314,23 @@ impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         self.shared
             .inflight_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Returns an append's reserved disk bytes when it finishes, whatever the
+/// outcome. On success the writer has already counted the bytes in
+/// `bytes_on_disk`, so for that moment they count twice: the cap errs on
+/// the side of refusing, never of passing.
+struct DiskReservation<'a> {
+    shared: &'a SpoolShared,
+    bytes: u64,
+}
+
+impl Drop for DiskReservation<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .reserved_disk_bytes
             .fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
@@ -381,6 +402,7 @@ impl ErrorSpool {
             dir: dir.clone(),
             limits,
             bytes_on_disk: AtomicU64::new(bytes_on_disk),
+            reserved_disk_bytes: AtomicU64::new(0),
             inflight_bytes: AtomicUsize::new(0),
             database_available: AtomicBool::new(true),
             disk_low: AtomicBool::new(false),
@@ -421,16 +443,35 @@ impl ErrorSpool {
             reason: error.to_string(),
         })?;
         let record_bytes = payload.len() as u64 + segment::FRAME_HEADER_BYTES;
-        let used_bytes = shared.bytes_on_disk.load(Ordering::Acquire);
-        if used_bytes.saturating_add(record_bytes) > shared.limits.max_spool_bytes {
+        // Reserve the record's disk bytes in one atomic step against what
+        // is on disk plus what other appends have reserved, so a burst of
+        // concurrent appends cannot all pass against the same free space.
+        let limit_bytes = shared.limits.max_spool_bytes;
+        let mut used_bytes = 0;
+        if shared
+            .reserved_disk_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+                used_bytes = shared
+                    .bytes_on_disk
+                    .load(Ordering::Acquire)
+                    .saturating_add(reserved);
+                (used_bytes.saturating_add(record_bytes) <= limit_bytes)
+                    .then_some(reserved + record_bytes)
+            })
+            .is_err()
+        {
             stats.rejected_spool_full.fetch_add(1, Ordering::Relaxed);
             return Err(SpoolRejection::SpoolFull {
                 project_id,
                 used_bytes,
-                limit_bytes: shared.limits.max_spool_bytes,
+                limit_bytes,
                 record_bytes,
             });
         }
+        let _disk = DiskReservation {
+            shared,
+            bytes: record_bytes,
+        };
         // Reserve the bytes only if they fit, in one atomic step, so a
         // refused append never makes a concurrent one look over the budget.
         let reserve = payload.len();
