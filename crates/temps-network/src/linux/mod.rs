@@ -26,12 +26,15 @@ pub mod unicast;
 pub mod vxlan;
 
 /// Full bring-up: ip_forward, bridge, transport device, peer FDB, routes,
-/// firewall rules. Idempotent. Returns the peers laid out routed: those
-/// `previously` routed, updated by what this node's ARP table shows
-/// ([`observe_layout`]).
+/// firewall rules. Idempotent. `seen` are the peers whose entries the kernel
+/// may still hold (those recorded, and any an apply that failed part-way may
+/// have written): whatever of them is not in `peers` is removed. Returns the
+/// peers laid out routed: those `previously` routed, updated by what this
+/// node's ARP table shows ([`observe_layout`]).
 pub async fn bootstrap(
     config: &NetworkConfig,
     alloc: &NodeAlloc,
+    seen: &[Peer],
     peers: &[Peer],
     previously: &HashSet<Uuid>,
 ) -> crate::Result<HashSet<Uuid>> {
@@ -56,11 +59,13 @@ pub async fn bootstrap(
             let routed = observe_layout(config, peers, previously).await;
             // Per peer: the broadcast entry, the unicast entries for its
             // bridge MAC and its route. Rewritten in full on every
-            // bootstrap, so a VXLAN device just replaced gets them back.
+            // bootstrap, so a VXLAN device just replaced gets them back,
+            // after removing what any `seen` peer no longer wanted left.
             // See `crate::overlay_unicast`.
-            let plan = overlay_unicast::bootstrap(
+            let plan = overlay_unicast::repair(
                 overlay_devices(config),
                 local_source(alloc),
+                seen,
                 peers,
                 &routed,
             );
@@ -81,7 +86,11 @@ pub async fn bootstrap(
         }
         Transport::Native => {
             // Packets flow over the underlay directly: each peer's subnet is
-            // routed to its underlay address.
+            // routed to its underlay address. As in `repair_peers`, a stale
+            // route goes first: it may point at an old underlay address.
+            for peer in seen.iter().filter(|peer| !peers.contains(peer)) {
+                route::remove(&handle, peer.compute_cidr).await?;
+            }
             for peer in peers {
                 route::add_via_gateway(&handle, peer.compute_cidr, peer.underlay_address).await?;
             }

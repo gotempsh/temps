@@ -98,7 +98,7 @@ fn next_step(
 ) -> Step {
     if !state.unsettled.is_empty() {
         return Step::Repair {
-            seen: union(&state.unsettled, &state.peers),
+            seen: kernel_may_hold(state),
         };
     }
     if state.peers == desired && state.routed == *routed && !firewall_check_due {
@@ -111,11 +111,19 @@ fn next_step(
 /// those peers' entries may be on the kernel, half-written.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn record_failure(state: &mut State, attempted: &[Peer]) {
-    let seen = union(&state.unsettled, &state.peers);
-    state.unsettled = union(&seen, attempted);
+    state.unsettled = union(&kernel_may_hold(state), attempted);
 }
 
-/// Commit the outcome of a bootstrap towards `peers`. A failure may come
+/// The peers whose entries the kernel may hold: the recorded ones, and those
+/// of any apply that failed part-way. A bootstrap or a repair removes what
+/// of them is no longer wanted, which is what lets it clear `unsettled`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kernel_may_hold(state: &State) -> Vec<Peer> {
+    union(&state.unsettled, &state.peers)
+}
+
+/// Commit the outcome of a bootstrap towards `peers`, which removed what
+/// [`kernel_may_hold`] held and is not in `peers`. A failure may come
 /// after kernel work (a replaced VXLAN device without its peer entries), so
 /// it is recorded like a failed reconcile: the next reconcile repairs in
 /// full even for a peer list equal to the recorded one. Validation errors
@@ -203,9 +211,15 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            let carried = carried_confirmations(&*self.inner.state.lock().await, &peers);
+            let (seen, carried) = {
+                let state = self.inner.state.lock().await;
+                (
+                    kernel_may_hold(&state),
+                    carried_confirmations(&state, &peers),
+                )
+            };
             let applied =
-                crate::linux::bootstrap(&self.inner.config, &alloc, &peers, &carried).await;
+                crate::linux::bootstrap(&self.inner.config, &alloc, &seen, &peers, &carried).await;
             let mut state = self.inner.state.lock().await;
             commit_bootstrap(&mut state, alloc, peers, applied)?;
             info!("network manager bootstrapped");
@@ -440,6 +454,75 @@ mod tests {
         assert!(state.unsettled.is_empty());
         assert_eq!(
             next_step(&state, std::slice::from_ref(&p), &routed, false),
+            Step::Skip
+        );
+    }
+
+    #[test]
+    fn a_bootstrap_after_a_failed_add_removes_what_the_add_left() {
+        use crate::overlay_unicast::{self, Devices};
+        let devices = Devices {
+            bridge: "br-temps0",
+            vxlan: "vxlan-temps0",
+        };
+        let a = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let b = peer(3, "10.244.3.0/24", "192.0.2.13");
+        let routed: HashSet<Uuid> = [a.node_id].into_iter().collect();
+        let mut state = State::default();
+        commit_bootstrap(
+            &mut state,
+            node_alloc(),
+            vec![a.clone()],
+            Ok(routed.clone()),
+        )
+        .expect("bootstrap with A");
+        // A reconcile adding B failed after writing B's entries and route.
+        record_failure(&mut state, &[a.clone(), b.clone()]);
+
+        // The next bootstrap, with A alone, is planned against everything
+        // the kernel may hold, so it removes B's route, unicast entries and
+        // broadcast entry before reinstalling A.
+        let seen = kernel_may_hold(&state);
+        let plan: Vec<String> = overlay_unicast::repair(
+            devices,
+            Some("10.244.1.1".parse().unwrap()),
+            &seen,
+            std::slice::from_ref(&a),
+            &routed,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let b_mac = overlay_unicast::bridge_mac(b.compute_cidr).to_string();
+        for removal in [
+            "ip route del 10.244.3.0/24 dev br-temps0".to_string(),
+            format!("bridge fdb delete {b_mac} dev vxlan-temps0 master"),
+            format!("bridge fdb delete {b_mac} dev vxlan-temps0 self"),
+            "bridge fdb delete 00:00:00:00:00:00 dev vxlan-temps0 dst 192.0.2.13".to_string(),
+        ] {
+            assert!(
+                plan.contains(&removal),
+                "the bootstrap removes `{removal}`: {plan:#?}"
+            );
+        }
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("del") && line.contains("10.244.2.")),
+            "A is kept: {plan:#?}"
+        );
+
+        // Having removed them, the bootstrap settles the state.
+        commit_bootstrap(
+            &mut state,
+            node_alloc(),
+            vec![a.clone()],
+            Ok(routed.clone()),
+        )
+        .expect("bootstrap with A again");
+        assert!(state.unsettled.is_empty());
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&a), &routed, false),
             Step::Skip
         );
     }

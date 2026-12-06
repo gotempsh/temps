@@ -1566,6 +1566,52 @@ async fn reconcile_peers_removes_peer() {
 }
 
 #[tokio::test]
+async fn a_repeat_bootstrap_removes_peers_it_no_longer_wants() {
+    // A bootstrap rewrites the wanted peers in full; it must also remove a
+    // peer the kernel still holds but that is no longer wanted (recorded
+    // before, or half-written by a reconcile that failed), or its unicast
+    // entries and route stay behind for good.
+    let (env, mgr, _cleanup) = fixture().await;
+    let kept = env.peer();
+    let dropped = Peer {
+        node_id: Uuid::new_v4(),
+        compute_cidr: Ipv4Net::from_str("172.20.98.0/24").unwrap(),
+        underlay_address: IpAddr::V4(Ipv4Addr::new(10, 123, 0, 98)),
+    };
+    mgr.bootstrap(env.alloc(), vec![kept.clone(), dropped.clone()])
+        .await
+        .expect("bootstrap with 2 peers");
+    let dropped_mac = temps_network::overlay_unicast::bridge_mac(dropped.compute_cidr).to_string();
+    assert!(fdb_has_entry("vxlan-temps0", &dropped.underlay_address.to_string()).await);
+    assert!(route_exists(&dropped.compute_cidr.to_string()).await);
+
+    mgr.bootstrap(env.alloc(), vec![kept.clone()])
+        .await
+        .expect("bootstrap with the kept peer alone");
+
+    let fdb = Command::new("bridge")
+        .args(["fdb", "show", "dev", "vxlan-temps0"])
+        .output()
+        .await
+        .expect("bridge fdb show");
+    let fdb = String::from_utf8_lossy(&fdb.stdout);
+    assert!(
+        !fdb.contains(&dropped_mac),
+        "the dropped peer's unicast entries are gone:\n{fdb}"
+    );
+    assert!(
+        !fdb_has_entry("vxlan-temps0", &dropped.underlay_address.to_string()).await,
+        "the dropped peer's broadcast entry is gone:\n{fdb}"
+    );
+    assert!(
+        !route_exists(&dropped.compute_cidr.to_string()).await,
+        "the dropped peer's route is gone"
+    );
+    assert!(fdb_has_entry("vxlan-temps0", &kept.underlay_address.to_string()).await);
+    assert!(route_exists(&kept.compute_cidr.to_string()).await);
+}
+
+#[tokio::test]
 async fn reconcile_peers_noop_on_unchanged() {
     let (env, mgr, _cleanup) = fixture().await;
     // Build the peer ONCE — env.peer() generates a fresh Uuid::new_v4() each
