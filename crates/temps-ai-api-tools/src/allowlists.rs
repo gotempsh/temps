@@ -372,12 +372,16 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_live_visitors_list",
     "get_visitor_by_id",
     "get_visitor_by_guid",
-    // Persons (ADR-126 D3): visitors grouped by user id, with the traits,
-    // devices and timeline the per-visitor tools above already expose, plus
-    // error messages, email subjects and revenue amounts the error, email
-    // and revenue tools expose. Replays appear as ids only, never their
-    // DOM capture. Deletion reads carry counts and a status, never the
-    // deleted user id. Capabilities say what is configured, no credential.
+    // Persons (ADR-126 D3): visitors grouped by user id, with the traits
+    // (`customer_ref` included, which get_visitor_details already returns in
+    // custom_data), devices and timeline the per-visitor tools above already
+    // expose, plus error messages and email subjects the error and email
+    // tools expose. Payments are not: the revenue tools here are totals
+    // only, so the timeline handler leaves per-payment rows out of an
+    // assistant call (`AiToolCall`) and says so in `unavailable_sources`.
+    // Replays appear as ids only, never their DOM capture. Deletion reads
+    // carry counts and a status, never the deleted user id. Capabilities say
+    // what is configured, no credential.
     "search_analytics_persons",
     "get_analytics_person",
     "get_analytics_person_timeline",

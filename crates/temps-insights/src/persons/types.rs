@@ -281,6 +281,17 @@ pub struct UnavailableSource {
     pub reason: String,
 }
 
+/// Who reads a person's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineReader {
+    /// A direct API caller with `analytics:read`: every source.
+    Api,
+    /// An assistant tool call. Payment rows are left out (and listed under
+    /// `unavailable_sources`): the revenue tools an assistant may call expose
+    /// totals only, never one customer's payments.
+    Assistant,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TimelineResponse {
     pub person: PersonSummary,

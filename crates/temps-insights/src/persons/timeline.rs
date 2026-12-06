@@ -31,6 +31,8 @@ pub struct TimelineSources<'a> {
     /// Lower-cased `email` traits of the person.
     pub emails: Vec<String>,
     pub customer_refs: Vec<String>,
+    /// Whether payment rows may be read ([`TimelineReader`]).
+    pub reader: TimelineReader,
     pub goals: &'a [AnalyticsGoal],
     pub window: TimeWindow,
     pub cursor: Option<&'a Position>,
@@ -557,7 +559,12 @@ async fn read_revenue(
     unavailable: &mut Vec<UnavailableSource>,
 ) -> Result<(), InsightsError> {
     let project_id = s.project_id;
-    if s.customer_refs.is_empty() {
+    if s.reader == TimelineReader::Assistant {
+        unavailable.push(UnavailableSource {
+            kind: TimelineKind::Revenue,
+            reason: "Payments are left out of assistant calls: the revenue tools an assistant can use show totals only, never one customer's payments. A direct API call with analytics:read lists them".into(),
+        });
+    } else if s.customer_refs.is_empty() {
         unavailable.push(UnavailableSource {
             kind: TimelineKind::Revenue,
             reason: "The person has no `customer_ref` trait; set it to the payment provider's customer id with identify to link revenue".into(),

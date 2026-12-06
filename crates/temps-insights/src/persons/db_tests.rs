@@ -438,7 +438,11 @@ async fn the_timeline_merges_devices_and_pages_without_gaps_or_repeats() {
     };
     let full = s
         .persons
-        .timeline(s.project_id, &timeline("u-1", None, 100))
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Api,
+        )
         .await
         .expect("timeline");
     let kinds: Vec<TimelineKind> = full.items.iter().map(|i| i.kind).collect();
@@ -468,7 +472,11 @@ async fn the_timeline_merges_devices_and_pages_without_gaps_or_repeats() {
     for _ in 0..10 {
         let page = s
             .persons
-            .timeline(s.project_id, &timeline("u-1", cursor.clone(), 2))
+            .timeline(
+                s.project_id,
+                &timeline("u-1", cursor.clone(), 2),
+                TimelineReader::Api,
+            )
             .await
             .expect("page");
         assert!(page.items.len() <= 2);
@@ -544,4 +552,108 @@ async fn deleting_a_person_removes_every_visitor_and_event_and_nothing_else() {
         .await
         .expect("list");
     assert_eq!(listed.total, 1);
+}
+
+#[tokio::test]
+async fn an_assistant_reads_the_timeline_without_the_persons_payments() {
+    let Some(s) = scenario("persons-timeline-payments").await else {
+        return;
+    };
+    let integration: i32 = s
+        .db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO revenue_integrations (project_id, provider, webhook_path_token, \
+                                               webhook_signing_secret_encrypted, status, created_at, updated_at) \
+             VALUES ($1, 'stripe', 'tok-timeline', 'enc', 'active', now(), now()) RETURNING id",
+            [s.project_id.into()],
+        ))
+        .await
+        .expect("integration")
+        .expect("row")
+        .try_get("", "id")
+        .expect("id");
+    s.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO revenue_events (project_id, integration_id, provider, provider_event_id, event_type, \
+                                     customer_ref, amount_minor, currency, occurred_at, payload, created_at) \
+         VALUES ($1, $2, 'stripe', 'evt_timeline', 'payment_succeeded', 'cus_test_1', 1500, 'EUR', \
+                 now() - interval '1 hour', '{}'::jsonb, now())",
+        [s.project_id.into(), integration.into()],
+    ))
+    .await
+    .expect("payment");
+
+    let kinds = |items: &[TimelineItem]| items.iter().map(|i| i.kind).collect::<Vec<_>>();
+    let direct = s
+        .persons
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Api,
+        )
+        .await
+        .expect("direct");
+    assert!(kinds(&direct.items).contains(&TimelineKind::Revenue));
+    assert!(direct
+        .unavailable_sources
+        .iter()
+        .all(|u| u.kind != TimelineKind::Revenue));
+
+    let assistant = s
+        .persons
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Assistant,
+        )
+        .await
+        .expect("assistant");
+    assert!(!kinds(&assistant.items).contains(&TimelineKind::Revenue));
+    assert!(
+        assistant
+            .unavailable_sources
+            .iter()
+            .any(|u| u.kind == TimelineKind::Revenue && u.reason.contains("assistant")),
+        "{:?}",
+        assistant.unavailable_sources
+    );
+    // Everything else is the same.
+    assert_eq!(assistant.items.len(), direct.items.len() - 1);
+
+    // Through the router, the assistant marker is what decides.
+    use crate::handlers::test_support::{admin, send, state_on};
+    let uri = format!(
+        "/projects/{}/analytics/persons/timeline?user_id=u-1&limit=100",
+        s.project_id
+    );
+    let has_payment = |body: &serde_json::Value| {
+        body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|i| i["kind"] == "revenue")
+    };
+    let (status, body) = send(
+        state_on(s.db.clone()),
+        "GET",
+        &uri,
+        Some(admin()),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert!(has_payment(&body), "{body}");
+    let (status, body) = send(
+        state_on(s.db.clone()),
+        "GET",
+        &uri,
+        Some(admin()),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert!(!has_payment(&body), "{body}");
 }

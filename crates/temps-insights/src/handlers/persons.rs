@@ -189,7 +189,9 @@ pub async fn get_analytics_person(
 /// clicked, and revenue, newest first. Bounded to a window (default the last
 /// 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
 /// linked (no goals defined, no `email` or `customer_ref` trait) are listed
-/// in `unavailable_sources` with the reason. Example:
+/// in `unavailable_sources` with the reason. Called by the assistant, the
+/// timeline leaves out payments (listed in `unavailable_sources`): the
+/// revenue tools it can use show totals only. Example:
 /// `GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.
 #[utoipa::path(
     tag = "Persons",
@@ -212,6 +214,7 @@ pub async fn get_analytics_person_timeline(
     State(state): State<Arc<InsightsAppState>>,
     Path(project_id): Path<i32>,
     Query(query): Query<TimelineQuery>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
 ) -> Result<impl IntoResponse, Problem> {
     project_scope_guard!(auth, project_id);
     project_permission_guard!(
@@ -220,7 +223,14 @@ pub async fn get_analytics_person_timeline(
         project_id,
         &state.project_access_checker
     );
-    Ok(Json(state.persons.timeline(project_id, &query).await?))
+    let reader = if ai_call.is_some() {
+        TimelineReader::Assistant
+    } else {
+        TimelineReader::Api
+    };
+    Ok(Json(
+        state.persons.timeline(project_id, &query, reader).await?,
+    ))
 }
 
 /// Unlink a visitor from its person.

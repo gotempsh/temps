@@ -255,7 +255,11 @@ pub(crate) mod test_support {
     }
 
     pub fn state(db: MockDatabase) -> Arc<InsightsAppState> {
-        let db: Arc<DatabaseConnection> = Arc::new(db.into_connection());
+        state_on(Arc::new(db.into_connection()))
+    }
+
+    /// The handlers' state over any connection, a real database included.
+    pub fn state_on(db: Arc<DatabaseConnection>) -> Arc<InsightsAppState> {
         let goals = Arc::new(temps_analytics_funnels::goals::AnalyticsGoalService::new(
             db.clone(),
         ));

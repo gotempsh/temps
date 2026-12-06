@@ -106,7 +106,10 @@ features reuse the exact matching the Conversions card uses.
   merged in memory, so a page costs at most eleven bounded queries whatever
   the person's history. The window is at most 366 days. A first-touch
   summary (the first visitor's `first_*` attribution, the first conversion,
-  and the time between them) heads the response.
+  and the time between them) heads the response. Called by the assistant,
+  the timeline leaves out revenue events and lists them as unavailable: the
+  revenue tools on the assistant's allowlist show totals only, and one
+  person's payments would be a wider class of data than any of them.
 - **Cross-signal links.** Errors, replays and survey answers join by
   `visitor_id`. Emails join by the person's `email` trait against the
   recipients. Revenue joins by the `customer_ref` trait against

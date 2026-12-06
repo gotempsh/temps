@@ -591,6 +591,7 @@ impl PersonService {
         &self,
         project_id: i32,
         query: &TimelineQuery,
+        reader: TimelineReader,
     ) -> Result<TimelineResponse, InsightsError> {
         let key = Self::selector(project_id, query.user_id.as_deref(), query.visitor_id)?;
         let window = TimeWindow::resolve(
@@ -629,6 +630,7 @@ impl PersonService {
                 .map(|e| e.to_lowercase())
                 .collect(),
             customer_refs: person.trait_values("customer_ref"),
+            reader,
             goals: &goals,
             window,
             cursor: cursor.as_ref(),
