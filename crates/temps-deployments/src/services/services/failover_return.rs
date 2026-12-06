@@ -74,12 +74,15 @@ pub(crate) fn still_serves(
 /// row still out of routing changes, so a concurrent cleanup's outcome is
 /// never overwritten. Returns whether it changed.
 ///
-/// Taking the row out of routing retired its runtime health assignment for
-/// good (the `deployment_containers` trigger), and a retired assignment is
-/// never probed again. So the retired assignment is replaced with a fresh one
-/// under the deployment's health revision, as the deploy that created the
-/// replica did, in the same transaction: a replica back in routing is never
-/// left without health checks and their alarms.
+/// Taking the row out of routing retired its runtime health assignment (the
+/// `deployment_containers` trigger), and a retired assignment is never probed
+/// again. So, in the same transaction, the retired assignment is revived as a
+/// fresh one would start (unknown state, no lease, under a new epoch so no
+/// report from before the outage is accepted), keeping its id and so the
+/// samples recorded before the failover, which deleting it would cascade
+/// away. A replica that never had one gets one, as its deploy would have
+/// given it. A replica back in routing is never left without health checks
+/// and their alarms.
 pub(crate) async fn reinstate_failed_over_row(
     db: &temps_database::DbConnection,
     container_row_id: i32,
@@ -113,12 +116,20 @@ pub(crate) async fn reinstate_failed_over_row(
     }
     txn.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "DELETE FROM runtime_health_assignments \
-         WHERE container_record_id = $1 AND retired_at IS NOT NULL",
+        "UPDATE runtime_health_assignments a \
+            SET node_id = c.node_id, execution_owner = NULL, session = NULL, \
+                epoch = nextval('runtime_health_epoch'), renewal = 0, lease_until = NULL, \
+                last_sequence = 0, observed_at = NULL, valid_until = NULL, state = 'unknown', \
+                reason = 'not_checked', next_reconcile_at = clock_timestamp(), \
+                failure_streak = 0, recovery_streak = 0, monitoring_lost = FALSE, \
+                unknown_since = clock_timestamp(), alarm_state = 'unknown', \
+                activated_at = NULL, retired_at = NULL \
+           FROM deployment_containers c \
+          WHERE c.id = $1 AND a.container_record_id = c.id AND a.retired_at IS NOT NULL",
         [container_row_id.into()],
     ))
     .await
-    .map_err(|e| failed("drop the retired health assignment", e))?;
+    .map_err(|e| failed("revive the retired health assignment", e))?;
     txn.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "INSERT INTO runtime_health_assignments (id, revision_id, container_record_id, node_id) \
@@ -579,6 +590,29 @@ mod tests {
         ))
         .await
         .expect("retired assignment");
+        // What the replica reported before its node was lost.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO runtime_health_samples (assignment_id, epoch, sequence, state, reason, \
+             valid_until) SELECT id, epoch, 1, 'unhealthy', 'timeout', clock_timestamp() \
+             FROM runtime_health_assignments WHERE id = $1",
+            [retired.into()],
+        ))
+        .await
+        .expect("sample from before the outage");
+        let epoch_before = |db: Arc<temps_database::DbConnection>| async move {
+            db.query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT epoch FROM runtime_health_assignments WHERE id = $1",
+                [retired.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "epoch")
+            .unwrap()
+        };
+        let retired_epoch = epoch_before(db.clone()).await;
 
         assert!(reinstate_failed_over_row(db.as_ref(), rows[0])
             .await
@@ -622,7 +656,27 @@ mod tests {
             vec![(rows[0], true), (rows[1], true)],
             "the settled row gets none"
         );
-        assert_ne!(assignments[0].0, retired);
+        assert_eq!(
+            assignments[0].0, retired,
+            "the retired assignment is revived, not replaced"
+        );
+        assert_ne!(
+            epoch_before(db.clone()).await,
+            retired_epoch,
+            "under a new epoch, so no report from before the outage is accepted"
+        );
+        let samples = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*) AS n FROM runtime_health_samples WHERE assignment_id = $1",
+                [retired.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        assert_eq!(samples, 1, "what it reported before the outage is kept");
 
         let stored: Vec<(Option<String>, bool)> = deployment_containers::Entity::find()
             .filter(deployment_containers::Column::Id.is_in(rows.clone()))
