@@ -163,7 +163,9 @@ mod tests {
         trusted: &rcgen::Certificate,
         path: &str,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        // The requests stay on loopback whatever proxy the environment sets.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .add_root_certificate(reqwest::Certificate::from_der(trusted.der()).unwrap())
             .timeout(std::time::Duration::from_secs(5))
             .build()
