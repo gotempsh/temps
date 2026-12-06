@@ -294,6 +294,15 @@ pub enum ConfigServiceError {
     #[error("Setting not found: {key}")]
     SettingNotFound { key: String },
 
+    /// This read waited for another caller's settings reload, which failed;
+    /// it did not query the database again. The failing reload's caller got
+    /// (and logged) the underlying database error.
+    #[error(
+        "Settings row 1 could not be reloaded: {failed_reloads} reload(s) failed while this read \
+         waited, so it did not query the database again"
+    )]
+    SettingsReloadFailed { failed_reloads: u64 },
+
     #[error("Invalid configuration: {details}")]
     InvalidConfiguration { details: String },
 
@@ -1040,9 +1049,15 @@ pub struct ConfigService {
     /// a read lock) plus a deep copy per read showed up in its profile. Only
     /// replaced or cleared while `settings_cache` is held for writing.
     settings_snapshot: arc_swap::ArcSwapOption<CachedSettings>,
-    /// Lets one caller reload a stale or invalidated snapshot while the others
-    /// wait for its result, instead of each querying the database.
+    /// Held by the one caller reloading the snapshot. While it is held,
+    /// callers serve the expired snapshot, or, when there is none, wait for
+    /// the reload instead of each querying the database.
     settings_refresh: tokio::sync::Mutex<()>,
+    /// Reloads through `settings()` that failed. A caller that waited behind
+    /// a failed reload returns at once rather than querying again, so during
+    /// a database outage waiting requests fail together, not one timeout
+    /// after another.
+    settings_reload_failures: std::sync::atomic::AtomicU64,
     expose_platform_identity: std::sync::atomic::AtomicBool,
     /// Background task that LISTENs on the Postgres `settings_change` channel and
     /// invalidates `settings_cache` the instant another process writes settings.
@@ -1126,6 +1141,7 @@ impl ConfigService {
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
             settings_snapshot: arc_swap::ArcSwapOption::empty(),
             settings_refresh: tokio::sync::Mutex::new(()),
+            settings_reload_failures: std::sync::atomic::AtomicU64::new(0),
             expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
@@ -1740,17 +1756,58 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// The application settings, shared rather than copied: what per-request
     /// callers (the proxy) should use. A fresh snapshot costs a reference
-    /// count, with no lock and no copy; a stale or invalidated one is reloaded
-    /// once, by the first caller, while the others wait for that read.
+    /// count, with no lock and no copy.
+    ///
+    /// Only one caller at a time reloads from the database. While it does,
+    /// the others serve the expired snapshot, so a slow database never stalls
+    /// requests that already have settings. With no snapshot at all (startup,
+    /// or an invalidation, which fails closed) they wait for that reload, and
+    /// if it fails they fail with it instead of each retrying in turn.
     pub async fn settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
-        if let Some(settings) = self.fresh_settings() {
-            return Ok(settings);
+        let snapshot = self.settings_snapshot.load_full();
+        if let Some(cached) = &snapshot {
+            if cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL {
+                return Ok(Arc::clone(&cached.settings));
+            }
         }
+
+        if let Some(expired) = snapshot {
+            let Ok(_refresh) = self.settings_refresh.try_lock() else {
+                return Ok(Arc::clone(&expired.settings));
+            };
+            if let Some(settings) = self.fresh_settings() {
+                return Ok(settings);
+            }
+            return self.reload_settings().await;
+        }
+
+        let failures_before = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
         let _refresh = self.settings_refresh.lock().await;
         if let Some(settings) = self.fresh_settings() {
             return Ok(settings);
         }
-        self.load_settings().await
+        let failures = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
+        if failures != failures_before {
+            return Err(ConfigServiceError::SettingsReloadFailed {
+                failed_reloads: failures.wrapping_sub(failures_before),
+            });
+        }
+        self.reload_settings().await
+    }
+
+    /// [`Self::load_settings`] for `settings()`, counting failures so callers
+    /// waiting behind this reload can tell it failed.
+    async fn reload_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        let loaded = self.load_settings().await;
+        if loaded.is_err() {
+            self.settings_reload_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        loaded
     }
 
     /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
@@ -6742,34 +6799,16 @@ mod tests {
         );
     }
 
-    // When the snapshot expires every proxy thread misses at once. Only one
-    // of them may query the database; the rest must wait and reuse its result.
-    #[tokio::test]
-    async fn concurrent_misses_after_the_snapshot_expires_load_settings_once() {
-        // Exactly two queued results: the initial load and ONE reload. A
-        // second reload would find no result and fail its caller.
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
-            .into_connection();
-        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
-        let initial = svc.settings().await.expect("initial load");
-        assert_eq!(initial.preview_domain, "v1");
-
-        // Age the snapshot past the TTL, as the clock would.
-        let expired_at = std::time::Instant::now()
-            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
-            .expect("the test clock is past the settings TTL");
-        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
-            settings: initial,
-            fetched_at: expired_at,
-        })));
-
-        // Hold the refresh lock so every caller misses the snapshot and
-        // queues behind it, as concurrent requests would during a reload.
+    /// Callers parked on the refresh lock while the test holds it, so they
+    /// all miss at once, as concurrent requests would.
+    async fn settings_from_parked_callers(
+        svc: &Arc<ConfigService>,
+        callers: usize,
+    ) -> Vec<Result<Arc<AppSettings>, ConfigServiceError>> {
         let refresh = svc.settings_refresh.lock().await;
-        let callers: Vec<_> = (0..8)
+        let tasks: Vec<_> = (0..callers)
             .map(|_| {
-                let svc = Arc::clone(&svc);
+                let svc = Arc::clone(svc);
                 tokio::spawn(async move { svc.settings().await })
             })
             .collect();
@@ -6777,21 +6816,102 @@ mod tests {
             tokio::task::yield_now().await;
         }
         drop(refresh);
-
-        let mut loaded = Vec::new();
-        for caller in callers {
-            loaded.push(
-                caller
-                    .await
-                    .expect("caller task must not panic")
-                    .expect("only one caller may query; the rest reuse its snapshot"),
-            );
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.expect("caller task must not panic"));
         }
-        assert!(loaded.iter().all(|s| s.preview_domain == "v2"));
+        results
+    }
+
+    // With no snapshot (startup, or after an invalidation) every proxy
+    // thread misses at once. Only one may query the database; the rest wait
+    // and reuse its result.
+    #[tokio::test]
+    async fn concurrent_cold_misses_load_settings_once() {
+        // One queued result: a second database read would fail its caller.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("loaded")]])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let loaded: Vec<_> = settings_from_parked_callers(&svc, 8)
+            .await
+            .into_iter()
+            .map(|result| result.expect("only one caller may query; the rest reuse its snapshot"))
+            .collect();
+
+        assert!(loaded.iter().all(|s| s.preview_domain == "loaded"));
         assert!(
             loaded.iter().all(|s| Arc::ptr_eq(s, &loaded[0])),
-            "every waiting caller must receive the single reloaded snapshot"
+            "every waiting caller must receive the single loaded snapshot"
         );
+    }
+
+    // During a database outage, callers queued behind a failing reload must
+    // fail with it, not each run their own query one connection timeout
+    // after another.
+    #[tokio::test]
+    async fn callers_waiting_on_a_failed_reload_fail_without_querying_again() {
+        // One queued error; any further query would fail with a different
+        // ("buffer is empty") database error.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom("database is down".into())])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let results = settings_from_parked_callers(&svc, 8).await;
+
+        let database_errors = results
+            .iter()
+            .filter(|r| matches!(r, Err(ConfigServiceError::Database(e)) if e.to_string().contains("database is down")))
+            .count();
+        let failed_with_reload = results
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Err(ConfigServiceError::SettingsReloadFailed { failed_reloads: 1 })
+                )
+            })
+            .count();
+        assert_eq!(
+            database_errors, 1,
+            "exactly one caller queries the database"
+        );
+        assert_eq!(
+            failed_with_reload, 7,
+            "the others fail with that reload: {results:?}"
+        );
+    }
+
+    // An expired snapshot keeps being served while one caller reloads it, so
+    // a slow settings query never stalls requests that already have settings.
+    #[tokio::test]
+    async fn expired_snapshot_is_served_while_another_caller_reloads() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let initial = svc.settings().await.expect("initial load");
+        let expired_at = std::time::Instant::now()
+            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .expect("the test clock is past the settings TTL");
+        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings: Arc::clone(&initial),
+            fetched_at: expired_at,
+        })));
+
+        // Another caller is reloading: this one must not wait for it.
+        let refresh = svc.settings_refresh.lock().await;
+        let during = tokio::time::timeout(std::time::Duration::from_secs(1), svc.settings())
+            .await
+            .expect("an expired snapshot must be served without waiting for the reload")
+            .expect("the expired snapshot");
+        assert!(Arc::ptr_eq(&during, &initial));
+        drop(refresh);
+
+        // With no reload in flight, the next caller reloads it.
+        assert_eq!(svc.settings().await.unwrap().preview_domain, "v2");
     }
 
     #[tokio::test]
