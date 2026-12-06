@@ -1438,6 +1438,150 @@ jobs:
           retention-days: 1
 
   # ---------------------------------------------------------------------------
+  # Measurement only: kache (a per-unit compiler cache) against the target-dir
+  # cache Build Test Binaries restores. Nothing needs this job and
+  # `continue-on-error` keeps a failure here out of the run's result.
+  #
+  # A job of its own, not steps in Build Test Binaries: kache only sees the
+  # units cargo hands to rustc, so it needs an empty target directory, and the
+  # real job restores a full one. Measuring it there would add a second full
+  # build to the job every unit and integration group waits for, on a runner
+  # whose disk that job already fills to about half.
+  #
+  # Builds every test binary three times, each in a fresh target directory:
+  #   1. at an older main commit, only when no store was restored (fills it),
+  #   2. at this commit, from that store (a push some commits after main
+  #      last saved),
+  #   3. at this commit again (everything already stored).
+  # Only `main` saves the store, once per toolchain and Cargo.lock, like the
+  # rust-cache entries above; pull requests, forks included, only restore.
+  # ---------------------------------------------------------------------------
+  build-test-binaries-kache:
+    name: Build Test Binaries (kache measurement)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 200
+    permissions:
+      contents: read
+    env:
+      # Pinned version and the SHA-256 of its release archive, checked before
+      # anything from it runs.
+      KACHE_VERSION: v2.5.0
+      KACHE_ARCHIVE_SHA256: 483ddab1e0453cdf2c28285383e4ca16551fcd58ac6faed88c112edc44d3dca3
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Free up disk space
+        run: |
+          free_gib=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${free_gib:-0}" -lt 100 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
+
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          # The older main commit the first build uses.
+          fetch-depth: 20
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.99.1
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install kache
+        run: |
+          archive="kache-x86_64-unknown-linux-musl.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/kunobi-ninja/kache/releases/download/$KACHE_VERSION/$archive"
+          echo "$KACHE_ARCHIVE_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/kache-bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/kache-bin" kache kache-engine
+          echo "$RUNNER_TEMP/kache-bin" >> "$GITHUB_PATH"
+          {
+            echo "RUSTC_WRAPPER=$RUNNER_TEMP/kache-bin/kache"
+            echo "KACHE_CACHE_DIR=$RUNNER_TEMP/kache-store"
+            # Sockets, locks and event logs stay out of the saved store.
+            echo "KACHE_RUNTIME_DIR=$RUNNER_TEMP/kache-run"
+            echo "KACHE_HOST_CONFIG="
+            echo "KACHE_LOCAL_ONLY=1"
+            echo "KACHE_CACHE_EXECUTABLES=1"
+            echo "KACHE_ADAPTIVE_INCREMENTAL=0"
+            # Every build must come from the store alone, as on a new runner,
+            # not from units copied out of the previous build's target.
+            echo "KACHE_SEED_NEW_TARGETS=0"
+            echo "KACHE_MAX_SIZE=80GiB"
+          } >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/kache-bin/kache" --version
+
+      - name: Key the kache store
+        id: cache-key
+        run: |
+          {
+            echo "rustc=$(rustc -Vv | sha256sum | cut -c1-16)"
+            echo "lock=${{ hashFiles('Cargo.lock') }}"
+            echo "os=$(. /etc/os-release && echo "${ID}${VERSION_ID}")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the kache store
+        id: kache-store
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/kache-store
+          key: kache-store-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-${{ steps.cache-key.outputs.lock }}
+          restore-keys: |
+            kache-store-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-
+
+      - name: Start the kache daemon
+        run: |
+          mkdir -p "$KACHE_CACHE_DIR" "$KACHE_RUNTIME_DIR"
+          kache daemon start
+          {
+            echo "### kache ${KACHE_VERSION} measurement"
+            echo
+            echo "Store restored from: \`${{ steps.kache-store.outputs.cache-matched-key || 'nothing (cold)' }}\`"
+            echo
+            echo "| Build | Commit | Wall time | Hit rate | Store | Target | Disk free after |"
+            echo "|---|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build an older main commit (fills an empty store)
+        if: steps.kache-store.outputs.cache-matched-key == ''
+        run: |
+          older=$(git rev-parse HEAD^1~5)
+          git worktree add --detach "$RUNNER_TEMP/older" "$older"
+          bash .github/scripts/kache-measure.sh build "1-older-main" "$RUNNER_TEMP/older"
+          rm -rf "$RUNNER_TEMP/older/target"
+
+      - name: Build this commit from the store
+        run: bash .github/scripts/kache-measure.sh build "2-this-commit" "$GITHUB_WORKSPACE"
+
+      - name: Build this commit again, everything stored
+        run: bash .github/scripts/kache-measure.sh build "3-same-commit" "$GITHUB_WORKSPACE"
+
+      - name: Measure what saving the store would upload
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/kache-measure.sh pack
+
+      - name: Stop the kache daemon
+        if: always()
+        run: kache daemon stop || true
+
+      - name: Save the kache store
+        if: github.ref == 'refs/heads/main' && steps.kache-store.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/kache-store
+          key: kache-store-v1-${{ runner.os }}-${{ steps.cache-key.outputs.os }}-${{ steps.cache-key.outputs.rustc }}-${{ steps.cache-key.outputs.lock }}
+
+  # ---------------------------------------------------------------------------
   # Phase 1: Unit tests (fast, no Docker containers needed)
   # ---------------------------------------------------------------------------
   # Runs all workspace tests WITHOUT the docker-tests feature. The groups only
