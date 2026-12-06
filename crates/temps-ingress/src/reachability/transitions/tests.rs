@@ -1335,7 +1335,7 @@ async fn a_certificate_that_expires_breaks_the_address_once_and_raises_one_alarm
     let install = Install {
         external_tls: false,
         on_demand: false,
-        generated_https: true,
+        generated: crate::reachability::certificate_check::GeneratedHosts::Https,
     };
     let now = chrono::Utc::now();
     let served = |expires: chrono::DateTime<chrono::Utc>| {

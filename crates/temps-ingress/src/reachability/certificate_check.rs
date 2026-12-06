@@ -21,9 +21,8 @@
 //! Not judged, because the certificate visitors get is not one Temps serves:
 //! a tunnel host (TLS ends at the provider's edge), an address behind a CDN
 //! or a reverse proxy in front of Temps, a private address. A generated host
-//! on an install that links its apps over plain HTTP is not an HTTPS
-//! address at all, whatever is stored for its name, unless its environment
-//! always redirects to HTTPS.
+//! that visitors open over plain HTTP is not an HTTPS address at all
+//! ([`GeneratedHosts`]).
 //!
 //! The judgment itself is pure. [`stored_certificates`] is the one read it
 //! needs: the rows of an environment's names, without their certificates or
@@ -112,17 +111,49 @@ impl CertificateFacts {
         self
     }
 
-    /// The certificate a handshake for the name is answered with: the exact
-    /// row when it can be served, else the wildcard when that one can.
-    fn served(&self) -> Option<&StoredCertificate> {
-        self.exact
-            .as_ref()
-            .filter(|row| row.served)
-            .or_else(|| self.wildcard.as_ref().filter(|row| row.served))
+    /// The exact row and the wildcard row, the exact one first.
+    fn rows(&self) -> impl Iterator<Item = &StoredCertificate> {
+        [self.exact.as_ref(), self.wildcard.as_ref()]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The certificate the address is judged by, among those a handshake
+    /// for the name can be answered with (a row holding a certificate and
+    /// its key).
+    ///
+    /// The proxy answers with the exact one, unless the wildcard is already
+    /// in its memory for another name of the zone, so with both stored
+    /// either may be what a visitor gets. The first that has not expired
+    /// is taken, the exact one first: an address is not called broken over
+    /// a certificate its visitors may not be given.
+    fn served(&self, now: DateTime<Utc>) -> Option<&StoredCertificate> {
+        let unexpired = |row: &&StoredCertificate| row.expires.is_none_or(|on| on > now);
+        let mut servable = self.rows().filter(|row| row.served);
+        let first = servable.next()?;
+        if unexpired(&first) {
+            return Some(first);
+        }
+        servable.find(unexpired).or(Some(first))
     }
 }
 
-/// What the install says about who ends TLS.
+/// How visitors open the generated hosts of an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedHosts {
+    /// Over HTTPS: their links are HTTPS, or the environment always
+    /// redirects plain HTTP to HTTPS.
+    Https,
+    /// Linked over plain HTTP, with the proxy's default redirect: a request
+    /// is sent on to HTTPS when a certificate and its key are stored for
+    /// the name, expired or not, and answered over plain HTTP otherwise.
+    HttpsWhenStored,
+    /// Over plain HTTP: linked that way, and the environment never
+    /// redirects.
+    PlainHttp,
+}
+
+/// What the install and the environment say about who ends TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Install {
     /// A reverse proxy in front of Temps ends TLS for every address.
@@ -130,9 +161,9 @@ pub struct Install {
     /// Certificates for generated hosts are issued when they are first
     /// needed (on-demand TLS).
     pub on_demand: bool,
-    /// The environment's generated hosts are HTTPS addresses
-    /// ([`generated_hosts_are_https`]).
-    pub generated_https: bool,
+    /// How the environment's generated hosts are opened
+    /// ([`generated_hosts`]).
+    pub generated: GeneratedHosts,
 }
 
 /// The certificate visitors of an address get.
@@ -159,7 +190,8 @@ pub enum Certificate {
 }
 
 /// Whether the certificate of this verdict's address is one Temps serves:
-/// a public address that is reachable through a listener of Temps' own.
+/// an address anyone can open, or one behind a sign-in, that is reachable
+/// through a listener of Temps' own.
 pub fn applies(verdict: &AddressReachability, resolution: &Resolution, install: &Install) -> bool {
     let direct = verdict
         .way_in
@@ -170,11 +202,18 @@ pub fn applies(verdict: &AddressReachability, resolution: &Resolution, install: 
         resolution,
         Resolution::Ips(ips) if ips.iter().any(|ip: &IpAddr| temps_core::known_proxies::known_proxy(*ip).is_some())
     );
-    verdict.state == ReachState::Reachable
-        && verdict.audience == Audience::Public
-        && direct
-        && !install.external_tls
-        && !behind_cdn
+    let judged = match verdict.audience {
+        Audience::Public => verdict.state == ReachState::Reachable,
+        // A signed-in address is asked over HTTPS for its gate. With a
+        // certificate that cannot be served that request fails, and says
+        // only that the gate could not be checked. A gate that answered
+        // wrongly stays what the address reports.
+        Audience::SignedIn => {
+            matches!(verdict.state, ReachState::Reachable | ReachState::Unknown)
+        }
+        Audience::Private | Audience::TailnetUsers | Audience::Unsupported => false,
+    };
+    judged && direct && !install.external_tls && !behind_cdn
 }
 
 /// Read the certificate of an address from what is stored.
@@ -190,21 +229,30 @@ pub fn certificate(
     let issuing = |row: &StoredCertificate| {
         ISSUING.contains(&row.status.as_str()) && within_window(row.updated_at)
     };
+    let generated = source == AddressSource::Generated;
+    let served = facts.served(now);
     // A generated host visitors open over plain HTTP works whatever is
-    // stored for its name: an expired certificate there breaks nothing.
-    if source == AddressSource::Generated && !install.generated_https {
+    // stored for its name. With the proxy's default, it is one until a
+    // certificate is stored for it: from then on plain HTTP is sent on to
+    // HTTPS, and an expired certificate there keeps visitors out.
+    let plain_http = generated
+        && match install.generated {
+            GeneratedHosts::Https => false,
+            GeneratedHosts::HttpsWhenStored => served.is_none(),
+            GeneratedHosts::PlainHttp => true,
+        };
+    if plain_http {
         return Certificate::PlainHttp;
     }
-    if let Some(row) = facts.served() {
+    // An order for the name itself, or for the wildcard that covers it.
+    let being_issued = facts.rows().any(issuing);
+    if let Some(row) = served {
         return match row.expires {
-            Some(on) if on <= now => {
-                // A renewal that is running may replace it within minutes.
-                if issuing(row) || facts.exact.as_ref().is_some_and(issuing) {
-                    Certificate::Issuing
-                } else {
-                    Certificate::Expired { on }
-                }
+            // A renewal that is running may replace it within minutes.
+            Some(_) if row.expires.is_some_and(|on| on <= now) && being_issued => {
+                Certificate::Issuing
             }
+            Some(on) if on <= now => Certificate::Expired { on },
             Some(on)
                 if row.status == domains::STATUS_ACTIVE_RENEWAL_FAILED
                     && on.signed_duration_since(now) <= Duration::days(EXPIRING_SOON_DAYS) =>
@@ -215,15 +263,17 @@ pub fn certificate(
             _ => Certificate::Valid,
         };
     }
-    match &facts.exact {
-        Some(row) if issuing(row) => Certificate::Issuing,
+    if being_issued {
+        return Certificate::Issuing;
+    }
+    match facts.rows().next() {
         Some(row) => Certificate::Missing {
             failure: row.failure.clone(),
         },
         // Nothing was asked for it yet, and it was only just added.
         None if facts.added.is_some_and(within_window) => Certificate::JustAdded,
         // On-demand TLS issues it when the name is first needed.
-        None if source == AddressSource::Generated && install.on_demand => Certificate::Issuing,
+        None if generated && install.on_demand => Certificate::Issuing,
         None => Certificate::Missing { failure: None },
     }
 }
@@ -233,7 +283,7 @@ pub fn certificate(
 const OWN_LISTENER: Install = Install {
     external_tls: false,
     on_demand: false,
-    generated_https: true,
+    generated: GeneratedHosts::Https,
 };
 
 /// Whether any of these verdicts could be about a certificate Temps
@@ -271,6 +321,36 @@ pub fn judge_all(
         .collect()
 }
 
+/// The verdicts when what is stored could not be read. An address whose
+/// certificate would have been judged is one Temps cannot tell about just
+/// now: left reachable, it would end an outage a certificate opened, and
+/// the same certificate would have to be confirmed as broken all over
+/// again. `install` is `None` when that could not be read either.
+pub fn unread(
+    judged: Vec<(AddressReachability, Resolution)>,
+    install: Option<&Install>,
+) -> Vec<AddressReachability> {
+    let install = install.unwrap_or(&OWN_LISTENER);
+    judged
+        .into_iter()
+        .map(|(mut verdict, resolution)| {
+            let plain_http = verdict.source == AddressSource::Generated
+                && install.generated == GeneratedHosts::PlainHttp;
+            if verdict.state == ReachState::Reachable
+                && !plain_http
+                && applies(&verdict, &resolution, install)
+            {
+                verdict.state = ReachState::Unknown;
+                verdict.reason = format!(
+                    "{} Its certificate could not be read just now.",
+                    verdict.reason
+                );
+            }
+            verdict
+        })
+        .collect()
+}
+
 /// Every name whose row the judgment of `hosts` reads: each host and the
 /// one-label wildcard covering it.
 pub fn names_to_read(hosts: &[String]) -> Vec<String> {
@@ -294,13 +374,22 @@ pub fn generated_hosts_use_https(external_url: Option<&str>) -> bool {
         .is_some_and(|url| !url.to_ascii_lowercase().starts_with("http://"))
 }
 
-/// Whether an environment's generated hosts are HTTPS addresses: their
-/// links are ([`generated_hosts_use_https`]), or the environment always
-/// redirects plain HTTP to HTTPS (`environments.force_https` on). An
-/// environment that inherits the proxy's default, or never redirects, is
-/// opened over plain HTTP where the links are plain HTTP.
-pub fn generated_hosts_are_https(external_url: Option<&str>, force_https: Option<bool>) -> bool {
-    generated_hosts_use_https(external_url) || force_https == Some(true)
+/// How an environment's generated hosts are opened, from how their links
+/// are built ([`generated_hosts_use_https`]) and what the environment says
+/// about redirecting plain HTTP (`environments.force_https`).
+///
+/// The proxy can also be started with its redirect off for every host,
+/// which is not known here: on such an install a generated host with a
+/// stored certificate is judged by it, although it opens over plain HTTP
+/// too.
+pub fn generated_hosts(external_url: Option<&str>, force_https: Option<bool>) -> GeneratedHosts {
+    if generated_hosts_use_https(external_url) || force_https == Some(true) {
+        GeneratedHosts::Https
+    } else if force_https == Some(false) {
+        GeneratedHosts::PlainHttp
+    } else {
+        GeneratedHosts::HttpsWhenStored
+    }
 }
 
 /// A `domains` row without its certificate or key, which the judgment does
@@ -494,7 +583,7 @@ mod tests {
     const OWN_TLS: Install = Install {
         external_tls: false,
         on_demand: false,
-        generated_https: true,
+        generated: GeneratedHosts::Https,
     };
 
     fn stored(status: &str, served: bool, expires_in_days: Option<i64>) -> StoredCertificate {
@@ -599,14 +688,42 @@ mod tests {
     }
 
     #[test]
-    fn the_exact_certificate_is_served_before_the_wildcard() {
-        // As the proxy picks it: the exact row when it has a certificate,
-        // even an expired one, with a valid wildcard beside it.
+    fn an_address_is_judged_by_a_certificate_its_visitors_may_be_given() {
+        // The proxy answers with the exact row, unless the wildcard is
+        // already in its memory for another name. With an expired exact
+        // certificate and a valid wildcard, a visitor may get either: the
+        // address is not called broken.
         let verdict = verdict_with(&[
             (HOST, stored("active", true, Some(-1))),
             ("*.example.com", stored("active", true, Some(60))),
         ]);
+        assert_eq!(verdict.state, ReachState::Reachable);
+        // The other way round too.
+        let verdict = verdict_with(&[
+            (HOST, stored("active", true, Some(60))),
+            ("*.example.com", stored("active", true, Some(-1))),
+        ]);
+        assert_eq!(verdict.state, ReachState::Reachable);
+        // Both expired: whichever is served, the visitor is kept out, and
+        // the exact one is the one named.
+        let verdict = verdict_with(&[
+            (HOST, stored("active", true, Some(-1))),
+            ("*.example.com", stored("active", true, Some(-30))),
+        ]);
         assert_eq!(verdict.state, ReachState::NotReachable);
+        assert_eq!(
+            verdict.reason,
+            "The certificate for shop.example.com expired on 5 December 2026."
+        );
+        // The exact one is the one a warning is about when both are fine.
+        let mut failing = stored(domains::STATUS_ACTIVE_RENEWAL_FAILED, true, Some(3));
+        failing.failure = Some("the order timed out".into());
+        let verdict = verdict_with(&[
+            (HOST, failing),
+            ("*.example.com", stored("active", true, Some(60))),
+        ]);
+        assert_eq!(verdict.state, ReachState::Reachable);
+        assert_eq!(verdict.findings.len(), 1);
 
         // An exact row with no certificate yet falls through to the wildcard.
         let verdict = verdict_with(&[
@@ -686,9 +803,9 @@ mod tests {
         );
         // Linked over HTTPS with nothing to issue it: no certificate.
         assert_eq!(generated(&OWN_TLS), Certificate::Missing { failure: None });
-        // Served over plain HTTP: not an HTTPS address.
+        // Opened over plain HTTP, never redirected: not an HTTPS address.
         let plain = Install {
-            generated_https: false,
+            generated: GeneratedHosts::PlainHttp,
             ..OWN_TLS
         };
         assert_eq!(generated(&plain), Certificate::PlainHttp);
@@ -717,6 +834,36 @@ mod tests {
                 Certificate::PlainHttp
             );
         }
+        // Linked over plain HTTP with the proxy's default redirect: plain
+        // HTTP until a certificate is stored for the name. From then on
+        // the proxy sends visitors on to HTTPS, and an expired certificate
+        // there keeps them out.
+        let by_default = Install {
+            generated: GeneratedHosts::HttpsWhenStored,
+            ..OWN_TLS
+        };
+        assert_eq!(generated(&by_default), Certificate::PlainHttp);
+        let with = |stored: StoredCertificate, name: &str| {
+            let facts = CertificateFacts::for_host(HOST, &rows(&[(name, stored)]));
+            certificate(&facts, AddressSource::Generated, &by_default, now())
+        };
+        assert_eq!(
+            with(stored("failed", false, None), HOST),
+            Certificate::PlainHttp,
+            "a row without a certificate redirects nobody"
+        );
+        assert_eq!(
+            with(stored("active", true, Some(60)), HOST),
+            Certificate::Valid
+        );
+        assert!(matches!(
+            with(stored("active", true, Some(-1)), HOST),
+            Certificate::Expired { .. }
+        ));
+        assert!(matches!(
+            with(stored("active", true, Some(-1)), "*.example.com"),
+            Certificate::Expired { .. }
+        ));
         // An on-demand attempt that failed is said.
         let failed = CertificateFacts {
             exact: Some(stored("on_demand_failed", false, None)),
@@ -948,16 +1095,123 @@ mod tests {
     }
 
     #[test]
-    fn an_environment_that_always_redirects_makes_its_generated_hosts_https() {
+    fn how_generated_hosts_are_opened_follows_the_links_and_the_environment() {
         let plain = Some("http://temps.example.com");
-        assert!(!generated_hosts_are_https(plain, None));
-        assert!(!generated_hosts_are_https(plain, Some(false)));
-        assert!(generated_hosts_are_https(plain, Some(true)));
-        assert!(!generated_hosts_are_https(None, None));
+        assert_eq!(
+            generated_hosts(plain, None),
+            GeneratedHosts::HttpsWhenStored
+        );
+        assert_eq!(generated_hosts(None, None), GeneratedHosts::HttpsWhenStored);
+        assert_eq!(
+            generated_hosts(plain, Some(false)),
+            GeneratedHosts::PlainHttp
+        );
+        assert_eq!(generated_hosts(plain, Some(true)), GeneratedHosts::Https);
         // Linked over HTTPS, they are HTTPS addresses whatever it says.
         let https = Some("https://temps.example.com");
-        assert!(generated_hosts_are_https(https, Some(false)));
-        assert!(generated_hosts_are_https(https, None));
+        assert_eq!(generated_hosts(https, Some(false)), GeneratedHosts::Https);
+        assert_eq!(generated_hosts(https, None), GeneratedHosts::Https);
+    }
+
+    #[test]
+    fn the_wildcard_being_issued_is_checking_too() {
+        // No row for the name itself, and an order for the wildcard that
+        // covers it started two minutes ago.
+        let mut order = stored("pending_dns", false, None);
+        order.updated_at = now() - Duration::minutes(2);
+        let verdict = verdict_with(&[("*.example.com", order.clone())]);
+        assert_eq!(verdict.state, ReachState::Checking);
+        // Past its window, the missing certificate is said.
+        order.updated_at = now() - Duration::minutes(ISSUANCE_WINDOW_MINUTES + 1);
+        let verdict = verdict_with(&[("*.example.com", order.clone())]);
+        assert_eq!(verdict.state, ReachState::NotReachable);
+        // A valid certificate for the name is what counts, whatever the
+        // wildcard's order does.
+        order.updated_at = now() - Duration::minutes(2);
+        let verdict = verdict_with(&[
+            (HOST, stored("active", true, Some(60))),
+            ("*.example.com", order),
+        ]);
+        assert_eq!(verdict, direct(AddressSource::CustomDomain));
+    }
+
+    #[test]
+    fn a_signed_in_address_served_here_is_judged_by_its_certificate() {
+        let mut signed_in = direct(AddressSource::CustomDomain);
+        signed_in.audience = Audience::SignedIn;
+        assert!(applies(&signed_in, &at_this_server(), &OWN_TLS));
+        // Its gate could not be checked: the request for it failed, which
+        // an expired certificate causes. The certificate says why.
+        signed_in.state = ReachState::Unknown;
+        signed_in.reason = "The sign-in could not be checked.".into();
+        let expired = rows(&[(HOST, stored("active", true, Some(-1)))]);
+        let judged_all = |stored: &[(String, StoredCertificate)], verdict: &AddressReachability| {
+            judge_all(
+                vec![(verdict.clone(), at_this_server())],
+                &OWN_TLS,
+                stored,
+                &HashMap::new(),
+                now(),
+            )
+            .remove(0)
+        };
+        let verdict = judged_all(&expired, &signed_in);
+        assert_eq!(verdict.state, ReachState::NotReachable);
+        assert!(verdict.reason.contains("expired"), "{}", verdict.reason);
+        // With a valid certificate, the gate's answer stands.
+        let valid = rows(&[(HOST, stored("active", true, Some(60)))]);
+        assert_eq!(judged_all(&valid, &signed_in), signed_in);
+        // A gate that answered wrongly is what the address reports.
+        signed_in.state = ReachState::NotReachable;
+        assert!(!applies(&signed_in, &at_this_server(), &OWN_TLS));
+        assert_eq!(judged_all(&expired, &signed_in), signed_in);
+        // A public address Temps cannot tell about is left alone.
+        let mut public = direct(AddressSource::CustomDomain);
+        public.state = ReachState::Unknown;
+        assert!(!applies(&public, &at_this_server(), &OWN_TLS));
+    }
+
+    #[test]
+    fn certificates_that_could_not_be_read_leave_the_address_undecided() {
+        let custom = direct(AddressSource::CustomDomain);
+        let mut tunnel = direct(AddressSource::TunnelHost);
+        tunnel.way_in = Some("tunnel:homelab".into());
+        let generated = direct(AddressSource::Generated);
+        let judged = || {
+            vec![
+                (custom.clone(), at_this_server()),
+                (tunnel.clone(), at_this_server()),
+                (generated.clone(), at_this_server()),
+            ]
+        };
+        // Reachable would end an outage its certificate opened.
+        let unread_all = unread(judged(), None);
+        assert_eq!(unread_all[0].state, ReachState::Unknown);
+        assert!(
+            unread_all[0]
+                .reason
+                .ends_with("could not be read just now."),
+            "{}",
+            unread_all[0].reason
+        );
+        // What is not judged by a certificate stays as it was.
+        assert_eq!(unread_all[1], tunnel);
+        assert_eq!(unread_all[2].state, ReachState::Unknown);
+        let plain = Install {
+            generated: GeneratedHosts::PlainHttp,
+            ..OWN_TLS
+        };
+        let unread_plain = unread(judged(), Some(&plain));
+        assert_eq!(unread_plain[0].state, ReachState::Unknown);
+        assert_eq!(unread_plain[2], generated, "opened over plain HTTP");
+        let in_front = Install {
+            external_tls: true,
+            ..OWN_TLS
+        };
+        assert_eq!(
+            unread(judged(), Some(&in_front)),
+            vec![custom.clone(), tunnel.clone(), generated.clone()]
+        );
     }
 
     #[test]

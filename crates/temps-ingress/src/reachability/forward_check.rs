@@ -168,19 +168,23 @@ pub async fn probe(host: &str, key: &str) -> ForwardProbe {
         .await
     {
         Ok(response) => classify(response.status().as_u16(), response.headers()),
-        Err(error) => match tls_failure(&error_chain(&error)) {
+        Err(error) => match tls_failure(&causes(&error)) {
             Some(why) => ForwardProbe::TlsFailed(why.to_string()),
             None => ForwardProbe::Unchecked(format!("https://{host}/ did not answer: {error}")),
         },
     }
 }
 
-/// An error and every cause under it, as one line.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
+/// Every cause under an error, as one line, without the error's own
+/// message: a failed request names the URL it was for, and a host can be
+/// called anything, `certificate-status.example.com` included.
+fn causes(error: &dyn std::error::Error) -> String {
+    let mut text = String::new();
     let mut source = error.source();
     while let Some(cause) = source {
-        text.push_str(": ");
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
         text.push_str(&cause.to_string());
         source = cause.source();
     }
@@ -344,12 +348,14 @@ mod tests {
     }
 
     #[test]
-    fn the_causes_under_an_error_are_read_too() {
+    fn the_causes_under_an_error_are_read_and_not_its_url() {
         #[derive(Debug)]
         struct Outer(std::io::Error);
         impl std::fmt::Display for Outer {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("error sending request")
+                f.write_str(
+                    "error sending request for url (https://certificate-status.example.com/)",
+                )
             }
         }
         impl std::error::Error for Outer {
@@ -357,10 +363,23 @@ mod tests {
                 Some(&self.0)
             }
         }
-        let error = Outer(std::io::Error::other("invalid peer certificate: Expired"));
+        let refused = Outer(std::io::Error::other("invalid peer certificate: Expired"));
+        assert_eq!(causes(&refused), "invalid peer certificate: Expired");
         assert_eq!(
-            error_chain(&error),
-            "error sending request: invalid peer certificate: Expired"
+            tls_failure(&causes(&refused)),
+            Some("its certificate has expired")
+        );
+        // A timeout on a host whose name has the word in it says nothing
+        // about the certificate.
+        let timed_out = Outer(std::io::Error::other("operation timed out"));
+        assert_eq!(tls_failure(&causes(&timed_out)), None);
+        assert_eq!(
+            judged(
+                elsewhere(),
+                ForwardProbe::Unchecked("it did not answer in time".into())
+            )
+            .state,
+            ReachState::Unknown
         );
     }
 

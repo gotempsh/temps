@@ -1166,8 +1166,9 @@ impl ReachabilityService {
     /// whether the certificate it answers with lets a visitor in
     /// ([`super::certificate_check`]). Read from what is stored, in one
     /// query, and only when some address is served that way. When it cannot
-    /// be read the verdicts stand as they are: a database blip must not
-    /// turn every address not reachable.
+    /// be read, an address whose certificate would have been judged is one
+    /// Temps cannot tell about just now: a database blip neither turns it
+    /// not reachable nor ends an outage its certificate opened.
     async fn judge_certificates(
         &self,
         environment_id: i32,
@@ -1183,7 +1184,7 @@ impl ReachabilityService {
             Ok(install) => install,
             Err(error) => {
                 warn!(%error, "could not tell who ends TLS; certificates were not judged");
-                return unjudged(judged);
+                return certificate_check::unread(judged, None);
             }
         };
         let hosts: Vec<String> = judged
@@ -1204,7 +1205,7 @@ impl ReachabilityService {
             }
             Err(error) => {
                 warn!(%error, "could not read the stored certificates; they were not judged");
-                unjudged(judged)
+                certificate_check::unread(judged, Some(&install))
             }
         }
     }
@@ -1239,10 +1240,7 @@ impl ReachabilityService {
         Ok(certificate_check::Install {
             external_tls,
             on_demand: settings.on_demand_tls.enabled,
-            generated_https: certificate_check::generated_hosts_are_https(
-                external_url,
-                force_https,
-            ),
+            generated: certificate_check::generated_hosts(external_url, force_https),
         })
     }
 
