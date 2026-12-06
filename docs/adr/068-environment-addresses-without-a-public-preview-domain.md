@@ -161,8 +161,12 @@ into one colour.
     one `address_unreachable` alarm per environment (the D5 episode rule),
     closed when every such address is reachable again, or when the
     environment is deleted (nothing judges a deleted environment again; a
-    judgment made before the deletion that arrives after it is dropped,
-    and an alarm whose deletion was missed is closed at the next start).
+    judgment made before the deletion that arrives after it is dropped).
+    The alarm store closes it only while the environment is still gone, so
+    a deletion heard after the environment was restored closes nothing. An
+    alarm whose deletion was missed is closed at the next start, and those
+    of a project's environments once the project is deleted, a bounded
+    batch at a time.
     An address already
     broken when first observed raises none. An address that was recorded as
     reachable had a way in: a generated host whose DNS record goes away is

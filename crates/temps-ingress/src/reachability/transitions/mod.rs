@@ -461,13 +461,22 @@ pub trait RouteAlarms: Send + Sync {
         another_is_reachable: bool,
     ) -> Result<bool, TransitionError>;
 
-    /// Every broken address of the environment is reachable again, or the
-    /// environment is gone. A no-op when no alarm is open.
+    /// Every broken address of the environment is reachable again. A no-op
+    /// when no alarm is open.
     async fn close(&self, project_id: i32, environment_id: i32) -> Result<(), TransitionError>;
 
-    /// Close the alarms left open about environments that were deleted, and
-    /// say how many: nothing judges a deleted environment again, so nothing
-    /// else would ever close them.
+    /// The environment was deleted: close its alarm, unless it has been
+    /// restored since. Its deletion can be heard late, and by then the
+    /// alarm may be about an outage of the restored environment.
+    async fn close_if_deleted(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), TransitionError>;
+
+    /// Close the alarms left open about environments that are gone (deleted,
+    /// or removed with their project), and say how many: nothing judges
+    /// such an environment again, so nothing else would ever close them.
     async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError>;
 }
 
@@ -614,12 +623,39 @@ impl RouteAlarms for AlarmServiceRouteAlarms {
             })
     }
 
+    async fn close_if_deleted(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), TransitionError> {
+        self.retry
+            .retry_if(
+                || async move {
+                    self.alarms
+                        .resolve_alarms_of_environment_if_gone(
+                            project_id,
+                            environment_id,
+                            AlarmType::AddressUnreachable,
+                        )
+                        .await
+                },
+                is_transient,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|source| TransitionError::CloseAlarm {
+                project_id,
+                environment_id,
+                source,
+            })
+    }
+
     async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError> {
         self.retry
             .retry_if(
                 || async move {
                     self.alarms
-                        .resolve_alarms_of_deleted_environments(AlarmType::AddressUnreachable)
+                        .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
                         .await
                 },
                 is_transient,
@@ -927,7 +963,9 @@ impl ReachabilityTransitions {
     /// under way, which may be raising that alarm, and one whose addresses
     /// were read before the deletion is dropped when it arrives: it is
     /// about an environment that no longer exists. An environment restored
-    /// later is judged again from its next reading.
+    /// later is judged again from its next reading, and a deletion heard
+    /// only after the restore leaves its alarm alone: the alarm store
+    /// closes it only while the environment is still deleted.
     pub async fn environment_deleted(
         &self,
         project_id: i32,
@@ -944,7 +982,7 @@ impl ReachabilityTransitions {
         // In a task of its own, with the turn, like every alarm call: a
         // caller that gives up does not leave it half done.
         let task = tokio::spawn(async move {
-            let closed = alarms.close(project_id, environment_id).await;
+            let closed = alarms.close_if_deleted(project_id, environment_id).await;
             drop(turn);
             closed
         });
@@ -955,15 +993,18 @@ impl ReachabilityTransitions {
             })?
     }
 
-    /// Close the alarms left open about deleted environments: the ones
-    /// whose deletion this process never heard of (it was restarted before
-    /// the deletion reached it).
+    /// Close the alarms left open about environments that are gone: the
+    /// ones whose deletion this process never heard of (it was restarted
+    /// before the deletion reached it), and the ones whose environment was
+    /// removed with its project.
     pub async fn close_alarms_of_deleted_environments(&self) -> Result<usize, TransitionError> {
         self.alarms.close_of_deleted_environments().await
     }
 
     /// Close the alarm of every environment that is deleted from now on,
-    /// after closing the ones deleted while nothing was listening.
+    /// after closing the ones deleted while nothing was listening. A
+    /// project's environments are removed with it, after their deletion is
+    /// announced: their alarms are closed once the project is gone.
     pub fn follow_deletions(self: Arc<Self>, mut jobs: Box<dyn temps_core::JobReceiver>) {
         tokio::spawn(async move {
             match self.close_alarms_of_deleted_environments().await {
@@ -987,6 +1028,16 @@ impl ReachabilityTransitions {
                                 %error,
                                 "could not close the unreachable-address alarm of a deleted \
                                  environment"
+                            );
+                        }
+                    }
+                    Ok(temps_core::Job::ProjectDeleted(job)) => {
+                        if let Err(error) = self.close_alarms_of_deleted_environments().await {
+                            error!(
+                                project_id = job.project_id,
+                                %error,
+                                "could not close the unreachable-address alarms of a deleted \
+                                 project's environments"
                             );
                         }
                     }

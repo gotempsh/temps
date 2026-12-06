@@ -382,6 +382,8 @@ struct StoredAlarms {
     busy: tokio::sync::Mutex<()>,
     /// Times the alarms of deleted environments were asked to be closed.
     swept: AtomicUsize,
+    /// The environment was restored after it was deleted.
+    restored: std::sync::atomic::AtomicBool,
 }
 
 impl StoredAlarms {
@@ -465,6 +467,18 @@ impl RouteAlarms for StoredAlarms {
             self.resolved.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    async fn close_if_deleted(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), TransitionError> {
+        // The store closes it only while the environment is still deleted.
+        if self.restored.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.close(project_id, environment_id).await
     }
 
     async fn close_of_deleted_environments(&self) -> Result<usize, TransitionError> {
@@ -923,10 +937,12 @@ async fn the_alarm_of_a_deleted_environment_is_closed_when_the_deletion_is_annou
 
     // A new outage, and then its environment is deleted.
     alarms.open.store(true, Ordering::SeqCst);
-    jobs.send(temps_core::Job::ProjectDeleted(
-        temps_core::ProjectDeletedJob {
+    jobs.send(temps_core::Job::EnvironmentCreated(
+        temps_core::EnvironmentCreatedJob {
+            environment_id: 8,
+            environment_name: "staging".to_string(),
             project_id: 3,
-            project_name: "shop".to_string(),
+            subdomain: "shop-staging".to_string(),
         },
     ))
     .await
@@ -947,6 +963,45 @@ async fn the_alarm_of_a_deleted_environment_is_closed_when_the_deletion_is_annou
     .await;
     assert!(!alarms.open.load(Ordering::SeqCst));
     assert_eq!(alarms.swept.load(Ordering::SeqCst), 1, "only at the start");
+
+    // A project's environments are removed with it, not marked deleted:
+    // their alarms are closed once the project is gone.
+    alarms.open.store(true, Ordering::SeqCst);
+    jobs.send(temps_core::Job::ProjectDeleted(
+        temps_core::ProjectDeletedJob {
+            project_id: 3,
+            project_name: "shop".to_string(),
+        },
+    ))
+    .await
+    .expect("handed");
+    until(
+        "the alarms of the deleted project's environments are closed",
+        {
+            let alarms = alarms.clone();
+            Box::new(move || alarms.swept.load(Ordering::SeqCst) == 2)
+        },
+    )
+    .await;
+    assert!(!alarms.open.load(Ordering::SeqCst));
+}
+
+/// A deletion can be heard late. When the environment was restored in
+/// between and is broken again, the alarm is about the restored
+/// environment: it stays open, and nobody is told of a recovery.
+#[tokio::test]
+async fn a_deletion_heard_after_the_environment_was_restored_leaves_its_alarm() {
+    let alarms = Arc::new(StoredAlarms::already_open());
+    alarms.restored.store(true, Ordering::SeqCst);
+    let transitions = ReachabilityTransitions::new(database(vec![]), alarms.clone());
+
+    transitions
+        .environment_deleted(3, 7)
+        .await
+        .expect("nothing to close");
+
+    assert!(alarms.open.load(Ordering::SeqCst));
+    assert_eq!(alarms.resolved(), 0);
 }
 
 /// The deployment path gives up on a judgment after a timeout. The alarm
