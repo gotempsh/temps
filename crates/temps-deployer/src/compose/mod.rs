@@ -552,6 +552,9 @@ pub struct ComposeExecutor {
     /// still decides which ports are published; only the interface changes,
     /// and it is never a public or wildcard address.
     published_host_ip: std::net::IpAddr,
+    /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
+    /// primary endpoint), as single-container deployments get them.
+    node_hosts: Option<temps_workload::HostsSource>,
 }
 
 impl ComposeExecutor {
@@ -670,7 +673,14 @@ impl ComposeExecutor {
             policy: Default::default(),
             policy_authoritative: false,
             published_host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            node_hosts: None,
         }
+    }
+
+    /// Give every service on the Temps network this node's host entries.
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
+        self
     }
 
     /// Resolve the Docker client for an operation that cannot proceed

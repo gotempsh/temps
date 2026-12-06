@@ -239,6 +239,39 @@ fn buildkit_arguments_extend_user_arguments() {
     assert_eq!(docker_build_args(&request, false), request.build_args);
 }
 
+/// Build arguments that name the primary endpoint keep the name, not a
+/// node's address, so an image that bakes one in works on every node; the
+/// build keeps its one extra host, `host.docker.internal` (see
+/// `every_build_maps_the_container_host_name_to_the_host_gateway`).
+#[test]
+fn build_args_keep_the_primary_endpoint_name() {
+    let request = BuildRequest {
+        build_args: HashMap::from([(
+            "POSTGRES_PRIMARY_URL".into(),
+            "postgresql://app:pw@temps-node.internal:6040/app".into(),
+        )]),
+        labels: Default::default(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "test".into(),
+        context_path: PathBuf::new(),
+        dockerfile_path: None,
+        platform: None,
+        log_path: PathBuf::new(),
+        build_args_buildkit: HashMap::new(),
+    };
+    let args = docker_build_args(&request, true);
+    assert_eq!(
+        args["POSTGRES_PRIMARY_URL"],
+        "postgresql://app:pw@temps-node.internal:6040/app"
+    );
+    assert!(names_node_endpoint(&args));
+    assert!(!names_node_endpoint(&HashMap::from([(
+        "NEXT_PUBLIC_URL".to_string(),
+        "https://example.test".to_string()
+    )])));
+}
+
 #[test]
 fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
     let mut request = BuildRequest {
@@ -1142,7 +1175,7 @@ fn every_build_maps_the_container_host_name_to_the_host_gateway() {
     assert!(builds > 0, "the builder constructs build options");
     assert_eq!(
         source
-            .matches("extrahosts: build_extra_hosts(&docker, &request.image_name).await,")
+            .matches("let extrahosts = build_extra_hosts(")
             .count(),
         builds,
         "each build sets the extra host"

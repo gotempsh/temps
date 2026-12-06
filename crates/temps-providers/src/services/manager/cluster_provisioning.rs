@@ -17,7 +17,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
-use temps_entities::{external_services, nodes, service_members, settings};
+use temps_entities::{external_services, nodes, service_members};
 use tracing::{debug, error, info, warn};
 
 /// Whether a cluster member's container is ready: running, and healthy when
@@ -227,25 +227,8 @@ impl ExternalServiceManager {
         &self,
         cluster_name: &str,
     ) -> Result<std::net::IpAddr, ExternalServiceError> {
-        let private_address = settings::Entity::find_by_id(1)
-            .one(self.db.as_ref())
+        let address = load_control_plane_member_address(self.db.as_ref())
             .await?
-            .and_then(|row| {
-                temps_config::AppSettings::from_json(row.data)
-                    .multi_node
-                    .private_address
-            });
-        let mesh_address = temps_entities::network_config::Entity::find_by_id(1)
-            .one(self.db.as_ref())
-            .await?
-            .filter(|cfg| cfg.wireguard_enabled)
-            .map(|cfg| {
-                std::net::IpAddr::V4(temps_network::mesh::control_plane_mesh_address(
-                    temps_network::mesh::reserved_mesh_pool(&cfg.wireguard_cidr),
-                ))
-            });
-
-        let address = select_control_plane_member_address(private_address.as_deref(), mesh_address)
             .map_err(|reason| ExternalServiceError::ControlPlaneAddressRequired {
                 name: cluster_name.to_string(),
                 reason,
