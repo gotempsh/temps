@@ -4,6 +4,7 @@
 //! Cluster creation: member placement, local member containers and cluster
 //! initialization.
 
+use super::cluster_superuser::SuperuserGate;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberResult, ClusterMemberSpec,
     ExternalService, ServiceConfig, ServiceType,
@@ -462,11 +463,25 @@ impl ExternalServiceManager {
     }
 
     /// Initialize a cluster service: create member containers across nodes,
-    /// then record them in the service_members table.
+    /// then record them in the service_members table. The cluster is only
+    /// marked running once its managed superuser logs in (see
+    /// [`SuperuserGate::Required`]).
     pub(super) async fn initialize_cluster(
         &self,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
+    ) -> Result<(), ExternalServiceError> {
+        self.initialize_cluster_with_gate(service_id, member_requests, SuperuserGate::Required)
+            .await
+    }
+
+    /// [`Self::initialize_cluster`] with an explicit superuser gate: the
+    /// rebuild after a restore passes [`SuperuserGate::BestEffort`].
+    pub(super) async fn initialize_cluster_with_gate(
+        &self,
+        service_id: i32,
+        member_requests: &[ClusterMemberRequest],
+        superuser_gate: SuperuserGate,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing cluster for service {}", service_id);
         let service = self.get_service(service_id).await?;
@@ -1161,6 +1176,20 @@ impl ExternalServiceManager {
 
         // Capture name before we move `service` into the ActiveModel below.
         let service_name = service.name.clone();
+
+        // Readiness gate: containers running and registered with the monitor
+        // is not enough. Linked apps log in as the managed superuser, whose
+        // password each data node sets from a background loop once
+        // PostgreSQL accepts connections. Only mark the cluster running once
+        // that login works on the primary (re-applying the password if the
+        // primary refuses it); otherwise the error fails the cluster with
+        // the service, the member and the reason. Members are kept so their
+        // logs can be read; Retry rebuilds them. After a restore the gate
+        // only warns (see `SuperuserGate::BestEffort`).
+        let gate = self
+            .gate_cluster_on_superuser_login(service_id, &service_name)
+            .await;
+        superuser_gate.verdict(service_id, gate)?;
 
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();

@@ -3,6 +3,7 @@
 
 //! WAL-G backup and restore of PostgreSQL clusters.
 
+use super::cluster_superuser::SuperuserGate;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -822,7 +823,14 @@ impl ExternalServiceManager {
         // then pg_autoctl create will register it as the new primary.
         // Replicas pull a fresh basebackup from the new primary as
         // part of their own pg_autoctl create.
-        if let Err(e) = self.initialize_cluster(service.id, &member_specs).await {
+        // Best effort on the superuser gate: the restored data is on the
+        // primary's volume, and a cluster failed here invites a Retry, which
+        // rebuilds members from scratch. The health check re-applies the
+        // password instead.
+        if let Err(e) = self
+            .initialize_cluster_with_gate(service.id, &member_specs, SuperuserGate::BestEffort)
+            .await
+        {
             return Err(ExternalServiceError::InitializationFailed {
                 id: service.id,
                 reason: format!("Cluster rebuild after restore failed: {}", e),
