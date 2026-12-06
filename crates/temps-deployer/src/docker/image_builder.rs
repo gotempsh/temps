@@ -611,13 +611,7 @@ impl ImageBuilder for DockerRuntime {
 
         let labels = image_labels(&request);
         let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(
-            &docker,
-            &request.image_name,
-            &build_args,
-            &self.node_host_entries().await,
-        )
-        .await;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -860,13 +854,7 @@ impl ImageBuilder for DockerRuntime {
         let labels = image_labels(&request);
 
         let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(
-            &docker,
-            &request.image_name,
-            &build_args,
-            &self.node_host_entries().await,
-        )
-        .await;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -1469,52 +1457,31 @@ mod tests;
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
 
-/// The name [`BUILD_EXTRA_HOSTS`] maps.
-const BUILD_CONTAINER_HOST: &str = "host.docker.internal";
-
-/// The hosts entry a build gets for this node's PostgreSQL HA primary
-/// endpoint: the node's own entry (`node_entries`, as its app containers get
-/// it) when the build's arguments name [`NODE_ENDPOINT_HOST`] and none names
-/// `host.docker.internal`.
-///
-/// The build API takes one extra host, so a build gets either this entry or
-/// [`BUILD_EXTRA_HOSTS`]. The arguments keep the name, never the node's
-/// address: an image that bakes a value in at build time stays valid on
-/// every node, each of which maps the name to its own gateway.
-pub(super) fn endpoint_build_host(
-    build_args: &HashMap<String, String>,
-    node_entries: &[String],
-) -> Option<String> {
-    let prefix = format!("{NODE_ENDPOINT_HOST}:");
-    let entry = node_entries
-        .iter()
-        .find(|entry| entry.starts_with(prefix.as_str()))?;
-    let names = |host: &str| build_args.values().any(|value| value.contains(host));
-    (names(NODE_ENDPOINT_HOST) && !names(BUILD_CONTAINER_HOST)).then(|| entry.clone())
+/// Whether a build's arguments name this node's PostgreSQL HA primary
+/// endpoint. A build cannot resolve that name: the build API takes a single
+/// extra host and it is [`BUILD_EXTRA_HOSTS`], which a Dockerfile may use
+/// in ways the arguments do not show. The arguments keep the name rather
+/// than a node's address, so an image that bakes a value in stays valid on
+/// every node.
+pub(super) fn names_node_endpoint(build_args: &HashMap<String, String>) -> bool {
+    build_args
+        .values()
+        .any(|value| value.contains(NODE_ENDPOINT_HOST))
 }
 
-/// The build's extra host: this node's primary endpoint where the build
-/// needs it (see [`endpoint_build_host`]), otherwise `host.docker.internal`,
-/// or none on a daemon that cannot resolve the host gateway: BuildKit fails
-/// the whole build there.
+/// The build's extra host (`host.docker.internal`), or none on a daemon that
+/// cannot resolve the host gateway: BuildKit fails the whole build there.
 async fn build_extra_hosts(
     docker: &Docker,
     image_name: &str,
     build_args: &HashMap<String, String>,
-    node_entries: &[String],
 ) -> Option<String> {
-    if let Some(entry) = endpoint_build_host(build_args, node_entries) {
-        return Some(entry);
-    }
-    if build_args
-        .values()
-        .any(|value| value.contains(NODE_ENDPOINT_HOST))
-    {
-        warn!(
+    if names_node_endpoint(build_args) {
+        info!(
             image = %image_name,
-            "This build's arguments name both {NODE_ENDPOINT_HOST} and {BUILD_CONTAINER_HOST}, \
-             or this node does not serve the PostgreSQL HA primary endpoint: a build step that \
-             connects to the endpoint will not resolve it (POSTGRES_URL still lists the members)"
+            "This build's arguments name {NODE_ENDPOINT_HOST}, which a build step cannot \
+             resolve: a step that connects to the database at build time reaches it through \
+             the members POSTGRES_URL lists after the endpoint"
         );
     }
     if temps_workload_docker::host_gateway_resolves(docker).await {
