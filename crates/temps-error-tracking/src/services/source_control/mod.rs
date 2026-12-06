@@ -135,15 +135,16 @@ const LINK_COLUMNS: &str = "id, error_group_id, provider, repository, number, ur
 pub const ISSUE_CLAIM_STALE_AFTER_SECS: i64 = 10 * 60;
 
 /// The marker every issue opened for a group carries in its body, so the
-/// issue can be found again when the answer to opening it was lost.
+/// issue can be found again when the answer to opening it was lost. It is
+/// the whole HTML comment, so the marker of group 12 is not part of the
+/// marker of group 123, and it does not show in the rendered issue.
 pub fn issue_marker(project_id: i32, group_id: i32) -> String {
-    format!("temps-error-group:{project_id}:{group_id}")
+    format!("<!-- temps-error-group:{project_id}:{group_id} -->")
 }
 
-/// An issue body with the group's marker, as an HTML comment that does not
-/// show in the rendered issue.
+/// An issue body ending with the group's marker.
 pub fn body_with_marker(body: &str, marker: &str) -> String {
-    format!("{}\n\n<!-- {marker} -->\n", body.trim_end())
+    format!("{}\n\n{marker}\n", body.trim_end())
 }
 
 /// What claiming a group's issue found.
@@ -751,10 +752,11 @@ impl SourceControlService {
                     .store_opened_issue(project_id, group_id, &repository, issue, actor_user_id)
                     .await;
             }
-            if !stale {
+            // Of the attempts that found the claim stale, one takes it over;
+            // the others leave the issue to it.
+            if !stale || !self.take_over_claim(project_id, group_id).await? {
                 return Err(ErrorTrackingError::IssueCreationInProgress { group_id });
             }
-            self.renew_claim(project_id, group_id).await?;
         }
         let title = title.unwrap_or_else(|| truncate_chars(&source.title, MAX_ISSUE_TITLE_CHARS));
         let rendered = template::issue_template(self.db.as_ref(), project_id)
@@ -848,18 +850,32 @@ impl SourceControlService {
         Ok(IssueClaim::Held { stale })
     }
 
-    /// Take over a stale claim.
-    async fn renew_claim(&self, project_id: i32, group_id: i32) -> Result<(), ErrorTrackingError> {
-        self.db
-            .execute(Statement::from_sql_and_values(
+    /// Take over a stale claim, or a released one. True when this caller
+    /// holds it now: the claim was still stale (or gone) when it was
+    /// renewed, so another server that found it stale at the same time
+    /// sees it fresh and backs off.
+    async fn take_over_claim(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<bool, ErrorTrackingError> {
+        let renewed = self
+            .db
+            .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO error_group_issue_claims (project_id, error_group_id) \
                  VALUES ($1, $2) \
-                 ON CONFLICT (project_id, error_group_id) DO UPDATE SET claimed_at = now()",
-                [project_id.into(), group_id.into()],
+                 ON CONFLICT (project_id, error_group_id) DO UPDATE SET claimed_at = now() \
+                 WHERE error_group_issue_claims.claimed_at < now() - make_interval(secs => $3) \
+                 RETURNING 1 AS claimed",
+                [
+                    project_id.into(),
+                    group_id.into(),
+                    (ISSUE_CLAIM_STALE_AFTER_SECS as f64).into(),
+                ],
             ))
             .await?;
-        Ok(())
+        Ok(renewed.is_some())
     }
 
     /// Drop the claim after a failure that opened no issue. A failure to

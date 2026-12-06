@@ -579,7 +579,7 @@ mod database {
         // The footer ends the visible body; only the hidden marker follows.
         assert!(
             opened[0].1.ends_with(&format!(
-                "---\n\nTriage in the weekly review.\n\n<!-- {} -->\n",
+                "---\n\nTriage in the weekly review.\n\n{}\n",
                 issue_marker(project, group)
             )),
             "{}",
@@ -683,6 +683,87 @@ mod database {
             "nothing posted"
         );
         assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn a_group_marker_is_not_part_of_another_groups() {
+        let body = body_with_marker("details", &issue_marker(4, 123));
+        assert!(body.contains(&issue_marker(4, 123)));
+        assert!(!body.contains(&issue_marker(4, 12)));
+        assert!(!body.contains(&issue_marker(4, 23)));
+        assert!(!body.contains(&issue_marker(41, 23)));
+    }
+
+    #[tokio::test]
+    async fn recovery_does_not_link_the_issue_of_a_group_with_a_longer_id() {
+        let test_db = test_db!("issue claim recovery by marker");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        // An earlier attempt for this group stopped before opening its
+        // issue; the repository has the issue of a group whose id starts
+        // with this one's.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let longer: i32 = format!("{group}3").parse().expect("an id");
+        let fake = FakeRepository::on(github());
+        fake.opened.lock().expect("lock").push((
+            "RangeError".into(),
+            body_with_marker("details", &issue_marker(project, longer)),
+        ));
+        let service = service(&db);
+        service.set_source_control(fake.clone());
+        let outcome = service
+            .auto_open_issue(project, group, None)
+            .await
+            .expect("opened");
+        assert!(
+            matches!(outcome, automation::AutoIssueOutcome::Opened(ref link) if link.number == Some(2)),
+            "the group gets its own issue, not the other group's: {outcome:?}"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two servers that find the same claim stale: one takes it over and
+    /// opens the issue, the other leaves it to that one.
+    #[tokio::test]
+    async fn one_of_two_servers_takes_over_a_stale_claim() {
+        let test_db = test_db!("stale issue claim takeover");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let (first, second) = (service(&db), service(&db));
+        let (a, b) = tokio::join!(
+            first.take_over_claim(project, group),
+            second.take_over_claim(project, group)
+        );
+        let won = [a.expect("take over"), b.expect("take over")];
+        assert_eq!(won.iter().filter(|won| **won).count(), 1, "{won:?}");
+        // Fresh now: nobody else takes it.
+        assert!(!first
+            .take_over_claim(project, group)
+            .await
+            .expect("take over"));
+        // A released claim is taken.
+        first.release_claim(project, group).await;
+        assert!(second
+            .take_over_claim(project, group)
+            .await
+            .expect("take over"));
     }
 
     #[tokio::test]
