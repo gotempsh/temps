@@ -57,6 +57,7 @@ const ALSO_DESTRUCTIVE = new Set([
 
 /** Safe as they are; destructive with the flag. */
 const DESTRUCTIVE_FLAGS: Record<string, string> = {
+  'analytics experiments stop': '--serve-control',
   'environments vars import': '--overwrite',
   'env:push': '--overwrite',
   'errors comment': '--delete',

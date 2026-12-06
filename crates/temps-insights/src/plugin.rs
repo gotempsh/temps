@@ -29,6 +29,9 @@ use utoipa::openapi::OpenApi;
 use crate::capabilities::CapabilityService;
 use crate::common::StorageProfile;
 use crate::errors::ErrorImpactService;
+use crate::experiments::{
+    exposure::run_writer, spawn_safety_checker, ExperimentService, ExposureRecorder, SafetyChecker,
+};
 use crate::funnels::DropOffService;
 use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
@@ -111,6 +114,20 @@ impl TempsPlugin for InsightsPlugin {
                 profile,
             )));
             context.register_service(Arc::new(ErrorImpactService::new(db.clone(), goals.clone())));
+            // Experiments (ADR-126 D7): ingest offers exposures to the
+            // recorder, one writer drains its bounded queue.
+            let (recorder, exposures) = ExposureRecorder::new();
+            let recorder = Arc::new(recorder);
+            tokio::spawn(run_writer(db.clone(), exposures));
+            context.register_service(recorder.clone());
+            context.register_service(Arc::new(ExperimentService::new(
+                db.clone(),
+                context.require_service::<temps_flags::FlagService>(),
+                goals.clone(),
+                context.require_service::<FunnelService>(),
+                recorder,
+                profile,
+            )));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -125,6 +142,17 @@ impl TempsPlugin for InsightsPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             spawn_deletion_worker(context.require_service::<PersonDeletionService>());
+            let experiments = context.require_service::<ExperimentService>();
+            let recorder = context.require_service::<ExposureRecorder>();
+            context
+                .require_service::<AnalyticsEventsService>()
+                .set_exposure_sink(recorder);
+            experiments.refresh_running_now().await;
+            spawn_safety_checker(Arc::new(SafetyChecker::new(
+                experiments,
+                context.require_service::<dyn temps_core::notifications::NotificationService>(),
+                context.require_service::<dyn AuditLogger>(),
+            )));
             Ok(())
         })
     }
@@ -137,6 +165,7 @@ impl TempsPlugin for InsightsPlugin {
             impact: context.require_service::<ImpactService>(),
             drop_off: context.require_service::<DropOffService>(),
             error_impact: context.require_service::<ErrorImpactService>(),
+            experiments: context.require_service::<ExperimentService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

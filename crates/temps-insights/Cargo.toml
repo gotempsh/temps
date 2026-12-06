@@ -20,6 +20,8 @@ temps-analytics-funnels = { path = "../temps-analytics-funnels" }
 # Impact (ADR-126 D4): request error rate and p95, and the events read trait
 temps-analytics = { path = "../temps-analytics" }
 temps-analytics-events = { path = "../temps-analytics-events" }
+# Experiments (ADR-126 D7): start, stop and serve the control through flags
+temps-flags = { path = "../temps-flags" }
 
 # Web framework
 axum.workspace = true
@@ -49,6 +51,8 @@ base64.workspace = true
 
 # The analytics series behind alert rules is a trait object
 async-trait.workspace = true
+# Running experiments, read by the exposure hot path without a lock
+arc-swap.workspace = true
 
 # Background workers
 tokio = { workspace = true, features = ["sync", "time", "rt"] }

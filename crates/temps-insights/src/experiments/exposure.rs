@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Recording experiment exposures from event ingest (ADR-126 D7).
+//!
+//! Load and bounds: [`ExposureRecorder::offer`] runs for every ingested
+//! `flag_exposure` event. It reads the running experiments from an
+//! `ArcSwap` (no lock), ignores an exposure no running experiment wants
+//! without allocating, and otherwise `try_send`s one row into a channel of
+//! [`CHANNEL_CAPACITY`] entries (about 1 MB at most). A full channel drops
+//! the exposure and counts it in [`ExposureRecorder::dropped`]; that count
+//! is reported in every experiment's results, so low exposure counts are
+//! visible. One writer drains the channel in batches of at most
+//! [`BATCH_SIZE`] or every [`BATCH_MAX_AGE`], inserting first exposures per
+//! visitor with `ON CONFLICT DO NOTHING`: a visitor keeps the variant they
+//! saw first.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use chrono::{DateTime, Utc};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use temps_core::flag_exposure::{FlagExposure, FlagExposureSink};
+use tokio::sync::mpsc;
+use tracing::{debug, error, warn};
+
+use crate::common::{statement, Binds};
+
+pub const CHANNEL_CAPACITY: usize = 10_000;
+pub const BATCH_SIZE: usize = 500;
+pub const BATCH_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// What the hot path needs about one running experiment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningExperiment {
+    pub experiment_id: i32,
+    pub variants: Vec<String>,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Running experiments by project, then by flag key.
+pub type RunningIndex = HashMap<i32, HashMap<String, RunningExperiment>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExposureRow {
+    pub experiment_id: i32,
+    pub visitor_id: i32,
+    pub variant: String,
+    pub at: DateTime<Utc>,
+}
+
+pub struct ExposureRecorder {
+    running: ArcSwap<RunningIndex>,
+    sender: mpsc::Sender<ExposureRow>,
+    accepted: AtomicU64,
+    dropped: AtomicU64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct RunningRow {
+    experiment_id: i32,
+    project_id: i32,
+    flag_key: String,
+    variants: Vec<String>,
+    started_at: DateTime<Utc>,
+}
+
+impl ExposureRecorder {
+    /// A recorder and the receiving end its writer drains.
+    pub fn new() -> (Self, mpsc::Receiver<ExposureRow>) {
+        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        (
+            Self {
+                running: ArcSwap::from_pointee(RunningIndex::new()),
+                sender,
+                accepted: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+            },
+            receiver,
+        )
+    }
+
+    /// Exposures queued since the process started.
+    pub fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::Relaxed)
+    }
+
+    /// Exposures dropped on a full queue since the process started.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn replace(&self, index: RunningIndex) {
+        self.running.store(Arc::new(index));
+    }
+
+    /// Reload the running experiments. Called after every experiment write
+    /// and on every safety-check tick, so a missed refresh heals in minutes.
+    pub async fn refresh(&self, db: &DatabaseConnection) -> Result<usize, DbErr> {
+        let rows = RunningRow::find_by_statement(statement(
+            "SELECT x.id AS experiment_id, x.project_id, f.key AS flag_key, x.variants, \
+                    x.started_at \
+             FROM experiments x JOIN feature_flags f ON f.id = x.flag_id \
+             WHERE x.status = 'running' AND x.started_at IS NOT NULL",
+            Binds::default(),
+        ))
+        .all(db)
+        .await?;
+        let count = rows.len();
+        let mut index = RunningIndex::new();
+        for row in rows {
+            index.entry(row.project_id).or_default().insert(
+                row.flag_key,
+                RunningExperiment {
+                    experiment_id: row.experiment_id,
+                    variants: row.variants,
+                    started_at: row.started_at,
+                },
+            );
+        }
+        self.replace(index);
+        debug!(running = count, "Refreshed running experiments");
+        Ok(count)
+    }
+}
+
+impl FlagExposureSink for ExposureRecorder {
+    fn offer(&self, exposure: FlagExposure<'_>) {
+        let index = self.running.load();
+        let Some(experiment) = index
+            .get(&exposure.project_id)
+            .and_then(|flags| flags.get(exposure.flag_key))
+        else {
+            return;
+        };
+        if exposure.at < experiment.started_at
+            || !experiment.variants.iter().any(|v| v == exposure.variant)
+        {
+            return;
+        }
+        let row = ExposureRow {
+            experiment_id: experiment.experiment_id,
+            visitor_id: exposure.visitor_id,
+            variant: exposure.variant.to_string(),
+            at: exposure.at,
+        };
+        match self.sender.try_send(row) {
+            Ok(()) => {
+                self.accepted.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                // One line per thousand drops, not one per drop.
+                if dropped % 1_000 == 1 {
+                    warn!(
+                        dropped,
+                        capacity = CHANNEL_CAPACITY,
+                        "Experiment exposure queue full; dropping exposures"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Insert a batch, keeping each visitor's earliest exposure. Rows for an
+/// experiment no longer running or a visitor since deleted are skipped.
+pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Result<u64, DbErr> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let mut b = Binds::default();
+    let ids = b.push(batch.iter().map(|r| r.experiment_id).collect::<Vec<_>>());
+    let visitors = b.push(batch.iter().map(|r| r.visitor_id).collect::<Vec<_>>());
+    let variants = b.push(batch.iter().map(|r| r.variant.clone()).collect::<Vec<_>>());
+    let at = b.push(batch.iter().map(|r| r.at).collect::<Vec<_>>());
+    let result = db
+        .execute(statement(
+            format!(
+                "INSERT INTO experiment_exposures (experiment_id, visitor_id, variant, exposed_at) \
+                 SELECT u.experiment_id, u.visitor_id, u.variant, u.exposed_at \
+                 FROM unnest({ids}::int[], {visitors}::int[], {variants}::text[], {at}::timestamptz[]) \
+                      AS u(experiment_id, visitor_id, variant, exposed_at) \
+                 JOIN experiments x ON x.id = u.experiment_id AND x.status = 'running' \
+                 JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
+                 ORDER BY u.exposed_at \
+                 ON CONFLICT (experiment_id, visitor_id) DO NOTHING"
+            ),
+            b,
+        ))
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Drain `receiver` into the database until every sender is gone.
+pub async fn run_writer(db: Arc<DatabaseConnection>, mut receiver: mpsc::Receiver<ExposureRow>) {
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    while let Some(first) = receiver.recv().await {
+        batch.push(first);
+        let deadline = tokio::time::Instant::now() + BATCH_MAX_AGE;
+        while batch.len() < BATCH_SIZE {
+            match tokio::time::timeout_at(deadline, receiver.recv()).await {
+                Ok(Some(row)) => batch.push(row),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        match write_batch(db.as_ref(), &batch).await {
+            Ok(inserted) => debug!(
+                received = batch.len(),
+                inserted, "Wrote experiment exposures"
+            ),
+            Err(e) => error!(
+                rows = batch.len(),
+                error = %e,
+                "Failed to write experiment exposures; this batch is lost"
+            ),
+        }
+        batch.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exposure<'a>(project_id: i32, flag_key: &'a str, variant: &'a str) -> FlagExposure<'a> {
+        FlagExposure {
+            project_id,
+            visitor_id: 7,
+            flag_key,
+            variant,
+            at: Utc::now(),
+        }
+    }
+
+    fn running(recorder: &ExposureRecorder) {
+        recorder.replace(RunningIndex::from([(
+            1,
+            HashMap::from([(
+                "checkout".to_string(),
+                RunningExperiment {
+                    experiment_id: 9,
+                    variants: vec!["control".into(), "test".into()],
+                    started_at: Utc::now() - chrono::Duration::hours(1),
+                },
+            )]),
+        )]));
+    }
+
+    #[test]
+    fn only_a_running_experiments_declared_variants_are_queued() {
+        let (recorder, mut receiver) = ExposureRecorder::new();
+        running(&recorder);
+        recorder.offer(exposure(1, "checkout", "test"));
+        recorder.offer(exposure(1, "checkout", "unknown"));
+        recorder.offer(exposure(1, "other-flag", "test"));
+        recorder.offer(exposure(2, "checkout", "test"));
+        recorder.offer(FlagExposure {
+            at: Utc::now() - chrono::Duration::days(1),
+            ..exposure(1, "checkout", "control")
+        });
+        let row = receiver.try_recv().expect("one row");
+        assert_eq!((row.experiment_id, row.visitor_id), (9, 7));
+        assert_eq!(row.variant, "test");
+        assert!(receiver.try_recv().is_err());
+        assert_eq!((recorder.accepted(), recorder.dropped()), (1, 0));
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_instead_of_blocking() {
+        let (recorder, _receiver) = ExposureRecorder::new();
+        running(&recorder);
+        for _ in 0..CHANNEL_CAPACITY + 25 {
+            recorder.offer(exposure(1, "checkout", "control"));
+        }
+        assert_eq!(recorder.accepted(), CHANNEL_CAPACITY as u64);
+        assert_eq!(recorder.dropped(), 25);
+    }
+}

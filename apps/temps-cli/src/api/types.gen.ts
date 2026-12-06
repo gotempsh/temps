@@ -9446,6 +9446,42 @@ export type CreateErrorSavedSearchRequest = {
     shared?: boolean;
 };
 
+export type CreateExperimentRequest = {
+    /**
+     * The variant the others are compared with.
+     */
+    control_variant: string;
+    /**
+     * Share of subjects whose exposure is recorded while it runs, `(0, 1]`.
+     * Default 1.
+     */
+    exposure_sample_rate?: number | null;
+    /**
+     * The flag whose variants are compared. It must declare the variants.
+     */
+    flag_key: string;
+    hypothesis?: string | null;
+    name: string;
+    /**
+     * How long it runs once started, 1 to 90 days. Default 14.
+     */
+    planned_days?: number | null;
+    primary_funnel_id?: number | null;
+    /**
+     * The primary metric: a conversion goal, or else a funnel completed.
+     * Exactly one of the two.
+     */
+    primary_goal_id?: number | null;
+    /**
+     * Up to five more goals reported alongside.
+     */
+    secondary_goal_ids?: Array<number> | null;
+    /**
+     * Variant keys compared (2 to 10). Default: every variant of the flag.
+     */
+    variants?: Array<string> | null;
+};
+
 export type CreateExternalServiceRequest = {
     /**
      * Cluster member specifications for topology "cluster". Optional: when
@@ -17251,6 +17287,106 @@ export type ExecuteOperationRequest = {
     operation: string;
 };
 
+export type ExperimentListResponse = {
+    items: Array<ExperimentResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+export type ExperimentResponse = {
+    control_variant: string;
+    created_at: string;
+    ends_at?: string | null;
+    exposure_sample_rate: number;
+    flag_id: number;
+    flag_key: string;
+    hypothesis?: string | null;
+    id: number;
+    name: string;
+    planned_days: number;
+    /**
+     * The flag's rate before the experiment raised it; restored when it
+     * ends.
+     */
+    previous_exposure_sample_rate?: number | null;
+    primary_funnel_id?: number | null;
+    primary_goal_id?: number | null;
+    project_id: number;
+    /**
+     * Rules a stop replaced to serve the control, per environment.
+     */
+    replaced_rules: Array<ReplacedEnvironment>;
+    /**
+     * Where the results are.
+     */
+    results_path: string;
+    secondary_goal_ids: Array<number>;
+    started_at?: string | null;
+    status: ExperimentStatus;
+    stop_reason?: string | null;
+    stopped_at?: string | null;
+    updated_at: string;
+    variants: Array<string>;
+};
+
+export type ExperimentResultsResponse = {
+    experiment_id: number;
+    /**
+     * Visitors with a recorded exposure, all variants.
+     */
+    exposed_total: number;
+    /**
+     * Exposures this server dropped because the recording queue was full,
+     * for every experiment since it started. Non-zero means exposure counts
+     * are low.
+     */
+    exposures_dropped: number;
+    /**
+     * The answer in plain sentences, most important first.
+     */
+    findings: Array<string>;
+    metrics: Array<MetricResult>;
+    safety: Array<SafetyCheck>;
+    status: ExperimentStatus;
+    unavailable: Array<UnavailableSection>;
+    window_end: string;
+    window_start?: string | null;
+};
+
+export type ExperimentSafetySettings = {
+    /**
+     * Stop a running experiment automatically on a breach and serve the
+     * control. When false a breach is only notified.
+     */
+    auto_stop: boolean;
+    /**
+     * True when the project never saved settings and these are defaults.
+     */
+    is_default: boolean;
+    /**
+     * Largest acceptable rise of a variant's error rate over control,
+     * absolute (`0.02` is two percentage points).
+     */
+    max_error_rate_increase: number;
+    /**
+     * Largest acceptable rise of a variant's p95 latency over control,
+     * relative (`0.25` is 25% slower).
+     */
+    max_p95_latency_increase: number;
+    /**
+     * Exposed visitors each side needs before a breach is called.
+     */
+    min_exposed_per_variant: number;
+    project_id: number;
+    updated_at?: string | null;
+};
+
+/**
+ * Where an experiment is in its life.
+ */
+export type ExperimentStatus = 'draft' | 'running' | 'stopped' | 'completed';
+
 export type ExpirationRule = {
     field: ResponseField;
     warning_days: Array<number>;
@@ -22138,7 +22274,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety';
 
 export type InsightsResponse = {
     count: number;
@@ -24434,6 +24570,27 @@ export type MetricDataPoint = {
      * Every bucket of a window up to 7 days is present.
      */
     value?: number | null;
+};
+
+export type MetricResult = {
+    /**
+     * Every variant has at least 100 exposed visitors and 10 conversions.
+     */
+    enough_data: boolean;
+    funnel_id?: number | null;
+    goal_id?: number | null;
+    /**
+     * `goal` or `funnel`.
+     */
+    kind: string;
+    /**
+     * The variant most likely best, once there is enough data and it is at
+     * least 95% likely.
+     */
+    leader?: string | null;
+    name: string;
+    primary: boolean;
+    variants: Array<VariantResult>;
 };
 
 /**
@@ -33330,6 +33487,22 @@ export type ReplaceOwnershipRulesRequest = {
 };
 
 /**
+ * What an automatic or requested stop replaced in one environment.
+ */
+export type ReplacedEnvironment = {
+    environment_id: number;
+    /**
+     * The rules the environment had.
+     */
+    rules: Array<FlagRule>;
+    /**
+     * The environment's value override before, as JSON text; `None` when
+     * it inherited the flag's default.
+     */
+    value_json?: string | null;
+};
+
+/**
  * Deliberately, explicitly move where a service's continuous archiving
  * process (Postgres/Timescale WAL-G, MariaDB's binlog shipper) points. See
  * `ExternalServiceManager::repoint_continuous_archive_source` for why this is a
@@ -34866,6 +35039,32 @@ export type S3SourceResponse = {
      * What a worker node receives from this source (ADR-102).
      */
     worker_credentials: WorkerCredentialsPolicy;
+};
+
+/**
+ * One safety check of one treatment variant against control.
+ */
+export type SafetyCheck = {
+    /**
+     * The variant is worse than control by more than the threshold.
+     */
+    breached: boolean;
+    /**
+     * `error_rate` or `p95_latency`.
+     */
+    check: string;
+    control_value?: number | null;
+    detail: string;
+    /**
+     * Both sides have the project's minimum of exposed visitors.
+     */
+    enough_data: boolean;
+    /**
+     * The project's threshold for this check.
+     */
+    threshold: number;
+    variant: string;
+    variant_value?: number | null;
 };
 
 /**
@@ -39887,6 +40086,19 @@ export type StepUpResponse = {
     expires_at: string;
 };
 
+export type StopExperimentRequest = {
+    /**
+     * Why it is stopped, kept on the experiment and in the audit log.
+     */
+    reason: string;
+    /**
+     * Also make the flag serve the control variant in every environment
+     * (its rules are replaced by none and kept on the experiment). Default
+     * false: the flag keeps serving what it serves.
+     */
+    serve_control?: boolean;
+};
+
 export type StopSequence = string | Array<string>;
 
 /**
@@ -43288,6 +43500,41 @@ export type UpdateErrorSavedSearchRequest = {
     shared?: boolean | null;
 };
 
+/**
+ * Changes to a draft. Absent fields stay; setting one primary metric clears
+ * the other.
+ */
+export type UpdateExperimentRequest = {
+    control_variant?: string | null;
+    exposure_sample_rate?: number | null;
+    /**
+     * An empty string clears it.
+     */
+    hypothesis?: string | null;
+    name?: string | null;
+    planned_days?: number | null;
+    primary_funnel_id?: number | null;
+    primary_goal_id?: number | null;
+    secondary_goal_ids?: Array<number> | null;
+    variants?: Array<string> | null;
+};
+
+export type UpdateExperimentSafetySettingsRequest = {
+    auto_stop?: boolean | null;
+    /**
+     * 0 to 1.
+     */
+    max_error_rate_increase?: number | null;
+    /**
+     * 0 or more.
+     */
+    max_p95_latency_increase?: number | null;
+    /**
+     * 10 or more.
+     */
+    min_exposed_per_variant?: number | null;
+};
+
 export type UpdateExternalServiceRequest = {
     /**
      * Docker image to use for the service (e.g., "gotempsh/postgres-walg:18-bookworm", "timescale/timescaledb-ha:pg18")
@@ -44988,6 +45235,37 @@ export type VariableHistoryList = {
     page: number;
     page_size: number;
     total: number;
+};
+
+/**
+ * One variant on one metric.
+ */
+export type VariantResult = {
+    conversion_rate?: number | null;
+    /**
+     * Of those, visitors who converted after their exposure.
+     */
+    converted: number;
+    /**
+     * Visitors whose first exposure was to this variant.
+     */
+    exposed: number;
+    is_control: boolean;
+    /**
+     * `(rate - control rate) / control rate`.
+     */
+    lift_vs_control?: number | null;
+    /**
+     * Probability that this variant has the highest true rate, under a
+     * Beta(1, 1) prior.
+     */
+    probability_best: number;
+    /**
+     * 95% Wilson interval of the rate.
+     */
+    rate_lower?: number | null;
+    rate_upper?: number | null;
+    variant: string;
 };
 
 /**
@@ -96513,6 +96791,476 @@ export type GetUniqueEventsResponses = {
 };
 
 export type GetUniqueEventsResponse = GetUniqueEventsResponses[keyof GetUniqueEventsResponses];
+
+export type GetExperimentSafetySettingsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiment-safety-settings';
+};
+
+export type GetExperimentSafetySettingsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentSafetySettingsResponses = {
+    /**
+     * The settings
+     */
+    200: ExperimentSafetySettings;
+};
+
+export type GetExperimentSafetySettingsResponse = GetExperimentSafetySettingsResponses[keyof GetExperimentSafetySettingsResponses];
+
+export type UpdateExperimentSafetySettingsData = {
+    body: UpdateExperimentSafetySettingsRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiment-safety-settings';
+};
+
+export type UpdateExperimentSafetySettingsErrors = {
+    /**
+     * A threshold out of range; the detail names it
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateExperimentSafetySettingsResponses = {
+    /**
+     * The saved settings
+     */
+    200: ExperimentSafetySettings;
+};
+
+export type UpdateExperimentSafetySettingsResponse = UpdateExperimentSafetySettingsResponses[keyof UpdateExperimentSafetySettingsResponses];
+
+export type ListExperimentsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only experiments in this state.
+         */
+        status?: ExperimentStatus;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/experiments';
+};
+
+export type ListExperimentsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListExperimentsResponses = {
+    /**
+     * A page of experiments
+     */
+    200: ExperimentListResponse;
+};
+
+export type ListExperimentsResponse = ListExperimentsResponses[keyof ListExperimentsResponses];
+
+export type CreateExperimentData = {
+    body: CreateExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments';
+};
+
+export type CreateExperimentErrors = {
+    /**
+     * Invalid definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Flag, goal or funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * The flag is archived
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateExperimentResponses = {
+    /**
+     * The draft
+     */
+    201: ExperimentResponse;
+};
+
+export type CreateExperimentResponse = CreateExperimentResponses[keyof CreateExperimentResponses];
+
+export type DeleteExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type DeleteExperimentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:delete)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is running; stop it first
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteExperimentResponses = {
+    /**
+     * The deleted experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type DeleteExperimentResponse = DeleteExperimentResponses[keyof DeleteExperimentResponses];
+
+export type GetExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type GetExperimentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentResponses = {
+    /**
+     * The experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type GetExperimentResponse = GetExperimentResponses[keyof GetExperimentResponses];
+
+export type UpdateExperimentData = {
+    body: UpdateExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type UpdateExperimentErrors = {
+    /**
+     * Invalid definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment, goal or funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is not a draft
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateExperimentResponses = {
+    /**
+     * The updated draft
+     */
+    200: ExperimentResponse;
+};
+
+export type UpdateExperimentResponse = UpdateExperimentResponses[keyof UpdateExperimentResponses];
+
+export type GetExperimentResultsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/results';
+};
+
+export type GetExperimentResultsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentResultsResponses = {
+    /**
+     * Results and safety checks
+     */
+    200: ExperimentResultsResponse;
+};
+
+export type GetExperimentResultsResponse = GetExperimentResultsResponses[keyof GetExperimentResultsResponses];
+
+export type StartExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/start';
+};
+
+export type StartExperimentErrors = {
+    /**
+     * The definition no longer holds (a variant, goal or funnel was removed)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Not a draft, or the flag already runs an experiment
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartExperimentResponses = {
+    /**
+     * The running experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type StartExperimentResponse = StartExperimentResponses[keyof StartExperimentResponses];
+
+export type StopExperimentData = {
+    body: StopExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/stop';
+};
+
+export type StopExperimentErrors = {
+    /**
+     * Missing reason, or the control variant is no longer declared
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Not running, or the flag changed while its rules were replaced
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StopExperimentResponses = {
+    /**
+     * The stopped experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type StopExperimentResponse = StopExperimentResponses[keyof StopExperimentResponses];
 
 export type ListRemoteExternalImagesData = {
     body?: never;

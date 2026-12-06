@@ -15,6 +15,7 @@ pub mod capabilities;
 pub mod common;
 pub mod error;
 pub mod errors;
+pub mod experiments;
 pub mod funnels;
 pub mod handlers;
 pub mod impact;

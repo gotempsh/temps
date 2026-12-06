@@ -19648,6 +19648,88 @@
         ],
         "type": "object"
       },
+      "CreateExperimentRequest": {
+        "properties": {
+          "control_variant": {
+            "description": "The variant the others are compared with.",
+            "example": "control",
+            "type": "string"
+          },
+          "exposure_sample_rate": {
+            "description": "Share of subjects whose exposure is recorded while it runs, `(0, 1]`.\nDefault 1.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "flag_key": {
+            "description": "The flag whose variants are compared. It must declare the variants.",
+            "example": "checkout-button",
+            "type": "string"
+          },
+          "hypothesis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "example": "New checkout button",
+            "type": "string"
+          },
+          "planned_days": {
+            "description": "How long it runs once started, 1 to 90 days. Default 14.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary_funnel_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary_goal_id": {
+            "description": "The primary metric: a conversion goal, or else a funnel completed.\nExactly one of the two.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secondary_goal_ids": {
+            "description": "Up to five more goals reported alongside.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "variants": {
+            "description": "Variant keys compared (2 to 10). Default: every variant of the flag.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "flag_key",
+          "control_variant"
+        ],
+        "type": "object"
+      },
       "CreateExternalServiceRequest": {
         "properties": {
           "members": {
@@ -36358,6 +36440,306 @@
         ],
         "type": "object"
       },
+      "ExperimentListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ExperimentResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "ExperimentResponse": {
+        "properties": {
+          "control_variant": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ends_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exposure_sample_rate": {
+            "format": "double",
+            "type": "number"
+          },
+          "flag_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "flag_key": {
+            "type": "string"
+          },
+          "hypothesis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "planned_days": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "previous_exposure_sample_rate": {
+            "description": "The flag's rate before the experiment raised it; restored when it\nends.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "primary_funnel_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary_goal_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "replaced_rules": {
+            "description": "Rules a stop replaced to serve the control, per environment.",
+            "items": {
+              "$ref": "#/components/schemas/ReplacedEnvironment"
+            },
+            "type": "array"
+          },
+          "results_path": {
+            "description": "Where the results are.",
+            "type": "string"
+          },
+          "secondary_goal_ids": {
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExperimentStatus"
+          },
+          "stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stopped_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "variants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "flag_id",
+          "flag_key",
+          "name",
+          "status",
+          "control_variant",
+          "variants",
+          "secondary_goal_ids",
+          "exposure_sample_rate",
+          "planned_days",
+          "replaced_rules",
+          "created_at",
+          "updated_at",
+          "results_path"
+        ],
+        "type": "object"
+      },
+      "ExperimentResultsResponse": {
+        "properties": {
+          "experiment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "exposed_total": {
+            "description": "Visitors with a recorded exposure, all variants.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "exposures_dropped": {
+            "description": "Exposures this server dropped because the recording queue was full,\nfor every experiment since it started. Non-zero means exposure counts\nare low.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "The answer in plain sentences, most important first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/MetricResult"
+            },
+            "type": "array"
+          },
+          "safety": {
+            "items": {
+              "$ref": "#/components/schemas/SafetyCheck"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExperimentStatus"
+          },
+          "unavailable": {
+            "items": {
+              "$ref": "#/components/schemas/UnavailableSection"
+            },
+            "type": "array"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "experiment_id",
+          "status",
+          "window_end",
+          "exposed_total",
+          "exposures_dropped",
+          "metrics",
+          "safety",
+          "unavailable",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "ExperimentSafetySettings": {
+        "properties": {
+          "auto_stop": {
+            "description": "Stop a running experiment automatically on a breach and serve the\ncontrol. When false a breach is only notified.",
+            "type": "boolean"
+          },
+          "is_default": {
+            "description": "True when the project never saved settings and these are defaults.",
+            "type": "boolean"
+          },
+          "max_error_rate_increase": {
+            "description": "Largest acceptable rise of a variant's error rate over control,\nabsolute (`0.02` is two percentage points).",
+            "format": "double",
+            "type": "number"
+          },
+          "max_p95_latency_increase": {
+            "description": "Largest acceptable rise of a variant's p95 latency over control,\nrelative (`0.25` is 25% slower).",
+            "format": "double",
+            "type": "number"
+          },
+          "min_exposed_per_variant": {
+            "description": "Exposed visitors each side needs before a breach is called.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "auto_stop",
+          "max_error_rate_increase",
+          "max_p95_latency_increase",
+          "min_exposed_per_variant",
+          "is_default"
+        ],
+        "type": "object"
+      },
+      "ExperimentStatus": {
+        "description": "Where an experiment is in its life.",
+        "enum": [
+          "draft",
+          "running",
+          "stopped",
+          "completed"
+        ],
+        "type": "string"
+      },
       "ExpirationRule": {
         "properties": {
           "field": {
@@ -46707,7 +47089,9 @@
           "funnel_drop_off_latency",
           "error_impact",
           "error_revenue_impact",
-          "page_speed_conversion"
+          "page_speed_conversion",
+          "experiments",
+          "experiment_latency_safety"
         ],
         "type": "string"
       },
@@ -52132,6 +52516,59 @@
         },
         "required": [
           "time"
+        ],
+        "type": "object"
+      },
+      "MetricResult": {
+        "properties": {
+          "enough_data": {
+            "description": "Every variant has at least 100 exposed visitors and 10 conversions.",
+            "type": "boolean"
+          },
+          "funnel_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "goal_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`goal` or `funnel`.",
+            "type": "string"
+          },
+          "leader": {
+            "description": "The variant most likely best, once there is enough data and it is at\nleast 95% likely.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "primary": {
+            "type": "boolean"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/VariantResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "primary",
+          "variants",
+          "enough_data"
         ],
         "type": "object"
       },
@@ -70646,6 +71083,34 @@
         ],
         "type": "object"
       },
+      "ReplacedEnvironment": {
+        "description": "What an automatic or requested stop replaced in one environment.",
+        "properties": {
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "rules": {
+            "description": "The rules the environment had.",
+            "items": {
+              "$ref": "#/components/schemas/FlagRule"
+            },
+            "type": "array"
+          },
+          "value_json": {
+            "description": "The environment's value override before, as JSON text; `None` when\nit inherited the flag's default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "environment_id",
+          "rules"
+        ],
+        "type": "object"
+      },
       "RepointContinuousArchiveSourceRequest": {
         "description": "Deliberately, explicitly move where a service's continuous archiving\nprocess (Postgres/Timescale WAL-G, MariaDB's binlog shipper) points. See\n`ExternalServiceManager::repoint_continuous_archive_source` for why this is a\ndedicated, guarded operation rather than something a schedule change\ndoes implicitly.",
         "properties": {
@@ -74390,6 +74855,57 @@
           "worker_credentials",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "SafetyCheck": {
+        "description": "One safety check of one treatment variant against control.",
+        "properties": {
+          "breached": {
+            "description": "The variant is worse than control by more than the threshold.",
+            "type": "boolean"
+          },
+          "check": {
+            "description": "`error_rate` or `p95_latency`.",
+            "type": "string"
+          },
+          "control_value": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "enough_data": {
+            "description": "Both sides have the project's minimum of exposed visitors.",
+            "type": "boolean"
+          },
+          "threshold": {
+            "description": "The project's threshold for this check.",
+            "format": "double",
+            "type": "number"
+          },
+          "variant": {
+            "type": "string"
+          },
+          "variant_value": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "check",
+          "variant",
+          "threshold",
+          "enough_data",
+          "breached",
+          "detail"
         ],
         "type": "object"
       },
@@ -85044,6 +85560,23 @@
         ],
         "type": "object"
       },
+      "StopExperimentRequest": {
+        "properties": {
+          "reason": {
+            "description": "Why it is stopped, kept on the experiment and in the audit log.",
+            "example": "The new layout broke checkout on Safari",
+            "type": "string"
+          },
+          "serve_control": {
+            "description": "Also make the flag serve the control variant in every environment\n(its rules are replaced by none and kept on the experiment). Default\nfalse: the flag keeps serving what it serves.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
       "StopSequence": {
         "oneOf": [
           {
@@ -92147,6 +92680,113 @@
         },
         "type": "object"
       },
+      "UpdateExperimentRequest": {
+        "description": "Changes to a draft. Absent fields stay; setting one primary metric clears\nthe other.",
+        "properties": {
+          "control_variant": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exposure_sample_rate": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "hypothesis": {
+            "description": "An empty string clears it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_days": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary_funnel_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary_goal_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "secondary_goal_ids": {
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "variants": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateExperimentSafetySettingsRequest": {
+        "properties": {
+          "auto_stop": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_error_rate_increase": {
+            "description": "0 to 1.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_p95_latency_increase": {
+            "description": "0 or more.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min_exposed_per_variant": {
+            "description": "10 or more.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateExternalServiceRequest": {
         "properties": {
           "docker_image": {
@@ -95802,6 +96442,70 @@
           "total",
           "page",
           "page_size"
+        ],
+        "type": "object"
+      },
+      "VariantResult": {
+        "description": "One variant on one metric.",
+        "properties": {
+          "conversion_rate": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "converted": {
+            "description": "Of those, visitors who converted after their exposure.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "exposed": {
+            "description": "Visitors whose first exposure was to this variant.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "is_control": {
+            "type": "boolean"
+          },
+          "lift_vs_control": {
+            "description": "`(rate - control rate) / control rate`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "probability_best": {
+            "description": "Probability that this variant has the highest true rate, under a\nBeta(1, 1) prior.",
+            "format": "double",
+            "type": "number"
+          },
+          "rate_lower": {
+            "description": "95% Wilson interval of the rate.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "rate_upper": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "variant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "variant",
+          "is_control",
+          "exposed",
+          "converted",
+          "probability_best"
         ],
         "type": "object"
       },
@@ -182129,6 +182833,665 @@
         ]
       }
     },
+    "/projects/{project_id}/experiment-safety-settings": {
+      "get": {
+        "description": "Whether a breach stops an experiment automatically and the thresholds;\nthe defaults (`is_default`) until saved. Example:\n`GET /projects/12/experiment-safety-settings`.",
+        "operationId": "get_experiment_safety_settings",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentSafetySettings"
+                }
+              }
+            },
+            "description": "The settings"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "How are this project's experiments kept safe?",
+        "tags": [
+          "Experiments"
+        ]
+      },
+      "put": {
+        "description": "With `auto_stop` a breach stops the experiment and serves the control\neverywhere; without it a breach is only notified. Absent fields stay.\nExample body: `{\"auto_stop\": true, \"max_error_rate_increase\": 0.01}`.",
+        "operationId": "update_experiment_safety_settings",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateExperimentSafetySettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentSafetySettings"
+                }
+              }
+            },
+            "description": "The saved settings"
+          },
+          "400": {
+            "description": "A threshold out of range; the detail names it"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change how experiments are kept safe.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
+    "/projects/{project_id}/experiments": {
+      "get": {
+        "description": "Newest first, optionally only one state. Example:\n`GET /projects/12/experiments?status=running`.",
+        "operationId": "list_experiments",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only experiments in this state.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ExperimentStatus"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1 to 100. Default 20.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentListResponse"
+                }
+              }
+            },
+            "description": "A page of experiments"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Which experiments does this project have?",
+        "tags": [
+          "Experiments"
+        ]
+      },
+      "post": {
+        "description": "Created as a draft; nothing is recorded until it is started. The flag\nmust declare the variants. Exactly one primary metric: a goal or a\nfunnel. Example body: `{\"name\": \"New checkout button\", \"flag_key\":\n\"checkout-button\", \"control_variant\": \"control\", \"primary_goal_id\": 3}`.",
+        "operationId": "create_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExperimentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The draft"
+          },
+          "400": {
+            "description": "Invalid definition; the detail names the field"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Flag, goal or funnel not found in the project"
+          },
+          "409": {
+            "description": "The flag is archived"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Define an experiment on a flag's variants.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
+    "/projects/{project_id}/experiments/{experiment_id}": {
+      "delete": {
+        "description": "The flag is not touched. Example: `DELETE /projects/12/experiments/5`.",
+        "operationId": "delete_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The deleted experiment"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:delete)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "409": {
+            "description": "The experiment is running; stop it first"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete an experiment that is not running, with its exposures.",
+        "tags": [
+          "Experiments"
+        ]
+      },
+      "get": {
+        "description": "Example: `GET /projects/12/experiments/5`.",
+        "operationId": "get_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The experiment"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One experiment, its definition and state.",
+        "tags": [
+          "Experiments"
+        ]
+      },
+      "patch": {
+        "description": "Absent fields stay; setting one primary metric clears the other. Only a\ndraft can change. Example body: `{\"secondary_goal_ids\": [4, 7]}`.",
+        "operationId": "update_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateExperimentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The updated draft"
+          },
+          "400": {
+            "description": "Invalid definition; the detail names the field"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Experiment, goal or funnel not found in the project"
+          },
+          "409": {
+            "description": "The experiment is not a draft"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a draft experiment.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
+    "/projects/{project_id}/experiments/{experiment_id}/results": {
+      "get": {
+        "description": "Per metric and variant: exposed visitors, conversions after exposure,\nthe rate with a 95% Wilson interval, lift over control and the\nprobability of being best (Beta(1, 1) prior). Safety checks compare each\nvariant's error rate and p95 latency with control against the project's\nthresholds. `findings` says it in sentences. Example:\n`GET /projects/12/experiments/5/results`.",
+        "operationId": "get_experiment_results",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResultsResponse"
+                }
+              }
+            },
+            "description": "Results and safety checks"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Which variant is winning, and is any of them unsafe?",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
+    "/projects/{project_id}/experiments/{experiment_id}/start": {
+      "post": {
+        "description": "Raises the flag's exposure sample rate to the experiment's (the previous\nrate is restored when it ends) and records the first variant each\nvisitor sees from now on, for `planned_days`. A flag runs one experiment\nat a time. Example: `POST /projects/12/experiments/5/start`.",
+        "operationId": "start_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The running experiment"
+          },
+          "400": {
+            "description": "The definition no longer holds (a variant, goal or funnel was removed)"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "409": {
+            "description": "Not a draft, or the flag already runs an experiment"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Start a draft experiment.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
+    "/projects/{project_id}/experiments/{experiment_id}/stop": {
+      "post": {
+        "description": "Restores the flag's exposure sample rate. With `serve_control` the flag\nalso serves the control variant in every environment, and the rules it\nreplaced are kept on the experiment. Example body: `{\"reason\": \"Checkout\nerrors on Safari\", \"serve_control\": true}`.",
+        "operationId": "stop_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopExperimentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExperimentResponse"
+                }
+              }
+            },
+            "description": "The stopped experiment"
+          },
+          "400": {
+            "description": "Missing reason, or the control variant is no longer declared"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "409": {
+            "description": "Not running, or the flag changed while its rules were replaced"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Stop a running experiment early.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
     "/projects/{project_id}/external-images": {
       "get": {
         "operationId": "list_remote_external_images",
@@ -212619,6 +213982,10 @@
     {
       "description": "People behind visitors: search, profile, timeline, unlink and deletion",
       "name": "Persons"
+    },
+    {
+      "description": "A/B tests on flag variants, with results and safety checks that can stop them",
+      "name": "Experiments"
     },
     {
       "description": "Crash autofix incidents run as workspace chats",

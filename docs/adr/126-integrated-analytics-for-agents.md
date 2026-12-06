@@ -236,6 +236,22 @@ bounded query per rule per tick, never on ingest.
   they can be restored), marks the experiment `stopped` with the reason,
   writes an audit entry and sends a notification through the configured
   channels. With automatic stop off it only notifies.
+- *Implemented:* the ingest hook is `temps_core::flag_exposure`; the events
+  service offers each stored `flag_exposure` event of a person (not a bot)
+  to the recorder, which ignores flags in no running experiment without
+  allocating. The writer batches 500 rows or one second. Exposures dropped
+  on a full queue are counted per process and reported in every
+  experiment's results. "Enough data" for a safety breach is the project's
+  `min_exposed_per_variant` (default 100) on both sides; an error-rate
+  breach also needs the 95% interval of the difference above zero, a
+  latency breach 100 requests per side. Without automatic stop a breach is
+  notified once per experiment (`breach_notified_at`). A manual stop may
+  serve the control too (`serve_control`). Experiment writes need
+  `flags:write` (`flags:delete` to delete) because they change the flag;
+  reads need `analytics:read`. The AI cost check is reported unavailable
+  until gateway usage is attributed to visitors (D8). A funnel as the
+  primary metric counts a visitor who completed it in a session that
+  began after their exposure.
 
 ### D8. Cost per customer
 

@@ -52,6 +52,12 @@ pub enum InsightsFeature {
     ErrorRevenueImpact,
     /// Conversion of fast and slow page loads; needs a goal.
     PageSpeedConversion,
+    /// A/B tests on flag variants with results and safety checks; needs a
+    /// goal (or a funnel) to measure.
+    Experiments,
+    /// The p95 latency safety check of an experiment; needs the request
+    /// logs in PostgreSQL.
+    ExperimentLatencySafety,
 }
 
 /// Whether one feature works for this project now.
@@ -222,6 +228,32 @@ impl CapabilityService {
                 format!("/projects/{project_id}/analytics/goals"),
             )
         });
+        features.push(if facts.has_goals {
+            ready(InsightsFeature::Experiments)
+        } else {
+            missing(
+                InsightsFeature::Experiments,
+                "The project defines no conversion goals for an experiment to measure (a funnel \
+                 also works)"
+                    .into(),
+                format!("/projects/{project_id}/analytics/goals"),
+            )
+        });
+        features.push(if self.storage.request_logs_in_clickhouse {
+            FeatureCapability {
+                feature: InsightsFeature::ExperimentLatencySafety,
+                configured: false,
+                supported_on_backend: false,
+                reason: Some(
+                    "Request logs are stored in ClickHouse; latency per exposed visitor is only \
+                     computed from PostgreSQL request logs"
+                        .into(),
+                ),
+                setup_path: None,
+            }
+        } else {
+            ready(InsightsFeature::ExperimentLatencySafety)
+        });
         let backend = |in_clickhouse: bool| {
             if in_clickhouse {
                 "clickhouse"
@@ -329,7 +361,10 @@ mod tests {
         // Everything is set up; only drop-off latency needs PostgreSQL
         // request logs, and says so instead of reading as unconfigured.
         for feature in &caps.features {
-            if feature.feature == InsightsFeature::FunnelDropOffLatency {
+            if matches!(
+                feature.feature,
+                InsightsFeature::FunnelDropOffLatency | InsightsFeature::ExperimentLatencySafety
+            ) {
                 assert!(!feature.configured && !feature.supported_on_backend);
                 assert!(feature.reason.as_deref().unwrap().contains("ClickHouse"));
             } else {

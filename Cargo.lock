@@ -14642,6 +14642,7 @@ dependencies = [
 name = "temps-insights"
 version = "0.1.0-beta.67"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -14660,6 +14661,7 @@ dependencies = [
  "temps-config",
  "temps-core",
  "temps-entities",
+ "temps-flags",
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",

@@ -64,6 +64,9 @@ pub struct AnalyticsEventsService {
     traffic_settings: Arc<crate::traffic_settings::ProjectAnalyticsSettingsService>,
     traffic_filters: Arc<crate::traffic_settings::TrafficFilterService>,
     referrer_excluded_page_views: Arc<crate::traffic_settings::ReferrerExcludedPageViews>,
+    /// Where `flag_exposure` events go for running experiments (ADR-126 D7),
+    /// set once when the insights plugin initialises.
+    exposure_sink: std::sync::OnceLock<Arc<dyn temps_core::flag_exposure::FlagExposureSink>>,
 }
 
 impl AnalyticsEventsService {
@@ -96,6 +99,40 @@ impl AnalyticsEventsService {
             traffic_settings,
             traffic_filters,
             referrer_excluded_page_views,
+            exposure_sink: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Hand `flag_exposure` events to `sink` from now on. A second call is
+    /// ignored: one experiments service owns exposures for the process.
+    pub fn set_exposure_sink(&self, sink: Arc<dyn temps_core::flag_exposure::FlagExposureSink>) {
+        if self.exposure_sink.set(sink).is_err() {
+            tracing::warn!("flag exposure sink already set; keeping the first one");
+        }
+    }
+
+    /// Offer a stored event to the exposure sink when it is a person's
+    /// `flag_exposure`. One string comparison for every other event.
+    fn offer_exposure(&self, event: &temps_entities::events::Model) {
+        let Some(sink) = self.exposure_sink.get() else {
+            return;
+        };
+        if event.is_crawler {
+            return;
+        }
+        let (Some(visitor_id), Some(name)) = (event.visitor_id, event.event_name.as_deref()) else {
+            return;
+        };
+        if let Some((flag_key, variant)) =
+            temps_core::flag_exposure::exposure_fields(name, event.props.as_ref())
+        {
+            sink.offer(temps_core::flag_exposure::FlagExposure {
+                project_id: event.project_id,
+                visitor_id,
+                flag_key,
+                variant,
+                at: event.timestamp,
+            });
         }
     }
 
@@ -2089,6 +2126,7 @@ WHERE project_id = $1
         };
 
         let result = event.insert(self.db.as_ref()).await?;
+        self.offer_exposure(&result);
 
         // Enqueue for the ClickHouse fan-out worker. This is a separate
         // statement, not in the same transaction as the events insert,
@@ -7498,5 +7536,124 @@ mod tests {
         assert!(hours
             .iter()
             .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
+    }
+
+    /// Collects what ingest offers, as owned values.
+    #[derive(Default)]
+    struct CollectingSink(std::sync::Mutex<Vec<(i32, i32, String, String)>>);
+
+    impl temps_core::flag_exposure::FlagExposureSink for CollectingSink {
+        fn offer(&self, exposure: temps_core::flag_exposure::FlagExposure<'_>) {
+            self.0.lock().unwrap().push((
+                exposure.project_id,
+                exposure.visitor_id,
+                exposure.flag_key.to_string(),
+                exposure.variant.to_string(),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_persons_flag_exposure_reaches_the_exposure_sink() {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("exposure-sink".to_string()),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("exposure-sink".to_string()),
+            is_deleted: Set(false),
+            is_public_repo: Set(false),
+            source_type: Set(SourceType::Git),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let sink = Arc::new(CollectingSink::default());
+        service.set_exposure_sink(sink.clone());
+        let human = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        let bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let visitor = uuid::Uuid::new_v4().to_string();
+        let mut recorded = Vec::new();
+        for (name, data, agent) in [
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                human,
+            ),
+            ("page_view", serde_json::json!({}), human),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout"}),
+                human,
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                bot,
+            ),
+        ] {
+            let event = service
+                .record_event(
+                    project.id,
+                    None,
+                    None,
+                    Some("exposure-session".to_string()),
+                    Some(visitor.clone()),
+                    name,
+                    data,
+                    "/",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(agent.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("record event");
+            recorded.push(event);
+        }
+        let visitor_id = recorded[0].visitor_id.expect("visitor resolved");
+        assert_eq!(
+            sink.0.lock().unwrap().clone(),
+            vec![(
+                project.id,
+                visitor_id,
+                "checkout".to_string(),
+                "test".to_string()
+            )]
+        );
     }
 }

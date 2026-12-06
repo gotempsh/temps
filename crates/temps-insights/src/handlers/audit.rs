@@ -61,3 +61,53 @@ impl_audit_operation!(
     PersonDeletionRequestedAudit,
     "ANALYTICS_PERSON_DELETION_REQUESTED"
 );
+
+/// An experiment write by a user. `operation` is `EXPERIMENT_CREATED`,
+/// `EXPERIMENT_UPDATED`, `EXPERIMENT_STARTED`, `EXPERIMENT_STOPPED` or
+/// `EXPERIMENT_DELETED`; `detail` says what changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExperimentAudit {
+    pub operation: &'static str,
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub experiment_id: i32,
+    pub flag_key: String,
+    pub name: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+impl AuditOperation for ExperimentAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExperimentSafetySettingsUpdatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub before: crate::experiments::ExperimentSafetySettings,
+    pub after: crate::experiments::ExperimentSafetySettings,
+}
+
+impl_audit_operation!(
+    ExperimentSafetySettingsUpdatedAudit,
+    "EXPERIMENT_SAFETY_SETTINGS_UPDATED"
+);

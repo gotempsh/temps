@@ -4544,6 +4544,7 @@ View project analytics
 - `drop-off` - Why sessions leave a funnel at a step: errors, latency, browsers and devices compared
 - `error-impact` - Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
 - `page-speed` - Whether visitors with slow page loads (LCP) convert less, per page
+- `experiments` - A/B tests on a flag's variants: results and safety checks that can stop them
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -4981,6 +4982,163 @@ Whether visitors with slow page loads (LCP) convert less, per page
 | `--start <iso>` | Window start (default 30 days before --end, at most 90 days) | - | No |
 | `--end <iso>` | Window end (default now) | - | No |
 | `--limit <n>` | Most visited pages to compare (default 20, at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics experiments`
+
+A/B tests on a flag's variants: results and safety checks that can stop them
+
+**Subcommands:**
+
+- `list` - List experiments, newest first
+- `show` - Show an experiment
+- `create` - Define an experiment as a draft
+- `update` - Change a draft experiment
+- `start` - Start a draft: raise the flag's exposure rate and record variants
+- `stop` - Stop a running experiment and restore the flag's exposure rate
+- `delete` - Delete an experiment that is not running, with its exposures
+- `results` - Which variant is winning, and is any of them unsafe
+- `safety` - Show the project's experiment safety settings
+- `safety-set` - Change automatic stop and the safety thresholds
+
+#### `analytics experiments list`
+
+List experiments, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--status <status>` | Only one state: draft, running, stopped, completed | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Per page (default 20, at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments show <experiment-id>`
+
+Show an experiment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments create`
+
+Define an experiment as a draft
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--flag <key>` | The flag whose variants are compared | - | No |
+| `--name <name>` | Experiment name | - | No |
+| `--hypothesis <text>` | What you expect to happen | - | No |
+| `--control <variant>` | The control variant | - | No |
+| `--variants <keys>` | Comma-separated variant keys (default: every variant of the flag) | - | No |
+| `--goal-id <id>` | Primary metric: a conversion goal | - | No |
+| `--funnel-id <id>` | Primary metric: a funnel completed | - | No |
+| `--secondary-goals <ids>` | Up to five more goal ids, comma-separated | - | No |
+| `--sample-rate <rate>` | Share of subjects whose exposure is recorded, (0, 1]; default 1 | - | No |
+| `--days <n>` | How long it runs once started, 1 to 90; default 14 | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments update <experiment-id>`
+
+Change a draft experiment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--name <name>` | Experiment name | - | No |
+| `--hypothesis <text>` | What you expect to happen | - | No |
+| `--control <variant>` | The control variant | - | No |
+| `--variants <keys>` | Comma-separated variant keys (default: every variant of the flag) | - | No |
+| `--goal-id <id>` | Primary metric: a conversion goal | - | No |
+| `--funnel-id <id>` | Primary metric: a funnel completed | - | No |
+| `--secondary-goals <ids>` | Up to five more goal ids, comma-separated | - | No |
+| `--sample-rate <rate>` | Share of subjects whose exposure is recorded, (0, 1]; default 1 | - | No |
+| `--days <n>` | How long it runs once started, 1 to 90; default 14 | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments start <experiment-id>`
+
+Start a draft: raise the flag's exposure rate and record variants
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments stop <experiment-id>`
+
+Stop a running experiment and restore the flag's exposure rate
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--reason <text>` | Why it is stopped (kept and audit-logged) | - | Yes |
+| `--serve-control` | Also replace the flag's rules so it serves the control everywhere | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments delete <experiment-id>`
+
+Delete an experiment that is not running, with its exposures
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments results <experiment-id>`
+
+Which variant is winning, and is any of them unsafe
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments safety`
+
+Show the project's experiment safety settings
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments safety-set`
+
+Change automatic stop and the safety thresholds
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--auto-stop <on\|off>` | Stop automatically on a breach and serve the control | - | No |
+| `--max-error-rate-increase <n>` | Largest acceptable error-rate rise, 0 to 1 (0.02 = 2 points) | - | No |
+| `--max-p95-latency-increase <n>` | Largest acceptable p95 rise, relative (0.25 = 25%) | - | No |
+| `--min-exposed <n>` | Exposed visitors per side before a breach is called (10 or more) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

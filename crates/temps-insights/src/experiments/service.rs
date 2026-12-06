@@ -1,0 +1,929 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Experiments: definition, start and stop (ADR-126 D7).
+//!
+//! An experiment compares the variants of one flag. Starting it raises the
+//! flag's exposure sample rate to the experiment's (keeping the previous
+//! rate to restore when it ends) and registers it with the
+//! [`ExposureRecorder`], so ingest starts recording which variant each
+//! visitor saw first. Flags are only ever changed through [`FlagService`],
+//! which validates and invalidates its delivery cache.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
+use temps_analytics_funnels::goals::{AnalyticsGoalError, AnalyticsGoalService};
+use temps_entities::{experiments, feature_flags, funnels};
+use temps_flags::services::flag_service::{
+    parse_rules, parse_variants, SetEnvironmentValue, SetRules, UpdateFlag,
+};
+use temps_flags::{FlagError, FlagService};
+use tracing::{info, warn};
+
+use super::exposure::ExposureRecorder;
+use super::types::*;
+use crate::common::{normalize_page, statement, Binds, StorageProfile};
+use crate::error::InsightsError;
+
+pub const MAX_VARIANTS: usize = 10;
+pub const MAX_SECONDARY_GOALS: usize = 5;
+pub const DEFAULT_PLANNED_DAYS: i32 = 14;
+pub const MAX_PLANNED_DAYS: i32 = 90;
+const MAX_NAME_LEN: usize = 200;
+const MAX_TEXT_LEN: usize = 2_000;
+
+pub struct ExperimentService {
+    pub(super) db: Arc<DatabaseConnection>,
+    pub(super) flags: Arc<FlagService>,
+    pub(super) goals: Arc<AnalyticsGoalService>,
+    pub(super) funnels: Arc<temps_analytics_funnels::services::FunnelService>,
+    pub(super) recorder: Arc<ExposureRecorder>,
+    pub(super) storage: StorageProfile,
+}
+
+/// A definition as it will be stored, validated as a whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    pub name: String,
+    pub hypothesis: Option<String>,
+    pub control_variant: String,
+    pub variants: Vec<String>,
+    pub primary_goal_id: Option<i32>,
+    pub primary_funnel_id: Option<i32>,
+    pub secondary_goal_ids: Vec<i32>,
+    pub exposure_sample_rate: f64,
+    pub planned_days: i32,
+}
+
+/// Map a flag error onto this crate's, keeping its message.
+pub fn flag_error(project_id: i32, error: FlagError) -> InsightsError {
+    match error {
+        FlagError::NotFound { key, .. } => InsightsError::ResourceNotFound {
+            project_id,
+            resource: "Flag",
+            id: key,
+        },
+        FlagError::StaleWrite { .. } | FlagError::ArchivedKey { .. } => InsightsError::Conflict {
+            project_id,
+            message: error.to_string(),
+        },
+        FlagError::Validation { .. }
+        | FlagError::ValueTypeMismatch { .. }
+        | FlagError::InvalidValueType { .. } => {
+            InsightsError::validation(project_id, error.to_string())
+        }
+        other => InsightsError::Dependency {
+            project_id,
+            service: "feature flags",
+            operation: "change the experiment's flag".into(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+/// Check a definition against the flag's declared variants. Existence of
+/// goals and funnels is checked separately, against the database.
+pub fn validate_definition(
+    project_id: i32,
+    definition: &Definition,
+    flag_variants: &[String],
+) -> Result<(), InsightsError> {
+    let invalid = |message: String| Err(InsightsError::validation(project_id, message));
+    let name = definition.name.trim();
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return invalid(format!("name must be 1 to {MAX_NAME_LEN} characters"));
+    }
+    if definition
+        .hypothesis
+        .as_ref()
+        .is_some_and(|h| h.len() > MAX_TEXT_LEN)
+    {
+        return invalid(format!(
+            "hypothesis must be at most {MAX_TEXT_LEN} characters"
+        ));
+    }
+    if flag_variants.is_empty() {
+        return invalid(
+            "the flag declares no variants; add variants to the flag first".to_string(),
+        );
+    }
+    if !(2..=MAX_VARIANTS).contains(&definition.variants.len()) {
+        return invalid(format!(
+            "an experiment compares 2 to {MAX_VARIANTS} variants; got {}",
+            definition.variants.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    for variant in &definition.variants {
+        if !seen.insert(variant) {
+            return invalid(format!("variant '{variant}' is listed twice"));
+        }
+        if !flag_variants.contains(variant) {
+            return invalid(format!(
+                "variant '{variant}' is not declared on the flag (declared: {})",
+                flag_variants.join(", ")
+            ));
+        }
+    }
+    if !definition.variants.contains(&definition.control_variant) {
+        return invalid(format!(
+            "control variant '{}' must be one of the compared variants",
+            definition.control_variant
+        ));
+    }
+    match (definition.primary_goal_id, definition.primary_funnel_id) {
+        (Some(_), None) | (None, Some(_)) => {}
+        _ => {
+            return invalid(
+                "set exactly one primary metric: primary_goal_id or primary_funnel_id".into(),
+            )
+        }
+    }
+    if definition.secondary_goal_ids.len() > MAX_SECONDARY_GOALS {
+        return invalid(format!(
+            "at most {MAX_SECONDARY_GOALS} secondary goals; got {}",
+            definition.secondary_goal_ids.len()
+        ));
+    }
+    let unique: HashSet<_> = definition.secondary_goal_ids.iter().collect();
+    if unique.len() != definition.secondary_goal_ids.len()
+        || definition
+            .primary_goal_id
+            .is_some_and(|g| unique.contains(&g))
+    {
+        return invalid("secondary goals must be distinct and not the primary goal".into());
+    }
+    if !(definition.exposure_sample_rate > 0.0 && definition.exposure_sample_rate <= 1.0) {
+        return invalid(format!(
+            "exposure_sample_rate must be greater than 0 and at most 1; got {}",
+            definition.exposure_sample_rate
+        ));
+    }
+    if !(1..=MAX_PLANNED_DAYS).contains(&definition.planned_days) {
+        return invalid(format!(
+            "planned_days must be 1 to {MAX_PLANNED_DAYS}; got {}",
+            definition.planned_days
+        ));
+    }
+    Ok(())
+}
+
+/// Stored replaced rules, decoded; an unreadable value reads as none.
+fn replaced(model: &experiments::Model) -> Vec<ReplacedEnvironment> {
+    model
+        .replaced_rules
+        .clone()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+pub fn to_response(model: experiments::Model, flag_key: String) -> ExperimentResponse {
+    let replaced_rules = replaced(&model);
+    ExperimentResponse {
+        results_path: format!(
+            "/projects/{}/experiments/{}/results",
+            model.project_id, model.id
+        ),
+        status: ExperimentStatus::parse(&model.status).unwrap_or(ExperimentStatus::Stopped),
+        id: model.id,
+        project_id: model.project_id,
+        flag_id: model.flag_id,
+        flag_key,
+        name: model.name,
+        hypothesis: model.hypothesis,
+        control_variant: model.control_variant,
+        variants: model.variants,
+        primary_goal_id: model.primary_goal_id,
+        primary_funnel_id: model.primary_funnel_id,
+        secondary_goal_ids: model.secondary_goal_ids,
+        exposure_sample_rate: model.exposure_sample_rate,
+        previous_exposure_sample_rate: model.previous_exposure_sample_rate,
+        planned_days: model.planned_days,
+        started_at: model.started_at,
+        ends_at: model.ends_at,
+        stopped_at: model.stopped_at,
+        stop_reason: model.stop_reason,
+        replaced_rules,
+        created_at: model.created_at,
+        updated_at: model.updated_at,
+    }
+}
+
+impl ExperimentService {
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        flags: Arc<FlagService>,
+        goals: Arc<AnalyticsGoalService>,
+        funnels: Arc<temps_analytics_funnels::services::FunnelService>,
+        recorder: Arc<ExposureRecorder>,
+        storage: StorageProfile,
+    ) -> Self {
+        Self {
+            db,
+            flags,
+            goals,
+            funnels,
+            recorder,
+            storage,
+        }
+    }
+
+    pub fn recorder(&self) -> &ExposureRecorder {
+        &self.recorder
+    }
+
+    /// Load the running experiments at startup.
+    pub async fn refresh_running_now(&self) {
+        self.refresh_running().await;
+    }
+
+    /// Reload what ingest records; failures are logged, the next refresh
+    /// (at most five minutes later) heals them.
+    pub(super) async fn refresh_running(&self) {
+        if let Err(e) = self.recorder.refresh(self.db.as_ref()).await {
+            warn!(error = %e, "Failed to refresh running experiments; retrying on the next tick");
+        }
+    }
+
+    /// The experiment and its flag's key.
+    pub async fn load(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+    ) -> Result<(experiments::Model, String), InsightsError> {
+        let found = experiments::Entity::find_by_id(experiment_id)
+            .filter(experiments::Column::ProjectId.eq(project_id))
+            .find_also_related(feature_flags::Entity)
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("load experiment {experiment_id}"),
+            ))?;
+        match found {
+            Some((model, Some(flag))) => Ok((model, flag.key)),
+            _ => Err(InsightsError::ResourceNotFound {
+                project_id,
+                resource: "Experiment",
+                id: experiment_id.to_string(),
+            }),
+        }
+    }
+
+    pub async fn get(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (model, key) = self.load(project_id, experiment_id).await?;
+        Ok(to_response(model, key))
+    }
+
+    pub async fn list(
+        &self,
+        project_id: i32,
+        query: &ExperimentListQuery,
+    ) -> Result<ExperimentListResponse, InsightsError> {
+        let (page, page_size) = normalize_page(query.page, query.page_size);
+        let mut select =
+            experiments::Entity::find().filter(experiments::Column::ProjectId.eq(project_id));
+        if let Some(status) = query.status {
+            select = select.filter(experiments::Column::Status.eq(status.as_str()));
+        }
+        let total = select
+            .clone()
+            .count(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "count experiments"))?;
+        let rows = select
+            .find_also_related(feature_flags::Entity)
+            .order_by_desc(experiments::Column::CreatedAt)
+            .order_by_desc(experiments::Column::Id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "list experiments"))?;
+        Ok(ExperimentListResponse {
+            items: rows
+                .into_iter()
+                .filter_map(|(model, flag)| Some(to_response(model, flag?.key)))
+                .collect(),
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    /// The flag's declared variant keys, refusing an archived flag.
+    async fn flag_variants(
+        &self,
+        project_id: i32,
+        flag_key: &str,
+    ) -> Result<(feature_flags::Model, Vec<String>), InsightsError> {
+        let flag = self
+            .flags
+            .get(project_id, flag_key)
+            .await
+            .map_err(|e| flag_error(project_id, e))?
+            .flag;
+        if flag.archived_at.is_some() {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!("flag '{flag_key}' is archived; restore it to experiment on it"),
+            });
+        }
+        let variants = parse_variants(&flag).into_iter().map(|v| v.key).collect();
+        Ok((flag, variants))
+    }
+
+    /// Goals and funnel named by a definition exist in the project.
+    async fn check_metrics(
+        &self,
+        project_id: i32,
+        definition: &Definition,
+    ) -> Result<(), InsightsError> {
+        for goal_id in definition
+            .primary_goal_id
+            .iter()
+            .chain(definition.secondary_goal_ids.iter())
+        {
+            self.goals
+                .get(project_id, *goal_id)
+                .await
+                .map_err(|e| match e {
+                    AnalyticsGoalError::NotFound { .. } => InsightsError::ResourceNotFound {
+                        project_id,
+                        resource: "Goal",
+                        id: goal_id.to_string(),
+                    },
+                    other => InsightsError::Dependency {
+                        project_id,
+                        service: "analytics goals",
+                        operation: format!("load goal {goal_id}"),
+                        reason: other.to_string(),
+                    },
+                })?;
+        }
+        if let Some(funnel_id) = definition.primary_funnel_id {
+            let found = funnels::Entity::find_by_id(funnel_id)
+                .filter(funnels::Column::ProjectId.eq(project_id))
+                .one(self.db.as_ref())
+                .await
+                .map_err(InsightsError::db(
+                    project_id,
+                    format!("load funnel {funnel_id}"),
+                ))?;
+            if found.is_none() {
+                return Err(InsightsError::ResourceNotFound {
+                    project_id,
+                    resource: "Funnel",
+                    id: funnel_id.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn create(
+        &self,
+        project_id: i32,
+        request: CreateExperimentRequest,
+        created_by: Option<i32>,
+        now: DateTime<Utc>,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (flag, flag_variants) = self.flag_variants(project_id, &request.flag_key).await?;
+        let definition = Definition {
+            name: request.name.trim().to_string(),
+            hypothesis: request.hypothesis.filter(|h| !h.trim().is_empty()),
+            control_variant: request.control_variant,
+            variants: request.variants.unwrap_or_else(|| flag_variants.clone()),
+            primary_goal_id: request.primary_goal_id,
+            primary_funnel_id: request.primary_funnel_id,
+            secondary_goal_ids: request.secondary_goal_ids.unwrap_or_default(),
+            exposure_sample_rate: request.exposure_sample_rate.unwrap_or(1.0),
+            planned_days: request.planned_days.unwrap_or(DEFAULT_PLANNED_DAYS),
+        };
+        validate_definition(project_id, &definition, &flag_variants)?;
+        self.check_metrics(project_id, &definition).await?;
+        let model = experiments::ActiveModel {
+            project_id: Set(project_id),
+            flag_id: Set(flag.id),
+            name: Set(definition.name),
+            hypothesis: Set(definition.hypothesis),
+            status: Set(ExperimentStatus::Draft.as_str().to_string()),
+            control_variant: Set(definition.control_variant),
+            variants: Set(definition.variants),
+            primary_goal_id: Set(definition.primary_goal_id),
+            primary_funnel_id: Set(definition.primary_funnel_id),
+            secondary_goal_ids: Set(definition.secondary_goal_ids),
+            exposure_sample_rate: Set(definition.exposure_sample_rate),
+            planned_days: Set(definition.planned_days),
+            created_by: Set(created_by),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(InsightsError::db(project_id, "create experiment"))?;
+        info!(
+            project_id,
+            experiment_id = model.id,
+            flag_key = %flag.key,
+            "Experiment created"
+        );
+        Ok(to_response(model, flag.key))
+    }
+
+    /// Change a draft.
+    pub async fn update(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        request: UpdateExperimentRequest,
+        now: DateTime<Utc>,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (model, flag_key) = self.load(project_id, experiment_id).await?;
+        if model.status != ExperimentStatus::Draft.as_str() {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} is {}; only a draft can be changed",
+                    model.status
+                ),
+            });
+        }
+        let (_, flag_variants) = self.flag_variants(project_id, &flag_key).await?;
+        let (primary_goal_id, primary_funnel_id) =
+            match (request.primary_goal_id, request.primary_funnel_id) {
+                (Some(goal), None) => (Some(goal), None),
+                (None, Some(funnel)) => (None, Some(funnel)),
+                (None, None) => (model.primary_goal_id, model.primary_funnel_id),
+                (Some(_), Some(_)) => {
+                    return Err(InsightsError::validation(
+                        project_id,
+                        "set exactly one primary metric: primary_goal_id or primary_funnel_id",
+                    ))
+                }
+            };
+        let definition = Definition {
+            name: request
+                .name
+                .map(|n| n.trim().to_string())
+                .unwrap_or_else(|| model.name.clone()),
+            hypothesis: match request.hypothesis {
+                Some(h) if h.trim().is_empty() => None,
+                Some(h) => Some(h),
+                None => model.hypothesis.clone(),
+            },
+            control_variant: request
+                .control_variant
+                .unwrap_or_else(|| model.control_variant.clone()),
+            variants: request.variants.unwrap_or_else(|| model.variants.clone()),
+            primary_goal_id,
+            primary_funnel_id,
+            secondary_goal_ids: request
+                .secondary_goal_ids
+                .unwrap_or_else(|| model.secondary_goal_ids.clone()),
+            exposure_sample_rate: request
+                .exposure_sample_rate
+                .unwrap_or(model.exposure_sample_rate),
+            planned_days: request.planned_days.unwrap_or(model.planned_days),
+        };
+        validate_definition(project_id, &definition, &flag_variants)?;
+        self.check_metrics(project_id, &definition).await?;
+        let mut active: experiments::ActiveModel = model.into();
+        active.name = Set(definition.name);
+        active.hypothesis = Set(definition.hypothesis);
+        active.control_variant = Set(definition.control_variant);
+        active.variants = Set(definition.variants);
+        active.primary_goal_id = Set(definition.primary_goal_id);
+        active.primary_funnel_id = Set(definition.primary_funnel_id);
+        active.secondary_goal_ids = Set(definition.secondary_goal_ids);
+        active.exposure_sample_rate = Set(definition.exposure_sample_rate);
+        active.planned_days = Set(definition.planned_days);
+        active.updated_at = Set(now);
+        let model = active
+            .update(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("update experiment {experiment_id}"),
+            ))?;
+        Ok(to_response(model, flag_key))
+    }
+
+    /// Start a draft: record exposures from now, for `planned_days`.
+    pub async fn start(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        now: DateTime<Utc>,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (model, flag_key) = self.load(project_id, experiment_id).await?;
+        if model.status != ExperimentStatus::Draft.as_str() {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} is {}; only a draft can be started",
+                    model.status
+                ),
+            });
+        }
+        let (flag, flag_variants) = self.flag_variants(project_id, &flag_key).await?;
+        let definition = Definition {
+            name: model.name.clone(),
+            hypothesis: model.hypothesis.clone(),
+            control_variant: model.control_variant.clone(),
+            variants: model.variants.clone(),
+            primary_goal_id: model.primary_goal_id,
+            primary_funnel_id: model.primary_funnel_id,
+            secondary_goal_ids: model.secondary_goal_ids.clone(),
+            exposure_sample_rate: model.exposure_sample_rate,
+            planned_days: model.planned_days,
+        };
+        // A goal or funnel deleted since the draft was written leaves no
+        // primary metric; refuse rather than run an experiment that cannot
+        // be read.
+        validate_definition(project_id, &definition, &flag_variants)?;
+        self.check_metrics(project_id, &definition).await?;
+
+        let previous = flag.exposure_sample_rate;
+        let raised = previous.max(model.exposure_sample_rate);
+        let ends_at = now + Duration::days(model.planned_days as i64);
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET status = 'running', started_at = {now}, ends_at = {ends}, \
+                 previous_exposure_sample_rate = {previous}, stopped_at = NULL, stop_reason = NULL, \
+                 breach_notified_at = NULL, updated_at = {now} \
+             WHERE id = {id} AND project_id = {p} AND status = 'draft'",
+            now = b.push(now),
+            ends = b.push(ends_at),
+            previous = b.push(previous),
+            id = b.push(experiment_id),
+            p = b.push(project_id),
+        );
+        let result = self
+            .db
+            .execute(statement(sql, b))
+            .await
+            .map_err(|e| match e.sql_err() {
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => InsightsError::Conflict {
+                    project_id,
+                    message: format!(
+                        "flag '{flag_key}' already has a running experiment; stop it first"
+                    ),
+                },
+                _ => InsightsError::db(project_id, format!("start experiment {experiment_id}"))(e),
+            })?;
+        if result.rows_affected() == 0 {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!("experiment {experiment_id} changed while it was being started"),
+            });
+        }
+        if raised != previous {
+            if let Err(e) = self
+                .flags
+                .update(
+                    project_id,
+                    &flag_key,
+                    UpdateFlag {
+                        exposure_sample_rate: Some(raised),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                // Put the draft back so nothing half-started is left.
+                let mut b = Binds::default();
+                let sql = format!(
+                    "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+                         previous_exposure_sample_rate = NULL WHERE id = {}",
+                    b.push(experiment_id)
+                );
+                if let Err(revert) = self.db.execute(statement(sql, b)).await {
+                    warn!(project_id, experiment_id, error = %revert, "Failed to put a draft back after its flag update failed");
+                }
+                return Err(flag_error(project_id, e));
+            }
+        }
+        self.refresh_running().await;
+        info!(
+            project_id,
+            experiment_id,
+            flag_key = %flag_key,
+            exposure_sample_rate = raised,
+            "Experiment started"
+        );
+        self.get(project_id, experiment_id).await
+    }
+
+    /// Make the flag serve the control in every environment, keeping what
+    /// was replaced on the experiment. Environments already replaced (by an
+    /// earlier attempt that failed part way) are skipped.
+    async fn serve_control(
+        &self,
+        project_id: i32,
+        model: &experiments::Model,
+        flag_key: &str,
+    ) -> Result<Vec<ReplacedEnvironment>, InsightsError> {
+        let flag = self
+            .flags
+            .get(project_id, flag_key)
+            .await
+            .map_err(|e| flag_error(project_id, e))?;
+        let control = parse_variants(&flag.flag)
+            .into_iter()
+            .find(|v| v.key == model.control_variant)
+            .ok_or_else(|| {
+                InsightsError::validation(
+                    project_id,
+                    format!(
+                        "control variant '{}' is no longer declared on flag '{flag_key}'",
+                        model.control_variant
+                    ),
+                )
+            })?;
+        let mut replaced_rules = replaced(model);
+        let done: HashSet<i32> = replaced_rules.iter().map(|r| r.environment_id).collect();
+        for environment in flag
+            .environments
+            .iter()
+            .filter(|e| !done.contains(&e.environment_id))
+        {
+            let entry = ReplacedEnvironment {
+                environment_id: environment.environment_id,
+                rules: parse_rules(environment).unwrap_or_default(),
+                value_json: environment.value.as_ref().map(|v| v.to_string()),
+            };
+            let outcome = async {
+                self.flags
+                    .set_rules(
+                        project_id,
+                        flag_key,
+                        environment.environment_id,
+                        SetRules {
+                            rules: Vec::new(),
+                            expected_updated_at: Some(environment.updated_at),
+                        },
+                    )
+                    .await?;
+                self.flags
+                    .set_environment_value(
+                        project_id,
+                        flag_key,
+                        environment.environment_id,
+                        SetEnvironmentValue {
+                            value: Some(Some(control.value.clone())),
+                            enabled: None,
+                        },
+                    )
+                    .await
+            }
+            .await;
+            if let Err(e) = outcome {
+                // Keep what was already replaced, so a retry does not record
+                // the emptied rules as the originals.
+                self.save_replaced(project_id, model.id, &replaced_rules)
+                    .await?;
+                return Err(flag_error(project_id, e));
+            }
+            replaced_rules.push(entry);
+        }
+        Ok(replaced_rules)
+    }
+
+    async fn save_replaced(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        replaced_rules: &[ReplacedEnvironment],
+    ) -> Result<(), InsightsError> {
+        let value = serde_json::to_value(replaced_rules).map_err(|e| {
+            InsightsError::validation(project_id, format!("encode replaced rules: {e}"))
+        })?;
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET replaced_rules = {} WHERE id = {}",
+            b.push(value),
+            b.push(experiment_id)
+        );
+        self.db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("record rules replaced by experiment {experiment_id}"),
+            ))?;
+        Ok(())
+    }
+
+    /// Put the flag's exposure sample rate back to what it was before.
+    async fn restore_rate(&self, project_id: i32, model: &experiments::Model, flag_key: &str) {
+        let Some(previous) = model.previous_exposure_sample_rate else {
+            return;
+        };
+        if let Err(e) = self
+            .flags
+            .update(
+                project_id,
+                flag_key,
+                UpdateFlag {
+                    exposure_sample_rate: Some(previous),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            warn!(
+                project_id,
+                experiment_id = model.id,
+                flag_key,
+                error = %e,
+                "Failed to restore the flag's exposure sample rate after the experiment ended"
+            );
+        }
+    }
+
+    /// End a running experiment as `stopped` (early) or `completed`.
+    pub async fn end(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        outcome: ExperimentStatus,
+        reason: Option<String>,
+        serve_control: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (model, flag_key) = self.load(project_id, experiment_id).await?;
+        if model.status != ExperimentStatus::Running.as_str() {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} is {}; only a running experiment can be stopped",
+                    model.status
+                ),
+            });
+        }
+        if let Some(reason) = &reason {
+            if reason.trim().is_empty() || reason.len() > MAX_TEXT_LEN {
+                return Err(InsightsError::validation(
+                    project_id,
+                    format!("reason must be 1 to {MAX_TEXT_LEN} characters"),
+                ));
+            }
+        }
+        let replaced_rules = if serve_control {
+            Some(self.serve_control(project_id, &model, &flag_key).await?)
+        } else {
+            None
+        };
+        self.restore_rate(project_id, &model, &flag_key).await;
+        let mut b = Binds::default();
+        let replaced_sql = match &replaced_rules {
+            Some(rules) => {
+                let value = serde_json::to_value(rules).map_err(|e| {
+                    InsightsError::validation(project_id, format!("encode replaced rules: {e}"))
+                })?;
+                b.push(value)
+            }
+            None => "replaced_rules".to_string(),
+        };
+        let sql = format!(
+            "UPDATE experiments SET status = {status}, stopped_at = {now}, stop_reason = {reason}, \
+                 replaced_rules = {replaced_sql}, updated_at = {now} \
+             WHERE id = {id} AND project_id = {p} AND status = 'running'",
+            status = b.push(outcome.as_str()),
+            now = b.push(now),
+            reason = b.push(reason.clone()),
+            id = b.push(experiment_id),
+            p = b.push(project_id),
+        );
+        self.db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("end experiment {experiment_id}"),
+            ))?;
+        self.refresh_running().await;
+        info!(
+            project_id,
+            experiment_id,
+            outcome = outcome.as_str(),
+            serve_control,
+            "Experiment ended"
+        );
+        self.get(project_id, experiment_id).await
+    }
+
+    /// Delete an experiment that is not running, with its exposures.
+    pub async fn delete(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+    ) -> Result<ExperimentResponse, InsightsError> {
+        let (model, flag_key) = self.load(project_id, experiment_id).await?;
+        if model.status == ExperimentStatus::Running.as_str() {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!("experiment {experiment_id} is running; stop it first"),
+            });
+        }
+        experiments::Entity::delete_by_id(experiment_id)
+            .exec(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("delete experiment {experiment_id}"),
+            ))?;
+        Ok(to_response(model, flag_key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition() -> Definition {
+        Definition {
+            name: "Checkout button".into(),
+            hypothesis: None,
+            control_variant: "control".into(),
+            variants: vec!["control".into(), "test".into()],
+            primary_goal_id: Some(3),
+            primary_funnel_id: None,
+            secondary_goal_ids: vec![4],
+            exposure_sample_rate: 1.0,
+            planned_days: 14,
+        }
+    }
+
+    fn declared() -> Vec<String> {
+        vec!["control".into(), "test".into(), "other".into()]
+    }
+
+    fn refused(change: impl FnOnce(&mut Definition)) -> String {
+        let mut d = definition();
+        change(&mut d);
+        validate_definition(5, &d, &declared())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_sound_definition_passes() {
+        validate_definition(5, &definition(), &declared()).unwrap();
+    }
+
+    #[test]
+    fn every_rule_is_explained_with_the_project() {
+        assert!(refused(|d| d.name = " ".into()).contains("name"));
+        assert!(refused(|d| d.variants = vec!["control".into()]).contains("2 to 10"));
+        assert!(refused(|d| d.variants.push("control".into())).contains("listed twice"));
+        assert!(refused(|d| d.variants.push("missing".into())).contains("not declared"));
+        assert!(refused(|d| d.control_variant = "other".into()).contains("control variant"));
+        assert!(refused(|d| d.primary_funnel_id = Some(2)).contains("exactly one primary"));
+        assert!(refused(|d| d.primary_goal_id = None).contains("exactly one primary"));
+        assert!(refused(|d| d.secondary_goal_ids = vec![1, 2, 4, 5, 6, 7]).contains("at most 5"));
+        assert!(refused(|d| d.secondary_goal_ids = vec![3]).contains("not the primary"));
+        assert!(refused(|d| d.exposure_sample_rate = 0.0).contains("exposure_sample_rate"));
+        assert!(refused(|d| d.planned_days = 91).contains("planned_days"));
+        assert!(refused(|d| d.name = String::new()).contains("project 5"));
+    }
+
+    #[test]
+    fn a_flag_without_variants_says_to_add_them() {
+        let error = validate_definition(5, &definition(), &[]).unwrap_err();
+        assert!(error.to_string().contains("add variants to the flag first"));
+    }
+
+    #[test]
+    fn flag_errors_keep_their_status_meaning() {
+        let not_found = flag_error(
+            2,
+            FlagError::NotFound {
+                project_id: 2,
+                key: "checkout".into(),
+            },
+        );
+        assert!(matches!(not_found, InsightsError::ResourceNotFound { .. }));
+        let stale = flag_error(
+            2,
+            FlagError::StaleWrite {
+                project_id: 2,
+                key: "checkout".into(),
+                environment_id: Some(4),
+            },
+        );
+        assert!(matches!(stale, InsightsError::Conflict { .. }));
+    }
+}

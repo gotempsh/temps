@@ -10,6 +10,7 @@
 pub mod audit;
 pub mod capabilities;
 pub mod errors;
+pub mod experiments;
 pub mod funnels;
 pub mod impact;
 pub mod persons;
@@ -25,6 +26,7 @@ use utoipa::OpenApi;
 use crate::capabilities::CapabilityService;
 use crate::error::InsightsError;
 use crate::errors::ErrorImpactService;
+use crate::experiments::ExperimentService;
 use crate::funnels::DropOffService;
 use crate::impact::ImpactService;
 use crate::persons::{PersonDeletionService, PersonService};
@@ -36,6 +38,7 @@ pub struct InsightsAppState {
     pub impact: Arc<ImpactService>,
     pub drop_off: Arc<DropOffService>,
     pub error_impact: Arc<ErrorImpactService>,
+    pub experiments: Arc<ExperimentService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -47,6 +50,7 @@ pub struct InsightsAppState {
     tags(
         (name = "Insights", description = "Analytics joined with deployments, errors, revenue, flags, replays and AI cost, for agents"),
         (name = "Persons", description = "People behind visitors: search, profile, timeline, unlink and deletion"),
+        (name = "Experiments", description = "A/B tests on flag variants, with results and safety checks that can stop them"),
     )
 )]
 pub struct InsightsApiDoc;
@@ -59,6 +63,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(impact::ImpactApiDoc::openapi());
     doc.merge(funnels::FunnelsApiDoc::openapi());
     doc.merge(errors::ErrorsApiDoc::openapi());
+    doc.merge(experiments::ExperimentsApiDoc::openapi());
     doc
 }
 
@@ -69,6 +74,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(impact::routes())
         .merge(funnels::routes())
         .merge(errors::routes())
+        .merge(experiments::routes())
 }
 
 pub(crate) fn audit_context(
@@ -233,6 +239,16 @@ pub(crate) mod test_support {
                 StorageProfile::postgres_only(),
             )),
             error_impact: Arc::new(ErrorImpactService::new(db.clone(), goals.clone())),
+            experiments: Arc::new(ExperimentService::new(
+                db.clone(),
+                Arc::new(temps_flags::FlagService::new(db.clone())),
+                goals.clone(),
+                Arc::new(temps_analytics_funnels::services::FunnelService::new(
+                    db.clone(),
+                )),
+                Arc::new(crate::experiments::ExposureRecorder::new().0),
+                StorageProfile::postgres_only(),
+            )),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
             capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),

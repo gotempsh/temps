@@ -402,6 +402,14 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // currency; per page its pathname, LCP percentile and conversion
     // rates. No customer reference, user id, email or event payload.
     "rank_errors_by_impact",
+    // Experiments (ADR-126 D7): definitions (flag key, variant keys, goal
+    // ids), per-variant counts, rates and probabilities, safety checks, and
+    // the project's thresholds. Replaced rules are the flag's own rules, as
+    // get_flag returns them. No visitor or person identifiers.
+    "list_experiments",
+    "get_experiment",
+    "get_experiment_results",
+    "get_experiment_safety_settings",
     "compare_page_speed_conversion",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
@@ -1536,6 +1544,15 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // Deleting a person is irreversible. Proposable, and the handler also
     // demands a person's confirmation (HUMAN_CONSENT_OPERATIONS).
     "delete_analytics_person",
+    // Experiments change a flag's exposure rate and, on a stop that serves
+    // the control, its rules; each is a confirmed write, audit-logged, and
+    // the replaced rules are kept on the experiment to restore by hand.
+    "create_experiment",
+    "update_experiment",
+    "start_experiment",
+    "stop_experiment",
+    "delete_experiment",
+    "update_experiment_safety_settings",
     "update_project_cloud_telemetry",
     // Which traffic analytics counts: reversible (a rule is deleted, a
     // switch flipped back) and takes no credential.

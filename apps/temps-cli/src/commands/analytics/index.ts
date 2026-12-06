@@ -27,6 +27,7 @@ import { registerAnalyticsPersonsCommands } from './persons.js'
 import { registerAnalyticsImpactCommands } from './impact.js'
 import { registerAnalyticsDropOffCommands } from './drop-off.js'
 import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
+import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -47,6 +48,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsImpactCommands(analytics)
   registerAnalyticsDropOffCommands(analytics)
   registerAnalyticsErrorImpactCommands(analytics)
+  registerAnalyticsExperimentsCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -515,6 +517,12 @@ Examples:
   Errors by who they reach, and whether slow pages convert less:
   $ temps analytics error-impact -p my-site --page-size 10
   $ temps analytics page-speed -p my-site --goal-id 3
+
+  Experiments on a flag's variants, with safety checks:
+  $ temps analytics experiments create -p my-site --name "New button" --flag checkout-button --control control --goal-id 3
+  $ temps analytics experiments start 5 -p my-site
+  $ temps analytics experiments results 5 -p my-site
+  $ temps analytics experiments safety-set -p my-site --auto-stop on
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

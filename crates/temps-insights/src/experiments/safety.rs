@@ -1,0 +1,437 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Safety settings and the safety checker (ADR-126 D7).
+//!
+//! Every five minutes the checker completes experiments past their planned
+//! end, then checks each running experiment. On a breach with the
+//! project's automatic stop on, it stops the experiment, makes the flag
+//! serve the control everywhere, writes an audit entry and notifies. With
+//! automatic stop off it notifies once per experiment. Load: at most
+//! [`MAX_PER_TICK`] experiments per tick, each a handful of bounded
+//! statements.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
+use serde::Serialize;
+use temps_core::notifications::{
+    NotificationData, NotificationPriority, NotificationService, NotificationType,
+};
+use temps_core::{AuditLogger, AuditOperation};
+use temps_entities::{experiment_safety_settings, experiments, projects};
+use tracing::{error, info, warn};
+
+use super::results::Thresholds;
+use super::service::ExperimentService;
+use super::types::*;
+use crate::common::{statement, Binds};
+use crate::error::InsightsError;
+
+pub const CHECK_INTERVAL: StdDuration = StdDuration::from_secs(300);
+pub const MAX_PER_TICK: u64 = 200;
+
+/// The automatic stop's audit entry. There is no user: the checker acted.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExperimentAutoStoppedAudit {
+    pub project_id: i32,
+    pub experiment_id: i32,
+    pub flag_key: String,
+    pub reason: String,
+    pub environments_replaced: Vec<i32>,
+}
+
+impl AuditOperation for ExperimentAutoStoppedAudit {
+    fn operation_type(&self) -> String {
+        "EXPERIMENT_AUTO_STOPPED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        None
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        None
+    }
+
+    fn user_agent(&self) -> &str {
+        "temps-experiment-safety-checker"
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// What one tick did, for logs and tests.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TickOutcome {
+    pub completed: Vec<i32>,
+    pub stopped: Vec<i32>,
+    pub notified: Vec<i32>,
+}
+
+fn settings_response(
+    project_id: i32,
+    row: Option<experiment_safety_settings::Model>,
+) -> ExperimentSafetySettings {
+    let defaults = Thresholds::default();
+    match row {
+        Some(row) => ExperimentSafetySettings {
+            project_id,
+            auto_stop: row.auto_stop,
+            max_error_rate_increase: row.max_error_rate_increase,
+            max_p95_latency_increase: row.max_p95_latency_increase,
+            min_exposed_per_variant: row.min_exposed_per_variant,
+            is_default: false,
+            updated_at: Some(row.updated_at),
+        },
+        None => ExperimentSafetySettings {
+            project_id,
+            auto_stop: defaults.auto_stop,
+            max_error_rate_increase: defaults.max_error_rate_increase,
+            max_p95_latency_increase: defaults.max_p95_latency_increase,
+            min_exposed_per_variant: defaults.min_exposed_per_variant as i32,
+            is_default: true,
+            updated_at: None,
+        },
+    }
+}
+
+/// Check an update against the column constraints, naming the field.
+pub fn validate_settings(
+    project_id: i32,
+    request: &UpdateExperimentSafetySettingsRequest,
+) -> Result<(), InsightsError> {
+    if let Some(v) = request.max_error_rate_increase {
+        if !(0.0..=1.0).contains(&v) {
+            return Err(InsightsError::validation(
+                project_id,
+                format!("max_error_rate_increase must be 0 to 1; got {v}"),
+            ));
+        }
+    }
+    if let Some(v) = request.max_p95_latency_increase {
+        if !(v >= 0.0 && v.is_finite()) {
+            return Err(InsightsError::validation(
+                project_id,
+                format!("max_p95_latency_increase must be 0 or more; got {v}"),
+            ));
+        }
+    }
+    if let Some(v) = request.min_exposed_per_variant {
+        if v < 10 {
+            return Err(InsightsError::validation(
+                project_id,
+                format!("min_exposed_per_variant must be at least 10; got {v}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ExperimentService {
+    pub async fn safety_settings(
+        &self,
+        project_id: i32,
+    ) -> Result<ExperimentSafetySettings, InsightsError> {
+        let project = projects::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "load project"))?;
+        if project.is_none() {
+            return Err(InsightsError::ProjectNotFound { project_id });
+        }
+        let row = experiment_safety_settings::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                "load experiment safety settings",
+            ))?;
+        Ok(settings_response(project_id, row))
+    }
+
+    /// Change the settings, returning them before and after.
+    pub async fn update_safety_settings(
+        &self,
+        project_id: i32,
+        request: UpdateExperimentSafetySettingsRequest,
+        updated_by: Option<i32>,
+        now: DateTime<Utc>,
+    ) -> Result<(ExperimentSafetySettings, ExperimentSafetySettings), InsightsError> {
+        validate_settings(project_id, &request)?;
+        let before = self.safety_settings(project_id).await?;
+        let mut b = Binds::default();
+        let sql = format!(
+            "INSERT INTO experiment_safety_settings \
+                 (project_id, auto_stop, max_error_rate_increase, max_p95_latency_increase, \
+                  min_exposed_per_variant, updated_by, updated_at) \
+             VALUES ({p}, {auto}, {err}, {lat}, {min}, {by}, {now}) \
+             ON CONFLICT (project_id) DO UPDATE SET auto_stop = EXCLUDED.auto_stop, \
+                 max_error_rate_increase = EXCLUDED.max_error_rate_increase, \
+                 max_p95_latency_increase = EXCLUDED.max_p95_latency_increase, \
+                 min_exposed_per_variant = EXCLUDED.min_exposed_per_variant, \
+                 updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+            p = b.push(project_id),
+            auto = b.push(request.auto_stop.unwrap_or(before.auto_stop)),
+            err = b.push(
+                request
+                    .max_error_rate_increase
+                    .unwrap_or(before.max_error_rate_increase)
+            ),
+            lat = b.push(
+                request
+                    .max_p95_latency_increase
+                    .unwrap_or(before.max_p95_latency_increase)
+            ),
+            min = b.push(
+                request
+                    .min_exposed_per_variant
+                    .unwrap_or(before.min_exposed_per_variant)
+            ),
+            by = b.push(updated_by),
+            now = b.push(now),
+        );
+        use sea_orm::ConnectionTrait;
+        self.db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                "save experiment safety settings",
+            ))?;
+        let after = self.safety_settings(project_id).await?;
+        Ok((before, after))
+    }
+}
+
+pub struct SafetyChecker {
+    service: Arc<ExperimentService>,
+    notifications: Arc<dyn NotificationService>,
+    audit: Arc<dyn AuditLogger>,
+}
+
+impl SafetyChecker {
+    pub fn new(
+        service: Arc<ExperimentService>,
+        notifications: Arc<dyn NotificationService>,
+        audit: Arc<dyn AuditLogger>,
+    ) -> Self {
+        Self {
+            service,
+            notifications,
+            audit,
+        }
+    }
+
+    async fn notify(&self, title: String, message: String, metadata: HashMap<String, String>) {
+        let notification = NotificationData {
+            id: format!("experiment-safety-{}", Utc::now().timestamp_millis()),
+            title,
+            message,
+            notification_type: NotificationType::Warning,
+            priority: NotificationPriority::High,
+            severity: Some("warning".into()),
+            timestamp: Utc::now(),
+            metadata,
+            bypass_throttling: false,
+        };
+        if let Err(e) = self.notifications.send_notification(notification).await {
+            warn!(error = %e, "Failed to send an experiment safety notification");
+        }
+    }
+
+    /// One pass over running experiments.
+    pub async fn tick(&self, now: DateTime<Utc>) -> Result<TickOutcome, InsightsError> {
+        let db = self.service.db.clone();
+        self.service.refresh_running().await;
+        let running = experiments::Entity::find()
+            .filter(experiments::Column::Status.eq(ExperimentStatus::Running.as_str()))
+            .order_by_asc(experiments::Column::Id)
+            .limit(MAX_PER_TICK)
+            .all(db.as_ref())
+            .await
+            .map_err(InsightsError::db(0, "list running experiments"))?;
+        let mut outcome = TickOutcome::default();
+        for model in running {
+            let (project_id, experiment_id) = (model.project_id, model.id);
+            if model.ends_at.is_some_and(|end| end <= now) {
+                match self
+                    .service
+                    .end(
+                        project_id,
+                        experiment_id,
+                        ExperimentStatus::Completed,
+                        None,
+                        false,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(_) => outcome.completed.push(experiment_id),
+                    Err(e) => {
+                        error!(project_id, experiment_id, error = %e, "Failed to complete experiment")
+                    }
+                }
+                continue;
+            }
+            if let Err(e) = self.check_one(&model, now, &mut outcome).await {
+                error!(project_id, experiment_id, error = %e, "Experiment safety check failed");
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn check_one(
+        &self,
+        model: &experiments::Model,
+        now: DateTime<Utc>,
+        outcome: &mut TickOutcome,
+    ) -> Result<(), InsightsError> {
+        let (project_id, experiment_id) = (model.project_id, model.id);
+        let thresholds = self.service.thresholds(project_id).await?;
+        let exposed = self.service.exposed_by_variant(project_id, model).await?;
+        let (checks, _) = self
+            .service
+            .safety(project_id, model, &exposed, &thresholds, now)
+            .await?;
+        let breaches: Vec<&SafetyCheck> = checks.iter().filter(|c| c.breached).collect();
+        if breaches.is_empty() {
+            return Ok(());
+        }
+        let summary = breaches
+            .iter()
+            .map(|c| format!("{} on '{}': {}", c.check, c.variant, c.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut metadata = HashMap::from([
+            ("project_id".to_string(), project_id.to_string()),
+            ("experiment_id".to_string(), experiment_id.to_string()),
+        ]);
+        if thresholds.auto_stop {
+            let reason = format!("Automatic stop: {summary}");
+            let stopped = self
+                .service
+                .end(
+                    project_id,
+                    experiment_id,
+                    ExperimentStatus::Stopped,
+                    Some(reason.clone()),
+                    true,
+                    now,
+                )
+                .await?;
+            let audit = ExperimentAutoStoppedAudit {
+                project_id,
+                experiment_id,
+                flag_key: stopped.flag_key.clone(),
+                reason: reason.clone(),
+                environments_replaced: stopped
+                    .replaced_rules
+                    .iter()
+                    .map(|r| r.environment_id)
+                    .collect(),
+            };
+            if let Err(e) = self.audit.create_audit_log(&audit).await {
+                warn!(project_id, experiment_id, error = %e, "Failed to audit an automatic experiment stop");
+            }
+            metadata.insert("action".into(), "stopped".into());
+            self.notify(
+                format!("Experiment '{}' stopped automatically", stopped.name),
+                format!(
+                    "{reason}. Flag '{}' now serves '{}' in every environment; the replaced rules are kept on the experiment.",
+                    stopped.flag_key, stopped.control_variant
+                ),
+                metadata,
+            )
+            .await;
+            info!(
+                project_id,
+                experiment_id, "Experiment stopped automatically on a safety breach"
+            );
+            outcome.stopped.push(experiment_id);
+        } else if model.breach_notified_at.is_none() {
+            metadata.insert("action".into(), "notified".into());
+            self.notify(
+                format!("Experiment '{}' failed a safety check", model.name),
+                format!(
+                    "{summary}. Automatic stop is off for this project, so the experiment keeps running."
+                ),
+                metadata,
+            )
+            .await;
+            let mut active: experiments::ActiveModel = model.clone().into();
+            active.breach_notified_at = Set(Some(now));
+            active
+                .update(self.service.db.as_ref())
+                .await
+                .map_err(InsightsError::db(
+                    project_id,
+                    format!("mark experiment {experiment_id} notified"),
+                ))?;
+            outcome.notified.push(experiment_id);
+        }
+        Ok(())
+    }
+}
+
+/// Run the checker every [`CHECK_INTERVAL`] until the process exits.
+pub fn spawn_safety_checker(checker: Arc<SafetyChecker>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match checker.tick(Utc::now()).await {
+                Ok(outcome) if outcome != TickOutcome::default() => {
+                    info!(?outcome, "Experiment safety check acted")
+                }
+                Ok(_) => {}
+                Err(e) => error!(error = %e, "Experiment safety check failed"),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_out_of_range_are_refused_with_the_field() {
+        let refused = |request: UpdateExperimentSafetySettingsRequest| {
+            validate_settings(4, &request).unwrap_err().to_string()
+        };
+        assert!(refused(UpdateExperimentSafetySettingsRequest {
+            max_error_rate_increase: Some(1.5),
+            ..Default::default()
+        })
+        .contains("max_error_rate_increase"));
+        assert!(refused(UpdateExperimentSafetySettingsRequest {
+            max_p95_latency_increase: Some(-0.1),
+            ..Default::default()
+        })
+        .contains("max_p95_latency_increase"));
+        assert!(refused(UpdateExperimentSafetySettingsRequest {
+            min_exposed_per_variant: Some(5),
+            ..Default::default()
+        })
+        .contains("min_exposed_per_variant"));
+        validate_settings(4, &UpdateExperimentSafetySettingsRequest::default()).unwrap();
+    }
+
+    #[test]
+    fn defaults_match_the_column_defaults() {
+        let settings = settings_response(3, None);
+        assert!(settings.is_default && !settings.auto_stop);
+        assert_eq!(settings.max_error_rate_increase, 0.02);
+        assert_eq!(settings.max_p95_latency_increase, 0.25);
+        assert_eq!(settings.min_exposed_per_variant, 100);
+    }
+}

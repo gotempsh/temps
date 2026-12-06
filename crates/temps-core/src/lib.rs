@@ -33,6 +33,7 @@ pub mod error_metrics;
 pub mod escape;
 pub mod executor_endpoints;
 pub mod feature_maturity;
+pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
 pub mod http_client;
