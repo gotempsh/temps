@@ -484,21 +484,7 @@ impl ExternalService for PostgresService {
                 Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
             );
             if !is_running {
-                self.docker
-                    .start_container(
-                        &container_name,
-                        None::<bollard::query_parameters::StartContainerOptions>,
-                    )
-                    .await
-                    .map_err(|e| {
-                        EngineError::failed(
-                            &self.name,
-                            format!(
-                                "Failed to start imported PostgreSQL container {}: {}",
-                                container_name, e
-                            ),
-                        )
-                    })?;
+                self.start_stopped_imported(&container_name).await?;
             }
             self.wait_for_container_health(&self.docker, &container_name)
                 .await?;
@@ -1033,15 +1019,18 @@ impl ExternalService for PostgresService {
     async fn restore_in_place(&self, ctx: crate::externalsvc::RestoreContext<'_>) -> Result<()> {
         if ctx.backup_location.starts_with("s3://") {
             let target_user_data = walg_target_user_data(ctx.backup)?;
-            self.restore_from_walg(
-                ctx.s3_credentials,
-                ctx.backup_location,
-                ctx.source_config,
-                Some(&ctx.live_target_config),
-                None,
-                target_user_data.as_deref(),
-                ctx.restored_login,
-                ctx.gate,
+            self.with_restore_network(
+                ctx.container_network.clone(),
+                self.restore_from_walg(
+                    ctx.s3_credentials,
+                    ctx.backup_location,
+                    ctx.source_config,
+                    Some(&ctx.live_target_config),
+                    None,
+                    target_user_data.as_deref(),
+                    ctx.restored_login,
+                    ctx.gate,
+                ),
             )
             .await
         } else {
@@ -1454,8 +1443,10 @@ impl ExternalService for PostgresService {
             }
         }
 
-        // Build a new PostgresService for the target name.
+        // Build a new PostgresService for the target name. Every container
+        // it creates joins the network the backup's store is reached on.
         let new_service = PostgresService::new(new_service_name.clone(), self.docker.clone());
+        *new_service.restore_network.write().await = ctx.container_network.clone();
 
         // Carry resource limits over from the source service so the
         // restored copy inherits the same constraints (or unlimited if
@@ -1599,6 +1590,7 @@ impl ExternalService for PostgresService {
             source_config.port = new_port;
 
             let new_service = PostgresService::new(new_name.clone(), self.docker.clone());
+            *new_service.restore_network.write().await = ctx.container_network.clone();
             let cloned_limits =
                 ServiceResourceLimits::from_parameters(&ctx.source_config.parameters);
             *new_service.config.write().await = Some(source_config.clone());
@@ -1670,15 +1662,18 @@ impl ExternalService for PostgresService {
         } else {
             // In-place PITR — replay the WAL onto the existing container.
             let target_user_data = walg_target_user_data(ctx.backup)?;
-            self.restore_from_walg(
-                ctx.s3_credentials,
-                ctx.backup_location,
-                ctx.source_config.clone(),
-                Some(&ctx.live_target_config),
-                Some(&target),
-                target_user_data.as_deref(),
-                ctx.restored_login,
-                ctx.gate,
+            self.with_restore_network(
+                ctx.container_network.clone(),
+                self.restore_from_walg(
+                    ctx.s3_credentials,
+                    ctx.backup_location,
+                    ctx.source_config.clone(),
+                    Some(&ctx.live_target_config),
+                    Some(&target),
+                    target_user_data.as_deref(),
+                    ctx.restored_login,
+                    ctx.gate,
+                ),
             )
             .await?;
             Ok(None)

@@ -938,6 +938,7 @@ async fn run_pitr_flow(
         pool,
         gate: &temps_providers::externalsvc::NoopRestoreGate,
         restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+        container_network: None,
     };
 
     // Run the REAL restore (PITR to time T, into a new service).
@@ -1885,6 +1886,7 @@ async fn run_logical_dump_restore_flow(env: &E2eEnv) -> anyhow::Result<()> {
         pool,
         gate: &temps_providers::externalsvc::NoopRestoreGate,
         restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+        container_network: None,
     };
 
     // Register the container for reaping BEFORE the restore runs: the provider

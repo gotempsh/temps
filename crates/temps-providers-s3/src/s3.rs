@@ -4563,6 +4563,7 @@ mod tests {
             pool: &mock_db,
             gate: &super::super::NoopRestoreGate,
             restored_login: super::super::RestoredLogin::AsConfigured,
+            container_network: None,
         };
 
         let restore_result = s3_service

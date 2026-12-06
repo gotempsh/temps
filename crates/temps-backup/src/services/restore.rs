@@ -158,6 +158,23 @@ pub enum RestoreError {
         reason: String,
     },
 
+    /// A new-service restore failed, and a helper that may still write into
+    /// the service it created could not be confirmed stopped. What it created
+    /// is kept and the run stays active, holding the name, until it is.
+    #[error(
+        "Restore run {restore_run_id} failed ({failure}), and a restore helper writing into the \
+         new service '{service_name}' could not be confirmed stopped ({source}). Its container \
+         and volume were kept and the run stays active so no other restore reuses the name; the \
+         next server start retries stopping the helper."
+    )]
+    NewServiceHelpersNotStopped {
+        restore_run_id: i32,
+        service_name: String,
+        #[source]
+        source: temps_providers::externalsvc::restore_helper::RestoreFenceError,
+        failure: Box<RestoreError>,
+    },
+
     #[error("Restore run {restore_run_id} cannot be cancelled in phase '{phase}': {reason}")]
     RestoreNotCancellable {
         restore_run_id: i32,
@@ -208,6 +225,13 @@ pub use restored_inventory::{
     MissingLinkedDatabase, RestoredDatabase, RestoredDatabaseKind, RestoredDatabaseUse,
     RestoredDatabasesReport, RestoredDatabasesResponse, RestoredRole,
 };
+mod address_resync;
+use address_resync::{
+    failed_in_place_recreated_local_container, in_place_recreates_local_container,
+    resync_restored_service_address,
+};
+mod new_service_failure;
+use new_service_failure::{fail_new_service, fence_new_service_helpers};
 mod worker_redis;
 mod worker_walg;
 
@@ -3049,6 +3073,17 @@ async fn run_restore_worker(
                 }
             }
         }
+        // A failed new-service restore whose helper could not be stopped:
+        // the run keeps holding the service until the next start fences it.
+        Ok(Err(kept @ RestoreError::NewServiceHelpersNotStopped { .. })) => {
+            error!("{}", kept);
+            telemetry.report(restore_outcome_event(
+                mode_label,
+                started.elapsed(),
+                Err(kept.to_string()),
+            ));
+            return Err(kept);
+        }
         Ok(result) => result,
         Err(join_error) => {
             match settle_crashed_run(&db, run_id, &fence, join_error.to_string()).await {
@@ -3666,20 +3701,26 @@ async fn run_restore_inner(
     // on a worker is reached by its overlay name, as the service's backups
     // reach it, not by the worker's address, which the mesh lockdown drops
     // from containers.
-    let container_endpoint =
+    // That container must then be on the overlay, as a managed container
+    // here is, or it resolves the store's name with no route to it.
+    let (container_endpoint, container_network) =
         if walg_restore_in_container_here(&target_service, &backup_model.s3_location, &mode) {
-            mgr.container_s3_endpoint(&s3_source, None)
+            let reach = mgr
+                .container_s3_endpoint(&s3_source, None)
                 .await
                 .map_err(|error| RestoreError::ExternalService {
                     reason: format!(
-                    "could not work out how service {} ('{}') reaches S3 source {} for restore \
-                     run {run_id}: {error}",
-                    target_service.id, target_service.name, s3_source.id
-                ),
-                })?
-                .endpoint(s3_source.endpoint.as_deref())
+                        "could not work out how service {} ('{}') reaches S3 source {} for \
+                         restore run {run_id}: {error}",
+                        target_service.id, target_service.name, s3_source.id
+                    ),
+                })?;
+            (
+                reach.endpoint(s3_source.endpoint.as_deref()),
+                restore_container_network(&reach, &mgr),
+            )
         } else {
-            s3_source.endpoint.clone()
+            (s3_source.endpoint.clone(), None)
         };
     // The host's own client (`s3_client`) keeps the configured endpoint.
     let container_s3_credentials = S3Credentials {
@@ -3699,6 +3740,7 @@ async fn run_restore_inner(
         pool: db.as_ref(),
         gate: &gate,
         restored_login,
+        container_network,
     };
 
     let new_service_parameters = match mode {
@@ -3731,6 +3773,13 @@ async fn run_restore_inner(
                     .map_err(|e| engine_error(run_id, e, "in-place restore failed"))
             };
             if let Err(e) = result {
+                if failed_in_place_recreated_local_container(&target_service, gate.writes_started())
+                {
+                    // The rollback recreated the original container: it
+                    // rejoins the overlay under its recorded name now, not
+                    // at the next repair pass.
+                    resync_restored_service_address(&mgr, run_id, target_service.id).await;
+                }
                 return Err(settle_destructive_failure(&db, run_id, &gate, e).await);
             }
             None
@@ -3758,7 +3807,12 @@ async fn run_restore_inner(
             }
             match provisioned {
                 Ok(result) => Some((name, result)),
-                Err(e) => return Err(engine_error(run_id, e, "new-service restore failed")),
+                Err(e) => {
+                    let error = engine_error(run_id, e, "new-service restore failed");
+                    return Err(
+                        fail_new_service(&db, &mgr, run_id, &name, service_type, error).await,
+                    );
+                }
             }
         }
         RestoreRequestMode::Pitr {
@@ -3789,15 +3843,20 @@ async fn run_restore_inner(
                 if cancel.is_cancelled() {
                     return Err(cancel_new_service(&db, &mgr, run_id, &name, service_type).await);
                 }
-                match recovered {
-                    Ok(Some(result)) => Some((name, result)),
-                    Ok(None) => {
-                        return Err(RestoreError::Internal {
-                            reason: "PITR to_new_service did not return a new service result"
-                                .into(),
-                        })
+                let failure = match recovered {
+                    Ok(Some(result)) => Ok((name.clone(), result)),
+                    Ok(None) => Err(RestoreError::Internal {
+                        reason: "PITR to_new_service did not return a new service result".into(),
+                    }),
+                    Err(e) => Err(engine_error(run_id, e, "PITR failed")),
+                };
+                match failure {
+                    Ok(provisioned) => Some(provisioned),
+                    Err(error) => {
+                        return Err(
+                            fail_new_service(&db, &mgr, run_id, &name, service_type, error).await,
+                        )
                     }
-                    Err(e) => return Err(engine_error(run_id, e, "PITR failed")),
                 }
             } else {
                 if let Err(e) = instance
@@ -3805,6 +3864,15 @@ async fn run_restore_inner(
                     .await
                     .map_err(|e| engine_error(run_id, e, "PITR failed"))
                 {
+                    if failed_in_place_recreated_local_container(
+                        &target_service,
+                        gate.writes_started(),
+                    ) {
+                        // The rollback recreated the original container: it
+                        // rejoins the overlay under its recorded name now, not
+                        // at the next repair pass.
+                        resync_restored_service_address(&mgr, run_id, target_service.id).await;
+                    }
                     return Err(settle_destructive_failure(&db, run_id, &gate, e).await);
                 }
                 None
@@ -3851,13 +3919,50 @@ async fn run_restore_inner(
             run_id, e
         );
     }
+    if new_service_parameters.is_none() && in_place_recreates_local_container(&target_service) {
+        // An in-place restore of a database on this host recreated its
+        // container, whose overlay address can differ from the one its
+        // record names: the record follows the container it now has.
+        resync_restored_service_address(&mgr, run_id, target_service.id).await;
+    }
 
     // If a new service was created, insert its row now and link it to
     // the run. The template is the TARGET service (we're provisioning a
     // sibling of it), not the backup's origin service.
     let target_service_id = if let Some((new_name, result)) = new_service_parameters {
-        let new_id =
-            persist_new_service(&db, &enc, &target_service, run_id, new_name, &result).await?;
+        let new_id = match persist_new_service(
+            &db,
+            &enc,
+            &target_service,
+            run_id,
+            new_name.clone(),
+            &result,
+        )
+        .await
+        {
+            Ok(new_id) => new_id,
+            // The run no longer owns the name: what it provisioned may be
+            // someone else's now, so it is left for inspection.
+            Err(error @ RestoreError::ServiceNameConflict { .. }) => return Err(error),
+            Err(error) => {
+                return Err(
+                    fail_new_service(&db, &mgr, run_id, &new_name, service_type, error).await,
+                )
+            }
+        };
+        // Like any managed service created here: on the overlay, with its
+        // internal name. Best effort, as for a created service; the restored
+        // data is in place either way.
+        if let Err(error) = mgr.register_standalone_service_dns(new_id).await {
+            warn!(
+                run_id,
+                service_id = new_id,
+                %error,
+                "The restored service '{}' has no internal DNS name yet: {}",
+                new_name,
+                error
+            );
+        }
         Some(new_id)
     } else {
         // In-place / PITR-in-place: the restored auth catalog carries the
@@ -3997,20 +4102,9 @@ async fn teardown_new_service(
     new_name: &str,
     service_type: ServiceType,
 ) -> super::restore_cancel::CancelCleanup {
-    use super::restore_reconcile::RestoreHelperFence;
-
-    let fence = super::restore_reconcile::ManagerRestoreFence::new(mgr.clone());
-    let fence_target = super::restore_reconcile::FenceTarget {
-        service_name: new_name.to_string(),
-        service_type: service_type.to_string(),
-        imported_container: None,
-    };
-    if let Err(e) = fence.fence(&fence_target).await {
-        warn!(
-            "Restore run {} stopping: could not stop restore helpers for '{}': {}",
-            run_id, new_name, e
-        );
-    }
+    // A failure is logged by the fence; the cancellation reports what the
+    // teardown then finds.
+    let _fenced = fence_new_service_helpers(mgr, run_id, new_name, service_type).await;
     let manager = super::restore_cancel::ManagerServiceTeardown::new(mgr.clone());
     super::restore_cancel::teardown_cancelled_new_service(
         db,
@@ -4041,6 +4135,23 @@ async fn cancel_new_service(
         message: super::restore_cancel::cancelled_message(&phase, false, &cleanup),
         phase,
     }
+}
+
+/// The networks a restore's container on this host joins to reach the store
+/// at `reach` ([`temps_providers::externalsvc::RestoreContainerNetwork`]):
+/// the overlay when the store is reached over it, nothing otherwise.
+fn restore_container_network(
+    reach: &temps_providers::services::ContainerS3Endpoint,
+    mgr: &Arc<ExternalServiceManager>,
+) -> Option<Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>> {
+    let temps_providers::services::ContainerS3Endpoint::Overlay { endpoint } = reach else {
+        return None;
+    };
+    let network = temps_providers::services::OverlayRestoreNetwork::new(mgr.clone(), endpoint)?;
+    Some(Arc::new(network)
+        as Arc<
+            dyn temps_providers::externalsvc::RestoreContainerNetwork,
+        >)
 }
 
 /// Credentials inherited from a restored authentication catalog. PostgreSQL
@@ -5095,6 +5206,9 @@ fn build_s3_client(creds: &S3Credentials) -> S3Client {
     S3Client::from_conf(builder.build())
 }
 
+/// The topology of a service a restore creates: one container.
+const NEW_SERVICE_TOPOLOGY: &str = "standalone";
+
 /// Insert a new `external_services` row for a restored clone. The
 /// per-engine `restore_to_new_service` / `restore_pitr` impl is responsible
 /// for creating the Docker container + volume; here we only persist the DB
@@ -5128,8 +5242,12 @@ async fn persist_new_service(
         version: Set(source.version.clone()),
         status: Set("running".to_string()),
         config: Set(Some(encrypted)),
-        node_id: Set(source.node_id),
-        topology: Set(source.topology.clone()),
+        // The engine created the new service's container on this host, as
+        // a single container whatever the source's topology (a cluster's
+        // backup included): the record says so, or the control plane would
+        // look for it on the source's node or among cluster members.
+        node_id: Set(None),
+        topology: Set(NEW_SERVICE_TOPOLOGY.to_string()),
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
         error_message: Set(None),
@@ -9236,6 +9354,75 @@ mod tests {
             .all(|s| !s.sql.contains("INSERT")));
     }
 
+    /// A cluster's backup restored to a new service: the engine created one
+    /// container on the control plane, so the record is a standalone service
+    /// with no node, not a copy of the source's node and cluster topology.
+    #[tokio::test]
+    async fn a_new_service_from_a_cluster_backup_is_recorded_as_standalone_on_this_host() {
+        let source = temps_entities::external_services::Model {
+            id: 3,
+            name: "orders".to_string(),
+            service_type: "postgres".to_string(),
+            node_id: Some(4),
+            topology: "cluster".to_string(),
+            ..crashed_run_service()
+        };
+        let mut run = crashed_run_row();
+        run.mode = "new_service".to_string();
+        run.target_service_name = Some("orders-copy".to_string());
+        let inserted = temps_entities::external_services::Model {
+            id: 21,
+            name: "orders-copy".to_string(),
+            service_type: "postgres".to_string(),
+            ..crashed_run_service()
+        };
+        let mut updated_run = run.clone();
+        updated_run.target_service_id = Some(21);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_results([Vec::<temps_entities::external_services::Model>::new()])
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+            .append_query_results([vec![run]])
+            .append_query_results([vec![inserted]])
+            .append_query_results([vec![updated_run]])
+            .into_connection();
+        let enc = Arc::new(temps_core::EncryptionService::new_from_password(
+            "standalone-registration-fixture",
+        ));
+        let result = temps_providers::externalsvc::NewServiceRestoreResult {
+            parameters: Default::default(),
+            connection_info: "standalone-fixture".to_string(),
+        };
+
+        let id = persist_new_service(&db, &enc, &source, 11, "orders-copy".to_string(), &result)
+            .await
+            .expect("the new service is registered");
+
+        assert_eq!(id, 21);
+        let log = db.into_transaction_log();
+        let insert = log
+            .iter()
+            .flat_map(|txn| txn.statements().iter())
+            .find(|s| s.sql.contains("INSERT INTO \"external_services\""))
+            .unwrap_or_else(|| panic!("no service insert: {log:?}"));
+        let values = &insert.values.as_ref().expect("bound values").0;
+        assert!(
+            values.contains(&sea_orm::Value::from(NEW_SERVICE_TOPOLOGY.to_string())),
+            "{values:?}"
+        );
+        assert!(
+            !values.contains(&sea_orm::Value::from("cluster".to_string())),
+            "{values:?}"
+        );
+        assert!(
+            !values.contains(&sea_orm::Value::Int(Some(4))),
+            "the source's node is not the new service's: {values:?}"
+        );
+    }
+
     fn crashed_run_row() -> temps_entities::restore_runs::Model {
         temps_entities::restore_runs::Model {
             id: 11,
@@ -9899,7 +10086,7 @@ mod tests {
         assert!(text.contains("deleted"), "{text}");
     }
 
-    fn crashed_run_service() -> temps_entities::external_services::Model {
+    pub(super) fn crashed_run_service() -> temps_entities::external_services::Model {
         temps_entities::external_services::Model {
             id: 3,
             name: "cache".to_string(),

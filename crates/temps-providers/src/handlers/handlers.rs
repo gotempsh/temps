@@ -159,6 +159,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // Archiving the service cannot be set up (an HA cluster): a 409
+        // saying why, never a 500.
+        E::ContinuousArchiveUnsupported { service_id, .. } => Some(
+            conflict()
+                .title("Continuous Archiving Not Available")
+                .detail(error.to_string())
+                .value("error_code", "CONTINUOUS_ARCHIVE_UNSUPPORTED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // Every other condition keeps its own classification.
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
@@ -281,6 +291,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ClusterMemberLimitExceeded { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
@@ -382,6 +393,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::Engine { .. } => return None,
     };
@@ -5238,6 +5250,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Choose a unique name"));
+    }
+
+    /// Reported: re-pointing an HA cluster's archive source answered 500.
+    #[test]
+    fn continuous_archiving_a_cluster_is_a_conflict_not_a_server_error() {
+        let error = crate::services::ExternalServiceError::ContinuousArchiveUnsupported {
+            service_id: 9,
+            name: "orders".to_string(),
+            reason: "it is an HA cluster".to_string(),
+        };
+        let problem = external_service_problem(&error, "fallback".to_string());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "CONTINUOUS_ARCHIVE_UNSUPPORTED");
+        assert_eq!(problem.body["service_id"], 9);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("'orders'"), "{detail}");
+        assert!(detail.contains("HA cluster"), "{detail}");
     }
 
     #[test]
