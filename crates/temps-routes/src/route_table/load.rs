@@ -2676,12 +2676,21 @@ impl CachedPeerTable {
         // Their state was carried over from the snapshot being served, and
         // requests read the flag from it, so a reload that fails must not
         // have changed it: the watch would then see nothing to reload for.
+        // Path-route targets are flagged too: kept from the previous snapshot
+        // when their read fails, they do not share every replica's state with
+        // the routes read now.
         super::node_liveness::mark_silent_nodes(
             routes
                 .values()
                 .chain(http_routes_map.values())
                 .chain(tls_routes_map.values())
-                .chain(private_routes.values().map(|private| &private.route)),
+                .chain(private_routes.values().map(|private| &private.route))
+                .chain(
+                    path_routes
+                        .values()
+                        .flat_map(|rules| rules.iter())
+                        .filter_map(|rule| rule.target.as_ref()),
+                ),
             &silent_nodes,
         );
 
@@ -3236,7 +3245,9 @@ mod tests {
     #[tokio::test]
     async fn replicas_on_a_silent_node_are_flagged_until_it_is_back(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::ConnectionTrait;
         use sea_orm::QueryFilter;
+        use std::sync::Arc;
         use temps_entities::{deployment_containers, nodes};
         let Some(database) = database_or_skip().await else {
             return Ok(());
@@ -3320,6 +3331,75 @@ mod tests {
         table.load_routes().await?;
         assert_eq!(
             flags(&table),
+            vec![
+                (None, false),
+                (Some(7), false),
+                (Some(8), false),
+                (Some(9), true)
+            ]
+        );
+
+        // A path route kept from the previous snapshot, because its read
+        // failed, is flagged like the routes read now. Its target has replica
+        // state of its own, so only the marking pass can flag it.
+        let mut target = table
+            .get_route(&internal_host)
+            .expect("environment is routed");
+        if let super::BackendType::Upstream { backends, .. } = &mut target.backend {
+            for backend in backends.iter_mut() {
+                backend.state = Arc::new(crate::replica_policy::ReplicaState::default());
+            }
+        }
+        table.insert_path_routes_for_test(
+            environment.id,
+            vec![super::PathRoute {
+                prefix: "/api".to_string(),
+                strip_prefix: false,
+                target_service: "api".to_string(),
+                target: Some(target),
+                sleeping_environment_id: None,
+            }],
+        );
+        let rename = |from: &str, to: &str| {
+            sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("ALTER TABLE {from} RENAME TO {to}"),
+            )
+        };
+        test_db
+            .db
+            .execute(rename(
+                "project_group_routes",
+                "project_group_routes_unreadable",
+            ))
+            .await?;
+        table.load_routes().await?;
+        test_db
+            .db
+            .execute(rename(
+                "project_group_routes_unreadable",
+                "project_group_routes",
+            ))
+            .await?;
+        let carried = table
+            .route_snapshot
+            .load()
+            .path_routes
+            .get(&environment.id)
+            .cloned()
+            .expect("the path route is kept when its read fails");
+        let Some(super::BackendType::Upstream { backends, .. }) =
+            carried[0].target.as_ref().map(|target| &target.backend)
+        else {
+            panic!("the kept path route targets the environment's replicas");
+        };
+        let mut carried_flags: Vec<_> = backends
+            .iter()
+            .map(|b| (b.node_id, b.state.node_unreachable()))
+            .collect();
+        carried_flags.sort();
+        assert_eq!(
+            carried_flags,
             vec![
                 (None, false),
                 (Some(7), false),
