@@ -1053,7 +1053,15 @@ async fn the_sweep_closes_the_down_alarms_of_services_probed_healthy_since() {
         .iter()
         .flat_map(|transaction| transaction.statements().iter().map(|s| s.sql.clone()))
         .collect();
-    assert_eq!(statements.len(), 2, "{statements:#?}");
+    // The read, the close, then only the resolved notification's lookup of
+    // the service it names.
+    assert!(statements.len() >= 2, "{statements:#?}");
+    assert!(
+        statements[2..]
+            .iter()
+            .all(|sql| sql.starts_with("SELECT") && sql.contains("FROM \"external_services\"")),
+        "{statements:#?}"
+    );
     for part in [
         "external_services.status = 'running'",
         "external_services.consecutive_health_failures = 0",
