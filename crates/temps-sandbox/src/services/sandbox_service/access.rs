@@ -1062,6 +1062,50 @@ mod tests {
         assert!(page.contains(r#""sandboxes"."user_id" = 2 OR"#), "{page}");
     }
 
+    /// A key confined to project 4 that filters the listing by project 3,
+    /// where its user does hold a grant: nothing of project 3 is shared
+    /// with that key, and the shared projects are not even looked up.
+    #[tokio::test]
+    async fn a_scoped_key_filtering_another_project_lists_no_shared_workspaces() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row_values(&[(
+                    "num_items",
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]])
+                .append_query_results([Vec::<sandboxes::Model>::new()])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        service.set_project_access(Arc::new(Grants::with(MEMBER, PROJECT, deployer())));
+        let scoped_elsewhere = SandboxCaller::User {
+            user_id: MEMBER,
+            credential_project: Some(UNGRANTED_PROJECT),
+        };
+        let (items, total) = service
+            .list_for_user(scoped_elsewhere, None, None, None, Some(PROJECT))
+            .await
+            .expect("list");
+        assert!(items.is_empty());
+        assert_eq!(total, 0);
+        drop(service);
+        let statements: Vec<String> = Arc::try_unwrap(db)
+            .expect("only the test holds the connection")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(statements.len(), 2, "count and page only: {statements:?}");
+        assert!(
+            statements
+                .iter()
+                .all(|sql| !sql.contains("DISTINCT")
+                    && !sql.contains(r#""sandboxes"."user_id" <> 2"#)),
+            "no shared rows may be reachable: {statements:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_creator_only_listing_never_asks_about_projects() {
         let db = Arc::new(

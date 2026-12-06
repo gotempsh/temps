@@ -1393,14 +1393,21 @@ pub struct SandboxDomainResponse {
 
 /// Build a `SandboxResponse` with the preview URL template attached.
 /// Shared by every handler that returns a single sandbox so the template
-/// wiring lives in one place.
+/// wiring lives in one place. `viewer` is who the response is for: someone
+/// other than the sandbox's creator (a project member it is shared with)
+/// never gets the creator's preview password hint.
 async fn build_response(
     state: &Arc<SandboxAppState>,
     row: temps_entities::sandboxes::Model,
+    viewer: SandboxCaller,
 ) -> SandboxResponse {
     let parts = state.sandbox_service.preview_parts().await;
     let template = parts.host_template(&row.public_id);
-    let mut summary = [SandboxSummary::from(&row)];
+    let mut summary = SandboxSummary::from(&row);
+    if viewer.user_id().is_none() || row.user_id != viewer.user_id() {
+        summary.preview_password_hint = None;
+    }
+    let mut summary = [summary];
     state.sandbox_service.fill_node_names(&mut summary).await;
     let [summary] = summary;
     SandboxResponse::with_template(summary, template, &parts)
@@ -1544,7 +1551,7 @@ pub async fn create_sandbox(
                 ))
                 .build()
         })??;
-    let resp = build_response(&state, row).await;
+    let resp = build_response(&state, row, sandbox_caller(&auth)).await;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -1940,7 +1947,9 @@ pub async fn extend_timeout(
             })?,
         )
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1964,7 +1973,9 @@ pub async fn pause_sandbox(
         .sandbox_service
         .pause_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -1988,7 +1999,9 @@ pub async fn resume_sandbox(
         .sandbox_service
         .resume_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -2012,7 +2025,9 @@ pub async fn restart_sandbox(
         .sandbox_service
         .restart_sandbox(&id, sandbox_caller(&auth))
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 #[utoipa::path(
@@ -2045,7 +2060,9 @@ pub async fn source_sandbox(
         .sandbox_service
         .clone_source(&id, auth.user_id(), &source)
         .await?;
-    Ok(Json(build_response(&state, row).await))
+    Ok(Json(
+        build_response(&state, row, sandbox_caller(&auth)).await,
+    ))
 }
 
 // ── Exec ────────────────────────────────────────────────────────────────────
@@ -4229,23 +4246,59 @@ mod tests {
     /// [`sandbox_router`] whose service asks [`ViewerOnProjectThree`] about
     /// shared workspaces, authenticated as `auth`.
     fn shared_router(db: sea_orm::DatabaseConnection, auth: AuthContext) -> axum::Router {
+        crate::handlers::configure_routes()
+            .with_state(shared_state(db))
+            .layer(axum::Extension(auth))
+    }
+
+    fn shared_state(db: sea_orm::DatabaseConnection) -> Arc<SandboxAppState> {
         let service = Arc::new(
             crate::services::sandbox_service::tests::preview_test_service_with_db(Arc::new(db)),
         );
         service.set_project_access(Arc::new(ViewerOnProjectThree));
         let image_preparation =
             crate::services::sandbox_service::tests::image_preparation_for(&service);
-        let state = Arc::new(SandboxAppState {
+        Arc::new(SandboxAppState {
             sandbox_service: service,
             snapshot_service: None,
             project_access_checker: Some(Arc::new(ViewerOnProjectThree)),
             audit_service: None,
             sensitive_action_authorizer: Arc::new(AllowAll),
             image_preparation,
-        });
-        crate::handlers::configure_routes()
-            .with_state(state)
-            .layer(axum::Extension(auth))
+        })
+    }
+
+    /// Lifecycle responses (pause, resume, restart, extend, source) are
+    /// built from the row alone; the creator's preview password hint must
+    /// still stay out of them for anyone else, a shared collaborator
+    /// included.
+    #[tokio::test]
+    async fn only_the_creator_gets_the_preview_password_hint_in_a_response() {
+        let state = shared_state(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let row = shared_workspace_row("sbx_00000000000000b3");
+        let creator = SandboxCaller::User {
+            user_id: test_user().id,
+            credential_project: None,
+        };
+        let response = build_response(&state, row.clone(), creator).await;
+        assert_eq!(
+            response.sandbox.preview_password_hint.as_deref(),
+            Some("abcd")
+        );
+        for viewer in [
+            SandboxCaller::User {
+                user_id: 2,
+                credential_project: None,
+            },
+            SandboxCaller::DeploymentToken {
+                project_id: Some(3),
+            },
+        ] {
+            let response = build_response(&state, row.clone(), viewer).await;
+            assert_eq!(response.sandbox.preview_password_hint, None, "{viewer:?}");
+        }
     }
 
     /// A project member reads someone else's workspace over HTTP, marked as

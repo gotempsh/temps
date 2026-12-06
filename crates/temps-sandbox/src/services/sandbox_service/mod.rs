@@ -753,13 +753,17 @@ impl SandboxService {
             SandboxCaller::User {
                 credential_project, ..
             } if lifecycle != Some(SandboxLifecycle::Ephemeral) => {
-                let scope = match (project_id, credential_project) {
-                    (Some(filter), Some(scoped)) if filter != scoped => None,
-                    (Some(filter), _) => Some(filter),
-                    (None, scoped) => scoped,
-                };
-                let candidates = self.shared_workspace_projects(user_id, scope).await?;
-                self.shared_actions_by_project(user_id, &candidates).await?
+                match (project_id, credential_project) {
+                    // A credential confined to one project, asked about
+                    // another: nothing of that project is shared with it.
+                    (Some(filter), Some(scoped)) if filter != scoped => HashMap::new(),
+                    (filter, scoped) => {
+                        let candidates = self
+                            .shared_workspace_projects(user_id, filter.or(scoped))
+                            .await?;
+                        self.shared_actions_by_project(user_id, &candidates).await?
+                    }
+                }
             }
             _ => HashMap::new(),
         };
