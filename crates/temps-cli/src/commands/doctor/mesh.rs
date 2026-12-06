@@ -84,7 +84,8 @@ pub(super) fn add_to_report(checks: &[MeshCheck], report: &mut DiagnosticReport)
                 CheckStatus::Pass => CheckResult::Pass(message),
                 CheckStatus::Warn => CheckResult::Warn(message),
                 CheckStatus::Fail => CheckResult::Fail(message),
-                CheckStatus::Info => CheckResult::Info(message),
+                // Never a pass: shown with the reason it was not checked.
+                CheckStatus::Info | CheckStatus::NotChecked => CheckResult::Info(message),
             },
         );
     }

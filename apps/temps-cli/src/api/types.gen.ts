@@ -6468,6 +6468,17 @@ export type ClusterCapacity = {
 };
 
 /**
+ * What the operator can do about a container that cannot resolve overlay
+ * names. Nothing is done on their behalf.
+ */
+export type ClusterDnsAction = 'recreate_container' | 'stop_and_start_service';
+
+/**
+ * Whether a service's container resolves overlay names.
+ */
+export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'unknown';
+
+/**
  * `GET /cluster/dns/resolvers`.
  */
 export type ClusterDnsResolversResponse = {
@@ -36017,6 +36028,43 @@ export type ServiceCatalogEntry = {
 };
 
 /**
+ * Whether service `service_id`'s container can use cluster DNS, and if not,
+ * why and what to do.
+ */
+export type ServiceClusterDnsStatus = {
+    action?: ClusterDnsAction | null;
+    checked_at: string;
+    /**
+     * `AppSettings.cluster_dns.enabled`.
+     */
+    cluster_dns_enabled: boolean;
+    /**
+     * Whether the container resolves `*.temps.local`.
+     */
+    cluster_dns_ready: boolean;
+    /**
+     * The container that was inspected; `None` when none was.
+     */
+    container_name?: string | null;
+    /**
+     * The worker the service runs on; `None` for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * The node's name, or "the control plane".
+     */
+    node_name: string;
+    /**
+     * Why the container cannot use cluster DNS, naming the service and the
+     * node. `None` when it can.
+     */
+    reason?: string | null;
+    service_id: number;
+    service_name: string;
+    state: ClusterDnsReadiness;
+};
+
+/**
  * Request body for creating an alert rule on an external service.
  *
  * Domain-prefixed schema name — see [`AlertRuleResponse`] for why.
@@ -62873,6 +62921,48 @@ export type UpdateServiceResponses = {
 };
 
 export type UpdateServiceResponse = UpdateServiceResponses[keyof UpdateServiceResponses];
+
+export type GetServiceClusterDnsData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/cluster-dns';
+};
+
+export type GetServiceClusterDnsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * The service or the settings could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetServiceClusterDnsError = GetServiceClusterDnsErrors[keyof GetServiceClusterDnsErrors];
+
+export type GetServiceClusterDnsResponses = {
+    /**
+     * Whether the container resolves overlay addresses, and if not why and what to do
+     */
+    200: ServiceClusterDnsStatus;
+};
+
+export type GetServiceClusterDnsResponse = GetServiceClusterDnsResponses[keyof GetServiceClusterDnsResponses];
 
 export type GetClusterHealthData = {
     body?: never;

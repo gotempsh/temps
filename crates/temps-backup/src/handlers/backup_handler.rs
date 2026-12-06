@@ -154,6 +154,16 @@ impl From<BackupError> for Problem {
                 retry_after_secs, ..
             } => temporarily_unavailable_problem(error.to_string(), retry_after_secs),
 
+            // Nothing failed: the service's container must be recreated (or,
+            // on the control plane, backed up elsewhere) first.
+            BackupError::ServiceClusterDnsUnavailable { service_id, .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_type(SERVICE_CLUSTER_DNS_UNAVAILABLE_PROBLEM_TYPE)
+                    .with_title("Service Container Lacks Cluster DNS")
+                    .with_value("service_id", service_id)
+                    .with_detail(error.to_string())
+            }
+
             // The runtime's message names containers and hosts: log it, and
             // tell the client which service was busy and when to retry.
             BackupError::ServiceContainerUnavailable {
@@ -221,6 +231,11 @@ pub const DEFAULT_SOURCE_CONFLICT_PROBLEM_TYPE: &str =
 /// the schedule with no databases and without the control plane.
 pub const SCHEDULE_HAS_NO_TARGETS_PROBLEM_TYPE: &str =
     "https://temps.sh/probs/backup-schedule-has-no-targets";
+
+/// Problem `type` for a check from a service whose container cannot resolve
+/// overlay addresses.
+pub const SERVICE_CLUSTER_DNS_UNAVAILABLE_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/service-cluster-dns-unavailable";
 
 /// Problem `type` for a backup request that failed for a transient reason.
 pub const TEMPORARILY_UNAVAILABLE_PROBLEM_TYPE: &str =
@@ -291,6 +306,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
+        | BackupError::ServiceClusterDnsUnavailable { .. }
         | BackupError::Forbidden { .. } => {
             ("internal", "The backup operation could not be completed")
         }

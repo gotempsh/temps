@@ -37,6 +37,7 @@ pub mod error;
 pub mod manager;
 pub mod mesh;
 pub mod mesh_doctor;
+pub mod mesh_host_access;
 pub mod occupied;
 pub mod overlay_name;
 pub mod overlay_route_events;

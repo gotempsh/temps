@@ -7,6 +7,7 @@ import {
   buildUpdateParameters,
   envOverridesUnavailableReason,
   formatParameterValue,
+  refreshParameterInputs,
 } from './edit-service-payload'
 
 const POSTGRES_FIELDS = [
@@ -113,4 +114,21 @@ test('an env editor with invalid text sends no env', () => {
       env: { text: 'not a pair', baseline: {} },
     })
   ).toEqual({})
+})
+
+// CodeRabbit on #2267: the page polls a running cluster, and a parameter
+// saved in another session reloaded the whole form, erasing an unsaved edit.
+test('a refetch refreshes untouched fields and keeps edited ones', () => {
+  const refreshed = refreshParameterInputs(
+    { ...LOADED, max_connections: '100', port: '5433' },
+    { ...LOADED, max_connections: '250' },
+    (name) => name === 'max_connections'
+  )
+  expect(refreshed).toEqual({ ...LOADED, max_connections: '250', port: '5433' })
+})
+
+test('a field edited but not yet held by the form takes the loaded value', () => {
+  expect(refreshParameterInputs({ port: '5432' }, {}, () => true)).toEqual({
+    port: '5432',
+  })
 })

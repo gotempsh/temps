@@ -785,6 +785,12 @@ pub struct ServiceStatus {
     pub container_id: Option<String>,
     pub running: bool,
     pub health: Option<String>,
+    /// Docker's lifecycle state (`running`, `restarting`, `exited`, ...),
+    /// `None` when the container does not exist. Docker reports a container
+    /// it is restarting as running, so callers that must tell the two apart
+    /// read this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +936,7 @@ mod tests {
             container_id: None,
             running: false,
             health: None,
+            state: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());

@@ -4,6 +4,7 @@
 //! Cluster creation: member placement, local member containers and cluster
 //! initialization.
 
+use super::cluster_superuser::SuperuserGate;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberResult, ClusterMemberSpec,
     ExternalService, ServiceConfig, ServiceType,
@@ -37,33 +38,29 @@ fn member_container_ready(running: bool, health: Option<&str>) -> bool {
     }
 }
 
-/// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
-/// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
-/// The host address control-plane members publish on for members on
-/// workers, from `lookup` (`control_plane_member_address`). Members that
-/// reach each other by overlay names only fall back to it, so without one
-/// they are not published on a host address rather than refused; with host
-/// addressing it is required and its error stands.
-pub(super) fn control_plane_address_for_members(
-    cluster_name: &str,
-    lookup: Result<std::net::IpAddr, ExternalServiceError>,
+/// Whether the control-plane members of a cluster publish their port on a
+/// host address (the operator's private address or the control plane's
+/// mesh address, `control_plane_member_address`) besides loopback.
+///
+/// Only when the cluster spans the control plane and workers *and* its
+/// members address each other by host addresses. Members that use their
+/// overlay names (`*.temps.local`) dial each other's overlay IPs, container
+/// to container, and Temps reaches a control-plane member over loopback, so
+/// nothing dials the host address. Publishing on it anyway made the member
+/// depend on that address existing whenever Docker starts the container:
+/// the mesh address only exists once Temps has brought the WireGuard
+/// interface up, so after a reboot Docker could not bind the port, left
+/// the container exited and never retried, and the cluster ran without its
+/// monitor.
+pub(super) fn control_plane_members_publish_on_host_address(
+    spans_control_plane_and_workers: bool,
     overlay_names: bool,
-) -> Result<Option<std::net::IpAddr>, ExternalServiceError> {
-    match lookup {
-        Ok(address) => Ok(Some(address)),
-        Err(error) if overlay_names => {
-            debug!(
-                cluster = cluster_name,
-                %error,
-                "Not publishing control-plane cluster members on a host address; \
-                 members use their overlay names"
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+) -> bool {
+    spans_control_plane_and_workers && !overlay_names
 }
 
+/// The `*.temps.local` name of a cluster member (ADR-011, tier 2):
+/// `<service>-<ordinal>.<service>.temps.local`, the monitor at ordinal 0.
 pub(super) fn cluster_member_fqdn(service_name: &str, ordinal: i32) -> String {
     // One definition with the registry, which republishes members' records
     // under the same name.
@@ -449,11 +446,25 @@ impl ExternalServiceManager {
     }
 
     /// Initialize a cluster service: create member containers across nodes,
-    /// then record them in the service_members table.
+    /// then record them in the service_members table. The cluster is only
+    /// marked running once its managed superuser logs in (see
+    /// [`SuperuserGate::Required`]).
     pub(super) async fn initialize_cluster(
         &self,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
+    ) -> Result<(), ExternalServiceError> {
+        self.initialize_cluster_with_gate(service_id, member_requests, SuperuserGate::Required)
+            .await
+    }
+
+    /// [`Self::initialize_cluster`] with an explicit superuser gate: the
+    /// rebuild after a restore passes [`SuperuserGate::BestEffort`].
+    pub(super) async fn initialize_cluster_with_gate(
+        &self,
+        service_id: i32,
+        member_requests: &[ClusterMemberRequest],
+        superuser_gate: SuperuserGate,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing cluster for service {}", service_id);
         let service = self.get_service(service_id).await?;
@@ -526,14 +537,13 @@ impl ExternalServiceManager {
         let placements: Vec<Option<i32>> = member_requests.iter().map(|m| m.node_id).collect();
         let addressing = self.member_addressing(&placements).await?;
         let control_plane_address: Option<std::net::IpAddr> =
-            if !Self::cluster_spans_control_plane_and_workers(member_requests) {
-                None
+            if control_plane_members_publish_on_host_address(
+                Self::cluster_spans_control_plane_and_workers(member_requests),
+                addressing == MemberAddressing::OverlayNames,
+            ) {
+                Some(self.control_plane_member_address(&service.name).await?)
             } else {
-                control_plane_address_for_members(
-                    &service.name,
-                    self.control_plane_member_address(&service.name).await,
-                    addressing == MemberAddressing::OverlayNames,
-                )?
+                None
             };
         let local_private_ip = control_plane_address.map(|ip| ip.to_string());
         match &addressing {
@@ -1149,6 +1159,20 @@ impl ExternalServiceManager {
 
         // Capture name before we move `service` into the ActiveModel below.
         let service_name = service.name.clone();
+
+        // Readiness gate: containers running and registered with the monitor
+        // is not enough. Linked apps log in as the managed superuser, whose
+        // password each data node sets from a background loop once
+        // PostgreSQL accepts connections. Only mark the cluster running once
+        // that login works on the primary (re-applying the password if the
+        // primary refuses it); otherwise the error fails the cluster with
+        // the service, the member and the reason. Members are kept so their
+        // logs can be read; Retry rebuilds them. After a restore the gate
+        // only warns (see `SuperuserGate::BestEffort`).
+        let gate = self
+            .gate_cluster_on_superuser_login(service_id, &service_name)
+            .await;
+        superuser_gate.verdict(service_id, gate)?;
 
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();

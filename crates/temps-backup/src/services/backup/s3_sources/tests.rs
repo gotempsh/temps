@@ -1781,3 +1781,47 @@ fn only_a_postgres_service_is_checked_from_its_container() {
         assert!(message.contains("without a service"), "{message}");
     }
 }
+
+#[test]
+fn a_container_without_the_cluster_resolver_is_a_typed_409_with_the_reason() {
+    let error = cluster_dns_check_error(
+        12,
+        temps_providers::ExternalServiceError::ClusterDnsUnavailable {
+            service_id: 12,
+            name: "orders-db".to_string(),
+            endpoint: "http://archive.temps.local:9000".to_string(),
+            reason: "Service orders-db on node worker-b was created before cluster DNS was \
+                     enabled there. Recreating the container fixes it"
+                .to_string(),
+        },
+    );
+    assert!(
+        matches!(
+            &error,
+            BackupError::ServiceClusterDnsUnavailable { service_id: 12, service_name, .. }
+                if service_name == "orders-db"
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("http://archive.temps.local:9000"),
+        "{message}"
+    );
+    assert!(message.contains("on node worker-b"), "{message}");
+
+    let problem = temps_core::problemdetails::Problem::from(error);
+    assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+    let body = serde_json::to_string(&problem.body).expect("problem serializes");
+    assert!(body.contains("Recreating the container fixes it"), "{body}");
+    assert!(body.contains("\"service_id\":12"), "{body}");
+}
+
+#[test]
+fn other_pre_check_failures_keep_their_classification() {
+    let error = cluster_dns_check_error(
+        12,
+        temps_providers::ExternalServiceError::ServiceNotFound { id: 12 },
+    );
+    assert!(matches!(error, BackupError::NotFound { .. }), "{error:?}");
+}
