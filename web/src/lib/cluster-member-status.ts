@@ -38,6 +38,12 @@ export interface MemberPresentation {
   /** The monitor reports this member as the writable primary. */
   isPrimary: boolean
   /**
+   * Lost with its node (offline past the failover grace period) or silent
+   * to the monitor: it serves nothing, so removing it never costs the
+   * cluster a member it still has.
+   */
+  lost: boolean
+  /**
    * A current answer says this member is not the primary: a fresh monitor
    * report (it is a standby, or the monitor has no record of it) or, before
    * the monitor is asked, its live state. `false` whenever the role is
@@ -113,6 +119,41 @@ function isPrimaryState(state: string | null | undefined): boolean {
   return state === 'primary' || state === 'single'
 }
 
+/**
+ * How long the monitor must have heard nothing from a member failing its
+ * checks before it counts as lost; the server uses the same bound.
+ */
+const MEMBER_SILENT_AFTER_SECONDS = 60
+
+/** `live_state` of a member lost with its node (see the API). */
+export const LOST_LIVE_STATE = 'lost'
+/** `live_state` of a member the monitor's health checks cannot reach. */
+export const UNREACHABLE_LIVE_STATE = 'unreachable'
+
+const LOST_ROLE: MemberBadge = {
+  label: 'lost',
+  variant: 'destructive',
+  title:
+    'Its node was lost: offline past the failover grace period. Temps ' +
+    'dropped it from the failover monitor so the other members can elect a ' +
+    'primary. Remove it and add a replica on another node.',
+}
+
+const LOST_STATUS: MemberBadge = {
+  label: 'Lost',
+  variant: 'destructive',
+  title: LOST_ROLE.title,
+}
+
+function unreachableRole(lastState: string): MemberBadge {
+  return {
+    ...UNKNOWN_ROLE,
+    title:
+      'The monitor cannot reach this member, so its role is unknown. It ' +
+      `last reported ${lastState}; it is not serving as that now.`,
+  }
+}
+
 function roleFromState(state: string): MemberBadge {
   return isPrimaryState(state)
     ? { label: 'primary', variant: 'default' }
@@ -153,7 +194,21 @@ export function describeClusterMember(
       status,
       registered: undefined,
       isPrimary: false,
+      lost: false,
       confirmedNotPrimary: false,
+    }
+  }
+
+  // Lost with its node: never shown as what it last reported, whether or
+  // not the monitor still lists it (F-ui-4).
+  if (member.live_state === LOST_LIVE_STATE) {
+    return {
+      role: LOST_ROLE,
+      status: LOST_STATUS,
+      registered: undefined,
+      isPrimary: false,
+      lost: true,
+      confirmedNotPrimary: true,
     }
   }
 
@@ -170,6 +225,7 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: undefined,
       isPrimary: false,
+      lost: false,
       confirmedNotPrimary: false,
     }
   }
@@ -179,6 +235,20 @@ export function describeClusterMember(
   )
 
   if (entry) {
+    // A member the monitor's checks fail keeps reporting what it last was:
+    // in a total outage up to every member reads `primary`. It is not
+    // serving as anything now.
+    if (entry.health === 0) {
+      return {
+        role: unreachableRole(entry.reported_state),
+        status: BUCKET_STATUS.unreachable,
+        registered: true,
+        isPrimary: false,
+        // Silent for a minute: the server counts it lost too.
+        lost: (entry.seconds_since_report ?? 0) >= MEMBER_SILENT_AFTER_SECONDS,
+        confirmedNotPrimary: true,
+      }
+    }
     return {
       role: roleFromState(entry.reported_state),
       status: containerRunning
@@ -186,6 +256,7 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: true,
       isPrimary: isPrimaryState(entry.reported_state),
+      lost: false,
       confirmedNotPrimary: !isPrimaryState(entry.reported_state),
     }
   }
@@ -208,17 +279,29 @@ export function describeClusterMember(
         : containerStatus(member.status),
       registered: false,
       isPrimary: false,
+      lost: false,
       confirmedNotPrimary: true,
     }
   }
 
   // The monitor has not been asked yet: use what the member list carries.
+  if (member.live_state === UNREACHABLE_LIVE_STATE) {
+    return {
+      role: unreachableRole('another state'),
+      status: BUCKET_STATUS.unreachable,
+      registered: true,
+      isPrimary: false,
+      lost: false,
+      confirmedNotPrimary: true,
+    }
+  }
   if (member.live_state) {
     return {
       role: roleFromState(member.live_state),
       status: containerStatus(member.status),
       registered: true,
       isPrimary: isPrimaryState(member.live_state),
+      lost: false,
       confirmedNotPrimary: !isPrimaryState(member.live_state),
     }
   }
@@ -227,8 +310,28 @@ export function describeClusterMember(
     status: containerStatus(member.status),
     registered: undefined,
     isPrimary: false,
+    lost: false,
     confirmedNotPrimary: false,
   }
+}
+
+/**
+ * Whether the monitor answered and no member it reaches can take a write:
+ * every linked app's writes fail, whatever the service's own status says
+ * (F-ui-4). `false` while the monitor's answer is unknown.
+ */
+export function clusterHasNoWritablePrimary(
+  report: ClusterHealthReportResponse | undefined
+): boolean {
+  if (!report || report.monitor_error || report.members.length === 0) {
+    return false
+  }
+  return !report.members.some(
+    (member) =>
+      member.health !== 0 &&
+      (isPrimaryState(member.reported_state) ||
+        member.reported_state === 'wait_primary')
+  )
 }
 
 /**

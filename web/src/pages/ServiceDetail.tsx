@@ -8,6 +8,7 @@ import {
 import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
   clusterDownMembers,
+  clusterHasNoWritablePrimary,
   describeClusterMember,
 } from '@/lib/cluster-member-status'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -761,12 +762,20 @@ export function ServiceDetail() {
           service.service.members ?? []
         )
       : undefined
-  const verdict = downMembers
-    ? { tone: 'warn' as StatusTone, label: 'Degraded' }
-    : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
-        tone: 'idle' as StatusTone,
-        label: service.service.status,
-      })
+  // A running cluster with no member that can take a write is an outage
+  // for every linked app, whatever its own status says (F-ui-4).
+  const noWritablePrimary =
+    service.service.topology === 'cluster' &&
+    service.service.status === 'running' &&
+    clusterHasNoWritablePrimary(clusterHealth.report)
+  const verdict = noWritablePrimary
+    ? { tone: 'error' as StatusTone, label: 'No writable primary' }
+    : downMembers
+      ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+      : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+          tone: 'idle' as StatusTone,
+          label: service.service.status,
+        })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -1285,7 +1294,7 @@ export function ServiceDetail() {
                         const dataMembers = (
                           service.service.members ?? []
                         ).filter((m) => m.role !== 'monitor')
-                        const wouldBreakQuorum =
+                        const quorumCounts =
                           member.role !== 'monitor' && dataMembers.length <= 2
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
@@ -1295,6 +1304,10 @@ export function ServiceDetail() {
                           clusterHealth
                         )
                         const isLivePrimary = presentation.isPrimary
+                        // A lost member provides none of the quorum, and
+                        // removing it is what unblocks the others.
+                        const wouldBreakQuorum =
+                          quorumCounts && !presentation.lost
                         // Remove: only a member a current answer says is
                         // not the primary; an unknown role keeps it.
                         const removable =
