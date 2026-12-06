@@ -338,14 +338,35 @@ fn daemon_sees(root: &Path) -> Result<bool, String> {
         Some(0) => Ok(true),
         // `test -f` found no file: the daemon mounted a directory of its own.
         Some(1) => Ok(false),
-        // The daemon refused the path (a VM that does not share it).
-        Some(125) if stderr.to_lowercase().contains("mount") => Ok(false),
+        // The daemon refused this path: Docker's own wording when a VM does
+        // not share it. Any other daemon error (exit 125) is reported.
+        Some(125) if refuses_the_path(&stderr) => Ok(false),
         _ => Err(format!(
             "docker run exited with {}: {}",
             output.status,
             stderr.trim()
         )),
     }
+}
+
+/// Whether `docker run` failed because the daemon will not mount a host
+/// path it does not share, as Docker Desktop reports it.
+fn refuses_the_path(stderr: &str) -> bool {
+    stderr.contains("Mounts denied") || stderr.contains("is not shared from the host")
+}
+
+#[test]
+fn only_a_refused_path_counts_as_unseen() {
+    assert!(refuses_the_path(
+        "docker: Error response from daemon: Mounts denied: \nThe path /var/folders/x \
+         is not shared from the host and is not known to Docker."
+    ));
+    assert!(!refuses_the_path(
+        "docker: Error response from daemon: error while mounting volume: no space left on device"
+    ));
+    assert!(!refuses_the_path(
+        "docker: Error response from daemon: failed to create task: mount propagation failed"
+    ));
 }
 
 /// Runs `command` to completion, killing it if it takes longer than
