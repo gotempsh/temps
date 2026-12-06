@@ -175,8 +175,12 @@ pub(super) async fn restore_with(
     };
 
     let mut unanswered_nodes: HashSet<i32> = HashSet::new();
-    // Rows not checked because their node did not answer: moved behind the
-    // rest at the end of the pass, so they cannot hold every later pass.
+    // Rows that could not be handled, moved behind the rest at the end of
+    // the pass so they cannot hold every later pass. Rows skipped untried
+    // (their node failed on another row) go ahead of the rows that were
+    // tried and failed: an error that belongs to one replica must not keep
+    // its siblings on the same node out of routing, pass after pass.
+    let mut untried: Vec<i32> = Vec::new();
     let mut deferred: Vec<i32> = Vec::new();
     for (deployment, group) in group_by_deployment(&replicas) {
         let rows: Vec<i32> = group.iter().map(|r| r.container_row_id).collect();
@@ -198,7 +202,7 @@ pub(super) async fn restore_with(
         let mut dropped = Vec::new();
         for replica in &group {
             if unanswered_nodes.contains(&replica.node_id) {
-                deferred.push(replica.container_row_id);
+                untried.push(replica.container_row_id);
                 continue;
             }
             match targets
@@ -312,13 +316,15 @@ pub(super) async fn restore_with(
             }
         }
     }
-    if let Err(e) = targets.defer(&deferred).await {
-        tracing::error!(
-            rows = deferred.len(),
-            "Failed to move unchecked failed-over replicas behind the others; they are retried \
-             first on the next health check: {}",
-            e
-        );
+    for rows in [untried, deferred] {
+        if let Err(e) = targets.defer(&rows).await {
+            tracing::error!(
+                rows = rows.len(),
+                "Failed to move unhandled failed-over replicas behind the others; they are \
+                 retried first on the next health check: {}",
+                e
+            );
+        }
     }
     summary
 }
@@ -381,7 +387,17 @@ mod tests {
             &self,
             _retry_queued_before: chrono::DateTime<chrono::Utc>,
         ) -> Result<Vec<FailedOverReplica>, NodeError> {
-            Ok(self.replicas.clone())
+            // Like the real query: rows never deferred first, then the
+            // deferred ones in the order they were last deferred.
+            let deferred = self.recorded().deferred.clone();
+            let mut replicas = self.replicas.clone();
+            replicas.sort_by_key(|replica| {
+                deferred
+                    .iter()
+                    .rposition(|row| *row == replica.container_row_id)
+                    .map_or(-1, |position| position as i64)
+            });
+            Ok(replicas)
         }
 
         async fn bring_back(
@@ -559,9 +575,9 @@ mod tests {
         assert!(recorded.redeploys.is_empty() && recorded.settled.is_empty());
         assert_eq!(
             recorded.deferred,
-            vec![1, 2],
+            vec![2, 1],
             "the rows node 3 did not answer for go behind the others, so later passes reach \
-             other recovered nodes"
+             other recovered nodes, the one never tried ahead of the one that failed"
         );
     }
 
@@ -592,6 +608,37 @@ mod tests {
             recorded.deferred,
             vec![1],
             "kept for a pass after the resume"
+        );
+    }
+
+    /// A replica whose own check keeps failing does not keep a sibling on
+    /// the same node out of routing: the sibling, skipped untried, is
+    /// checked first on the next pass.
+    #[tokio::test]
+    async fn a_replica_that_keeps_failing_does_not_hold_back_its_sibling() {
+        let targets = FakeTargets::new(
+            vec![replica(1, 3, 12, 12), replica(2, 3, 12, 12)],
+            |row| {
+                if row == 1 {
+                    Err(DeploymentError::ContainerOperation {
+                        container_id: "replica-1".into(),
+                        operation: "remove",
+                        location: "node 3".into(),
+                        reason: "the container is being removed already".into(),
+                    })
+                } else {
+                    Ok(ReturnedReplica::Reinstated)
+                }
+            },
+            true,
+        );
+        let first = restore_with(&targets, chrono::Utc::now()).await;
+        let second = restore_with(&targets, chrono::Utc::now()).await;
+        assert_eq!(first.reinstated + second.reinstated, 1);
+        assert_eq!(
+            targets.recorded().bring_back,
+            vec![1, 2, 1],
+            "the sibling went first on the second pass"
         );
     }
 }

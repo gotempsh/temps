@@ -29,6 +29,13 @@ use sea_orm::sea_query::Expr;
 /// How long inspecting one replica on its node may take.
 const REPLICA_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long removing what is left of a dropped replica may take: its
+/// ownership check (another inspection) and the removal, which is bounded on
+/// its own. Held under the environment's lifecycle lock, so a node that
+/// accepts the connection and then stops answering must not hold it for the
+/// client's own, much longer, timeout.
+const REPLICA_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// What became of a replica a failover took out of routing, now that its
 /// node is back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +79,10 @@ pub(crate) fn still_serves(
 
 /// Put the failed-over replica `container_row_id` back into routing. Only a
 /// row still out of routing changes, so a concurrent cleanup's outcome is
-/// never overwritten. Returns whether it changed.
+/// never overwritten, and only while its environment still serves its
+/// deployment: the environment row is locked first, as a promotion locks it,
+/// so a promotion that moved the environment on is seen here and one that
+/// comes after sees the replica. Returns whether it changed.
 ///
 /// Taking the row out of routing retired its runtime health assignment (the
 /// `deployment_containers` trigger), and a retired assignment is never probed
@@ -94,6 +104,22 @@ pub(crate) async fn reinstate_failed_over_row(
         ),
     };
     let txn = db.begin().await.map_err(|e| failed("begin", e))?;
+    let served = txn
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT e.id FROM deployment_containers c \
+               JOIN deployments d ON d.id = c.deployment_id \
+               JOIN environments e ON e.id = d.environment_id \
+              WHERE c.id = $1 AND e.current_deployment_id = d.id \
+             FOR UPDATE OF e",
+            [container_row_id.into()],
+        ))
+        .await
+        .map_err(|e| failed("lock the environment", e))?;
+    if served.is_none() {
+        // No longer the serving deployment: the next pass settles the row.
+        return Ok(false);
+    }
     let result = deployment_containers::Entity::update_many()
         .col_expr(
             deployment_containers::Column::Status,
@@ -294,12 +320,24 @@ impl DeploymentService {
             })?;
         }
         if info.is_some() {
-            crate::services::node_service::remove_owned_container(
-                deployer.as_ref(),
-                &row.container_id,
-                project_id,
+            tokio::time::timeout(
+                REPLICA_REMOVAL_TIMEOUT,
+                crate::services::node_service::remove_owned_container(
+                    deployer.as_ref(),
+                    &row.container_id,
+                    project_id,
+                ),
             )
             .await
+            .map_err(|_| DeploymentError::ContainerOperation {
+                container_id: row.container_id.clone(),
+                operation: "remove",
+                location: location.clone(),
+                reason: format!(
+                    "the node did not finish within {}s",
+                    REPLICA_REMOVAL_TIMEOUT.as_secs()
+                ),
+            })?
             .map_err(|e| DeploymentError::ContainerOperation {
                 container_id: row.container_id.clone(),
                 operation: "remove",
@@ -538,6 +576,12 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("deployment");
+        let serve = |current: Option<i32>| {
+            let mut serving: environments::ActiveModel = environment.clone().into();
+            serving.current_deployment_id = Set(current);
+            serving.update(db.as_ref())
+        };
+        serve(Some(deployment.id)).await.expect("serving");
         let mut rows = Vec::new();
         for (name, status) in [
             ("failed-over", CONTAINER_STATUS_FAILED_OVER),
@@ -697,6 +741,36 @@ mod tests {
                     false
                 ),
             ]
+        );
+
+        // A promotion moved the environment on: a failed-over replica of
+        // the deployment it no longer serves stays out of routing.
+        let superseded = deployment_containers::ActiveModel {
+            deployment_id: Set(deployment.id),
+            container_id: Set("superseded".into()),
+            container_name: Set("superseded".into()),
+            status: Set(Some(CONTAINER_STATUS_FAILED_OVER.into())),
+            created_at: Set(now),
+            deployed_at: Set(now),
+            deleted_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("container row");
+        serve(None).await.expect("moved on");
+        assert!(!reinstate_failed_over_row(db.as_ref(), superseded.id)
+            .await
+            .unwrap());
+        let kept = deployment_containers::Entity::find_by_id(superseded.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(
+            kept.status.as_deref(),
+            Some(CONTAINER_STATUS_FAILED_OVER),
+            "still out of routing"
         );
     }
 
