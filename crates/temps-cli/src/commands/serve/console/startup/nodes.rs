@@ -174,6 +174,7 @@ pub(super) fn start_node_control(
                         health_db.as_ref(),
                         external_services,
                         health_alarm_service.as_ref(),
+                        watching_since,
                         &mut failed_over_services_reconciled,
                     )
                     .await;
@@ -302,11 +303,12 @@ pub(super) fn start_node_control(
 ///   started, until that succeeds once (`reconciled`);
 /// - mark the managed services of drained nodes that stopped sending
 ///   heartbeats: they are never failed over, so the failover pass never
-///   reaches them.
+///   reaches them. Silence counts from `watching_since` at the earliest.
 async fn track_lost_node_services(
     db: &sea_orm::DatabaseConnection,
     external_services: &temps_providers::ExternalServiceManager,
     alarm_service: Option<&Arc<AlarmService>>,
+    watching_since: chrono::DateTime<chrono::Utc>,
     reconciled: &mut bool,
 ) {
     let restored = restore_services_on_recovered_nodes(external_services).await;
@@ -322,7 +324,8 @@ async fn track_lost_node_services(
             reconcile_failed_over_node_services(db, external_services, alarm_service).await;
     }
     let incomplete =
-        mark_services_on_silent_drained_nodes(db, external_services, alarm_service).await;
+        mark_services_on_silent_drained_nodes(db, external_services, alarm_service, watching_since)
+            .await;
     if incomplete > 0 {
         tracing::warn!(
             "Node health check: {} silent drained node(s) not fully marked; retrying next tick",

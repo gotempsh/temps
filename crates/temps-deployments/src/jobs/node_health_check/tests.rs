@@ -1281,11 +1281,38 @@ async fn silent_drained_nodes_have_their_services_marked() {
         std::sync::Arc::new(docker),
         std::sync::Arc::new(temps_providers::DnsRegistry::new(services_db.clone())),
     );
+    let watched_long_enough = chrono::Utc::now() - chrono::Duration::minutes(10);
+
+    // Greptile on #2287: right after the control plane starts watching, a
+    // healthy node's stored heartbeat can still be old, so nothing is read
+    // or marked until the whole heartbeat window has been watched.
+    let not_yet = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    assert_eq!(
+        lost_node_services::mark_services_on_silent_drained_nodes(
+            &not_yet,
+            &manager,
+            None,
+            chrono::Utc::now() - chrono::Duration::seconds(30),
+        )
+        .await,
+        0
+    );
+    assert!(
+        not_yet.into_transaction_log().is_empty(),
+        "no node is judged silent within the observation window"
+    );
+
     let nodes_db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![silent]])
         .into_connection();
     assert_eq!(
-        lost_node_services::mark_services_on_silent_drained_nodes(&nodes_db, &manager, None).await,
+        lost_node_services::mark_services_on_silent_drained_nodes(
+            &nodes_db,
+            &manager,
+            None,
+            watched_long_enough,
+        )
+        .await,
         0
     );
     let listed = format!("{:?}", nodes_db.into_transaction_log());
@@ -1323,7 +1350,13 @@ async fn silent_drained_nodes_have_their_services_marked() {
         ))),
     );
     assert_eq!(
-        lost_node_services::mark_services_on_silent_drained_nodes(&failing, &unused, None).await,
+        lost_node_services::mark_services_on_silent_drained_nodes(
+            &failing,
+            &unused,
+            None,
+            watched_long_enough,
+        )
+        .await,
         1,
         "a failed read is retried next tick"
     );

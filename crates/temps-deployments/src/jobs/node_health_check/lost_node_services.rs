@@ -369,17 +369,30 @@ pub async fn reconcile_failed_over_node_services(
 /// services, yet it is lost all the same ([`ExternalServiceManager`]'s lost-
 /// node rule). Moves no workload. Marking returns the rows already lost
 /// too, and only missing alarms are raised, so repeating it each tick is
-/// harmless; it reads the silent drained nodes once per tick. Returns how
-/// many nodes it could not mark or alarm on, retried next tick.
+/// harmless; it reads the silent drained nodes once per tick. Silence is
+/// counted from `watching_since` at the earliest, as for the offline check:
+/// after the control plane was down, a healthy node's stored heartbeat is
+/// old until its next report, so nothing is marked until this process has
+/// watched for the whole window. Returns how many nodes it could not mark or
+/// alarm on, retried next tick.
 pub async fn mark_services_on_silent_drained_nodes(
     db: &sea_orm::DatabaseConnection,
     services: &ExternalServiceManager,
     alarm_service: Option<&Arc<AlarmService>>,
+    watching_since: chrono::DateTime<chrono::Utc>,
 ) -> usize {
     use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
     use temps_entities::nodes;
     let silent_since = chrono::Utc::now()
         - chrono::Duration::seconds(temps_providers::LOST_NODE_RECOVERY_HEARTBEAT_SECS);
+    if watching_since >= silent_since {
+        tracing::debug!(
+            watching_since = %watching_since,
+            "Within the heartbeat window of the control plane starting to watch; not marking \
+             the services of any silent drained node yet"
+        );
+        return 0;
+    }
     let silent = match nodes::Entity::find()
         .filter(nodes::Column::Status.eq("drained"))
         .filter(nodes::Column::FailoverAt.is_null())
