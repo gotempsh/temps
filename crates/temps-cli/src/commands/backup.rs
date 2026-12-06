@@ -2034,6 +2034,7 @@ impl BackupCommand {
                 pool: db,
                 gate: &temps_providers::externalsvc::NoopRestoreGate,
                 restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+                container_network: None,
             };
             service
                 .restore_in_place(restore_context)

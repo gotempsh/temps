@@ -1429,6 +1429,7 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
         pool: &mock_db,
         gate: &crate::externalsvc::NoopRestoreGate,
         restored_login: crate::externalsvc::RestoredLogin::AsConfigured,
+        container_network: None,
     };
 
     let err = pg
