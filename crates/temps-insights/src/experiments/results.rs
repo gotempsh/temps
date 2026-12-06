@@ -565,9 +565,11 @@ impl ExperimentService {
         }
         unavailable.push(UnavailableSection {
             section: "ai_cost".into(),
-            reason: "AI gateway usage is not attributed to analytics visitors, so cost per \
-                     exposed person cannot be compared"
-                .into(),
+            reason: format!(
+                "AI gateway cost is not compared per variant yet; cost per person (requests \
+                 tagged 'user:<user id>') is at /projects/{}/insights/ai-cost/customers",
+                model.project_id
+            ),
         });
         Ok((checks, unavailable))
     }

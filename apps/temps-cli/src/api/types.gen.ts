@@ -1441,6 +1441,49 @@ export type AiConfigSettings = {
     config_repo_branch?: string;
 };
 
+export type AiCostByCustomerResponse = {
+    /**
+     * Cost of requests tagged with a person the project knows.
+     */
+    attributed_cost_usd: number;
+    /**
+     * How a request is attributed, for a caller that sees no customers.
+     */
+    attribution: string;
+    cost_per_paying_customer_usd?: number | null;
+    /**
+     * Most expensive first.
+     */
+    customers: Array<CustomerAiCost>;
+    /**
+     * Costs this report does not include, and why.
+     */
+    not_included: Array<string>;
+    page: number;
+    page_size: number;
+    /**
+     * Attributed persons with an active or past-due subscription, and
+     * their cost.
+     */
+    paying_customers: number;
+    paying_customers_cost_usd: number;
+    /**
+     * Every plan, most expensive first.
+     */
+    plans: Array<PlanAiCost>;
+    project_id: number;
+    total: number;
+    total_pages: number;
+    /**
+     * Cost of the project's requests with no person tag, or a tag naming
+     * no known person. Reported, never spread over customers.
+     */
+    unattributed_cost_usd: number;
+    unattributed_requests: number;
+    window_end: string;
+    window_start: string;
+};
+
 /**
  * The credential that authenticated the harness. Never carries the secret,
  * only the identifiers the API-key list already shows.
@@ -11434,6 +11477,42 @@ export type CustomDomainResponse = {
     status: string;
     status_code?: number | null;
     updated_at: string;
+};
+
+/**
+ * One person's AI gateway cost in the window.
+ */
+export type CustomerAiCost = {
+    /**
+     * `cost / MRR` over the window scaled to 30 days, when the person pays
+     * in US dollars only.
+     */
+    cost_share_of_mrr?: number | null;
+    /**
+     * Estimated cost in US dollars, from the gateway's price table.
+     */
+    cost_usd: number;
+    input_tokens: number;
+    /**
+     * Monthly recurring revenue of the person's active or past-due
+     * subscriptions (through the `customer_ref` trait), per currency.
+     */
+    mrr: Array<Money>;
+    output_tokens: number;
+    person_path: string;
+    /**
+     * The person's plan trait, from their most recent visitor.
+     */
+    plan?: string | null;
+    /**
+     * Gateway requests tagged with the person.
+     */
+    requests: number;
+    /**
+     * Requests whose model had no known price, so no cost is included.
+     */
+    requests_without_price: number;
+    user_id: string;
 };
 
 export type CustomerMovementResponse = {
@@ -22274,7 +22353,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer';
 
 export type InsightsResponse = {
     count: number;
@@ -29293,6 +29372,19 @@ export type PlacementNode = {
      * allow-list, whether sandboxes created without a node would fail.
      */
     takes_unrequested_sandboxes?: boolean;
+};
+
+/**
+ * Cost per plan, over every attributed person in the window.
+ */
+export type PlanAiCost = {
+    cost_per_customer_usd: number;
+    cost_usd: number;
+    customers: number;
+    /**
+     * The plan trait's value; `None` for persons without one.
+     */
+    plan?: string | null;
 };
 
 /**
@@ -99456,6 +99548,69 @@ export type GetInheritedEnvVarsResponses = {
 };
 
 export type GetInheritedEnvVarsResponse = GetInheritedEnvVarsResponses[keyof GetInheritedEnvVarsResponses];
+
+export type ListAiCostByCustomerData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * The trait that names a person's plan. Default `plan`. Letters,
+         * digits and underscores.
+         */
+        plan_trait?: string;
+        /**
+         * Only persons whose plan trait is this.
+         */
+        plan?: string;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/ai-cost/customers';
+};
+
+export type ListAiCostByCustomerErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListAiCostByCustomerResponses = {
+    /**
+     * AI cost per customer and per plan
+     */
+    200: AiCostByCustomerResponse;
+};
+
+export type ListAiCostByCustomerResponse = ListAiCostByCustomerResponses[keyof ListAiCostByCustomerResponses];
 
 export type GetInsightsCapabilitiesData = {
     body?: never;

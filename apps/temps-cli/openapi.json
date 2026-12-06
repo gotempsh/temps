@@ -3442,6 +3442,116 @@
         },
         "type": "object"
       },
+      "AiCostByCustomerResponse": {
+        "properties": {
+          "attributed_cost_usd": {
+            "description": "Cost of requests tagged with a person the project knows.",
+            "format": "double",
+            "type": "number"
+          },
+          "attribution": {
+            "description": "How a request is attributed, for a caller that sees no customers.",
+            "type": "string"
+          },
+          "cost_per_paying_customer_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "customers": {
+            "description": "Most expensive first.",
+            "items": {
+              "$ref": "#/components/schemas/CustomerAiCost"
+            },
+            "type": "array"
+          },
+          "not_included": {
+            "description": "Costs this report does not include, and why.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paying_customers": {
+            "description": "Attributed persons with an active or past-due subscription, and\ntheir cost.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "paying_customers_cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "plans": {
+            "description": "Every plan, most expensive first.",
+            "items": {
+              "$ref": "#/components/schemas/PlanAiCost"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unattributed_cost_usd": {
+            "description": "Cost of the project's requests with no person tag, or a tag naming\nno known person. Reported, never spread over customers.",
+            "format": "double",
+            "type": "number"
+          },
+          "unattributed_requests": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "window_start",
+          "window_end",
+          "attributed_cost_usd",
+          "unattributed_cost_usd",
+          "unattributed_requests",
+          "paying_customers",
+          "paying_customers_cost_usd",
+          "customers",
+          "plans",
+          "total",
+          "page",
+          "page_size",
+          "total_pages",
+          "attribution",
+          "not_included"
+        ],
+        "type": "object"
+      },
       "AiHarnessCredential": {
         "description": "The credential that authenticated the harness. Never carries the secret,\nonly the identifiers the API-key list already shows.",
         "properties": {
@@ -23509,6 +23619,73 @@
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "CustomerAiCost": {
+        "description": "One person's AI gateway cost in the window.",
+        "properties": {
+          "cost_share_of_mrr": {
+            "description": "`cost / MRR` over the window scaled to 30 days, when the person pays\nin US dollars only.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cost_usd": {
+            "description": "Estimated cost in US dollars, from the gateway's price table.",
+            "format": "double",
+            "type": "number"
+          },
+          "input_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "mrr": {
+            "description": "Monthly recurring revenue of the person's active or past-due\nsubscriptions (through the `customer_ref` trait), per currency.",
+            "items": {
+              "$ref": "#/components/schemas/Money"
+            },
+            "type": "array"
+          },
+          "output_tokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "person_path": {
+            "type": "string"
+          },
+          "plan": {
+            "description": "The person's plan trait, from their most recent visitor.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requests": {
+            "description": "Gateway requests tagged with the person.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "requests_without_price": {
+            "description": "Requests whose model had no known price, so no cost is included.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "requests",
+          "input_tokens",
+          "output_tokens",
+          "cost_usd",
+          "requests_without_price",
+          "mrr",
+          "person_path"
         ],
         "type": "object"
       },
@@ -47091,7 +47268,8 @@
           "error_revenue_impact",
           "page_speed_conversion",
           "experiments",
-          "experiment_latency_safety"
+          "experiment_latency_safety",
+          "ai_cost_per_customer"
         ],
         "type": "string"
       },
@@ -62701,6 +62879,36 @@
           "stopped_sandboxes",
           "hosted_sandboxes",
           "live_sandboxes"
+        ],
+        "type": "object"
+      },
+      "PlanAiCost": {
+        "description": "Cost per plan, over every attributed person in the window.",
+        "properties": {
+          "cost_per_customer_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "customers": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "plan": {
+            "description": "The plan trait's value; `None` for persons without one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "customers",
+          "cost_usd",
+          "cost_per_customer_usd"
         ],
         "type": "object"
       },
@@ -186698,6 +186906,116 @@
           "Project Groups"
         ],
         "x-maturity": "experimental"
+      }
+    },
+    "/projects/{project_id}/insights/ai-cost/customers": {
+      "get": {
+        "description": "AI gateway cost in a window (default 30 days, at most 90) per person,\nmost expensive first, with their `plan` trait, their recurring revenue\nand, when they pay in dollars, cost as a share of it; plus cost per plan.\nA request counts for a person only when it carries the tag\n`user:<user id>` (header `x-tags`) and the project knows that person;\nthe rest is reported as unattributed, never spread. Example:\n`GET /projects/12/insights/ai-cost/customers?plan=pro`.",
+        "operationId": "list_ai_cost_by_customer",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 30 days before `end`. At most 90 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The trait that names a person's plan. Default `plan`. Letters,\ndigits and underscores.",
+            "in": "query",
+            "name": "plan_trait",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only persons whose plan trait is this.",
+            "in": "query",
+            "name": "plan",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1 to 100. Default 20.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiCostByCustomerResponse"
+                }
+              }
+            },
+            "description": "AI cost per customer and per plan"
+          },
+          "400": {
+            "description": "Invalid window"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What does each customer cost in AI, against what they pay?",
+        "tags": [
+          "Insights"
+        ]
       }
     },
     "/projects/{project_id}/insights/capabilities": {

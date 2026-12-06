@@ -75,6 +75,7 @@ const SAFE_WITH_FLAG: Record<string, string> = {
 
 /** Print text that visitors, callers or an app's users can write. */
 const OUTSIDER_TEXT = new Set([
+  'analytics ai-cost',
   'analytics drop-off',
   'analytics error-impact',
   'analytics get-event-entries',

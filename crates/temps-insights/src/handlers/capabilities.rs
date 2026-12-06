@@ -116,6 +116,7 @@ mod tests {
                 ),
                 ("has_goals".to_string(), false.into()),
                 ("has_revenue_integration".to_string(), true.into()),
+                ("has_ai_usage".to_string(), false.into()),
             ]),
         ]]);
         let (status, body) = send(

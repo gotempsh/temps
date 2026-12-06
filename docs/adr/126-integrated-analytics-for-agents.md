@@ -248,8 +248,9 @@ bounded query per rule per tick, never on ingest.
   notified once per experiment (`breach_notified_at`). A manual stop may
   serve the control too (`serve_control`). Experiment writes need
   `flags:write` (`flags:delete` to delete) because they change the flag;
-  reads need `analytics:read`. The AI cost check is reported unavailable
-  until gateway usage is attributed to visitors (D8). A funnel as the
+  reads need `analytics:read`. The AI cost check is reported unavailable,
+  pointing at the cost per person of D8; comparing it per variant needs its
+  own threshold column and is left for later. A funnel as the
   primary metric counts a visitor who completed it in a session that
   began after their exposure.
 
@@ -260,6 +261,20 @@ AI gateway cost is attributed to a person when the app tags the call
 paying person, and per value of a plan trait (default `plan`), plus the cost
 it could not attribute. Compute and resource cost is not included: Temps
 records container metrics, not per-workload cost, and the response says so.
+*Implemented:* `GET /projects/{project_id}/insights/ai-cost/customers`
+(`list_ai_cost_by_customer`, `analytics:read`), over a window of 30 days by
+default and at most 90. A request belongs to a person when its first
+`user:` tag names a user id some visitor of the project is identified with;
+cost tagged with an unknown user id, or untagged, is reported as
+unattributed and never spread. A person's plan is the plan trait of their
+most recently seen visitor (the trait name is letters, digits and
+underscores); "paying" means an `active` or `past_due` subscription under
+their `customer_ref` trait, as in D6. Requests whose model has no known
+price are counted but add no cost. Cost as a share of recurring revenue is
+given only for a person paying in US dollars, the gateway's currency, with
+the window's cost scaled to 30 days. The `plan` filter narrows the person
+list; the per-plan and paying totals always cover every attributed person.
+The usage table lives in PostgreSQL on every backend.
 
 ### D9. "What changed"
 

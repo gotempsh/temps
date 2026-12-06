@@ -411,6 +411,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_experiment_results",
     "get_experiment_safety_settings",
     "compare_page_speed_conversion",
+    // AI cost per customer (ADR-126 D8): per person their user id (as
+    // search_analytics_persons returns it), plan trait value, request and
+    // token counts, estimated cost and recurring revenue per currency; per
+    // plan the totals. No customer reference, email, prompt or completion.
+    "list_ai_cost_by_customer",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs

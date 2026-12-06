@@ -27,6 +27,7 @@ import { registerAnalyticsPersonsCommands } from './persons.js'
 import { registerAnalyticsImpactCommands } from './impact.js'
 import { registerAnalyticsDropOffCommands } from './drop-off.js'
 import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
+import { registerAnalyticsAiCostCommands } from './ai-cost.js'
 import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
@@ -49,6 +50,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsDropOffCommands(analytics)
   registerAnalyticsErrorImpactCommands(analytics)
   registerAnalyticsExperimentsCommands(analytics)
+  registerAnalyticsAiCostCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -523,6 +525,9 @@ Examples:
   $ temps analytics experiments start 5 -p my-site
   $ temps analytics experiments results 5 -p my-site
   $ temps analytics experiments safety-set -p my-site --auto-stop on
+
+  AI cost per customer and plan (gateway requests tagged user:<user id>):
+  $ temps analytics ai-cost -p my-site --plan pro
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

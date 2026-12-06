@@ -7,6 +7,7 @@
 //! description that says what question it answers with an example, typed
 //! responses, bounded windows and paginated lists.
 
+pub mod ai_cost;
 pub mod audit;
 pub mod capabilities;
 pub mod errors;
@@ -23,6 +24,7 @@ use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditLogger, ProjectAccessChecker, RequestMetadata};
 use utoipa::OpenApi;
 
+use crate::ai_cost::AiCostService;
 use crate::capabilities::CapabilityService;
 use crate::error::InsightsError;
 use crate::errors::ErrorImpactService;
@@ -39,6 +41,7 @@ pub struct InsightsAppState {
     pub drop_off: Arc<DropOffService>,
     pub error_impact: Arc<ErrorImpactService>,
     pub experiments: Arc<ExperimentService>,
+    pub ai_cost: Arc<AiCostService>,
     pub audit_service: Arc<dyn AuditLogger>,
     /// Team-based project access checker (`None` in plain OSS, where the
     /// guard is a no-op).
@@ -64,6 +67,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     doc.merge(funnels::FunnelsApiDoc::openapi());
     doc.merge(errors::ErrorsApiDoc::openapi());
     doc.merge(experiments::ExperimentsApiDoc::openapi());
+    doc.merge(ai_cost::AiCostApiDoc::openapi());
     doc
 }
 
@@ -75,6 +79,7 @@ pub fn configure_routes() -> Router<Arc<InsightsAppState>> {
         .merge(funnels::routes())
         .merge(errors::routes())
         .merge(experiments::routes())
+        .merge(ai_cost::routes())
 }
 
 pub(crate) fn audit_context(
@@ -249,6 +254,7 @@ pub(crate) mod test_support {
                 Arc::new(crate::experiments::ExposureRecorder::new().0),
                 StorageProfile::postgres_only(),
             )),
+            ai_cost: Arc::new(AiCostService::new(db.clone())),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
             capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),

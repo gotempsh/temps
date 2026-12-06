@@ -4550,6 +4550,7 @@ View project analytics
 - `error-impact` - Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
 - `page-speed` - Whether visitors with slow page loads (LCP) convert less, per page
 - `experiments` - A/B tests on a flag's variants: results and safety checks that can stop them
+- `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -5144,6 +5145,23 @@ Change automatic stop and the safety thresholds
 | `--max-error-rate-increase <n>` | Largest acceptable error-rate rise, 0 to 1 (0.02 = 2 points) | - | No |
 | `--max-p95-latency-increase <n>` | Largest acceptable p95 rise, relative (0.25 = 25%) | - | No |
 | `--min-exposed <n>` | Exposed visitors per side before a breach is called (10 or more) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics ai-cost`
+
+AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start <iso>` | Window start (default 30 days before --end, at most 90 days) | - | No |
+| `--end <iso>` | Window end (default now) | - | No |
+| `--plan-trait <name>` | The person trait naming their plan (default plan) | - | No |
+| `--plan <value>` | Only customers on this plan | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Customers per page (default 20, at most 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

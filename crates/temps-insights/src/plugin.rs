@@ -26,6 +26,7 @@ use temps_core::AuditLogger;
 use tracing::{debug, warn};
 use utoipa::openapi::OpenApi;
 
+use crate::ai_cost::AiCostService;
 use crate::capabilities::CapabilityService;
 use crate::common::StorageProfile;
 use crate::errors::ErrorImpactService;
@@ -128,6 +129,7 @@ impl TempsPlugin for InsightsPlugin {
                 recorder,
                 profile,
             )));
+            context.register_service(Arc::new(AiCostService::new(db.clone())));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -166,6 +168,7 @@ impl TempsPlugin for InsightsPlugin {
             drop_off: context.require_service::<DropOffService>(),
             error_impact: context.require_service::<ErrorImpactService>(),
             experiments: context.require_service::<ExperimentService>(),
+            ai_cost: context.require_service::<AiCostService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

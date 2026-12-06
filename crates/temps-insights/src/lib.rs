@@ -11,6 +11,7 @@
 //! `GET /projects/{project_id}/insights/capabilities` says what a project can
 //! answer and why not.
 
+pub mod ai_cost;
 pub mod capabilities;
 pub mod common;
 pub mod error;

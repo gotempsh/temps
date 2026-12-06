@@ -58,6 +58,9 @@ pub enum InsightsFeature {
     /// The p95 latency safety check of an experiment; needs the request
     /// logs in PostgreSQL.
     ExperimentLatencySafety,
+    /// AI gateway cost per person, plan and paying customer; needs gateway
+    /// requests tagged `user:<user id>`.
+    AiCostPerCustomer,
 }
 
 /// Whether one feature works for this project now.
@@ -94,6 +97,7 @@ struct Facts {
     identity_mode: String,
     has_goals: bool,
     has_revenue_integration: bool,
+    has_ai_usage: bool,
 }
 
 pub struct CapabilityService {
@@ -116,7 +120,9 @@ impl CapabilityService {
         let sql = format!(
             "SELECT p.analytics_identity_mode::text AS identity_mode, \
                  EXISTS (SELECT 1 FROM analytics_goals g WHERE g.project_id = p.id) AS has_goals, \
-                 EXISTS (SELECT 1 FROM revenue_integrations r WHERE r.project_id = p.id) AS has_revenue_integration \
+                 EXISTS (SELECT 1 FROM revenue_integrations r WHERE r.project_id = p.id) AS has_revenue_integration, \
+                 EXISTS (SELECT 1 FROM ai_usage_logs u WHERE u.project_id = p.id \
+                         AND u.timestamp > NOW() - INTERVAL '30 days') AS has_ai_usage \
              FROM projects p WHERE p.id = {p} AND NOT p.is_deleted"
         );
         Facts::find_by_statement(statement(sql, b))
@@ -254,6 +260,17 @@ impl CapabilityService {
         } else {
             ready(InsightsFeature::ExperimentLatencySafety)
         });
+        features.push(if facts.has_ai_usage {
+            ready(InsightsFeature::AiCostPerCustomer)
+        } else {
+            missing(
+                InsightsFeature::AiCostPerCustomer,
+                "The project made no AI gateway request in the last 30 days; tag each request \
+                 'user:<user id>' (header x-tags) to attribute its cost to a person"
+                    .into(),
+                "/ai/providers".into(),
+            )
+        });
         let backend = |in_clickhouse: bool| {
             if in_clickhouse {
                 "clickhouse"
@@ -282,6 +299,7 @@ mod tests {
             ("identity_mode".to_string(), "persistent".into()),
             ("has_goals".to_string(), goals.into()),
             ("has_revenue_integration".to_string(), revenue.into()),
+            ("has_ai_usage".to_string(), (goals && revenue).into()),
         ])
     }
 
@@ -348,6 +366,13 @@ mod tests {
             find(InsightsFeature::RevenueImpact).setup_path.as_deref(),
             Some("/projects/7/revenue/integrations")
         );
+        let ai_cost = find(InsightsFeature::AiCostPerCustomer);
+        assert_eq!(ai_cost.setup_path.as_deref(), Some("/ai/providers"));
+        assert!(ai_cost
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("user:<user id>"));
     }
 
     #[tokio::test]
