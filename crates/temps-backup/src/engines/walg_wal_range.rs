@@ -172,11 +172,6 @@ struct SentinelRange {
     finish: Option<u64>,
 }
 
-/// Most segments one base backup can need: 1 TiB of WAL written while it
-/// ran. A sentinel claiming more is damaged, and walking its range would
-/// tie up the server for as long as it claims.
-const MAX_NEEDED_SEGMENTS: u64 = 1 << 16;
-
 /// The segments `backup` needs, from its sentinel's body.
 fn needed_segments(backup: &str, sentinel: &[u8]) -> Result<(u32, u64, u64), String> {
     let timeline = backup_timeline(backup).ok_or_else(|| "bad backup name".to_string())?;
@@ -190,13 +185,6 @@ fn needed_segments(backup: &str, sentinel: &[u8]) -> Result<(u32, u64, u64), Str
     };
     let (first, last) = needed_segnos(start, finish)
         .ok_or_else(|| format!("FinishLSN {finish} is before LSN {start}"))?;
-    let needed = last - first + 1;
-    if needed > MAX_NEEDED_SEGMENTS {
-        return Err(format!(
-            "LSN {start} to FinishLSN {finish} spans {needed} WAL segments, more than the \
-             {MAX_NEEDED_SEGMENTS} one backup can need; the sentinel is damaged"
-        ));
-    }
     Ok((timeline, first, last))
 }
 
@@ -209,33 +197,49 @@ fn compare(
     last: u64,
     present: &BTreeSet<String>,
 ) -> WalRange {
+    let held: BTreeSet<u64> = present
+        .iter()
+        .filter_map(|name| segno_of(name, timeline))
+        .filter(|segno| (first..=last).contains(segno))
+        .collect();
+    // `last` is at most u64::MAX / WAL_SEGMENT_SIZE: no overflow.
+    let needed = last - first + 1;
+    let missing = needed - held.len() as u64;
+    // Each step names a missing segment or passes a held one, so the walk
+    // is bounded by what the repository holds, never by the range the
+    // sentinel claims (a damaged one may claim the whole LSN space).
     let mut missing_named = Vec::new();
-    let mut missing = 0;
-    for segno in first..=last {
-        let name = segment_name(timeline, segno);
-        if !present.contains(&name) {
-            missing += 1;
-            if missing_named.len() < NAMED_MISSING {
-                missing_named.push(name);
-            }
+    let mut segno = first;
+    while missing_named.len() < NAMED_MISSING && segno <= last {
+        if !held.contains(&segno) {
+            missing_named.push(segment_name(timeline, segno));
         }
+        segno += 1;
     }
     WalRange {
         backup: backup.to_string(),
         first: segment_name(timeline, first),
         last: segment_name(timeline, last),
-        needed: last - first + 1,
+        needed,
         missing_named,
         missing,
     }
 }
 
-/// Check that the repository at `walg_key_prefix` (ending in `/`) in
-/// `bucket` holds every WAL segment base backup `backup` needs.
-///
-/// Reads one sentinel and lists `wal_005/` from the first needed segment to
-/// the last, so the work is bounded by the backup's own WAL, not by the
-/// repository's.
+/// The segment number of WAL segment `name` (`<timeline:8><log:8><seg:8>`)
+/// on `timeline`; `None` for another timeline or a name that is not one.
+fn segno_of(name: &str, timeline: u32) -> Option<u64> {
+    if name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if u32::from_str_radix(&name[..8], 16).ok()? != timeline {
+        return None;
+    }
+    let log = u64::from_str_radix(&name[8..16], 16).ok()?;
+    let seg = u64::from_str_radix(&name[16..24], 16).ok()?;
+    (seg < SEGMENTS_PER_LOG).then(|| log * SEGMENTS_PER_LOG + seg)
+}
+
 /// Largest repository `metadata.json` read; the engines write well under a
 /// kilobyte.
 const MAX_REPOSITORY_METADATA_BYTES: u64 = 64 * 1024;
@@ -302,6 +306,12 @@ fn metadata_is_cluster(body: &[u8]) -> bool {
     })
 }
 
+/// Check that the repository at `walg_key_prefix` (ending in `/`) in
+/// `bucket` holds every WAL segment base backup `backup` needs.
+///
+/// Reads one sentinel and lists `wal_005/` from the first needed segment to
+/// the last, so the work is bounded by the backup's own WAL, not by the
+/// repository's.
 pub(crate) async fn check_wal_range(
     client: &S3Client,
     bucket: &str,
@@ -437,27 +447,60 @@ mod tests {
     /// A sentinel from a WAL-G that records no FinishLSN (or anything else
     /// unexpected) cannot prove the backup restorable.
     /// A damaged sentinel claiming the whole LSN space made the check walk
-    /// about 10^12 segments on a server worker. It is refused at once.
+    /// about 10^12 segments on a server worker. The count comes from the
+    /// segments held, and the walk names at most a few missing ones.
     #[test]
-    fn a_sentinel_claiming_an_unreasonable_range_is_refused() {
+    fn a_huge_claimed_range_is_compared_without_walking_it() {
         let backup = "base_000000010000000000000004";
-        let error = needed_segments(
+        let (timeline, first, last) = needed_segments(
             backup,
             format!(r#"{{"LSN":0,"FinishLSN":{}}}"#, u64::MAX).as_bytes(),
         )
-        .expect_err("a range over the whole LSN space is damaged");
-        assert!(error.contains("damaged"), "{error}");
-        let at_most = MAX_NEEDED_SEGMENTS * WAL_SEGMENT_SIZE;
-        assert!(needed_segments(
+        .expect("the sentinel's fields are present");
+        let started = std::time::Instant::now();
+        let range = compare(
             backup,
-            format!(r#"{{"LSN":0,"FinishLSN":{at_most}}}"#).as_bytes()
-        )
-        .is_ok());
-        assert!(needed_segments(
-            backup,
-            format!(r#"{{"LSN":0,"FinishLSN":{}}}"#, at_most + 1).as_bytes()
-        )
-        .is_err());
+            timeline,
+            first,
+            last,
+            &present(&[
+                "000000010000000000000000",
+                "000000010000000000000002",
+                "000000020000000000000001",
+            ]),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(range.needed, last - first + 1);
+        assert_eq!(range.missing, range.needed - 2);
+        assert_eq!(
+            range.missing_named,
+            [
+                "000000010000000000000001",
+                "000000010000000000000003",
+                "000000010000000000000004",
+                "000000010000000000000005",
+                "000000010000000000000006",
+            ]
+        );
+    }
+
+    /// A large but genuine range is checked, not refused: every segment
+    /// held is complete whatever the span.
+    #[test]
+    fn a_large_range_with_every_segment_held_is_complete() {
+        let names: Vec<String> = (0..70_000u64).map(|segno| segment_name(1, segno)).collect();
+        let held: BTreeSet<String> = names.iter().cloned().collect();
+        let range = compare("base_000000010000000000000000", 1, 0, 69_999, &held);
+        assert!(range.is_complete(), "{range:?}");
+        assert_eq!(range.needed, 70_000);
+    }
+
+    #[test]
+    fn segment_numbers_are_read_back_from_names() {
+        assert_eq!(segno_of(&segment_name(1, 0x1_23), 1), Some(0x1_23));
+        assert_eq!(segno_of("000000010000000000000004", 2), None);
+        assert_eq!(segno_of("00000001000000000000FFFF", 1), None);
+        assert_eq!(segno_of("00000001.history", 1), None);
     }
 
     #[test]
