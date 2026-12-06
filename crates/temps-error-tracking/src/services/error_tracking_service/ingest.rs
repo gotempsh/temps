@@ -29,8 +29,8 @@ pub(super) struct EventFacts {
     project_id: i32,
     has_user_context: bool,
     release: Option<String>,
-    /// The event's level, for rules that filter on it; an event without one
-    /// is an error, as SDKs send it.
+    /// The event's level, for rules that filter on it. Always set: `None`
+    /// is how rules recognise a status change, which `min_level` skips.
     level: Option<String>,
 }
 
@@ -43,6 +43,18 @@ pub(super) struct FinishMemo {
     /// evaluated: rules fire once per cooldown, so the same inputs again
     /// cannot fire anything new.
     evaluated: HashSet<(i32, bool, String, bool, Option<String>)>,
+}
+
+/// An event's level, for rules that filter on it: an event without one is
+/// an error, as SDKs treat it.
+fn event_level(error_data: &CreateErrorEventData) -> String {
+    error_data
+        .raw_sentry_event
+        .as_ref()
+        .and_then(|event| event.get("level"))
+        .and_then(|level| level.as_str())
+        .unwrap_or("error")
+        .to_string()
 }
 
 impl ErrorTrackingService {
@@ -102,12 +114,7 @@ impl ErrorTrackingService {
                 || error_data.user_email.is_some()
                 || error_data.visitor_id.is_some(),
             release: error_data.release_version.clone(),
-            level: error_data
-                .raw_sentry_event
-                .as_ref()
-                .and_then(|event| event.get("level"))
-                .and_then(|level| level.as_str())
-                .map(str::to_string),
+            level: Some(event_level(&error_data)),
         };
         let event = PreparedEvent {
             data: error_data,
@@ -243,5 +250,37 @@ impl ErrorTrackingService {
         let enriched = self.enrich_notifications(notifications, project_id).await;
         self.send_alert_notifications(enriched).await;
         stored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::error_alert_service::event_meets_level;
+
+    #[test]
+    fn an_event_without_a_level_is_an_error_for_level_filters() {
+        let without = CreateErrorEventData {
+            raw_sentry_event: Some(serde_json::json!({ "event_id": "a" })),
+            ..Default::default()
+        };
+        assert_eq!(event_level(&without), "error");
+        assert_eq!(event_level(&CreateErrorEventData::default()), "error");
+        // A rule that wants fatal events does not fire for it.
+        assert!(!event_meets_level(
+            Some("fatal"),
+            Some(&event_level(&without))
+        ));
+        assert!(event_meets_level(
+            Some("warning"),
+            Some(&event_level(&without))
+        ));
+
+        let fatal = CreateErrorEventData {
+            raw_sentry_event: Some(serde_json::json!({ "level": "fatal" })),
+            ..Default::default()
+        };
+        assert_eq!(event_level(&fatal), "fatal");
+        assert!(event_meets_level(Some("fatal"), Some(&event_level(&fatal))));
     }
 }
