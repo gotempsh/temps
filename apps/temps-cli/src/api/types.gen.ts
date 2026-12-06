@@ -29916,6 +29916,7 @@ export type ProjectLimitsResponse = {
  */
 export type ProjectMonitorHealth = {
     project_id: number;
+    reachable?: ReachSummary | null;
     /**
      * Short, credential-free explanation of the worker observation.
      */
@@ -31807,6 +31808,32 @@ export type ReachFinding = {
 export type ReachNaming = 'wildcard' | 'per_app';
 
 export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
+
+/**
+ * "Can a visitor get to it?", beside "does the app answer?" (the uptime
+ * monitor). Counted over the addresses visitors could use: an address that
+ * only opens on this computer is left out once the environment has another.
+ */
+export type ReachSummary = {
+    /**
+     * How many of `total` are reachable.
+     */
+    reachable: number;
+    /**
+     * Why, for the first address that is not reachable.
+     */
+    reason?: string | null;
+    state: ReachSummaryState;
+    /**
+     * How many addresses were counted.
+     */
+    total: number;
+};
+
+/**
+ * Whether visitors can get to an environment, over all its addresses.
+ */
+export type ReachSummaryState = 'reachable' | 'partly_reachable' | 'not_reachable' | 'local_only' | 'unknown';
 
 /**
  * How traffic gets in.
@@ -38933,6 +38960,13 @@ export type StatusPageListResponse = {
  */
 export type StatusPageMonitorInput = {
     /**
+     * Show an outage while visitors cannot reach the monitor's environment,
+     * even though the app answers. Only a managed monitor of an environment
+     * has it; it is ignored for any other. Omit to keep what the page has
+     * for this monitor; a monitor new to the page starts with it on.
+     */
+    counts_unreachable?: boolean | null;
+    /**
      * Public name shown instead of the monitor's internal name, e.g. "API".
      */
     display_name: string;
@@ -38947,6 +38981,13 @@ export type StatusPageMonitorInput = {
 };
 
 export type StatusPageMonitorResponse = {
+    /**
+     * Whether the page shows an outage while visitors cannot reach the
+     * monitor's environment, even though the app answers. `None` for a
+     * monitor it does not apply to: one created by hand probes the address
+     * visitors use itself.
+     */
+    counts_unreachable?: boolean | null;
     /**
      * The name shown on the public page.
      */
