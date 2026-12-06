@@ -210,7 +210,10 @@ pub async fn create_experiment(
         None,
     )
     .await;
-    Ok((StatusCode::CREATED, Json(experiment)))
+    Ok((
+        StatusCode::CREATED,
+        Json(visible_to(&auth, project_id, &state, experiment).await),
+    ))
 }
 
 /// One experiment, its definition and state.
@@ -249,11 +252,24 @@ pub async fn get_experiment(
         &state.project_access_checker
     );
     let experiment = state.experiments.get(project_id, experiment_id).await?;
-    Ok(Json(if can_read_flags(&auth, project_id, &state).await {
+    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
+}
+
+/// The experiment as the caller may see it: the flag rules a stop
+/// replaced are left out unless the caller may read the project's flags.
+/// Every response that carries an experiment, writes included, goes
+/// through this, since writing a flag does not imply reading its rules.
+async fn visible_to(
+    auth: &AuthContext,
+    project_id: i32,
+    state: &InsightsAppState,
+    experiment: ExperimentResponse,
+) -> ExperimentResponse {
+    if can_read_flags(auth, project_id, state).await {
         experiment
     } else {
         experiment.without_flag_rules()
-    }))
+    }
 }
 
 /// Whether the caller may read the project's flags, checked exactly as a
@@ -319,7 +335,7 @@ pub async fn update_experiment(
         None,
     )
     .await;
-    Ok(Json(experiment))
+    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
 }
 
 /// Delete an experiment that is not running, with its exposures.
@@ -362,7 +378,7 @@ pub async fn delete_experiment(
         None,
     )
     .await;
-    Ok(Json(experiment))
+    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
 }
 
 /// Start a draft experiment.
@@ -420,7 +436,7 @@ pub async fn start_experiment(
         detail,
     )
     .await;
-    Ok(Json(experiment))
+    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
 }
 
 /// Stop a running experiment early.
@@ -484,7 +500,7 @@ pub async fn stop_experiment(
         detail,
     )
     .await;
-    Ok(Json(experiment))
+    Ok(Json(visible_to(&auth, project_id, &state, experiment).await))
 }
 
 /// Which variant is winning, and is any of them unsafe?
@@ -737,6 +753,34 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["replaced_rules"][0]["environment_id"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_write_response_hides_the_replaced_flag_rules_without_flag_read() {
+        // An API key that may delete flags but not read them.
+        let delete_only = temps_authz::AuthContext::new_api_key(
+            test_user(),
+            None,
+            Some(vec![temps_authz::Permission::FlagsDelete]),
+            "cleanup".into(),
+            4,
+        );
+        let db = stopped_experiment().append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
+        let (status, body) = send(
+            state(db),
+            "DELETE",
+            "/projects/1/experiments/5",
+            Some(delete_only),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], 5);
+        assert!(body["replaced_rules"].is_null(), "{body}");
     }
 
     #[tokio::test]
