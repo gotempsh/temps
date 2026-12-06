@@ -1722,13 +1722,27 @@ pub async fn authenticate_node(
             format!("Invalid authentication token for node {}", node_id),
         ));
     }
-    if node.status != "active" {
+    if !node_may_sync(&node.status) {
         return Err((
             StatusCode::UNAUTHORIZED,
-            format!("Node {} is not active", node_id),
+            format!(
+                "Node {} is {}; only an active, draining or drained node syncs routes and \
+                 network policy",
+                node_id, node.status
+            ),
         ));
     }
     Ok(node)
+}
+
+/// Whether a node in `status` may pull routes and network policy and report
+/// what it applied. A draining node still runs the containers being moved off
+/// it, and a drained one is still a member of the mesh until it is removed:
+/// both keep their routes and policy current, or traffic to what is still
+/// there breaks mid-drain. A pending node has not joined yet and an offline
+/// one is not heard from (its next heartbeat makes it active again).
+fn node_may_sync(status: &str) -> bool {
+    matches!(status, "active" | "draining" | "drained")
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
@@ -2699,6 +2713,66 @@ pub(crate) mod tests {
         )
         .expect("sign test certificate")
         .cert_pem
+    }
+
+    fn sync_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header value"),
+        );
+        headers
+    }
+
+    /// F-node-6: a draining or drained node keeps syncing routes and policy;
+    /// one that has not joined, or is offline, does not.
+    #[tokio::test]
+    async fn a_draining_or_drained_node_keeps_syncing_routes_and_policy() {
+        for (status, allowed) in [
+            ("active", true),
+            ("draining", true),
+            ("drained", true),
+            ("pending", false),
+            ("offline", false),
+        ] {
+            let mut node = test_node(false);
+            node.token_hash = sha256_hex("node-token");
+            node.status = status.to_string();
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node]])
+                .into_connection();
+
+            let result = authenticate_node(&db, &sync_headers("node-token"), 7).await;
+
+            match result {
+                Ok(_) => assert!(allowed, "{status} must be refused"),
+                Err((code, message)) => {
+                    assert!(!allowed, "{status} must sync: {message}");
+                    assert_eq!(code, StatusCode::UNAUTHORIZED);
+                    assert!(message.contains(status), "{message}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused_whatever_the_status() {
+        let mut node = test_node(false);
+        node.token_hash = sha256_hex("node-token");
+        node.status = "draining".to_string();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node]])
+            .into_connection();
+
+        let (code, message) = authenticate_node(&db, &sync_headers("other-token"), 7)
+            .await
+            .expect_err("a wrong token is refused");
+
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert!(
+            message.contains("Invalid authentication token"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
