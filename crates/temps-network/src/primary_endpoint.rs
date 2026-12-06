@@ -403,6 +403,25 @@ impl NodeEndpointSlot {
         *self.policy_enforced.borrow()
     }
 
+    /// Wait up to `max_wait` until the forwarder listens on nothing (its
+    /// listeners, and the connections through them, are closed). True once
+    /// it does; at once where no forwarder runs.
+    pub async fn wait_closed(&self, max_wait: Duration) -> bool {
+        let closed = || {
+            self.listening
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        };
+        tokio::time::timeout(max_wait, async {
+            while !closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     /// The ports this node's forwarder listens on now.
     pub fn listening_ports(&self) -> Vec<u16> {
         self.listening

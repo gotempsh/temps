@@ -225,6 +225,20 @@ impl AgentPolicySource {
     }
 }
 
+/// How long a pass about to enforce waits for the node's PostgreSQL HA
+/// primary endpoints to close.
+const ENDPOINT_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the node enforces network policy after a pass with `outcome`
+/// succeeded: only then are its rules in force (or gone).
+fn enforces(outcome: &PassOutcome) -> bool {
+    match outcome {
+        PassOutcome::Applied(_) => true,
+        PassOutcome::Unchanged { mode, .. } => *mode == NodeMode::Enforce,
+        PassOutcome::Off | PassOutcome::Removed { .. } | PassOutcome::Shadowed(_) => false,
+    }
+}
+
 /// The policy endpoint of `node_id` on the control plane.
 pub fn policy_url(control_plane_url: &str, node_id: i32) -> String {
     format!(
@@ -299,8 +313,19 @@ impl AgentPolicySource {
 impl PolicySource for AgentPolicySource {
     async fn mode(&self) -> Result<NodeMode, EnforcerError> {
         let mode = self.read_mode().await;
-        if let (Some(slot), Ok(mode)) = (&self.node_endpoint, &mode) {
-            slot.set_policy_enforced(*mode == NodeMode::Enforce);
+        // Close the primary endpoints before the pass applies `enforce`, so
+        // no forwarded connection outlives the rules' arrival. They reopen
+        // only once a pass that leaves `enforce` succeeds (`applied`).
+        if let (Some(slot), Ok(NodeMode::Enforce)) = (&self.node_endpoint, &mode) {
+            slot.set_policy_enforced(true);
+            if !slot.wait_closed(ENDPOINT_CLOSE_WAIT).await {
+                warn!(
+                    node = %self.node,
+                    wait_secs = ENDPOINT_CLOSE_WAIT.as_secs(),
+                    "PostgreSQL HA primary endpoints did not close in time before enforcing \
+                     network policy; they close as soon as the forwarder runs again"
+                );
+            }
         }
         mode
     }
@@ -334,6 +359,9 @@ impl PolicySource for AgentPolicySource {
     async fn applied(&self, outcome: &PassOutcome) {
         if let Some(guard) = &self.guard {
             guard.after_pass(outcome).await;
+        }
+        if let Some(slot) = &self.node_endpoint {
+            slot.set_policy_enforced(enforces(outcome));
         }
     }
 }
@@ -704,11 +732,42 @@ mod tests {
         );
     }
 
-    /// Each mode read tells the node's primary endpoints whether the node
-    /// enforces, so the forwarder closes without waiting for the control
-    /// plane's endpoint answer.
+    /// Only a pass whose outcome leaves rules in force keeps the primary
+    /// endpoints closed.
+    #[test]
+    fn only_passes_that_leave_rules_in_force_keep_the_endpoints_closed() {
+        let summary = temps_workload_netpol::PassSummary {
+            digest: 1,
+            local_workloads: 0,
+            enforced_policies: 0,
+            bindings: 0,
+            warnings: Vec::new(),
+        };
+        assert!(enforces(&PassOutcome::Applied(summary.clone())));
+        assert!(enforces(&PassOutcome::Unchanged {
+            mode: NodeMode::Enforce,
+            digest: 1
+        }));
+        for outcome in [
+            PassOutcome::Off,
+            PassOutcome::Removed {
+                mode: NodeMode::Shadow,
+            },
+            PassOutcome::Shadowed(summary),
+            PassOutcome::Unchanged {
+                mode: NodeMode::Off,
+                digest: 1,
+            },
+        ] {
+            assert!(!enforces(&outcome), "{outcome:?}");
+        }
+    }
+
+    /// A mode read of `enforce` closes the node's primary endpoints before
+    /// the pass applies it, without waiting for the control plane's endpoint
+    /// answer; only a pass that left `enforce` reopens them.
     #[tokio::test]
-    async fn each_mode_read_tells_the_primary_endpoints_whether_the_node_enforces() {
+    async fn enforcing_closes_the_primary_endpoints_first_and_only_a_finished_pass_reopens_them() {
         let (addr, server) = scripted_control_plane(vec![
             r#"{"mode":"enforce"}"#.into(),
             r#"{"mode":"enforce"}"#.into(),
@@ -719,10 +778,22 @@ mod tests {
         let source = source(addr).with_node_endpoint(slot.clone());
         assert!(!slot.policy_enforced());
         assert_eq!(source.mode().await.unwrap(), NodeMode::Enforce);
-        assert!(slot.policy_enforced());
+        assert!(slot.policy_enforced(), "closed before the pass applies it");
         assert_eq!(source.mode().await.unwrap(), NodeMode::Enforce);
         assert!(slot.policy_enforced(), "an unchanged answer keeps it");
+
         assert_eq!(source.mode().await.unwrap(), NodeMode::Off);
+        assert!(
+            slot.policy_enforced(),
+            "reading off opens nothing: the rules are still in force"
+        );
+        // A pass whose removal failed never reports an outcome; one that
+        // succeeded does, and only then do the endpoints reopen.
+        source
+            .applied(&PassOutcome::Removed {
+                mode: NodeMode::Off,
+            })
+            .await;
         assert!(!slot.policy_enforced());
         server.await.unwrap();
     }

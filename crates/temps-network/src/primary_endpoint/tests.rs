@@ -313,14 +313,12 @@ async fn enforcing_network_policy_closes_the_endpoints_whatever_the_node_was_giv
     assert_eq!(greeting(&mut open).await, "node-1");
 
     slot.set_policy_enforced(true);
+    assert!(
+        slot.wait_closed(Duration::from_secs(5)).await,
+        "the forwarder closes within 5s"
+    );
+    assert!(slot.listening_ports().is_empty());
     assert!(closed_within(&mut open, Duration::from_secs(2)).await);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !slot.listening_ports().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the port is no longer reported within 5s");
     assert!(
         TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
