@@ -56,6 +56,14 @@ interface Props {
    */
   hint: string | undefined
   /**
+   * The caller reaches this workspace through a project grant. The server
+   * never sends them the hint, so whether a password is set comes from
+   * `hasPassword`, and only the creator can change it.
+   */
+  shared?: boolean
+  /** A password is set. Only read when `shared`; otherwise `hint` says it. */
+  hasPassword?: boolean
+  /**
    * True for destroyed sandboxes — disables every control so a dead
    * sandbox can't accidentally mutate password state.
    */
@@ -71,6 +79,8 @@ interface Props {
 export function SandboxPreviewPasswordCard({
   sandboxId,
   hint,
+  shared = false,
+  hasPassword = false,
   disabled = false,
 }: Props) {
   const queryClient = useQueryClient()
@@ -169,7 +179,14 @@ export function SandboxPreviewPasswordCard({
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="text-xs text-muted-foreground">
-          {hint ? (
+          {shared ? (
+            <>
+              {hasPassword
+                ? 'A preview password is set. '
+                : 'No preview password is set. '}
+              Only this workspace&rsquo;s creator can see its hint or change it.
+            </>
+          ) : hint ? (
             <>
               Active password ends in <span className="font-mono">…{hint}</span>
               . Enter a new one below to rotate — existing login cookies are

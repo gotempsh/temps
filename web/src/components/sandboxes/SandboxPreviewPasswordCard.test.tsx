@@ -15,6 +15,49 @@ import { SandboxPreviewPasswordCard } from './SandboxPreviewPasswordCard'
 installBrowserWindow()
 afterEach(cleanup)
 
+function renderStatus(props: {
+  hint?: string
+  shared?: boolean
+  hasPassword?: boolean
+}) {
+  const client = new QueryClient()
+  return render(
+    <QueryClientProvider client={client}>
+      <SandboxPreviewPasswordCard
+        sandboxId="sbx_1"
+        hint={props.hint}
+        shared={props.shared}
+        hasPassword={props.hasPassword}
+        disabled={props.shared}
+      />
+    </QueryClientProvider>
+  )
+}
+
+test('a collaborator sees that a password is set without its hint', () => {
+  const api = mockApi({})
+  const view = renderStatus({ shared: true, hasPassword: true })
+  expect(view.getByText(/A preview password is set/)).toBeTruthy()
+  expect(view.queryByText(/No password set/)).toBeNull()
+  expect(view.queryByText(/ends in/)).toBeNull()
+  api.restore()
+})
+
+test('a collaborator is told when no password is set and who can set one', () => {
+  const api = mockApi({})
+  const view = renderStatus({ shared: true, hasPassword: false })
+  expect(view.getByText(/No preview password is set/)).toBeTruthy()
+  expect(view.getByText(/creator can see its hint or change/)).toBeTruthy()
+  api.restore()
+})
+
+test("the creator still sees their password's hint", () => {
+  const api = mockApi({})
+  const view = renderStatus({ hint: '1234' })
+  expect(view.getByText(/Active password ends in/)).toBeTruthy()
+  api.restore()
+})
+
 // The share-link card reads `preview_password_hint` from the sandbox detail,
 // so setting a password has to refresh that exact query, not an ad-hoc key.
 test('setting a password invalidates the sandbox detail and list queries', async () => {

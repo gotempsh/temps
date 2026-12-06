@@ -1073,6 +1073,7 @@ export default function SandboxDetail() {
                       running={running}
                       destroyed={destroyed}
                       canWrite={canWriteSandbox(sandbox)}
+                      shared={Boolean(sandbox.shared)}
                       configured={Boolean(sandbox.preview_url_template)}
                     />
                     {Boolean(sandbox.preview_url_template) && (
@@ -1090,6 +1091,8 @@ export default function SandboxDetail() {
                         <SandboxPreviewPasswordCard
                           sandboxId={sandbox.id}
                           hint={sandbox.preview_password_hint ?? undefined}
+                          shared={Boolean(sandbox.shared)}
+                          hasPassword={hasPreviewPassword(sandbox)}
                           disabled={destroyed || Boolean(sandbox.shared)}
                         />
                       </div>

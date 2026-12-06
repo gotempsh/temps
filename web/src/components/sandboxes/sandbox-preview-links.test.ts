@@ -49,9 +49,20 @@ describe('previewLinkBlockedReason', () => {
     destroyed: false,
     running: true,
     canWrite: true,
+    shared: false,
   }
   test('is null when a link can be created', () => {
     expect(previewLinkBlockedReason(ok)).toBeNull()
+  })
+  test('a collaborator without a password is sent to the creator', () => {
+    const reason = previewLinkBlockedReason({
+      ...ok,
+      shared: true,
+      hasPassword: false,
+    })
+    expect(reason).toContain('creator has not set a preview password')
+    // With a password set, a collaborator who may write can create links.
+    expect(previewLinkBlockedReason({ ...ok, shared: true })).toBeNull()
   })
   test('names the missing prerequisite', () => {
     expect(previewLinkBlockedReason({ ...ok, hasPassword: false })).toContain(

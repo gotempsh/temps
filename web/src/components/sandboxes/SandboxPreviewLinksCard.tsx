@@ -66,6 +66,8 @@ interface SandboxPreviewLinksCardProps {
   destroyed: boolean
   /** The caller may change this sandbox; minting a link needs it. */
   canWrite: boolean
+  /** Reached through a project grant: preview access is the creator's. */
+  shared: boolean
   /** Preview URLs are configured on this install. */
   configured: boolean
   /** Port worth offering as a starting point. */
@@ -85,6 +87,7 @@ export function SandboxPreviewLinksCard({
   running,
   destroyed,
   canWrite,
+  shared,
   configured,
   suggestedPort,
 }: SandboxPreviewLinksCardProps) {
@@ -95,6 +98,7 @@ export function SandboxPreviewLinksCard({
     destroyed,
     running,
     canWrite,
+    shared,
   })
 
   const form = useForm<PreviewLinkFormValues>({
@@ -159,17 +163,21 @@ export function SandboxPreviewLinksCard({
                   </Link>
                 </>
               )}
-              {configured && canWrite && !hasPassword && !destroyed && (
-                <>
-                  {' '}
-                  <a
-                    href={`#${PREVIEW_ACCESS_ANCHOR}`}
-                    className="font-medium underline underline-offset-2"
-                  >
-                    Go to preview access
-                  </a>
-                </>
-              )}
+              {configured &&
+                canWrite &&
+                !shared &&
+                !hasPassword &&
+                !destroyed && (
+                  <>
+                    {' '}
+                    <a
+                      href={`#${PREVIEW_ACCESS_ANCHOR}`}
+                      className="font-medium underline underline-offset-2"
+                    >
+                      Go to preview access
+                    </a>
+                  </>
+                )}
             </AlertDescription>
           </Alert>
         )}

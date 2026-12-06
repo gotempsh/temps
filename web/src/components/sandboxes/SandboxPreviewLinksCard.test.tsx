@@ -18,6 +18,7 @@ const READY = {
   running: true,
   destroyed: false,
   canWrite: true,
+  shared: false,
   configured: true,
 }
 
@@ -89,6 +90,15 @@ test('a project viewer sees why they cannot share, with the form disabled', () =
     (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
       .disabled
   ).toBe(true)
+  api.restore()
+})
+
+test('a collaborator with write access is not sent to settings only the creator can change', () => {
+  const api = mockApi({})
+  const view = renderCard({ shared: true, hasPassword: false })
+
+  expect(view.getByText(/creator has not set a preview password/)).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
   api.restore()
 })
 
