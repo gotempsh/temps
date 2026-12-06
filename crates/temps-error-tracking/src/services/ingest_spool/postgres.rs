@@ -70,40 +70,73 @@ impl PostgresErrorEventWriter {
 /// Map a storage failure to retry-until-reachable or count-towards-dead-letter.
 pub(super) fn classify(project_id: i32, error: ErrorTrackingError) -> EventWriteError {
     let reason = error.to_string();
-    match &error {
-        ErrorTrackingError::Database(db) if is_outage(db) => {
-            EventWriteError::Unavailable { project_id, reason }
-        }
-        _ => EventWriteError::Rejected { project_id, reason },
+    let kind = match &error {
+        ErrorTrackingError::Database(db) => failure_kind(db),
+        _ => FailureKind::Rejected,
+    };
+    match kind {
+        FailureKind::Outage => EventWriteError::Unavailable { project_id, reason },
+        FailureKind::Contended => EventWriteError::Contended { project_id, reason },
+        FailureKind::Rejected => EventWriteError::Rejected { project_id, reason },
     }
 }
 
-/// Whether a database error means "the database cannot be reached right now"
-/// rather than "this event cannot be stored". Retrying an outage is safe:
-/// events are deduplicated by their SDK event id.
-fn is_outage(error: &sea_orm::DbErr) -> bool {
+/// What a storage failure says about the store, as opposed to the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailureKind {
+    /// The store cannot take writes right now: retry until it can.
+    Outage,
+    /// This write lost a race with another (deadlock, serialization): retry
+    /// the batch, the store itself is fine.
+    Contended,
+    /// The store refused this event.
+    Rejected,
+}
+
+/// Classify a Postgres SQLSTATE. Whole classes count as outages because
+/// every code in them is about the server, never the row:
+/// * `08` connection exception;
+/// * `53` insufficient resources (disk full `53100`, out of memory,
+///   too many connections);
+/// * `57` operator intervention (statement timeout `57014`, shutdown,
+///   cannot connect now);
+/// * `58` system error (I/O error on the server);
+/// * `25006` read-only transaction: a failover left us on a replica.
+pub(super) fn sqlstate_kind(code: &str) -> FailureKind {
+    match code {
+        "40001" | "40P01" => FailureKind::Contended,
+        "25006" => FailureKind::Outage,
+        _ if ["08", "53", "57", "58"]
+            .iter()
+            .any(|class| code.starts_with(class)) =>
+        {
+            FailureKind::Outage
+        }
+        _ => FailureKind::Rejected,
+    }
+}
+
+/// Whether a database error means "the database cannot take writes right
+/// now", "this write lost a race", or "this event cannot be stored".
+/// Retrying the first two is safe: events are deduplicated.
+fn failure_kind(error: &sea_orm::DbErr) -> FailureKind {
     use sea_orm::sqlx::Error as SqlxError;
     use sea_orm::{DbErr, RuntimeErr};
     match error {
-        DbErr::ConnectionAcquire(_) | DbErr::Conn(_) => true,
+        DbErr::ConnectionAcquire(_) | DbErr::Conn(_) => FailureKind::Outage,
         DbErr::Query(RuntimeErr::SqlxError(inner)) | DbErr::Exec(RuntimeErr::SqlxError(inner)) => {
             match inner {
                 SqlxError::Io(_)
                 | SqlxError::PoolTimedOut
                 | SqlxError::PoolClosed
-                | SqlxError::WorkerCrashed => true,
-                SqlxError::Database(db) => db.code().is_some_and(|code| {
-                    // Serialization failure, deadlock, and the server shutting
-                    // down or refusing connections.
-                    matches!(
-                        code.as_ref(),
-                        "40001" | "40P01" | "57P01" | "57P02" | "57P03" | "53300"
-                    )
-                }),
-                _ => false,
+                | SqlxError::WorkerCrashed => FailureKind::Outage,
+                SqlxError::Database(db) => db
+                    .code()
+                    .map_or(FailureKind::Rejected, |code| sqlstate_kind(code.as_ref())),
+                _ => FailureKind::Rejected,
             }
         }
-        _ => false,
+        _ => FailureKind::Rejected,
     }
 }
 
@@ -213,5 +246,51 @@ mod tests {
         ));
         let validation = classify(7, ErrorTrackingError::Validation("too long".into()));
         assert!(matches!(validation, EventWriteError::Rejected { .. }));
+    }
+
+    #[test]
+    fn a_full_disk_is_an_outage() {
+        assert_eq!(sqlstate_kind("53100"), FailureKind::Outage);
+        assert_eq!(sqlstate_kind("53200"), FailureKind::Outage);
+        assert_eq!(sqlstate_kind("53300"), FailureKind::Outage);
+    }
+
+    #[test]
+    fn a_lost_connection_is_an_outage() {
+        assert_eq!(sqlstate_kind("08006"), FailureKind::Outage);
+        assert_eq!(sqlstate_kind("08001"), FailureKind::Outage);
+    }
+
+    #[test]
+    fn a_statement_timeout_or_shutdown_is_an_outage() {
+        assert_eq!(sqlstate_kind("57014"), FailureKind::Outage);
+        assert_eq!(sqlstate_kind("57P01"), FailureKind::Outage);
+        assert_eq!(sqlstate_kind("57P03"), FailureKind::Outage);
+    }
+
+    #[test]
+    fn a_read_only_failover_is_an_outage() {
+        assert_eq!(sqlstate_kind("25006"), FailureKind::Outage);
+        // Other transaction-state errors are about the statement.
+        assert_eq!(sqlstate_kind("25001"), FailureKind::Rejected);
+    }
+
+    #[test]
+    fn a_server_io_error_is_an_outage() {
+        assert_eq!(sqlstate_kind("58030"), FailureKind::Outage);
+    }
+
+    #[test]
+    fn deadlocks_and_serialization_failures_are_contention() {
+        assert_eq!(sqlstate_kind("40P01"), FailureKind::Contended);
+        assert_eq!(sqlstate_kind("40001"), FailureKind::Contended);
+    }
+
+    #[test]
+    fn a_bad_row_is_rejected() {
+        // String too long, not-null and check violations.
+        assert_eq!(sqlstate_kind("22001"), FailureKind::Rejected);
+        assert_eq!(sqlstate_kind("23502"), FailureKind::Rejected);
+        assert_eq!(sqlstate_kind("23514"), FailureKind::Rejected);
     }
 }

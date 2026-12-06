@@ -42,7 +42,23 @@ pub enum EventWriteError {
     /// event moves to the dead-letter area.
     #[error("error event for project {project_id} refused by the store: {reason}")]
     Rejected { project_id: i32, reason: String },
+    /// The write lost a race with another one (deadlock, serialization
+    /// failure). Retried with the batch after a backoff; it neither stops
+    /// ingest for every project nor counts towards the dead-letter limit,
+    /// up to [`CONTENDED_MAX_RETRIES`].
+    #[error("error event write for project {project_id} lost a race in the store: {reason}")]
+    Contended { project_id: i32, reason: String },
 }
+
+/// Retries a write that keeps losing races gets before it counts as a
+/// refusal, so permanent contention cannot loop forever.
+pub const CONTENDED_MAX_RETRIES: u32 = 16;
+
+/// Passes in a row a whole batch may be refused before the refusals count
+/// towards the dead-letter limit. A batch where every event is refused is
+/// almost always the store (a full disk under an unknown code), not every
+/// event at once; dead-lettering it would drop a burst within seconds.
+pub const WHOLE_BATCH_REFUSAL_STALLS: u32 = 8;
 
 /// Where the digester writes error events. Postgres is the one
 /// implementation today; another store plugs in here without touching
@@ -116,6 +132,8 @@ pub struct SpoolDigester {
     options: DigesterOptions,
     backoff: Duration,
     dead_letter_bytes: u64,
+    /// Passes in a row that stopped on a batch refused whole.
+    batch_refusals: u32,
 }
 
 enum FlushResult {
@@ -133,6 +151,7 @@ impl SpoolDigester {
             writer: None,
             options,
             dead_letter_bytes,
+            batch_refusals: 0,
         }
     }
 
@@ -375,40 +394,83 @@ impl SpoolDigester {
         let shared = self.shared.clone();
         let stats = &shared.stats;
         let max_attempts = self.shared.limits.max_attempts.max(1);
-        let mut attempts_of = vec![0_u32; events.len()];
+        let mut attempts_of = vec![(0_u32, 0_u32); events.len()];
         let mut events = events;
+        let mut first_round = true;
+        let mut contention_backoff = self.options.initial_backoff;
         while !events.is_empty() {
             let mut retry = Vec::new();
             let mut unavailable: Option<String> = None;
-            let mut results = writer.write_batch(&events).await.into_iter();
-            for (event, attempts) in events.into_iter().zip(attempts_of) {
+            let mut contended = false;
+            let results = writer.write_batch(&events).await;
+            if first_round && events.len() > 1 {
+                let refused_whole = results.len() == events.len()
+                    && results
+                        .iter()
+                        .all(|result| matches!(result, Err(EventWriteError::Rejected { .. })));
+                if refused_whole && self.batch_refusals < WHOLE_BATCH_REFUSAL_STALLS {
+                    self.batch_refusals += 1;
+                    let reason = results
+                        .iter()
+                        .find_map(|result| match result {
+                            Err(error) => Some(error.to_string()),
+                            Ok(_) => None,
+                        })
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        segment = seq,
+                        record,
+                        events = events.len(),
+                        stalls = self.batch_refusals,
+                        %reason,
+                        "Every event of an error spool batch was refused; treating it as a store problem and retrying later"
+                    );
+                    return FlushResult::Stalled;
+                }
+            }
+            first_round = false;
+            let mut results = results.into_iter();
+            for (event, (attempts, races)) in events.into_iter().zip(attempts_of) {
                 match results.next() {
                     Some(Ok(WriteOutcome::Stored)) => {
+                        self.batch_refusals = 0;
                         report.written += 1;
                         stats.written_events.fetch_add(1, Ordering::Relaxed);
                     }
                     Some(Ok(WriteOutcome::Duplicate)) => {
+                        self.batch_refusals = 0;
                         report.duplicates += 1;
                         stats.duplicate_events.fetch_add(1, Ordering::Relaxed);
                     }
                     Some(Err(EventWriteError::Unavailable { reason, .. })) => {
                         unavailable = Some(reason);
-                        retry.push((event, attempts));
+                        retry.push((event, (attempts, races)));
                     }
-                    Some(Err(EventWriteError::Rejected { reason, .. })) => {
+                    Some(Err(EventWriteError::Contended { reason, .. }))
+                        if races < CONTENDED_MAX_RETRIES =>
+                    {
+                        tracing::debug!(segment = seq, record, %reason, "Error event write lost a race; retrying");
+                        contended = true;
+                        stats.retried_events.fetch_add(1, Ordering::Relaxed);
+                        retry.push((event, (attempts, races + 1)));
+                    }
+                    Some(Err(
+                        EventWriteError::Rejected { reason, .. }
+                        | EventWriteError::Contended { reason, .. },
+                    )) => {
                         let attempts = attempts + 1;
                         if attempts >= max_attempts {
                             self.dead_letter(seq, record, &reason, attempts, Some(&event), None);
                             report.dead_lettered += 1;
                         } else {
                             stats.retried_events.fetch_add(1, Ordering::Relaxed);
-                            retry.push((event, attempts));
+                            retry.push((event, (attempts, races)));
                         }
                     }
                     None => {
                         // A writer that answered fewer results than events:
                         // retry the rest rather than lose them.
-                        retry.push((event, attempts));
+                        retry.push((event, (attempts, races)));
                     }
                 }
             }
@@ -417,7 +479,14 @@ impl SpoolDigester {
                 return FlushResult::Stalled;
             }
             if !retry.is_empty() {
-                tokio::time::sleep(self.options.initial_backoff).await;
+                let wait = if contended {
+                    let wait = contention_backoff;
+                    contention_backoff = (contention_backoff * 2).min(self.options.max_backoff);
+                    wait
+                } else {
+                    self.options.initial_backoff
+                };
+                tokio::time::sleep(wait).await;
             }
             (events, attempts_of) = retry.into_iter().unzip();
         }

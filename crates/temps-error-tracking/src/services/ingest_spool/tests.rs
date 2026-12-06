@@ -17,6 +17,11 @@ struct RecordingWriter {
     calls: AtomicUsize,
     /// Go down once this many events are stored.
     down_after: Mutex<Option<usize>>,
+    /// Refuse every event, as a store with a full disk does under a code
+    /// the classifier does not know.
+    refuse_all: AtomicBool,
+    /// Messages whose next write loses a race (deadlock) once.
+    contend_once: Mutex<Vec<String>>,
 }
 
 impl RecordingWriter {
@@ -56,6 +61,22 @@ impl ErrorEventWriter for RecordingWriter {
                     }
                 }
                 let message = message_of(event);
+                if self.refuse_all.load(Ordering::SeqCst) {
+                    return Err(EventWriteError::Rejected {
+                        project_id,
+                        reason: "could not extend file: No space left on device".into(),
+                    });
+                }
+                {
+                    let mut contend = self.contend_once.lock().unwrap();
+                    if let Some(at) = contend.iter().position(|m| m == &message) {
+                        contend.remove(at);
+                        return Err(EventWriteError::Contended {
+                            project_id,
+                            reason: "deadlock detected".into(),
+                        });
+                    }
+                }
                 if self.poison.lock().unwrap().contains(&message) {
                     return Err(EventWriteError::Rejected {
                         project_id,
@@ -454,4 +475,72 @@ async fn a_dead_letter_is_never_overwritten_by_a_later_segment() {
     let (spool, _digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
     spool.append(&record(&["after"])).await.unwrap();
     assert_eq!(segment::list_segments(dir.path()).unwrap()[0].0, 8);
+}
+
+#[tokio::test]
+async fn a_batch_refused_whole_waits_for_the_store_instead_of_dead_lettering() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spool, digester) = ErrorSpool::open(dir.path(), limits()).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    writer.refuse_all.store(true, Ordering::SeqCst);
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["a", "b", "c"])).await.unwrap();
+    spool.seal().await;
+
+    // Several passes while the store refuses everything: nothing is lost.
+    for _ in 0..3 {
+        let report = digester.drain_once().await;
+        assert!(report.stalled);
+        assert_eq!(report.dead_lettered, 0);
+    }
+    assert_eq!(spool.status().dead_lettered, 0);
+    assert_eq!(segment::list_segments(dir.path()).unwrap().len(), 1);
+
+    writer.refuse_all.store(false, Ordering::SeqCst);
+    let report = digester.drain_once().await;
+    assert_eq!(report.written, 3);
+    assert_eq!(writer.stored(), vec!["a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn a_batch_that_stays_refused_is_dead_lettered_in_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let poison_limits = SpoolLimits {
+        max_attempts: 2,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(dir.path(), poison_limits).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    writer.refuse_all.store(true, Ordering::SeqCst);
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["x", "y"])).await.unwrap();
+    spool.seal().await;
+    for _ in 0..digester::WHOLE_BATCH_REFUSAL_STALLS {
+        assert!(digester.drain_once().await.stalled);
+    }
+    let report = digester.drain_once().await;
+    assert_eq!(report.dead_lettered, 2);
+    assert!(!report.stalled);
+}
+
+#[tokio::test]
+async fn a_deadlock_retries_the_batch_without_stopping_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let strict = SpoolLimits {
+        max_attempts: 1,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(dir.path(), strict).unwrap();
+    let writer = Arc::new(RecordingWriter::default());
+    writer.contend_once.lock().unwrap().push("b".into());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["a", "b"])).await.unwrap();
+    spool.seal().await;
+    let report = digester.drain_once().await;
+    // One attempt allowed, yet the lost race neither dead-letters the event
+    // nor marks the store unavailable.
+    assert_eq!(report.written, 2);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(spool.status().database_available);
+    assert_eq!(writer.stored(), vec!["a", "b"]);
 }
