@@ -386,10 +386,6 @@ export function CreateBackupSchedule() {
                       {fieldErrors.cron}
                     </p>
                   )}
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Format: second minute hour day month weekday. Use names such
-                    as SUN for weekdays.
-                  </p>
                 </div>
               )}
             </div>

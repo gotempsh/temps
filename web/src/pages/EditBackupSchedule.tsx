@@ -398,10 +398,14 @@ export function EditBackupSchedule() {
                       id="edit-custom-cron"
                       placeholder="0 0 2 * * *"
                       value={customCron}
+                      aria-describedby="edit-custom-cron-format"
                       onChange={(e) => setCustomCron(e.target.value)}
                       className="mt-1"
                     />
-                    <p className="text-xs text-muted-foreground mt-1">
+                    <p
+                      id="edit-custom-cron-format"
+                      className="text-xs text-muted-foreground mt-1"
+                    >
                       {CRON_FORMAT_HINT}
                     </p>
                   </div>

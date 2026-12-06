@@ -201,5 +201,7 @@ test('a custom schedule shows the six-field, seconds-first format it needs', () 
   const hint = view.getByText(/Six fields, seconds first/)
   expect(cron.getAttribute('aria-describedby')).toContain(hint.id)
   expect(hint.textContent).toContain('0 0 2 * * *')
+  // Said once, not again by an older paragraph under the field.
+  expect(view.queryAllByText(/Use names such as SUN/)).toHaveLength(1)
   api.restore()
 })

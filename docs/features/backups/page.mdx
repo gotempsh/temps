@@ -118,7 +118,8 @@ Without `--yes` and all of the flags above, `schedules create` asks for the miss
 **Frequency:**
 - Any cron expression whose runs are **at least one hour apart**. A more frequent schedule is rejected with `Backup schedule must be at least 1 hour apart`.
 - The expression has six fields with **seconds first** (`0 0 2 * * *` is 02:00 UTC daily). A standard five-field expression (`0 2 * * *`) is rejected with what to send instead.
-- A schedule takes base backups; it never turns on WAL archiving, so it does not by itself make a database point-in-time recoverable.
+- On a standalone managed PostgreSQL whose WAL archiving is off, the first scheduled backup turns archiving on. That recreates the database container, a short restart that a schedule does not ask you to confirm (a manual backup does). From then on the service can be recovered to a point in time. To control when that restart happens, run one manual backup first.
+- A schedule never turns archiving on for an HA PostgreSQL cluster: a cluster has base backups only and no point-in-time recovery.
 
 **Targets:**
 - A schedule created from the CLI backs up every managed service on the host, including services created later, plus Temps' own database. To back up only selected databases, create the schedule from the database's **Backups** card in the console.
