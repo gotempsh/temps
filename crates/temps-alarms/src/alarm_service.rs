@@ -123,6 +123,11 @@ pub enum AlarmType {
     /// itself, or a connection tried from inside a container's network does
     /// not open. Instance-wide: no project owns it.
     ControlPlaneUnreachable,
+    /// An address of an environment that visitors could reach is no longer
+    /// reachable (DNS, a tunnel, a certificate, the route in front of Temps).
+    /// The app may well be answering: that is the uptime monitor's `Outage`.
+    /// One per environment until every such address is reachable again.
+    AddressUnreachable,
 }
 
 impl AlarmType {
@@ -162,6 +167,7 @@ impl AlarmType {
             Self::DnsQueryFailures => "dns_query_failures",
             Self::DnsInternalProxyDown => "dns_internal_proxy_down",
             Self::ControlPlaneUnreachable => "control_plane_unreachable",
+            Self::AddressUnreachable => "address_unreachable",
         }
     }
 
@@ -216,6 +222,7 @@ impl AlarmType {
             "dns_query_failures" => Some(Self::DnsQueryFailures),
             "dns_internal_proxy_down" => Some(Self::DnsInternalProxyDown),
             "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
+            "address_unreachable" => Some(Self::AddressUnreachable),
             _ => None,
         }
     }
@@ -2079,6 +2086,7 @@ mod tests {
             AlarmType::DnsQueryFailures,
             AlarmType::DnsInternalProxyDown,
             AlarmType::ControlPlaneUnreachable,
+            AlarmType::AddressUnreachable,
         ];
 
         for t in &types {

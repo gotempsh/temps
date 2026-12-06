@@ -22,6 +22,10 @@ pub struct Model {
     /// Cloud". `None` shows it on its own.
     pub group_name: Option<String>,
     pub position: i32,
+    /// Show an outage on the page while visitors cannot reach the monitor's
+    /// environment, even though the app answers. Only read for a managed
+    /// monitor of an environment; `false` by default.
+    pub counts_unreachable: bool,
     pub created_at: DBDateTime,
 }
 

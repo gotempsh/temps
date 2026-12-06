@@ -18,6 +18,8 @@
 //!   HTTP (ADR 070).
 //! - [`forward_check`] asks an address behind a CDN or proxy whether Temps
 //!   is what answers there.
+//! - [`transitions`] records when an address stops or starts being
+//!   reachable, and raises one alarm per environment when a route breaks.
 //! - [`service`] gathers the facts and owns runs; [`handlers`] serves them.
 //! - [`certificate_methods`] says which ways to give one domain HTTPS work
 //!   here: a tunnel covering it, or a certificate by HTTP-01 or DNS-01.
@@ -47,6 +49,7 @@ pub mod run;
 pub mod serve_entries;
 pub mod service;
 pub mod token_check;
+pub mod transitions;
 #[cfg(test)]
 pub(crate) mod wire_shape;
 

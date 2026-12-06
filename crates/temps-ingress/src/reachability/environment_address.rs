@@ -40,9 +40,14 @@ use super::addresses::{
 use super::compute::{is_local_only, Resolution};
 use super::model::Audience;
 use super::service::{resolve, ReachabilityError, ReachabilityService};
+use super::transitions::{summarize, ReachabilityTransitions, TransitionScope};
 
 /// How long an environment's address is reused.
 pub const ADDRESS_TTL: Duration = Duration::from_secs(60);
+/// How long the last address computed for an environment answers a list
+/// (`cached`), which never computes one. Monitors judge an environment about
+/// once a minute; past this a list says nothing rather than something old.
+pub const LISTED_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long the preview domain's status is reused when nothing it depends
 /// on changed (D2: "every 30 minutes").
 pub const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
@@ -80,6 +85,9 @@ pub fn episode_key(environment_id: i32) -> String {
 pub struct EnvironmentAddressService {
     reachability: Arc<ReachabilityService>,
     notifications: Arc<dyn NotificationService>,
+    /// Records when an address stops or starts being reachable, and raises
+    /// the alarm for a route that broke.
+    transitions: Arc<ReachabilityTransitions>,
     cache: Mutex<HashMap<i32, (Instant, EnvironmentAddress)>>,
     preview: tokio::sync::Mutex<Option<PreviewCache>>,
 }
@@ -88,10 +96,12 @@ impl EnvironmentAddressService {
     pub fn new(
         reachability: Arc<ReachabilityService>,
         notifications: Arc<dyn NotificationService>,
+        transitions: Arc<ReachabilityTransitions>,
     ) -> Self {
         Self {
             reachability,
             notifications,
+            transitions,
             cache: Mutex::new(HashMap::new()),
             preview: tokio::sync::Mutex::new(None),
         }
@@ -215,6 +225,19 @@ impl EnvironmentAddressService {
                 super::probe_cache::ProbeMode::Fresh,
             )
             .await;
+        self.transitions
+            .observe(
+                &TransitionScope {
+                    project_id,
+                    project_slug: scope.project.slug.clone(),
+                    environment_id,
+                    environment_name: scope.environment.name.clone(),
+                    deployment_id: scope.environment.current_deployment_id,
+                },
+                &addresses,
+            )
+            .await;
+        let summary = summarize(&addresses);
         let primary = primary_address(&addresses);
         let no_address = if primary.is_none() {
             no_address_reason(&addresses)
@@ -299,6 +322,7 @@ impl EnvironmentAddressService {
             primary,
             no_address_reason: no_address,
             warning,
+            reach: summary,
         };
         self.remember(&address);
         Ok(address)
@@ -330,7 +354,7 @@ impl EnvironmentAddressService {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
-        cache.retain(|_, (at, _)| at.elapsed() < ADDRESS_TTL);
+        cache.retain(|_, (at, _)| at.elapsed() < LISTED_TTL);
         if cache.len() >= MAX_CACHED {
             if let Some(oldest) = cache
                 .iter()
@@ -433,6 +457,7 @@ impl EnvironmentAddresses for EnvironmentAddressService {
         let cache = self.cache.lock().ok()?;
         cache
             .get(&environment_id)
+            .filter(|(at, _)| at.elapsed() < LISTED_TTL)
             .map(|(_, address)| address.clone())
     }
 

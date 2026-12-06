@@ -12032,3 +12032,164 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// m20261205_000002 — reachability_transitions + status_page_monitors.counts_unreachable
+// ---------------------------------------------------------------------------
+
+/// `(display_name, counts_unreachable)` of every status page component.
+async fn components_counting_unreachable(
+    db: &DatabaseConnection,
+) -> anyhow::Result<Vec<(String, bool)>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT display_name, counts_unreachable FROM status_page_monitors \
+             ORDER BY display_name"
+                .to_string(),
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "display_name")?,
+                row.try_get::<bool>("", "counts_unreachable")?,
+            ))
+        })
+        .collect()
+}
+
+/// A public status page must not turn green on upgrade: the components that
+/// showed a broken route as an outage (managed environment monitors, which
+/// probed the address visitors use) keep doing so, and nothing else starts.
+#[tokio::test]
+async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_address_reachability_status_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261205_000002_address_reachability_status";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
+    assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
+
+    // An install with a status page of three components: the managed monitor
+    // of an environment, a monitor of the same environment created by hand,
+    // and a monitor of something outside Temps.
+    db.execute_unprepared(
+        "INSERT INTO projects \
+         (name, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at, slug) \
+         VALUES ('Shop', '', '', '.', 'main', 'nodejs', now(), now(), 'reach-test'); \
+         INSERT INTO environments \
+         (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         SELECT 'production', 'production', 'reach-test-production', '', '[]', now(), now(), id \
+         FROM projects WHERE slug = 'reach-test'; \
+         INSERT INTO status_monitors \
+         (project_id, environment_id, name, monitor_type, check_interval_seconds, is_active, \
+          is_managed, check_kind, created_at, updated_at) \
+         SELECT project_id, id, 'production Monitor', 'web', 60, true, true, 'environment', now(), now() \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         INSERT INTO status_monitors \
+         (project_id, environment_id, name, monitor_type, check_interval_seconds, is_active, \
+          is_managed, check_kind, created_at, updated_at) \
+         SELECT project_id, id, 'Readiness', 'web', 60, true, false, 'environment', now(), now() \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         INSERT INTO status_monitors \
+         (project_id, name, monitor_type, check_interval_seconds, is_active, is_managed, \
+          check_kind, target, check_spec, created_at, updated_at) \
+         SELECT id, 'Payments API', 'web', 60, true, false, 'http', 'https://api.example.com/health', \
+                '{}'::jsonb, now(), now() \
+         FROM projects WHERE slug = 'reach-test'; \
+         INSERT INTO status_pages (slug, title) VALUES ('reach-test-page', 'Example status'); \
+         INSERT INTO status_page_monitors (status_page_id, monitor_id, display_name, position) \
+         SELECT p.id, m.id, m.name, 0 FROM status_pages p, status_monitors m \
+         WHERE p.slug = 'reach-test-page'",
+    )
+    .await?;
+
+    let after_upgrade = vec![
+        ("Payments API".to_string(), false),
+        ("Readiness".to_string(), false),
+        ("production Monitor".to_string(), true),
+    ];
+
+    // Up.
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "reachability_transitions").await?);
+    assert_eq!(components_counting_unreachable(&db).await?, after_upgrade);
+
+    // The table records a change, refuses a state it does not know, and goes
+    // with its environment.
+    db.execute_unprepared(
+        "INSERT INTO reachability_transitions (environment_id, address, from_state, state, reason) \
+         SELECT id, 'shop.example.com', NULL, 'reachable', 'Answers.' \
+         FROM environments WHERE subdomain = 'reach-test-production'",
+    )
+    .await?;
+    let unknown_state = db
+        .execute_unprepared(
+            "INSERT INTO reachability_transitions (environment_id, address, state, reason) \
+             SELECT id, 'shop.example.com', 'checking', 'Not judged yet.' \
+             FROM environments WHERE subdomain = 'reach-test-production'",
+        )
+        .await;
+    assert!(
+        unknown_state.is_err(),
+        "only a settled state is a transition"
+    );
+
+    // An owner turns it off; a component added later starts off at the
+    // column's default (the service decides for new components).
+    db.execute_unprepared(
+        "UPDATE status_page_monitors SET counts_unreachable = false \
+         WHERE display_name = 'production Monitor'",
+    )
+    .await?;
+
+    // Down.
+    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
+    assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
+
+    // Up again: the same answer as the first time, from the same rows.
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(components_counting_unreachable(&db).await?, after_upgrade);
+    let transitions = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM reachability_transitions".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(transitions.try_get::<i64>("", "n")?, 0);
+
+    // Deleting the environment takes its transitions with it.
+    db.execute_unprepared(
+        "INSERT INTO reachability_transitions (environment_id, address, from_state, state, reason) \
+         SELECT id, 'shop.example.com', NULL, 'not_reachable', 'No DNS record.' \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         DELETE FROM environments WHERE subdomain = 'reach-test-production'",
+    )
+    .await?;
+    let transitions = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM reachability_transitions".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        transitions.try_get::<i64>("", "n")?,
+        0,
+        "transitions go with their environment"
+    );
+
+    Ok(())
+}
