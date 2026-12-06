@@ -9,15 +9,21 @@
 //! serve the control everywhere, writes an audit entry and notifies. With
 //! automatic stop off it notifies once per experiment. Load: at most
 //! [`MAX_PER_TICK`] experiments per tick, each a handful of bounded
-//! statements.
+//! statements, taken least recently checked first (`safety_checked_at`), so
+//! with more running experiments than that every one is still reached in
+//! turn. Only one process checks at a time: a tick runs only while it holds
+//! a PostgreSQL advisory lock ([`SAFETY_CHECKER_LOCK`]), so several servers
+//! on one database never stop or notify twice.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
 };
 use serde::Serialize;
 use temps_core::notifications::{
@@ -25,7 +31,7 @@ use temps_core::notifications::{
 };
 use temps_core::{AuditLogger, AuditOperation};
 use temps_entities::{experiment_safety_settings, experiments, projects};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::results::Thresholds;
 use super::service::ExperimentService;
@@ -35,6 +41,9 @@ use crate::error::InsightsError;
 
 pub const CHECK_INTERVAL: StdDuration = StdDuration::from_secs(300);
 pub const MAX_PER_TICK: u64 = 200;
+/// `pg_try_advisory_xact_lock` key of the safety checker's leader lock
+/// (the bytes of "tmpsxsfc").
+pub const SAFETY_CHECKER_LOCK: i64 = 0x746d_7073_7873_6663;
 
 /// The automatic stop's audit entry. There is no user: the checker acted.
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +80,8 @@ impl AuditOperation for ExperimentAutoStoppedAudit {
 /// What one tick did, for logs and tests.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TickOutcome {
+    /// Every experiment the tick looked at, in order.
+    pub checked: Vec<i32>,
     pub completed: Vec<i32>,
     pub stopped: Vec<i32>,
     pub notified: Vec<i32>,
@@ -218,6 +229,12 @@ pub struct SafetyChecker {
     service: Arc<ExperimentService>,
     notifications: Arc<dyn NotificationService>,
     audit: Arc<dyn AuditLogger>,
+    per_tick: u64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct LeaderRow {
+    leader: bool,
 }
 
 impl SafetyChecker {
@@ -230,7 +247,15 @@ impl SafetyChecker {
             service,
             notifications,
             audit,
+            per_tick: MAX_PER_TICK,
         }
+    }
+
+    /// Check at most `per_tick` experiments per tick (tests use a small
+    /// number to see the rotation).
+    pub fn with_per_tick(mut self, per_tick: u64) -> Self {
+        self.per_tick = per_tick.max(1);
+        self
     }
 
     async fn notify(&self, title: String, message: String, metadata: HashMap<String, String>) {
@@ -250,20 +275,69 @@ impl SafetyChecker {
         }
     }
 
-    /// One pass over running experiments.
-    pub async fn tick(&self, now: DateTime<Utc>) -> Result<TickOutcome, InsightsError> {
+    /// One pass over running experiments, or `None` when another process
+    /// holds the checker's leader lock.
+    pub async fn tick(&self, now: DateTime<Utc>) -> Result<Option<TickOutcome>, InsightsError> {
+        let db = self.service.db.clone();
+        // The lock lives as long as this transaction, which only holds it:
+        // the checks run on their own connections.
+        let leader = db.begin().await.map_err(InsightsError::db(
+            0,
+            "begin the safety checker's leader lock",
+        ))?;
+        let mut b = Binds::default();
+        let sql = format!(
+            "SELECT pg_try_advisory_xact_lock({}) AS leader",
+            b.push(SAFETY_CHECKER_LOCK)
+        );
+        let is_leader = LeaderRow::find_by_statement(statement(sql, b))
+            .one(&leader)
+            .await
+            .map_err(InsightsError::db(
+                0,
+                "take the safety checker's leader lock",
+            ))?
+            .is_some_and(|r| r.leader);
+        if !is_leader {
+            debug!("Another process is checking experiment safety; skipping this tick");
+            return Ok(None);
+        }
+        let outcome = self.check_running(now).await;
+        if let Err(e) = leader.commit().await {
+            warn!(error = %e, "Failed to release the safety checker's leader lock; it ends with the connection");
+        }
+        outcome.map(Some)
+    }
+
+    async fn check_running(&self, now: DateTime<Utc>) -> Result<TickOutcome, InsightsError> {
         let db = self.service.db.clone();
         self.service.refresh_running().await;
         let running = experiments::Entity::find()
             .filter(experiments::Column::Status.eq(ExperimentStatus::Running.as_str()))
+            .order_by(
+                Expr::cust("safety_checked_at IS NOT NULL"),
+                sea_orm::Order::Asc,
+            )
+            .order_by_asc(experiments::Column::SafetyCheckedAt)
             .order_by_asc(experiments::Column::Id)
-            .limit(MAX_PER_TICK)
+            .limit(self.per_tick)
             .all(db.as_ref())
             .await
             .map_err(InsightsError::db(0, "list running experiments"))?;
         let mut outcome = TickOutcome::default();
         for model in running {
             let (project_id, experiment_id) = (model.project_id, model.id);
+            outcome.checked.push(experiment_id);
+            // Marked first, so an experiment whose check keeps failing still
+            // goes to the back of the queue.
+            if let Err(e) = experiments::Entity::update_many()
+                .col_expr(experiments::Column::SafetyCheckedAt, Expr::value(now))
+                .filter(experiments::Column::Id.eq(experiment_id))
+                .exec(db.as_ref())
+                .await
+            {
+                warn!(project_id, experiment_id, error = %e, "Failed to record the safety check time");
+            }
             if model.ends_at.is_some_and(|end| end <= now) {
                 match self
                     .service
@@ -393,7 +467,11 @@ pub fn spawn_safety_checker(checker: Arc<SafetyChecker>) -> tokio::task::JoinHan
         loop {
             interval.tick().await;
             match checker.tick(Utc::now()).await {
-                Ok(outcome) if outcome != TickOutcome::default() => {
+                Ok(Some(outcome))
+                    if !(outcome.completed.is_empty()
+                        && outcome.stopped.is_empty()
+                        && outcome.notified.is_empty()) =>
+                {
                     info!(?outcome, "Experiment safety check acted")
                 }
                 Ok(_) => {}

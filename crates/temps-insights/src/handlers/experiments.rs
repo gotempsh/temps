@@ -679,6 +679,7 @@ mod tests {
             ])),
             stop_claimed_at: None,
             breach_notified_at: None,
+            safety_checked_at: None,
             created_by: None,
             created_at: now,
             updated_at: now,

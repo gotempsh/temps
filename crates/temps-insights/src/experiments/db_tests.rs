@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set, TransactionTrait};
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
 use temps_analytics_funnels::services::FunnelService;
 use temps_core::flag_exposure::{FlagExposure, FlagExposureSink};
@@ -316,9 +316,15 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         )
         .await
         .expect("settings");
-    let outcome = checker.tick(now).await.expect("tick");
+    let outcome = checker.tick(now).await.expect("tick").expect("leader");
     assert_eq!(outcome.notified, vec![draft.id]);
-    assert!(checker.tick(now).await.expect("tick").notified.is_empty());
+    assert!(checker
+        .tick(now)
+        .await
+        .expect("tick")
+        .expect("leader")
+        .notified
+        .is_empty());
     assert_eq!(notifications.0.lock().unwrap().len(), 1);
 
     // With it, the next tick stops the experiment and serves the control.
@@ -335,7 +341,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .await
         .expect("settings");
     assert!(after.auto_stop && !after.is_default && after.min_exposed_per_variant == 100);
-    let outcome = checker.tick(now).await.expect("tick");
+    let outcome = checker.tick(now).await.expect("tick").expect("leader");
     assert_eq!(outcome.stopped, vec![draft.id]);
     let stopped = service.get(project_id, draft.id).await.unwrap();
     assert_eq!(stopped.status, ExperimentStatus::Stopped);
@@ -367,7 +373,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .start(project_id, second.id, now - Duration::days(8))
         .await
         .expect("start second");
-    let outcome = checker.tick(now).await.expect("tick");
+    let outcome = checker.tick(now).await.expect("tick").expect("leader");
     assert_eq!(outcome.completed, vec![second.id]);
     let error = service
         .end(
@@ -782,4 +788,69 @@ async fn the_database_refuses_a_minimum_below_one_hundred_exposed() {
     db.execute_unprepared(&insert(100))
         .await
         .expect("at the floor");
+}
+
+#[tokio::test]
+async fn the_safety_checker_reaches_every_running_experiment_in_turn() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let mut ids = Vec::new();
+    let mut service = None;
+    for slug in ["rotation-a", "rotation-b", "rotation-c"] {
+        let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+        let (_, id, svc, _) = running_experiment(&db, slug, real).await;
+        ids.push(id);
+        service = Some(svc);
+    }
+    let checker = SafetyChecker::new(
+        service.expect("service"),
+        Arc::new(Notifications::default()),
+        Arc::new(NoopAuditLogger),
+    )
+    .with_per_tick(2);
+    let now = Utc::now();
+    let first = checker.tick(now).await.expect("tick").expect("leader");
+    assert_eq!(first.checked, vec![ids[0], ids[1]]);
+    // The one left out goes first next time, then the least recent.
+    let second = checker
+        .tick(now + Duration::minutes(5))
+        .await
+        .expect("tick")
+        .expect("leader");
+    assert_eq!(second.checked, vec![ids[2], ids[0]]);
+}
+
+#[tokio::test]
+async fn only_the_process_holding_the_leader_lock_checks() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (_, id, service, _) = running_experiment(&db, "leader", real).await;
+    let checker = SafetyChecker::new(
+        service,
+        Arc::new(Notifications::default()),
+        Arc::new(NoopAuditLogger),
+    );
+    // Another process is checking.
+    let other = db.begin().await.expect("begin");
+    other
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [super::safety::SAFETY_CHECKER_LOCK.into()],
+        ))
+        .await
+        .expect("lock");
+    assert_eq!(checker.tick(Utc::now()).await.expect("tick"), None);
+    other.commit().await.expect("release");
+    let outcome = checker
+        .tick(Utc::now())
+        .await
+        .expect("tick")
+        .expect("leader");
+    assert_eq!(outcome.checked, vec![id]);
 }

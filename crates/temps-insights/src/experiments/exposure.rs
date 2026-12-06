@@ -8,9 +8,10 @@
 //! `ArcSwap` (no lock), ignores an exposure no running experiment wants
 //! without allocating, and otherwise `try_send`s one row into a channel of
 //! [`CHANNEL_CAPACITY`] entries (about 1 MB at most). A full channel drops
-//! the exposure and counts it in [`ExposureRecorder::dropped`]; that count
-//! is reported in every experiment's results, so low exposure counts are
-//! visible. One writer drains the channel in batches of at most
+//! the exposure and counts it in [`ExposureRecorder::dropped`], as does a
+//! batch the writer fails to insert; that count is reported in every
+//! experiment's results, so low exposure counts are visible. One writer
+//! drains the channel in batches of at most
 //! [`BATCH_SIZE`] or every [`BATCH_MAX_AGE`], inserting first exposures per
 //! visitor with `ON CONFLICT DO NOTHING`: a visitor keeps the variant they
 //! saw first.
@@ -56,7 +57,23 @@ pub struct ExposureRecorder {
     running: ArcSwap<RunningIndex>,
     sender: mpsc::Sender<ExposureRow>,
     accepted: AtomicU64,
-    dropped: AtomicU64,
+    dropped: ExposureLoss,
+}
+
+/// Exposures lost since the process started: dropped on a full queue, or
+/// in a batch the writer could not insert. Shared by the recorder, which
+/// reports it, and the writer.
+#[derive(Debug, Clone, Default)]
+pub struct ExposureLoss(Arc<AtomicU64>);
+
+impl ExposureLoss {
+    fn add(&self, n: u64) -> u64 {
+        self.0.fetch_add(n, Ordering::Relaxed) + n
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -77,7 +94,7 @@ impl ExposureRecorder {
                 running: ArcSwap::from_pointee(RunningIndex::new()),
                 sender,
                 accepted: AtomicU64::new(0),
-                dropped: AtomicU64::new(0),
+                dropped: ExposureLoss::default(),
             },
             receiver,
         )
@@ -88,9 +105,15 @@ impl ExposureRecorder {
         self.accepted.load(Ordering::Relaxed)
     }
 
-    /// Exposures dropped on a full queue since the process started.
+    /// Exposures lost since the process started: dropped on a full queue
+    /// or in a batch that failed to insert.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.dropped.get()
+    }
+
+    /// The loss counter for the writer to add failed batches to.
+    pub fn loss(&self) -> ExposureLoss {
+        self.dropped.clone()
     }
 
     pub fn replace(&self, index: RunningIndex) {
@@ -152,7 +175,7 @@ impl FlagExposureSink for ExposureRecorder {
                 self.accepted.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                let dropped = self.dropped.add(1);
                 // One line per thousand drops, not one per drop.
                 if dropped % 1_000 == 1 {
                     warn!(
@@ -195,8 +218,13 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
     Ok(result.rows_affected())
 }
 
-/// Drain `receiver` into the database until every sender is gone.
-pub async fn run_writer(db: Arc<DatabaseConnection>, mut receiver: mpsc::Receiver<ExposureRow>) {
+/// Drain `receiver` into the database until every sender is gone. A batch
+/// that fails to insert is lost and counted in `loss`.
+pub async fn run_writer(
+    db: Arc<DatabaseConnection>,
+    mut receiver: mpsc::Receiver<ExposureRow>,
+    loss: ExposureLoss,
+) {
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     while let Some(first) = receiver.recv().await {
         batch.push(first);
@@ -212,11 +240,15 @@ pub async fn run_writer(db: Arc<DatabaseConnection>, mut receiver: mpsc::Receive
                 received = batch.len(),
                 inserted, "Wrote experiment exposures"
             ),
-            Err(e) => error!(
-                rows = batch.len(),
-                error = %e,
-                "Failed to write experiment exposures; this batch is lost"
-            ),
+            Err(e) => {
+                let lost = loss.add(batch.len() as u64);
+                error!(
+                    rows = batch.len(),
+                    lost_total = lost,
+                    error = %e,
+                    "Failed to write experiment exposures; this batch is lost and counted as dropped"
+                )
+            }
         }
         batch.clear();
     }
@@ -267,6 +299,23 @@ mod tests {
         assert_eq!(row.variant, "test");
         assert!(receiver.try_recv().is_err());
         assert_eq!((recorder.accepted(), recorder.dropped()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_fails_to_insert_is_counted_as_dropped() {
+        let (recorder, receiver) = ExposureRecorder::new();
+        running(&recorder);
+        for _ in 0..3 {
+            recorder.offer(exposure(1, "checkout", "control"));
+        }
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_exec_errors([DbErr::Custom("connection reset".into())])
+            .into_connection();
+        let loss = recorder.loss();
+        // The writer stops once every sender is gone.
+        drop(recorder);
+        run_writer(Arc::new(db), receiver, loss.clone()).await;
+        assert_eq!(loss.get(), 3);
     }
 
     #[test]

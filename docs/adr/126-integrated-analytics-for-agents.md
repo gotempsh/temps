@@ -312,8 +312,13 @@ bounded query per rule per tick, never on ingest.
   service offers each stored `flag_exposure` event of a person (not a bot)
   to the recorder, which ignores flags in no running experiment without
   allocating. The writer batches 500 rows or one second. Exposures dropped
-  on a full queue are counted per process and reported in every
-  experiment's results. "Enough data" for a safety breach is the project's
+  on a full queue, or lost in a batch that failed to insert, are counted
+  per process and reported in every experiment's results. The safety
+  checker runs every five minutes in one process at a time (it holds a
+  PostgreSQL advisory lock for the tick, `pg_try_advisory_xact_lock`, and a
+  process that cannot take it skips the tick), and takes at most 200
+  running experiments per tick, least recently checked first
+  (`safety_checked_at`), so every one is reached however many run. "Enough data" for a safety breach is the project's
   `min_exposed_per_variant` (default and lowest 100) on both sides. An
   error-rate breach also needs at least 5 visitors with an error on the
   treatment and the lower bound of Newcombe's hybrid score interval of the
@@ -462,7 +467,8 @@ a retention split), and by page. Cross-signal joins are single statements,
 not per-row lookups. The only work on the ingest path is one map lookup per
 `flag_exposure` event and a `try_send`; drops are counted. The background
 loops (deletion worker, safety checker, exposure writer) each hold at most
-one database connection at a time.
+one database connection at a time, except the safety checker, which also
+keeps the idle connection that holds its leader lock for the tick.
 
 ## Consequences
 

@@ -42,6 +42,9 @@ pub struct Model {
     pub stop_claimed_at: Option<DBDateTime>,
     /// When a safety breach was last notified, so it is notified once.
     pub breach_notified_at: Option<DBDateTime>,
+    /// When the safety checker last looked at it; each tick takes the
+    /// least recently checked first.
+    pub safety_checked_at: Option<DBDateTime>,
     pub created_by: Option<i32>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,

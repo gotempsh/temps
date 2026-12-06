@@ -311,7 +311,7 @@ pub fn findings(response: &ExperimentResultsResponse) -> Vec<String> {
     }
     if response.exposures_dropped > 0 {
         out.push(format!(
-            "{} exposures were dropped on this server because the recording queue was full; counts are low",
+            "{} exposures were lost on this server (recording queue full or a failed write); counts are low",
             response.exposures_dropped
         ));
     }
@@ -377,24 +377,12 @@ impl ExperimentService {
         project_id: i32,
         model: &experiments::Model,
         goals: &[AnalyticsGoal],
+        start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<HashMap<(String, i32), i64>, InsightsError> {
-        let mut b = Binds::default();
-        let p = b.push(project_id);
-        let id = b.push(model.id);
-        let end = b.push(end);
-        let Some(lateral) = goal_lateral(goals, &mut b) else {
+        let Some((sql, b)) = goal_counts_sql(project_id, model.id, goals, start, end) else {
             return Ok(HashMap::new());
         };
-        let sql = format!(
-            "SELECT x.variant, m.goal_id, COUNT(DISTINCT x.visitor_id) AS count \
-             FROM experiment_exposures x \
-             JOIN events e ON e.visitor_id = x.visitor_id AND e.project_id = {p} \
-                  AND e.timestamp >= x.exposed_at AND e.timestamp < {end} AND {CONVERSION_TRAFFIC} \
-             CROSS JOIN LATERAL ({lateral}) m \
-             WHERE x.experiment_id = {id} \
-             GROUP BY x.variant, m.goal_id"
-        );
         let rows = GoalCount::find_by_statement(statement(sql, b))
             .all(self.db.as_ref())
             .await
@@ -664,7 +652,9 @@ impl ExperimentService {
             .chain(model.secondary_goal_ids.iter())
             .filter_map(|id| all_goals.iter().find(|g| g.id == *id).cloned())
             .collect();
-        let goal_counts = self.goal_counts(project_id, &model, &wanted, end).await?;
+        let goal_counts = self
+            .goal_counts(project_id, &model, &wanted, start, end)
+            .await?;
         let counts_for = |lookup: &dyn Fn(&str) -> i64| -> Vec<(String, i64, i64)> {
             model
                 .variants
@@ -727,9 +717,64 @@ impl ExperimentService {
     }
 }
 
+/// Distinct exposed visitors per variant who converted on each goal after
+/// their exposure. `e.timestamp >= start` is implied by `>= x.exposed_at`
+/// but is a constant, so TimescaleDB excludes the chunks before the
+/// experiment instead of scanning them. `None` when no goal can match.
+fn goal_counts_sql(
+    project_id: i32,
+    experiment_id: i32,
+    goals: &[AnalyticsGoal],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Option<(String, Binds)> {
+    let mut b = Binds::default();
+    let p = b.push(project_id);
+    let id = b.push(experiment_id);
+    let start = b.push(start);
+    let end = b.push(end);
+    let lateral = goal_lateral(goals, &mut b)?;
+    let sql = format!(
+        "SELECT x.variant, m.goal_id, COUNT(DISTINCT x.visitor_id) AS count \
+         FROM experiment_exposures x \
+         JOIN events e ON e.visitor_id = x.visitor_id AND e.project_id = {p} \
+              AND e.timestamp >= {start} AND e.timestamp >= x.exposed_at \
+              AND e.timestamp < {end} AND {CONVERSION_TRAFFIC} \
+         CROSS JOIN LATERAL ({lateral}) m \
+         WHERE x.experiment_id = {id} \
+         GROUP BY x.variant, m.goal_id"
+    );
+    Some((sql, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_counts_bound_events_by_the_experiment_start_for_chunk_exclusion() {
+        let goal = AnalyticsGoal {
+            id: 11,
+            project_id: 1,
+            name: "Signup".into(),
+            kind: temps_analytics_funnels::goals::AnalyticsGoalKind::Event,
+            event_name: Some("signup".into()),
+            event_filter: vec![],
+            page_path: None,
+            revenue_property: None,
+            revenue_currency: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let (sql, _) = goal_counts_sql(1, 9, &[goal], Utc::now(), Utc::now()).unwrap();
+        // $3 is the experiment's start: a constant bound, not only the
+        // per-row `x.exposed_at`.
+        assert!(
+            sql.contains("e.timestamp >= $3 AND e.timestamp >= x.exposed_at"),
+            "{sql}"
+        );
+        assert!(goal_counts_sql(1, 9, &[], Utc::now(), Utc::now()).is_none());
+    }
 
     fn rows(control: (i64, i64), test: (i64, i64)) -> Vec<(String, i64, i64)> {
         vec![

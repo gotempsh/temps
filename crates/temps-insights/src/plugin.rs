@@ -145,7 +145,7 @@ impl TempsPlugin for InsightsPlugin {
             // recorder, one writer drains its bounded queue.
             let (recorder, exposures) = ExposureRecorder::new();
             let recorder = Arc::new(recorder);
-            tokio::spawn(run_writer(db.clone(), exposures));
+            tokio::spawn(run_writer(db.clone(), exposures, recorder.loss()));
             context.register_service(recorder.clone());
             context.register_service(Arc::new(ExperimentService::new(
                 db.clone(),
