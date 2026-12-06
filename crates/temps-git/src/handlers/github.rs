@@ -619,11 +619,13 @@ async fn handle_push_event(
         .git_provider_manager
         .handle_connection_push_event(
             installation.connection_id,
-            repo_owner,
-            repo_name,
-            branch,
-            tag,
-            push_event.after.clone(),
+            crate::services::git_provider_manager::RepositoryPush {
+                owner: repo_owner,
+                repo: repo_name,
+                branch,
+                tag,
+                commit: push_event.after.clone(),
+            },
             commits,
         )
         .await

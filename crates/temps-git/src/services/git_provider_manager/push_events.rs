@@ -6,6 +6,17 @@
 
 use super::*;
 
+/// What a push delivered: the repository, the ref it moved and the commit
+/// it moved to.
+#[derive(Debug, Clone)]
+pub struct RepositoryPush {
+    pub owner: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub commit: String,
+}
+
 impl GitProviderManager {
     /// Handle push event by queueing GitPushEventJob for all matching projects
     pub async fn handle_push_event(
@@ -16,7 +27,14 @@ impl GitProviderManager {
         tag: Option<String>,
         commit: String,
     ) -> Result<(), GitProviderManagerError> {
-        self.push_to_repository_projects(None, owner, repo, branch, tag, commit, Vec::new())
+        let push = RepositoryPush {
+            owner,
+            repo,
+            branch,
+            tag,
+            commit,
+        };
+        self.push_to_repository_projects(None, push, Vec::new())
             .await
     }
 
@@ -32,35 +50,26 @@ impl GitProviderManager {
     pub async fn handle_connection_push_event(
         &self,
         connection_id: i32,
-        owner: String,
-        repo: String,
-        branch: Option<String>,
-        tag: Option<String>,
-        commit: String,
+        push: RepositoryPush,
         commits: Vec<temps_core::PushedCommit>,
     ) -> Result<(), GitProviderManagerError> {
-        self.push_to_repository_projects(
-            Some(connection_id),
-            owner,
-            repo,
-            branch,
-            tag,
-            commit,
-            commits,
-        )
-        .await
+        self.push_to_repository_projects(Some(connection_id), push, commits)
+            .await
     }
 
     async fn push_to_repository_projects(
         &self,
         commits_connection_id: Option<i32>,
-        owner: String,
-        repo: String,
-        branch: Option<String>,
-        tag: Option<String>,
-        commit: String,
+        push: RepositoryPush,
         commits: Vec<temps_core::PushedCommit>,
     ) -> Result<(), GitProviderManagerError> {
+        let RepositoryPush {
+            owner,
+            repo,
+            branch,
+            tag,
+            commit,
+        } = push;
         // Branch/tag deletions send the all-zeros "null SHA" in the `after`
         // field (GitHub, GitLab, and others all follow this Git convention).
         // There is no commit to deploy, so creating a deployment from it would
@@ -889,11 +898,13 @@ mod tests {
         manager(db, queue.clone())
             .handle_connection_push_event(
                 7,
-                "example-owner".into(),
-                "example-repository".into(),
-                Some("main".into()),
-                None,
-                "0123456789abcdef0123456789abcdef01234567".into(),
+                RepositoryPush {
+                    owner: "example-owner".into(),
+                    repo: "example-repository".into(),
+                    branch: Some("main".into()),
+                    tag: None,
+                    commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                },
                 commits.clone(),
             )
             .await
