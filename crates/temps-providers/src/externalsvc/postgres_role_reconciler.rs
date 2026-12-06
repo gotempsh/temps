@@ -306,9 +306,10 @@ fn writable_primary(monitor_nodes: &[MonitorNode]) -> Option<&MonitorNode> {
 ///
 /// Every member of a cluster listens on a port of its own, which is also
 /// what the monitor records, so the port decides. If several rows share it
-/// (clusters whose members all listen on 5432 on one host), the host the
-/// member registered under decides: its hostname, container name, or its
-/// worker's data address (`data_address_by_node`).
+/// (clusters whose members all listen on 5432 on one host), or none has it
+/// and some have no port recorded, the host the member registered under
+/// decides: its hostname, container name, or its worker's data address
+/// (`data_address_by_node`).
 fn member_for_monitor_node<'a>(
     node: &MonitorNode,
     members: &'a [service_members::Model],
@@ -333,8 +334,14 @@ fn member_for_monitor_node<'a>(
                 .and_then(|id| data_address_by_node.get(&id))
                 .is_some_and(|address| *address == node.nodehost)
     };
+    // No row has the port: only a member whose port is not recorded may be
+    // the node. One recorded on another port is another node (the monitor
+    // can list a member this tick's member read did not see yet).
     let candidates = if by_port.is_empty() {
         data_members
+            .into_iter()
+            .filter(|m| m.port.is_none())
+            .collect()
     } else {
         by_port
     };
@@ -854,9 +861,6 @@ pub async fn run(
         }
     })
     .await;
-    // The cluster is gone or this process is stopping it: no node should
-    // keep forwarding to its members.
-    endpoints.remove(service_id);
 }
 
 /// Shutdown-aware tick loop shared by `run()` and its tests. Runs `tick`
@@ -1507,6 +1511,22 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(primary.control_plane, upstream(2, "127.0.0.1", 5432));
+    }
+
+    /// The monitor lists a new member the member read of this tick did not
+    /// see yet, on the host of an older one: the older one, recorded on
+    /// another port, is not taken for it.
+    #[test]
+    fn a_new_member_on_an_older_ones_host_is_not_taken_for_it() {
+        let (members, addresses) = spanning_cluster();
+        let primary = cluster_primary(
+            6040,
+            &[node(4, "10.0.0.2", 6044, "primary")],
+            &members,
+            &addresses,
+        );
+        assert_eq!(primary.control_plane, None);
+        assert_eq!(primary.workers, None);
     }
 
     #[test]

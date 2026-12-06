@@ -261,102 +261,22 @@ impl ExternalServiceManager {
 
         let db = self.db.clone();
         let encryption = self.encryption_service.clone();
-        // Supervised loop: a panic inside `run` (e.g. unexpected enum
-        // value from a future pg_auto_failover release that breaks
-        // `query_monitor`) used to silently kill DNS sync for one
-        // cluster forever. Now we re-spawn after a 30s backoff. Bounded
-        // restart rate (max 6 panics per hour) so a deterministic crash
-        // doesn't become an infinite restart loop hammering the
-        // monitor.
-        const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-        const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
-        const MAX_RESTARTS_PER_WINDOW: usize = 6;
-
-        tokio::spawn(async move {
-            let mut crash_times: Vec<std::time::Instant> = Vec::new();
-            loop {
-                let task_db = db.clone();
-                let task_encryption = encryption.clone();
-                let task_registry = registry.clone();
-                let task_endpoints = primary_endpoints.clone();
-                let task_name = service_name.clone();
-                let task_shutdown = shutdown.clone();
-                // Wrap the future in AssertUnwindSafe + catch_unwind so
-                // a panic in the reconciler returns Err instead of
-                // killing this supervisor task.
-                use futures::future::FutureExt;
-                let result = std::panic::AssertUnwindSafe(
-                    crate::externalsvc::postgres_role_reconciler::run(
-                        task_db,
-                        task_encryption,
-                        task_registry,
-                        task_endpoints,
-                        service_id,
-                        task_name,
-                        task_shutdown,
-                    ),
-                )
-                .catch_unwind()
-                .await;
-
-                match result {
-                    Ok(()) => {
-                        // Clean exit (shutdown was notified). Don't restart.
-                        debug!(service_id, "role reconciler exited cleanly");
-                        return;
-                    }
-                    Err(panic) => {
-                        let now = std::time::Instant::now();
-                        crash_times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-                        crash_times.push(now);
-
-                        let panic_msg = panic
-                            .downcast_ref::<&'static str>()
-                            .map(|s| s.to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "<non-string panic payload>".to_string());
-
-                        if crash_times.len() > MAX_RESTARTS_PER_WINDOW {
-                            error!(
-                                service_id,
-                                panic = %panic_msg,
-                                crashes_in_last_hour = crash_times.len(),
-                                "Role reconciler crashed too many times; giving up. \
-                                 DNS records for this cluster will go stale until \
-                                 the control plane is restarted."
-                            );
-                            return;
-                        }
-
-                        error!(
-                            service_id,
-                            panic = %panic_msg,
-                            crashes_in_last_hour = crash_times.len(),
-                            backoff_secs = RESTART_BACKOFF.as_secs(),
-                            "Role reconciler panicked; restarting after backoff"
-                        );
-                    }
-                }
-
-                // Backoff respects shutdown so a delete_service called
-                // mid-backoff doesn't have to wait the full 30s. Also
-                // re-checks `is_stopped()` after waking in case the signal
-                // landed just before this select armed (same race the loop
-                // in `run()` guards against — see `ReconcilerShutdown`).
-                if shutdown.is_stopped() {
-                    debug!(
-                        service_id,
-                        "role reconciler shutdown during restart backoff"
-                    );
-                    return;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(RESTART_BACKOFF) => {}
-                    _ = shutdown.wait() => {
-                        debug!(service_id, "role reconciler shutdown during restart backoff");
-                        return;
-                    }
-                }
+        let reconcilers = self.reconciler_shutdowns.clone();
+        tokio::spawn({
+            let endpoints = primary_endpoints.clone();
+            let shutdown = shutdown.clone();
+            let supervised = supervise_role_reconciler(
+                db,
+                encryption,
+                registry,
+                primary_endpoints,
+                service_id,
+                service_name,
+                shutdown.clone(),
+            );
+            async move {
+                supervised.await;
+                release_primary_endpoint(&reconcilers, &endpoints, service_id, &shutdown).await;
             }
         });
     }
@@ -1308,6 +1228,144 @@ impl ExternalServiceManager {
     }
 }
 
+/// Run the reconciler of `service_id` until it is stopped, restarting it
+/// after a panic.
+fn supervise_role_reconciler(
+    db: Arc<sea_orm::DatabaseConnection>,
+    encryption: Arc<temps_core::EncryptionService>,
+    registry: Arc<temps_dns::DnsRegistry>,
+    primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    service_id: i32,
+    service_name: String,
+    shutdown: Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Supervised loop: a panic inside `run` (e.g. unexpected enum
+    // value from a future pg_auto_failover release that breaks
+    // `query_monitor`) used to silently kill DNS sync for one
+    // cluster forever. Now we re-spawn after a 30s backoff. Bounded
+    // restart rate (max 6 panics per hour) so a deterministic crash
+    // doesn't become an infinite restart loop hammering the
+    // monitor.
+    const RESTART_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+    const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+    const MAX_RESTARTS_PER_WINDOW: usize = 6;
+
+    async move {
+        let mut crash_times: Vec<std::time::Instant> = Vec::new();
+        loop {
+            let task_db = db.clone();
+            let task_encryption = encryption.clone();
+            let task_registry = registry.clone();
+            let task_endpoints = primary_endpoints.clone();
+            let task_name = service_name.clone();
+            let task_shutdown = shutdown.clone();
+            // Wrap the future in AssertUnwindSafe + catch_unwind so
+            // a panic in the reconciler returns Err instead of
+            // killing this supervisor task.
+            use futures::future::FutureExt;
+            let result =
+                std::panic::AssertUnwindSafe(crate::externalsvc::postgres_role_reconciler::run(
+                    task_db,
+                    task_encryption,
+                    task_registry,
+                    task_endpoints,
+                    service_id,
+                    task_name,
+                    task_shutdown,
+                ))
+                .catch_unwind()
+                .await;
+
+            match result {
+                Ok(()) => {
+                    // Clean exit (shutdown was notified). Don't restart.
+                    debug!(service_id, "role reconciler exited cleanly");
+                    return;
+                }
+                Err(panic) => {
+                    let now = std::time::Instant::now();
+                    crash_times.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    crash_times.push(now);
+
+                    let panic_msg = panic
+                        .downcast_ref::<&'static str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-string panic payload>".to_string());
+
+                    if crash_times.len() > MAX_RESTARTS_PER_WINDOW {
+                        error!(
+                            service_id,
+                            panic = %panic_msg,
+                            crashes_in_last_hour = crash_times.len(),
+                            "Role reconciler crashed too many times; giving up. \
+                             DNS records for this cluster will go stale until \
+                             the control plane is restarted."
+                        );
+                        return;
+                    }
+
+                    error!(
+                        service_id,
+                        panic = %panic_msg,
+                        crashes_in_last_hour = crash_times.len(),
+                        backoff_secs = RESTART_BACKOFF.as_secs(),
+                        "Role reconciler panicked; restarting after backoff"
+                    );
+                }
+            }
+
+            // Backoff respects shutdown so a delete_service called
+            // mid-backoff doesn't have to wait the full 30s. Also
+            // re-checks `is_stopped()` after waking in case the signal
+            // landed just before this select armed (same race the loop
+            // in `run()` guards against — see `ReconcilerShutdown`).
+            if shutdown.is_stopped() {
+                debug!(
+                    service_id,
+                    "role reconciler shutdown during restart backoff"
+                );
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RESTART_BACKOFF) => {}
+                _ = shutdown.wait() => {
+                    debug!(service_id, "role reconciler shutdown during restart backoff");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Stop serving `service_id`'s primary endpoint once its reconciler (the run
+/// `shutdown` stops) has exited: the cluster is gone or no longer reconciled,
+/// so no node should keep forwarding to its members. Not when a newer
+/// reconciler already took the cluster over, whose endpoint this would
+/// delete until its next tick.
+async fn release_primary_endpoint(
+    reconcilers: &tokio::sync::Mutex<
+        HashMap<i32, Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>>,
+    >,
+    endpoints: &temps_network::primary_endpoint::PrimaryEndpointTable,
+    service_id: i32,
+    shutdown: &Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>,
+) {
+    // Held while removing, so a reconciler starting now registers after.
+    let reconcilers = reconcilers.lock().await;
+    let replaced = reconcilers
+        .get(&service_id)
+        .is_some_and(|current| !Arc::ptr_eq(current, shutdown));
+    if replaced {
+        debug!(
+            service_id,
+            "A newer role reconciler serves this cluster's primary endpoint"
+        );
+        return;
+    }
+    endpoints.remove(service_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,6 +1374,45 @@ mod tests {
     #[cfg(feature = "docker-tests")]
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
     use std::sync::Arc;
+
+    /// A stopped reconciler stops its cluster's endpoint, unless a newer
+    /// one already took the cluster over: deleting that one's endpoint
+    /// would leave apps without it until its next tick.
+    #[tokio::test]
+    async fn a_stopped_reconciler_releases_the_endpoint_only_while_nothing_replaced_it() {
+        use crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown;
+        use temps_network::primary_endpoint::{ClusterPrimary, PrimaryEndpointTable, Upstream};
+        let served = |table: &PrimaryEndpointTable| {
+            table.set(
+                7,
+                ClusterPrimary {
+                    listen_port: 6040,
+                    control_plane: None,
+                    workers: Some(Upstream {
+                        member: "db-node-1".into(),
+                        host: "10.0.0.2".into(),
+                        port: 5432,
+                    }),
+                },
+            )
+        };
+        let table = PrimaryEndpointTable::new();
+        let old = ReconcilerShutdown::new();
+        let newer = ReconcilerShutdown::new();
+        let reconcilers = tokio::sync::Mutex::new(HashMap::from([(7, newer.clone())]));
+
+        served(&table);
+        release_primary_endpoint(&reconcilers, &table, 7, &old).await;
+        assert_eq!(table.workers().endpoints.len(), 1, "the newer one keeps it");
+
+        release_primary_endpoint(&reconcilers, &table, 7, &newer).await;
+        assert!(table.workers().endpoints.is_empty(), "its own run ended");
+
+        served(&table);
+        reconcilers.lock().await.clear();
+        release_primary_endpoint(&reconcilers, &table, 7, &old).await;
+        assert!(table.workers().endpoints.is_empty(), "nothing replaced it");
+    }
     use temps_entities::{external_services, service_members};
 
     /// CodeRabbit on #2267: a member whose container stop failed had its
