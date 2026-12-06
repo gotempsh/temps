@@ -1248,6 +1248,47 @@ impl DnsRegistry {
         Ok(row)
     }
 
+    /// Worker nodes whose heartbeat is stale, sorted, counted from
+    /// `watching_since` ([`temps_core::node_liveness::stale_heartbeat_cutoff`]):
+    /// the workers an environment's name falls back to only when no other
+    /// worker has it ([`super::deployment_publisher::scope_internal_names`]).
+    /// One indexed read of the small `nodes` table.
+    pub async fn silent_worker_ids(
+        &self,
+        watching_since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<i32>, DnsRegistryError> {
+        use sea_orm::{Condition, QuerySelect};
+        use temps_entities::nodes;
+        let Some(cutoff) =
+            temps_core::node_liveness::stale_heartbeat_cutoff(watching_since, chrono::Utc::now())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut ids: Vec<i32> = nodes::Entity::find()
+            .select_only()
+            .column(nodes::Column::Id)
+            .filter(
+                Condition::any()
+                    .add(nodes::Column::LastHeartbeat.is_null())
+                    .add(nodes::Column::LastHeartbeat.lt(cutoff)),
+            )
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// Advance the generation without changing a record, so every resolver
+    /// fetches the zone again and scopes it anew: for a change that is not
+    /// stored in the zone, such as a worker going silent or coming back.
+    pub async fn bump_generation(&self) -> Result<i64, DnsRegistryError> {
+        let txn = self.db.begin().await?;
+        let generation = next_generation(&txn).await?;
+        txn.commit().await?;
+        Ok(generation)
+    }
+
     /// Total number of records currently in the `*.temps.local` zone, across
     /// every owner and node. Used by the cluster DNS status endpoint
     /// (`GET /api/cluster/dns/status`) to give an operator a cluster-wide
