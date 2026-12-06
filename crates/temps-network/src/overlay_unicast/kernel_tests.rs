@@ -927,6 +927,39 @@ async fn a_cluster_mid_upgrade_stays_reachable_both_ways_and_routes_upgraded_pai
             }
         }
     }
+    // n2 still holds a neighbour entry for w1, but the bridge forgets the
+    // port it learned w1's MAC on, as when that entry ages out first: the
+    // frame must still reach the earlier node.
+    let neighbour = lab
+        .ok(&format!(
+            "ip -n {} neigh show {}",
+            n2.ns(),
+            n1.workload_ip(10)
+        ))
+        .await;
+    assert!(
+        neighbour.contains("lladdr"),
+        "n2 resolved w1 through the bridged route: {neighbour}"
+    );
+    lab.ok(&format!(
+        "ip -n {} link set vx0 type bridge_slave fdb_flush",
+        n2.ns()
+    ))
+    .await;
+    let learned = lab
+        .ok(&format!("bridge -n {} fdb show dev vx0 master", n2.ns()))
+        .await;
+    assert!(
+        !learned.lines().any(|line| !line.contains("static")
+            && !line.contains("permanent")
+            && !line.contains("00:00:00:00:00:00")),
+        "the learned entries are gone: {learned}"
+    );
+    assert!(
+        lab.ping("w2", n1.workload_ip(10)).await,
+        "w2 reaches w1 on the earlier node with its MAC forgotten by the bridge"
+    );
+
     let (answered, received) = lab.burst("w2", n3.workload_ip(10), &[n1]).await;
     assert!(answered);
     assert!(
