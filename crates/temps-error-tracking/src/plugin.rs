@@ -872,6 +872,7 @@ mod tests {
             "/projects/{project_id}/error-inbound-filters/{filter_id}",
             "/projects/{project_id}/error-auto-resolve",
             "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
+            "/projects/{project_id}/performance-issues/thresholds",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),

@@ -12486,3 +12486,110 @@ async fn test_error_release_order_backfills_semver_and_compares_releases() -> an
     assert_eq!(cmp("3.0.0", "2.0.0").await?, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_performance_detection_thresholds_default_and_are_checked() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping performance thresholds migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping performance thresholds migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261206_000004_performance_detection_thresholds";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_project_settings (project_id, auto_resolve_after_hours) \
+         VALUES ({project}, 24)"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT auto_resolve_after_hours, n_plus_one_min_repeats, n_plus_one_min_total_ms \
+                 FROM error_project_settings WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("settings row");
+    assert_eq!(
+        row.try_get::<Option<i32>>("", "auto_resolve_after_hours")?,
+        Some(24)
+    );
+    assert_eq!(row.try_get::<i32>("", "n_plus_one_min_repeats")?, 5);
+    assert_eq!(row.try_get::<i32>("", "n_plus_one_min_total_ms")?, 50);
+    for invalid in [
+        "n_plus_one_min_repeats = 1",
+        "n_plus_one_min_repeats = 101",
+        "n_plus_one_min_total_ms = -1",
+        "n_plus_one_min_total_ms = 60001",
+    ] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE error_project_settings SET {invalid} WHERE project_id = {project}"
+            ))
+            .await
+            .is_err(),
+            "{invalid} is refused"
+        );
+    }
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'error_project_settings' \
+             AND column_name IN ('n_plus_one_min_repeats', 'n_plus_one_min_total_ms')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(
+        columns.is_empty(),
+        "the threshold columns are gone after down"
+    );
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

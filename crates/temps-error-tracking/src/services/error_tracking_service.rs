@@ -471,6 +471,28 @@ impl ErrorTrackingService {
         super::performance::scan_state(self.db.as_ref(), project_id).await
     }
 
+    /// The project's performance detector thresholds.
+    pub async fn performance_thresholds(
+        &self,
+        project_id: i32,
+    ) -> Result<super::performance::thresholds::PerformanceThresholds, ErrorTrackingError> {
+        super::performance::thresholds::performance_thresholds(self.db.as_ref(), project_id).await
+    }
+
+    /// Change the project's performance detector thresholds.
+    pub async fn set_performance_thresholds(
+        &self,
+        project_id: i32,
+        thresholds: super::performance::thresholds::PerformanceThresholds,
+    ) -> Result<super::performance::thresholds::PerformanceThresholds, ErrorTrackingError> {
+        super::performance::thresholds::set_performance_thresholds(
+            self.db.as_ref(),
+            project_id,
+            thresholds,
+        )
+        .await
+    }
+
     pub async fn process_error_event_with_receipt(
         &self,
         error_data: CreateErrorEventData,
