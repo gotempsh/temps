@@ -24,7 +24,8 @@ pub struct Model {
     pub user_id_sha256: Option<String>,
     /// Visitors resolved when the request was made.
     pub visitor_ids: Vec<i32>,
-    /// `pending`, `running`, `completed` or `failed`.
+    /// `pending`, `running`, `completed` or `failed`. A failed pass returns
+    /// the job to `pending` with a `retry_after`.
     pub status: String,
     pub visitors_deleted: i32,
     pub events_deleted: i64,
@@ -33,6 +34,11 @@ pub struct Model {
     pub last_error: Option<String>,
     /// A worker owns the job until this time; another may take it after.
     pub lease_until: Option<DBDateTime>,
+    /// A failed pass is not retried before this time (exponential backoff).
+    pub retry_after: Option<DBDateTime>,
+    /// Visitors deleted from PostgreSQL whose ClickHouse copies are not
+    /// purged yet; the next pass purges them first.
+    pub replica_pending: Vec<i32>,
     pub requested_by: Option<i32>,
     pub created_at: DBDateTime,
     pub started_at: Option<DBDateTime>,

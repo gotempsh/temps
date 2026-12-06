@@ -392,8 +392,9 @@ pub async fn list_analytics_person_deletions(
 /// Read one person deletion.
 ///
 /// Answers "is the deletion done?": `pending`, `running`, `completed` or
-/// `failed` (with `last_error`), and how many visitors, events and replays
-/// it deleted. Example: `GET /projects/12/analytics/persons/deletions/7`.
+/// `failed` (with `last_error`), how many visitors, events and replays it
+/// deleted, and when a `pending` job that failed a pass is retried
+/// (`retry_after`). Example: `GET /projects/12/analytics/persons/deletions/7`.
 #[utoipa::path(
     tag = "Persons",
     get,
@@ -571,6 +572,11 @@ mod tests {
             ("replays_deleted".to_string(), 0.into()),
             ("attempts".to_string(), 0.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
+            (
+                "retry_after".to_string(),
+                Option::<chrono::DateTime<chrono::Utc>>::None.into(),
+            ),
+            ("replica_pending".to_string(), Vec::<i32>::new().into()),
             ("created_at".to_string(), now.into()),
             (
                 "started_at".to_string(),

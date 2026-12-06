@@ -5,23 +5,37 @@
 //!
 //! A request queues a row in `analytics_person_deletions`; a background
 //! worker leases one job at a time and deletes the person's visitors in
-//! committed batches:
+//! committed batches. Each batch, in one PostgreSQL transaction:
 //!
-//! - their `events` (PostgreSQL, and the ClickHouse copies when the replica
-//!   is enabled, deleted before the PostgreSQL batch commits so a failure
-//!   rolls the batch back for retry);
-//! - their replays, through the visitor's `ON DELETE CASCADE`;
-//! - the visitor rows. Error events and request logs keep their rows with the
-//!   visitor link cleared by the existing `ON DELETE SET NULL`.
+//! 1. locks the visitor rows (`FOR UPDATE`), so an event ingested mid-delete
+//!    either commits before the lock and is deleted, or waits on the
+//!    `events.visitor_id` foreign key and fails once the visitor is gone;
+//! 2. fences ClickHouse delivery while it deletes, so the replica never
+//!    receives a row this batch removed;
+//! 3. deletes the visitors' `events`, their replays (through the visitor's
+//!    `ON DELETE CASCADE`) and the visitor rows;
+//! 4. records its progress and, when the ClickHouse replica is enabled, the
+//!    visitors whose replica copies still have to be purged.
+//!
+//! The ClickHouse purge runs after the commit, outside the delivery fence,
+//! so a slow replica never blocks event delivery for every project. A purge
+//! that fails stays recorded on the job and runs first on the next pass.
+//!
+//! A batch that hits TimescaleDB's decompression limit on compressed chunks
+//! is halved and retried; a single visitor over the limit is retried with the
+//! limit lifted, since a data-subject deletion cannot skip anyone. A failed
+//! pass returns the job to `pending` with an exponential `retry_after` (30
+//! seconds doubling up to one hour); after five attempts it is `failed` with
+//! its last error.
 //!
 //! The job never stores the user id, only its SHA-256, which the worker also
 //! uses to catch visitors identified after the request. A crashed worker's
-//! lease expires and another pass resumes; a job that fails five times is
-//! marked `failed` with its last error.
+//! lease expires and another pass resumes.
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult, TransactionTrait};
 use sha2::{Digest, Sha256};
@@ -34,12 +48,17 @@ use crate::error::InsightsError;
 
 /// Visitors resolved and stored with a request.
 const MAX_REQUEST_VISITORS: i64 = 10_000;
-/// Visitors deleted per transaction.
+/// Visitors deleted per transaction, before any halving.
 const BATCH_VISITORS: usize = 50;
+/// Visitors per ClickHouse purge statement.
+const PURGE_VISITORS: usize = 500;
 /// Attempts before a job is marked failed.
 const MAX_ATTEMPTS: i32 = 5;
 /// How long a worker owns a job before another may resume it.
 const LEASE_SECS: i64 = 600;
+/// First wait after a failed pass; doubles with each further failure.
+const BACKOFF_BASE_SECS: i64 = 30;
+const BACKOFF_MAX_SECS: i64 = 3_600;
 /// Same bound the visitor retention job uses for compressed chunks.
 const DECOMPRESSION_LIMIT: i64 = 500_000;
 const POLL_INTERVAL: StdDuration = StdDuration::from_secs(10);
@@ -47,6 +66,70 @@ const CLICKHOUSE_TIMEOUT: StdDuration = StdDuration::from_secs(120);
 
 pub fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Seconds to wait before attempt `attempts + 1`, after `attempts` failures.
+fn backoff_secs(attempts: i32) -> i64 {
+    let doublings = attempts.saturating_sub(1).clamp(0, 30) as u32;
+    BACKOFF_BASE_SECS
+        .saturating_mul(1i64 << doublings)
+        .min(BACKOFF_MAX_SECS)
+}
+
+fn is_decompression_limit(error: &InsightsError) -> bool {
+    matches!(error, InsightsError::Database { source, .. }
+        if source.to_string().contains("tuple decompression limit exceeded"))
+}
+
+/// Removes deleted visitors from a replica of the analytics data.
+#[async_trait]
+pub trait ReplicaPurge: Send + Sync {
+    async fn purge_visitors(
+        &self,
+        project_id: i32,
+        visitor_ids: &[i32],
+    ) -> Result<(), InsightsError>;
+}
+
+/// The ClickHouse replica of `events`.
+pub struct ClickHouseReplica {
+    client: clickhouse::Client,
+}
+
+impl ClickHouseReplica {
+    pub fn new(client: clickhouse::Client) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait]
+impl ReplicaPurge for ClickHouseReplica {
+    async fn purge_visitors(
+        &self,
+        project_id: i32,
+        visitor_ids: &[i32],
+    ) -> Result<(), InsightsError> {
+        let operation = format!(
+            "delete ClickHouse events for {} visitors",
+            visitor_ids.len()
+        );
+        let pairs: Vec<(i32, i32)> = visitor_ids.iter().map(|id| (project_id, *id)).collect();
+        tokio::time::timeout(
+            CLICKHOUSE_TIMEOUT,
+            temps_analytics_backend::retention::delete_visitor_events(&self.client, &pairs),
+        )
+        .await
+        .map_err(|_| InsightsError::ClickHouse {
+            project_id,
+            operation: operation.clone(),
+            reason: "timed out after 120s; the purge is retried on the next pass".into(),
+        })?
+        .map_err(|e| InsightsError::ClickHouse {
+            project_id,
+            operation,
+            reason: e.to_string(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, FromQueryResult)]
@@ -62,14 +145,16 @@ struct JobRow {
     replays_deleted: i32,
     attempts: i32,
     last_error: Option<String>,
+    retry_after: Option<DateTime<Utc>>,
+    replica_pending: Vec<i32>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
 }
 
 const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor_ids, status, \
-     visitors_deleted, events_deleted, replays_deleted, attempts, last_error, created_at, \
-     started_at, completed_at";
+     visitors_deleted, events_deleted, replays_deleted, attempts, last_error, retry_after, \
+     replica_pending, created_at, started_at, completed_at";
 
 impl JobRow {
     fn into_response(self) -> PersonDeletionResponse {
@@ -85,6 +170,8 @@ impl JobRow {
             replays_deleted: self.replays_deleted,
             attempts: self.attempts,
             last_error: self.last_error,
+            retry_after: self.retry_after,
+            replica_visitors_pending: self.replica_pending.len() as i32,
             created_at: self.created_at,
             started_at: self.started_at,
             completed_at: self.completed_at,
@@ -107,7 +194,12 @@ struct TotalRow {
     total: i64,
 }
 
-/// What one pass of the worker deleted.
+#[derive(Debug, FromQueryResult)]
+struct PendingRow {
+    replica_pending: Vec<i32>,
+}
+
+/// What one batch deleted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DeletionProgress {
     pub visitors: i32,
@@ -115,14 +207,52 @@ pub struct DeletionProgress {
     pub replays: i32,
 }
 
+/// How one worker pass went, for logs and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassReport {
+    pub deletion_id: i32,
+    pub completed: bool,
+    /// Times a batch was halved after hitting the decompression limit.
+    pub batch_halvings: u32,
+    /// Single visitors retried with the decompression limit lifted.
+    pub limit_lifts: u32,
+}
+
+#[derive(Debug, Default)]
+struct PassStats {
+    batch_halvings: u32,
+    limit_lifts: u32,
+}
+
 pub struct PersonDeletionService {
     db: Arc<DatabaseConnection>,
-    clickhouse: Option<clickhouse::Client>,
+    replica: Option<Arc<dyn ReplicaPurge>>,
+    decompression_limit: i64,
 }
 
 impl PersonDeletionService {
     pub fn new(db: Arc<DatabaseConnection>, clickhouse: Option<clickhouse::Client>) -> Self {
-        Self { db, clickhouse }
+        let replica = clickhouse
+            .map(|client| Arc::new(ClickHouseReplica::new(client)) as Arc<dyn ReplicaPurge>);
+        Self::with_replica(db, replica)
+    }
+
+    pub fn with_replica(
+        db: Arc<DatabaseConnection>,
+        replica: Option<Arc<dyn ReplicaPurge>>,
+    ) -> Self {
+        Self {
+            db,
+            replica,
+            decompression_limit: DECOMPRESSION_LIMIT,
+        }
+    }
+
+    /// Override the per-transaction decompression limit (tests use a tiny
+    /// one to exercise halving on a small compressed chunk).
+    pub fn with_decompression_limit(mut self, limit: i64) -> Self {
+        self.decompression_limit = limit.max(1);
+        self
     }
 
     /// Queue the deletion of a person. Fails with not found when the person
@@ -258,15 +388,17 @@ impl PersonDeletionService {
         })
     }
 
-    /// Lease the oldest open job, if any.
+    /// Lease the oldest job that is due: pending and past its backoff, or
+    /// running with an expired lease.
     async fn claim(&self) -> Result<Option<JobRow>, sea_orm::DbErr> {
         let sql = format!(
             "UPDATE analytics_person_deletions SET status = 'running', attempts = attempts + 1, \
-                 lease_until = now() + interval '{LEASE_SECS} seconds', \
+                 lease_until = now() + interval '{LEASE_SECS} seconds', retry_after = NULL, \
                  started_at = COALESCE(started_at, now()), updated_at = now() \
              WHERE id = ( \
                  SELECT id FROM analytics_person_deletions \
-                 WHERE (status = 'pending' OR (status = 'running' AND lease_until < now())) \
+                 WHERE (status = 'pending' AND (retry_after IS NULL OR retry_after <= now())) \
+                    OR (status = 'running' AND lease_until < now()) \
                  ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED \
              ) RETURNING {JOB_COLUMNS}"
         );
@@ -277,20 +409,27 @@ impl PersonDeletionService {
 
     /// Run at most one job. Returns whether one was found.
     pub async fn run_once(&self) -> Result<bool, InsightsError> {
+        Ok(self.run_pass().await?.is_some())
+    }
+
+    /// Run at most one job and report how the pass went.
+    pub async fn run_pass(&self) -> Result<Option<PassReport>, InsightsError> {
         let Some(job) = self
             .claim()
             .await
             .map_err(InsightsError::db(0, "claim a person deletion job"))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        let outcome = self.execute(&job).await;
+        let mut stats = PassStats::default();
+        let outcome = self.execute(&job, &mut stats).await;
         let mut b = Binds::default();
         let id = b.push(job.id);
         let sql = match &outcome {
             Ok(()) => format!(
                 "UPDATE analytics_person_deletions SET status = 'completed', lease_until = NULL, \
-                     last_error = NULL, completed_at = now(), updated_at = now() WHERE id = {id}"
+                     retry_after = NULL, last_error = NULL, completed_at = now(), updated_at = now() \
+                 WHERE id = {id}"
             ),
             Err(e) => {
                 let status = if job.attempts >= MAX_ATTEMPTS {
@@ -301,8 +440,10 @@ impl PersonDeletionService {
                 let message: String = e.to_string().chars().take(2_000).collect();
                 format!(
                     "UPDATE analytics_person_deletions SET status = {}, lease_until = NULL, \
+                         retry_after = now() + make_interval(secs => {}), \
                          last_error = {}, updated_at = now() WHERE id = {id}",
                     b.push(status),
+                    b.push(backoff_secs(job.attempts) as f64),
                     b.push(message)
                 )
             }
@@ -314,21 +455,29 @@ impl PersonDeletionService {
                 job.project_id,
                 format!("record the outcome of person deletion {}", job.id),
             ))?;
-        match outcome {
+        match &outcome {
             Ok(()) => info!(
                 project_id = job.project_id,
                 deletion_id = job.id,
+                batch_halvings = stats.batch_halvings,
+                limit_lifts = stats.limit_lifts,
                 "Person deletion completed"
             ),
             Err(e) => warn!(
                 project_id = job.project_id,
                 deletion_id = job.id,
                 attempt = job.attempts,
+                retry_in_secs = backoff_secs(job.attempts),
                 error = %e,
                 "Person deletion pass failed; it will be retried unless attempts are exhausted"
             ),
         }
-        Ok(true)
+        Ok(Some(PassReport {
+            deletion_id: job.id,
+            completed: outcome.is_ok(),
+            batch_halvings: stats.batch_halvings,
+            limit_lifts: stats.limit_lifts,
+        }))
     }
 
     /// Every visitor the job covers now: the stored ids still present, plus
@@ -359,44 +508,70 @@ impl PersonDeletionService {
             .collect())
     }
 
-    async fn execute(&self, job: &JobRow) -> Result<(), InsightsError> {
+    async fn execute(&self, job: &JobRow, stats: &mut PassStats) -> Result<(), InsightsError> {
+        // A purge a previous pass could not finish goes first.
+        self.purge_replica(job).await?;
         let targets = self.targets(job).await?;
         debug!(
             deletion_id = job.id,
             visitors = targets.len(),
             "Deleting person visitors"
         );
-        for batch in targets.chunks(BATCH_VISITORS) {
-            let progress = self.delete_batch(job.project_id, batch).await?;
-            let mut b = Binds::default();
-            let sql = format!(
-                "UPDATE analytics_person_deletions SET visitors_deleted = visitors_deleted + {}, \
-                     events_deleted = events_deleted + {}, replays_deleted = replays_deleted + {}, \
-                     lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
-                 WHERE id = {}",
-                b.push(progress.visitors),
-                b.push(progress.events),
-                b.push(progress.replays),
-                b.push(job.id)
-            );
-            self.db
-                .execute(statement(sql, b))
-                .await
-                .map_err(InsightsError::db(
-                    job.project_id,
-                    format!("record progress of person deletion {}", job.id),
-                ))?;
+        let mut rest: &[i32] = &targets;
+        let mut size = BATCH_VISITORS;
+        let mut lifted = false;
+        while !rest.is_empty() {
+            let take = size.min(rest.len());
+            let batch = &rest[..take];
+            // 0 disables TimescaleDB's limit.
+            let limit = if lifted { 0 } else { self.decompression_limit };
+            match self.delete_batch(job, batch, limit).await {
+                Ok(_) => {
+                    rest = &rest[take..];
+                    lifted = false;
+                    self.purge_replica(job).await?;
+                }
+                Err(e) if is_decompression_limit(&e) && take > 1 => {
+                    size = (take / 2).max(1);
+                    stats.batch_halvings += 1;
+                    debug!(
+                        deletion_id = job.id,
+                        batch = size,
+                        "Decompression limit hit; halving the batch"
+                    );
+                }
+                Err(e) if is_decompression_limit(&e) && !lifted => {
+                    lifted = true;
+                    stats.limit_lifts += 1;
+                    warn!(
+                        project_id = job.project_id,
+                        deletion_id = job.id,
+                        visitor_id = batch[0],
+                        "One visitor exceeds the decompression limit; deleting it with the limit lifted"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
 
-    /// Delete one batch of visitors in one transaction.
-    pub async fn delete_batch(
+    /// Delete one batch of visitors in one transaction, recording progress
+    /// and the replica purge still owed in the same commit.
+    async fn delete_batch(
         &self,
-        project_id: i32,
+        job: &JobRow,
         visitor_ids: &[i32],
+        decompression_limit: i64,
     ) -> Result<DeletionProgress, InsightsError> {
-        let op = |what: &str| format!("{what} for {} visitors", visitor_ids.len());
+        let project_id = job.project_id;
+        let op = |what: &str| {
+            format!(
+                "{what} for {} visitors of person deletion {}",
+                visitor_ids.len(),
+                job.id
+            )
+        };
         let txn = self
             .db
             .begin()
@@ -407,15 +582,33 @@ impl PersonDeletionService {
             "SELECT set_config('timescaledb.max_tuples_decompressed_per_dml_transaction', {}, true) \
              WHERE EXISTS (SELECT 1 FROM pg_settings \
                            WHERE name = 'timescaledb.max_tuples_decompressed_per_dml_transaction')",
-            b.push(DECOMPRESSION_LIMIT.to_string())
+            b.push(decompression_limit.to_string())
         );
         txn.execute(statement(sql, b))
             .await
             .map_err(InsightsError::db(
                 project_id,
-                op("raise the decompression limit"),
+                op("set the decompression limit"),
             ))?;
-        if self.clickhouse.is_some() {
+        // Lock the visitors first: an event insert referencing one waits on
+        // the foreign key until this transaction ends, then fails.
+        let mut b = Binds::default();
+        let sql = format!(
+            "SELECT id FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) ORDER BY id FOR UPDATE",
+            b.push(project_id),
+            b.push(visitor_ids.to_vec())
+        );
+        let locked: Vec<i32> = IdRow::find_by_statement(statement(sql, b))
+            .all(&txn)
+            .await
+            .map_err(InsightsError::db(project_id, op("lock visitors")))?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        if locked.is_empty() {
+            return Ok(DeletionProgress::default());
+        }
+        if self.replica.is_some() {
             temps_analytics_backend::retention::lock_event_delivery(&txn, true)
                 .await
                 .map_err(InsightsError::db(
@@ -427,7 +620,7 @@ impl PersonDeletionService {
         let sql = format!(
             "SELECT COUNT(*)::bigint AS count FROM session_replay_sessions WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
             b.push(project_id),
-            b.push(visitor_ids.to_vec())
+            b.push(locked.clone())
         );
         let replays = CountRow::find_by_statement(statement(sql, b))
             .one(&txn)
@@ -438,7 +631,7 @@ impl PersonDeletionService {
         let sql = format!(
             "DELETE FROM events WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
             b.push(project_id),
-            b.push(visitor_ids.to_vec())
+            b.push(locked.clone())
         );
         let events = txn
             .execute(statement(sql, b))
@@ -449,40 +642,85 @@ impl PersonDeletionService {
         let sql = format!(
             "DELETE FROM visitor WHERE project_id = {} AND id = ANY({}::int4[])",
             b.push(project_id),
-            b.push(visitor_ids.to_vec())
+            b.push(locked.clone())
         );
         let visitors = txn
             .execute(statement(sql, b))
             .await
             .map_err(InsightsError::db(project_id, op("delete visitors")))?
             .rows_affected();
-        if let Some(client) = &self.clickhouse {
-            let pairs: Vec<(i32, i32)> = visitor_ids.iter().map(|id| (project_id, *id)).collect();
-            tokio::time::timeout(
-                CLICKHOUSE_TIMEOUT,
-                temps_analytics_backend::retention::delete_visitor_events(client, &pairs),
-            )
-            .await
-            .map_err(|_| InsightsError::ClickHouse {
-                project_id,
-                operation: op("delete ClickHouse events"),
-                reason: "timed out after 120s; the PostgreSQL batch was rolled back for retry"
-                    .into(),
-            })?
-            .map_err(|e| InsightsError::ClickHouse {
-                project_id,
-                operation: op("delete ClickHouse events"),
-                reason: e.to_string(),
-            })?;
-        }
-        txn.commit()
-            .await
-            .map_err(InsightsError::db(project_id, op("commit the deletion")))?;
-        Ok(DeletionProgress {
+        let progress = DeletionProgress {
             visitors: visitors as i32,
             events: events as i64,
             replays: replays as i32,
-        })
+        };
+        let owed: Vec<i32> = if self.replica.is_some() {
+            locked
+        } else {
+            Vec::new()
+        };
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE analytics_person_deletions SET visitors_deleted = visitors_deleted + {}, \
+                 events_deleted = events_deleted + {}, replays_deleted = replays_deleted + {}, \
+                 replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
+                 lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
+             WHERE id = {}",
+            b.push(progress.visitors),
+            b.push(progress.events),
+            b.push(progress.replays),
+            b.push(owed),
+            b.push(job.id)
+        );
+        txn.execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(project_id, op("record progress")))?;
+        txn.commit()
+            .await
+            .map_err(InsightsError::db(project_id, op("commit the deletion")))?;
+        Ok(progress)
+    }
+
+    /// Purge from the replica the visitors this job already deleted from
+    /// PostgreSQL, clearing each chunk from the job once it succeeds.
+    async fn purge_replica(&self, job: &JobRow) -> Result<(), InsightsError> {
+        let Some(replica) = &self.replica else {
+            return Ok(());
+        };
+        let mut b = Binds::default();
+        let sql = format!(
+            "SELECT replica_pending FROM analytics_person_deletions WHERE id = {}",
+            b.push(job.id)
+        );
+        let pending = PendingRow::find_by_statement(statement(sql, b))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                job.project_id,
+                format!("load the replica purge owed by person deletion {}", job.id),
+            ))?
+            .map(|r| r.replica_pending)
+            .unwrap_or_default();
+        for chunk in pending.chunks(PURGE_VISITORS) {
+            replica.purge_visitors(job.project_id, chunk).await?;
+            let mut b = Binds::default();
+            let sql = format!(
+                "UPDATE analytics_person_deletions \
+                 SET replica_pending = ARRAY(SELECT v FROM unnest(replica_pending) AS v WHERE v <> ALL({}::int4[])), \
+                     updated_at = now() \
+                 WHERE id = {}",
+                b.push(chunk.to_vec()),
+                b.push(job.id)
+            );
+            self.db
+                .execute(statement(sql, b))
+                .await
+                .map_err(InsightsError::db(
+                    job.project_id,
+                    format!("record the replica purge of person deletion {}", job.id),
+                ))?;
+        }
+        Ok(())
     }
 }
 
@@ -528,6 +766,11 @@ mod tests {
             ("replays_deleted".to_string(), 0.into()),
             ("attempts".to_string(), 1.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
+            (
+                "retry_after".to_string(),
+                Option::<DateTime<Utc>>::None.into(),
+            ),
+            ("replica_pending".to_string(), Vec::<i32>::new().into()),
             ("created_at".to_string(), now.into()),
             (
                 "started_at".to_string(),
@@ -611,6 +854,11 @@ mod tests {
                 BTreeMap::from([("id".to_string(), sea_orm::Value::from(10))]),
                 BTreeMap::from([("id".to_string(), sea_orm::Value::from(11))]),
             ]])
+            // the same visitors, locked
+            .append_query_results([vec![
+                BTreeMap::from([("id".to_string(), sea_orm::Value::from(10))]),
+                BTreeMap::from([("id".to_string(), sea_orm::Value::from(11))]),
+            ]])
             // replay count
             .append_query_results([vec![BTreeMap::from([(
                 "count".to_string(),
@@ -638,8 +886,30 @@ mod tests {
                     rows_affected: 1,
                 }, // completed
             ]);
-        let svc = service(db);
-        assert!(svc.run_once().await.unwrap());
+        let report = service(db).run_pass().await.unwrap().unwrap();
+        assert!(report.completed);
+        assert_eq!(report.batch_halvings, 0);
+    }
+
+    #[test]
+    fn backoff_doubles_from_thirty_seconds_up_to_an_hour() {
+        assert_eq!(backoff_secs(1), 30);
+        assert_eq!(backoff_secs(2), 60);
+        assert_eq!(backoff_secs(4), 240);
+        assert_eq!(backoff_secs(8), 3_600);
+        assert_eq!(backoff_secs(i32::MAX), 3_600);
+        assert_eq!(backoff_secs(0), 30);
+    }
+
+    #[test]
+    fn only_the_decompression_limit_error_shrinks_a_batch() {
+        let limit = InsightsError::db(3, "delete events")(sea_orm::DbErr::Custom(
+            "ERROR: tuple decompression limit exceeded by operation".into(),
+        ));
+        assert!(is_decompression_limit(&limit));
+        let other =
+            InsightsError::db(3, "delete events")(sea_orm::DbErr::Custom("disk full".into()));
+        assert!(!is_decompression_limit(&other));
     }
 
     #[tokio::test]

@@ -121,7 +121,15 @@ features reuse the exact matching the Conversions card uses.
   (`HUMAN_CONSENT_OPERATIONS`). The job row keeps a SHA-256 of the user id,
   never the id itself, and a status, counts and the last error. A worker
   leases one job at a time, deletes in committed batches, and resumes after
-  a restart.
+  a restart. Each batch locks its visitor rows before deleting their events,
+  so an event ingested mid-delete is either deleted or refused by the
+  foreign key; the ClickHouse purge runs after the commit, outside the
+  delivery fence, and what it still owes is recorded on the job in the same
+  commit and purged first on the next pass. A batch over TimescaleDB's
+  decompression limit is halved, and a single visitor over it is deleted
+  with the limit lifted, since a data-subject deletion skips nobody. A
+  failed pass returns to `pending` with a `retry_after` that doubles from
+  30 seconds to one hour; the fifth failure marks the job `failed`.
 
 ### D4. One impact service
 

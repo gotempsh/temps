@@ -7,9 +7,11 @@
 #[cfg(test)]
 pub(crate) mod db_tests;
 pub mod deletion;
+#[cfg(test)]
+mod deletion_db_tests;
 pub mod service;
 pub mod timeline;
 pub mod types;
 
-pub use deletion::{spawn_deletion_worker, PersonDeletionService};
+pub use deletion::{spawn_deletion_worker, PersonDeletionService, ReplicaPurge};
 pub use service::{PersonKey, PersonService, ResolvedPerson};

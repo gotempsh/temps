@@ -356,6 +356,13 @@ pub struct PersonDeletionResponse {
     pub replays_deleted: i32,
     pub attempts: i32,
     pub last_error: Option<String>,
+    /// When a `pending` job that failed a pass is tried again. Each failure
+    /// doubles the wait, from 30 seconds up to one hour.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub retry_after: Option<DateTime<Utc>>,
+    /// Visitors already deleted from PostgreSQL whose ClickHouse replica
+    /// copies are still to be purged. A completed job always has 0.
+    pub replica_visitors_pending: i32,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
     #[schema(value_type = Option<String>, format = DateTime)]
