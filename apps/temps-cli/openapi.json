@@ -72992,6 +72992,37 @@
         ],
         "type": "object"
       },
+      "SandboxAccessResponse": {
+        "description": "How the caller reaches a sandbox.",
+        "properties": {
+          "actions": {
+            "description": "What the caller may do: `read` (see it, read files, logs and preview\nlinks), `write` (write files, pause, resume, restart, extend, snapshot),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nThe creator holds all four.",
+            "items": {
+              "$ref": "#/components/schemas/SandboxAction"
+            },
+            "type": "array"
+          },
+          "shared": {
+            "description": "`false` for the sandbox's creator. `true` when the caller is someone\nelse who reaches this workspace through a team grant on its project.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shared",
+          "actions"
+        ],
+        "type": "object"
+      },
+      "SandboxAction": {
+        "description": "What a caller wants to do with a sandbox. Ordered from least to most\nprivileged only for display; each action has its own permission set.",
+        "enum": [
+          "read",
+          "write",
+          "exec",
+          "manage"
+        ],
+        "type": "string"
+      },
       "SandboxBackend": {
         "description": "Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker\ncontainers, Firecracker microVMs and microsandbox (libkrun) microVMs\ncoexist on the same host behind the same `SandboxProvider` seam;\n`routing::RoutingSandboxProvider` dispatches between them. `Local` is the\ndev-only fork-exec fallback.",
         "enum": [
@@ -73362,6 +73393,17 @@
       "SandboxInner": {
         "description": "Inner `sandbox` object in `@vercel/sandbox` responses. Strict shape —\nthe SDK's zod validator rejects missing required fields.",
         "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxAccessResponse",
+                "description": "How the caller reaches the sandbox (temps-native). Present on\n`GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "agent_run_id": {
             "description": "Agent run this sandbox executes (autofixer / workflow agent).\n`None` for sandboxes created via this API.",
             "format": "int32",
@@ -73437,6 +73479,14 @@
           "node_name": {
             "description": "Name of the hosting node; `\"control-plane\"` for control-plane\nsandboxes.",
             "type": "string"
+          },
+          "owner_user_id": {
+            "description": "The Temps user who created the sandbox (temps-native). A workspace\nshared through its project shows its creator here, not the caller.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "preview_access": {
             "$ref": "#/components/schemas/SandboxPreviewAccess",

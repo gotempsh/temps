@@ -35032,6 +35032,30 @@ export type SandboxAccessPolicy = {
 };
 
 /**
+ * How the caller reaches a sandbox.
+ */
+export type SandboxAccessResponse = {
+    /**
+     * What the caller may do: `read` (see it, read files, logs and preview
+     * links), `write` (write files, pause, resume, restart, extend, snapshot),
+     * `exec` (run commands, open a terminal) and `manage` (destroy it).
+     * The creator holds all four.
+     */
+    actions: Array<SandboxAction>;
+    /**
+     * `false` for the sandbox's creator. `true` when the caller is someone
+     * else who reaches this workspace through a team grant on its project.
+     */
+    shared: boolean;
+};
+
+/**
+ * What a caller wants to do with a sandbox. Ordered from least to most
+ * privileged only for display; each action has its own permission set.
+ */
+export type SandboxAction = 'read' | 'write' | 'exec' | 'manage';
+
+/**
  * Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker
  * containers, Firecracker microVMs and microsandbox (libkrun) microVMs
  * coexist on the same host behind the same `SandboxProvider` seam;
@@ -35263,6 +35287,7 @@ export type SandboxImagePreparationResponse = {
  * the SDK's zod validator rejects missing required fields.
  */
 export type SandboxInner = {
+    access?: SandboxAccessResponse | null;
     /**
      * Agent run this sandbox executes (autofixer / workflow agent).
      * `None` for sandboxes created via this API.
@@ -35313,6 +35338,11 @@ export type SandboxInner = {
      * sandboxes.
      */
     node_name: string;
+    /**
+     * The Temps user who created the sandbox (temps-native). A workspace
+     * shared through its project shows its creator here, not the caller.
+     */
+    owner_user_id?: number | null;
     /**
      * Who may open the preview URLs: `temps_login` (a signed-in Temps user
      * who may read this sandbox; the default), `password` (whoever knows the
