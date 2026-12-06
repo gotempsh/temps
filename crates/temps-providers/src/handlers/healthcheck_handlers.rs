@@ -151,6 +151,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
