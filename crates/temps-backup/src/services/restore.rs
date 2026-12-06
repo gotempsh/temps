@@ -1859,6 +1859,22 @@ impl RestoreService {
     }
 }
 
+/// Whether a restore of `location` for `target` in `mode` runs WAL-G inside
+/// a container on this host: a PostgreSQL WAL-G backup restored into a new
+/// service (always created here, a cluster's backups included), or in place
+/// or to a point in time into a standalone service. A cluster restored in
+/// place has members on any node, and a logical dump is read by the control
+/// plane itself.
+fn walg_restore_in_container_here(
+    target: &temps_entities::external_services::Model,
+    location: &str,
+    mode: &RestoreRequestMode,
+) -> bool {
+    target.service_type.eq_ignore_ascii_case("postgres")
+        && location.starts_with("s3://")
+        && (mode.new_service_name().is_some() || target.topology != "cluster")
+}
+
 /// Engine of a backup as far as Temps can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolvedBackupEngine {
@@ -3330,9 +3346,35 @@ async fn run_restore_inner(
         );
     }
 
+    // A PostgreSQL WAL-G restore runs WAL-G inside the target's container
+    // on this host (a new service is always created here): a managed store
+    // on a worker is reached by its overlay name, as the service's backups
+    // reach it, not by the worker's address, which the mesh lockdown drops
+    // from containers.
+    let container_endpoint =
+        if walg_restore_in_container_here(&target_service, &backup_model.s3_location, &mode) {
+            mgr.container_s3_endpoint(&s3_source, None)
+                .await
+                .map_err(|error| RestoreError::ExternalService {
+                    reason: format!(
+                    "could not work out how service {} ('{}') reaches S3 source {} for restore \
+                     run {run_id}: {error}",
+                    target_service.id, target_service.name, s3_source.id
+                ),
+                })?
+                .endpoint(s3_source.endpoint.as_deref())
+        } else {
+            s3_source.endpoint.clone()
+        };
+    // The host's own client (`s3_client`) keeps the configured endpoint.
+    let container_s3_credentials = S3Credentials {
+        endpoint: container_endpoint,
+        ..s3_credentials.clone()
+    };
+
     let ctx = RestoreContext {
         s3_client: &s3_client,
-        s3_credentials: &s3_credentials,
+        s3_credentials: &container_s3_credentials,
         s3_source: &s3_source_plain,
         backup: &backup_model,
         backup_location: &backup_model.s3_location,
@@ -6958,6 +7000,43 @@ mod tests {
             expires_at: None,
             tags: "[]".to_string(),
         }
+    }
+
+    /// The reported failure: a restore into a new service on this host was
+    /// handed the store's worker address, which its container cannot reach,
+    /// and hung. A PostgreSQL WAL-G restore now gets the address a container
+    /// here reaches the store at; nothing else changes.
+    #[test]
+    fn a_postgres_walg_restore_on_this_host_uses_the_container_endpoint() {
+        let mut target = crashed_run_service();
+        target.service_type = "postgres".to_string();
+        target.topology = "standalone".to_string();
+        let walg = "s3://backups/external_services/postgres/orders/walg";
+        let new_service = RestoreRequestMode::NewService {
+            name: "orders-copy".to_string(),
+            parameter_overrides: serde_json::json!({}),
+        };
+        for mode in [&RestoreRequestMode::InPlace, &new_service] {
+            assert!(walg_restore_in_container_here(&target, walg, mode));
+        }
+        // A logical dump is read by the control plane itself.
+        assert!(!walg_restore_in_container_here(
+            &target,
+            "external_services/postgres/orders/1/dump.sql.gz",
+            &new_service
+        ));
+        // A cluster's backup restored into a new service lands in a new
+        // container here; restored in place, on members anywhere.
+        target.topology = "cluster".to_string();
+        assert!(walg_restore_in_container_here(&target, walg, &new_service));
+        assert!(!walg_restore_in_container_here(
+            &target,
+            walg,
+            &RestoreRequestMode::InPlace
+        ));
+        target.topology = "standalone".to_string();
+        target.service_type = "redis".to_string();
+        assert!(!walg_restore_in_container_here(&target, walg, &new_service));
     }
 
     #[tokio::test]
