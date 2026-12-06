@@ -16331,6 +16331,47 @@ export type ErrorGroupFingerprintsResponse = {
     merged_group_ids: Array<number>;
 };
 
+/**
+ * One error group and who it reached.
+ */
+export type ErrorGroupImpact = {
+    api_path: string;
+    error_group_id: number;
+    /**
+     * Events in the window that carried a visitor.
+     */
+    events: number;
+    first_seen_in_window: string;
+    /**
+     * Revenue of goal conversions by the affected visitors in the window,
+     * per currency (at most 10 goals with a revenue property and currency).
+     */
+    goal_revenue: Array<RevenueAmount>;
+    last_seen_in_window: string;
+    /**
+     * Monthly recurring revenue of those customers, per currency.
+     */
+    mrr_at_risk: Array<Money>;
+    /**
+     * Distinct customers among them with an active or past-due
+     * subscription, matched through the `customer_ref` trait.
+     */
+    paying_customers: number;
+    /**
+     * Distinct identified persons (user ids) among them.
+     */
+    persons: number;
+    /**
+     * `unresolved`, `resolved` or `ignored`.
+     */
+    status: string;
+    title: string;
+    /**
+     * Distinct visitors who hit it.
+     */
+    visitors: number;
+};
+
 export type ErrorGroupResponse = {
     /**
      * Count of distinct affected visitors/users within the requested time window.
@@ -16384,6 +16425,25 @@ export type ErrorGroupStatsResponse = {
     resolved_groups: number;
     total_groups: number;
     unresolved_groups: number;
+};
+
+export type ErrorImpactResponse = {
+    /**
+     * Paying customers first, then persons, then visitors.
+     */
+    error_groups: Array<ErrorGroupImpact>;
+    /**
+     * Error events with no visitor (server-side errors) are left out;
+     * this many were in the window.
+     */
+    events_without_visitor: number;
+    page: number;
+    page_size: number;
+    project_id: number;
+    total: number;
+    total_pages: number;
+    window_end: string;
+    window_start: string;
 };
 
 export type ErrorResponse = {
@@ -22198,7 +22258,7 @@ export type InsightsCapabilities = {
 /**
  * One insight the API can compute.
  */
-export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency';
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion';
 
 export type InsightsResponse = {
     count: number;
@@ -25147,6 +25207,21 @@ export type ModelUsage = {
     provider: string;
     request_count: number;
     total_tokens: number;
+};
+
+/**
+ * Recurring revenue in one currency, in minor units.
+ */
+export type Money = {
+    /**
+     * In minor units (cents).
+     */
+    amount_minor: number;
+    /**
+     * ISO 4217 code, as the payment provider reported it; `XXX` when the
+     * subscription carries none.
+     */
+    currency: string;
 };
 
 /**
@@ -28189,6 +28264,57 @@ export type PageSessionStatsQuery = {
     page_path: string;
     project_id: number;
     start_date: string;
+};
+
+/**
+ * Conversion of visitors whose page loaded fast, against those whose page
+ * loaded slowly.
+ */
+export type PageSpeedConversion = {
+    /**
+     * `slow - fast` conversion rate with its 95% interval, when both sides
+     * have at least 30 visitors.
+     */
+    difference?: number | null;
+    difference_lower?: number | null;
+    difference_upper?: number | null;
+    fast_conversion_rate?: number | null;
+    /**
+     * Visitors whose slowest LCP was at most 2,500 ms ("good").
+     */
+    fast_visitors: number;
+    /**
+     * 75th percentile of each visitor's slowest LCP on the page, in ms.
+     */
+    lcp_p75_ms?: number | null;
+    pathname: string;
+    slow_conversion_rate?: number | null;
+    /**
+     * Visitors whose slowest LCP was over 2,500 ms.
+     */
+    slow_visitors: number;
+    /**
+     * `slower_converts_less`, `no_significant_difference` or
+     * `not_enough_data`; `slower_converts_more` when the data says so.
+     */
+    verdict: string;
+    /**
+     * Visitors with an LCP measurement on the page.
+     */
+    visitors: number;
+};
+
+export type PageSpeedResponse = {
+    goal_id: number;
+    goal_name: string;
+    pages: Array<PageSpeedConversion>;
+    project_id: number;
+    /**
+     * The LCP threshold between fast and slow, in ms.
+     */
+    threshold_ms: number;
+    window_end: string;
+    window_start: string;
 };
 
 /**
@@ -34833,6 +34959,18 @@ export type RetryWorkflowRunRequest = {
      * Defaults to the entry that failed, or the end of the journal.
      */
     from_sequence?: number | null;
+};
+
+/**
+ * Goal revenue in one currency, in the units the goal's revenue property
+ * records (usually major units, e.g. `49.90`).
+ */
+export type RevenueAmount = {
+    amount: number;
+    /**
+     * ISO 4217 code of the goal.
+     */
+    currency: string;
 };
 
 export type RevenueRow = {
@@ -99522,6 +99660,64 @@ export type GetDeploymentImpactResponses = {
 
 export type GetDeploymentImpactResponse = GetDeploymentImpactResponses[keyof GetDeploymentImpactResponses];
 
+export type RankErrorsByImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 7 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only this environment's errors.
+         */
+        environment_id?: number;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/errors';
+};
+
+export type RankErrorsByImpactErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RankErrorsByImpactResponses = {
+    /**
+     * Error groups, most damaging first
+     */
+    200: ErrorImpactResponse;
+};
+
+export type RankErrorsByImpactResponse = RankErrorsByImpactResponses[keyof RankErrorsByImpactResponses];
+
 export type ExplainFunnelDropOffData = {
     body?: never;
     path: {
@@ -99657,6 +99853,71 @@ export type GetChangeImpactResponses = {
 };
 
 export type GetChangeImpactResponse = GetChangeImpactResponses[keyof GetChangeImpactResponses];
+
+export type ComparePageSpeedConversionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The goal whose conversion is compared. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Pages to compare, the most visited first: 1 to 100. Default 20.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/insights/page-speed';
+};
+
+export type ComparePageSpeedConversionErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Goal not found in the project
+     */
+    404: unknown;
+    /**
+     * The project defines no conversion goals; the detail says where to create one
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ComparePageSpeedConversionResponses = {
+    /**
+     * Conversion of fast and slow loads per page
+     */
+    200: PageSpeedResponse;
+};
+
+export type ComparePageSpeedConversionResponse = ComparePageSpeedConversionResponses[keyof ComparePageSpeedConversionResponses];
 
 export type ListInternalAccessGrantsData = {
     body?: never;

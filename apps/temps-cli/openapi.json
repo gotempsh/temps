@@ -34027,6 +34027,82 @@
         ],
         "type": "object"
       },
+      "ErrorGroupImpact": {
+        "description": "One error group and who it reached.",
+        "properties": {
+          "api_path": {
+            "type": "string"
+          },
+          "error_group_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "events": {
+            "description": "Events in the window that carried a visitor.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "first_seen_in_window": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "goal_revenue": {
+            "description": "Revenue of goal conversions by the affected visitors in the window,\nper currency (at most 10 goals with a revenue property and currency).",
+            "items": {
+              "$ref": "#/components/schemas/RevenueAmount"
+            },
+            "type": "array"
+          },
+          "last_seen_in_window": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mrr_at_risk": {
+            "description": "Monthly recurring revenue of those customers, per currency.",
+            "items": {
+              "$ref": "#/components/schemas/Money"
+            },
+            "type": "array"
+          },
+          "paying_customers": {
+            "description": "Distinct customers among them with an active or past-due\nsubscription, matched through the `customer_ref` trait.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "persons": {
+            "description": "Distinct identified persons (user ids) among them.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "description": "`unresolved`, `resolved` or `ignored`.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "visitors": {
+            "description": "Distinct visitors who hit it.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error_group_id",
+          "title",
+          "status",
+          "events",
+          "visitors",
+          "persons",
+          "paying_customers",
+          "mrr_at_risk",
+          "goal_revenue",
+          "first_seen_in_window",
+          "last_seen_in_window",
+          "api_path"
+        ],
+        "type": "object"
+      },
       "ErrorGroupResponse": {
         "properties": {
           "affected_users": {
@@ -34208,6 +34284,66 @@
           "unresolved_groups",
           "resolved_groups",
           "ignored_groups"
+        ],
+        "type": "object"
+      },
+      "ErrorImpactResponse": {
+        "properties": {
+          "error_groups": {
+            "description": "Paying customers first, then persons, then visitors.",
+            "items": {
+              "$ref": "#/components/schemas/ErrorGroupImpact"
+            },
+            "type": "array"
+          },
+          "events_without_visitor": {
+            "description": "Error events with no visitor (server-side errors) are left out;\nthis many were in the window.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "window_start",
+          "window_end",
+          "error_groups",
+          "events_without_visitor",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
         ],
         "type": "object"
       },
@@ -46568,7 +46704,10 @@
           "revenue_impact",
           "analytics_alerts",
           "funnel_drop_off",
-          "funnel_drop_off_latency"
+          "funnel_drop_off_latency",
+          "error_impact",
+          "error_revenue_impact",
+          "page_speed_conversion"
         ],
         "type": "string"
       },
@@ -53424,6 +53563,25 @@
         ],
         "type": "object"
       },
+      "Money": {
+        "description": "Recurring revenue in one currency, in minor units.",
+        "properties": {
+          "amount_minor": {
+            "description": "In minor units (cents).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "currency": {
+            "description": "ISO 4217 code, as the payment provider reported it; `XXX` when the\nsubscription carries none.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "currency",
+          "amount_minor"
+        ],
+        "type": "object"
+      },
       "MonitorCheckKind": {
         "description": "What a monitor checks. `Environment` is the probe of a Temps\nenvironment; the others check an explicit target.",
         "enum": [
@@ -59632,6 +59790,129 @@
           "project_id",
           "start_date",
           "end_date"
+        ],
+        "type": "object"
+      },
+      "PageSpeedConversion": {
+        "description": "Conversion of visitors whose page loaded fast, against those whose page\nloaded slowly.",
+        "properties": {
+          "difference": {
+            "description": "`slow - fast` conversion rate with its 95% interval, when both sides\nhave at least 30 visitors.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "difference_lower": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "difference_upper": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fast_conversion_rate": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fast_visitors": {
+            "description": "Visitors whose slowest LCP was at most 2,500 ms (\"good\").",
+            "format": "int64",
+            "type": "integer"
+          },
+          "lcp_p75_ms": {
+            "description": "75th percentile of each visitor's slowest LCP on the page, in ms.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pathname": {
+            "type": "string"
+          },
+          "slow_conversion_rate": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "slow_visitors": {
+            "description": "Visitors whose slowest LCP was over 2,500 ms.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "verdict": {
+            "description": "`slower_converts_less`, `no_significant_difference` or\n`not_enough_data`; `slower_converts_more` when the data says so.",
+            "type": "string"
+          },
+          "visitors": {
+            "description": "Visitors with an LCP measurement on the page.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pathname",
+          "visitors",
+          "fast_visitors",
+          "slow_visitors",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "PageSpeedResponse": {
+        "properties": {
+          "goal_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "goal_name": {
+            "type": "string"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/PageSpeedConversion"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "threshold_ms": {
+            "description": "The LCP threshold between fast and slow, in ms.",
+            "format": "double",
+            "type": "number"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "goal_id",
+          "goal_name",
+          "window_start",
+          "window_end",
+          "threshold_ms",
+          "pages"
         ],
         "type": "object"
       },
@@ -72234,6 +72515,24 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RevenueAmount": {
+        "description": "Goal revenue in one currency, in the units the goal's revenue property\nrecords (usually major units, e.g. `49.90`).",
+        "properties": {
+          "amount": {
+            "format": "double",
+            "type": "number"
+          },
+          "currency": {
+            "description": "ISO 4217 code of the goal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "currency",
+          "amount"
+        ],
         "type": "object"
       },
       "RevenueRow": {
@@ -185291,6 +185590,108 @@
         ]
       }
     },
+    "/projects/{project_id}/insights/errors": {
+      "get": {
+        "description": "Ranks the error groups seen in a window (default the last 7 days, at\nmost 90) by the paying customers they reached (active or past-due\nsubscriptions matched through the `customer_ref` trait), then the\nidentified persons, then the visitors. Each group carries the monthly\nrecurring revenue of those customers and the goal revenue of the\naffected visitors, per currency. Events with no visitor (server-side\nerrors) are counted in `events_without_visitor`. Example:\n`GET /projects/12/insights/errors?page_size=10`.",
+        "operationId": "rank_errors_by_impact",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 7 days before `end`. At most 90 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this environment's errors.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1 to 100. Default 20.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorImpactResponse"
+                }
+              }
+            },
+            "description": "Error groups, most damaging first"
+          },
+          "400": {
+            "description": "Invalid window"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Which errors hurt the most people and the most revenue?",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
     "/projects/{project_id}/insights/funnels/{funnel_id}/drop-off": {
       "get": {
         "description": "Splits the sessions that reached `step` into those that went on to the\nnext step and those that did not (the most recent 2,000 of each, in a\nwindow of at most 90 days), and compares them: the error groups they\nhit, the latency of their requests, their browsers and devices, and the\nreplays recorded meanwhile (ids only). `findings` lists the largest\ndifferences in plain sentences. Example:\n`GET /projects/12/insights/funnels/3/drop-off?step=2`.",
@@ -185504,6 +185905,104 @@
           }
         ],
         "summary": "Did a change move the project's metrics?",
+        "tags": [
+          "Insights"
+        ]
+      }
+    },
+    "/projects/{project_id}/insights/page-speed": {
+      "get": {
+        "description": "For the most visited pages with Web Vitals (default 20, at most 100),\nsplits visitors by their slowest Largest Contentful Paint on the page:\nat most 2,500 ms is fast, above is slow. Compares how many of each side\nconverted on the goal after that load, with a 95% interval once both\nsides have 30 visitors. `verdict` is `slower_converts_less`,\n`slower_converts_more`, `no_significant_difference` or\n`not_enough_data`. The goal defaults to the project's first. Example:\n`GET /projects/12/insights/page-speed?goal_id=4`.",
+        "operationId": "compare_page_speed_conversion",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The goal whose conversion is compared. Default: the project's first goal.",
+            "in": "query",
+            "name": "goal_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 30 days before `end`. At most 90 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pages to compare, the most visited first: 1 to 100. Default 20.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageSpeedResponse"
+                }
+              }
+            },
+            "description": "Conversion of fast and slow loads per page"
+          },
+          "400": {
+            "description": "Invalid window"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Goal not found in the project"
+          },
+          "422": {
+            "description": "The project defines no conversion goals; the detail says where to create one"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Do slow pages convert less?",
         "tags": [
           "Insights"
         ]

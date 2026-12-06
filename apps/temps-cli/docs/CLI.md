@@ -4542,6 +4542,8 @@ View project analytics
 - `impact` - Did a deployment, flag change, alarm or instant move visitors, conversion, bounce, errors, latency or revenue?
 - `deploy-impact` - Recent deployments, newest first, each with its impact on one metric
 - `drop-off` - Why sessions leave a funnel at a step: errors, latency, browsers and devices compared
+- `error-impact` - Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
+- `page-speed` - Whether visitors with slow page loads (LCP) convert less, per page
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -4948,6 +4950,37 @@ Why sessions leave a funnel at a step: errors, latency, browsers and devices com
 | `--start <iso>` | Window start (default 30 days before --end, at most 90 days) | - | No |
 | `--end <iso>` | Window end (default now) | - | No |
 | `--environment-id <id>` | Only this environment's events | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics error-impact`
+
+Errors ranked by the paying customers, persons and visitors they reach, with revenue at risk
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--start <iso>` | Window start (default 7 days before --end, at most 90 days) | - | No |
+| `--end <iso>` | Window end (default now) | - | No |
+| `--environment-id <id>` | Only this environment's errors | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Groups per page (default 20, at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics page-speed`
+
+Whether visitors with slow page loads (LCP) convert less, per page
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--goal-id <id>` | The goal to compare (default the project's first) | - | No |
+| `--start <iso>` | Window start (default 30 days before --end, at most 90 days) | - | No |
+| `--end <iso>` | Window end (default now) | - | No |
+| `--limit <n>` | Most visited pages to compare (default 20, at most 100) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

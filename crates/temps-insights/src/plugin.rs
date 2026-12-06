@@ -28,6 +28,7 @@ use utoipa::openapi::OpenApi;
 
 use crate::capabilities::CapabilityService;
 use crate::common::StorageProfile;
+use crate::errors::ErrorImpactService;
 use crate::funnels::DropOffService;
 use crate::handlers::{configure_routes, InsightsAppState};
 use crate::impact::{AnalyticsSeriesProvider, ImpactService, RequestTraffic};
@@ -109,6 +110,7 @@ impl TempsPlugin for InsightsPlugin {
                 context.require_service::<FunnelService>(),
                 profile,
             )));
+            context.register_service(Arc::new(ErrorImpactService::new(db.clone(), goals.clone())));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
             context.register_service(Arc::new(CapabilityService::new(db, profile)));
@@ -134,6 +136,7 @@ impl TempsPlugin for InsightsPlugin {
             capabilities: context.require_service::<CapabilityService>(),
             impact: context.require_service::<ImpactService>(),
             drop_off: context.require_service::<DropOffService>(),
+            error_impact: context.require_service::<ErrorImpactService>(),
             audit_service: context.require_service::<dyn AuditLogger>(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });

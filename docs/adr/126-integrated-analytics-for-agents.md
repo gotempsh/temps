@@ -187,6 +187,16 @@ bounded query per rule per tick, never on ingest.
   `customer_ref`), and revenue at risk (their monthly recurring revenue plus
   the goal revenue they produced in the window). Ranked by paying customers,
   then persons, then visitors. Plus, per page, LCP against conversion rate.
+  *Implemented:* the window defaults to 7 days (at most 90); "paying" means a
+  subscription `active` or `past_due`; recurring revenue is summed per
+  currency in minor units and goal revenue per goal currency for at most 10
+  revenue goals, both only for the page returned. Error events without a
+  visitor are counted separately rather than ranked. For page speed, each
+  visitor's slowest LCP on a page puts them on the fast (at most 2,500 ms)
+  or slow side, a conversion counts when it comes after that visitor's first
+  measured load, and a verdict needs 30 visitors per side. Both read
+  PostgreSQL only (error events, Web Vitals and, for goal revenue, the
+  events table PostgreSQL always holds).
 - **Incident impact.** For an alarm, an uptime incident or an explicit
   window: visitors, conversions and revenue during the window against the
   same weekday and hour of the previous four weeks.

@@ -44,6 +44,14 @@ pub enum InsightsFeature {
     /// Request latency of the sessions compared in a drop-off; needs the
     /// request logs in PostgreSQL.
     FunnelDropOffLatency,
+    /// Error groups ranked by the visitors, persons and paying customers
+    /// they reach.
+    ErrorImpact,
+    /// Recurring revenue of the paying customers an error reaches; needs a
+    /// revenue integration and the `customer_ref` trait.
+    ErrorRevenueImpact,
+    /// Conversion of fast and slow page loads; needs a goal.
+    PageSpeedConversion,
 }
 
 /// Whether one feature works for this project now.
@@ -193,6 +201,27 @@ impl CapabilityService {
         } else {
             ready(InsightsFeature::FunnelDropOffLatency)
         });
+        features.push(ready(InsightsFeature::ErrorImpact));
+        features.push(if facts.has_revenue_integration {
+            ready(InsightsFeature::ErrorRevenueImpact)
+        } else {
+            missing(
+                InsightsFeature::ErrorRevenueImpact,
+                "The project has no revenue integration, so no subscription can be matched to \
+                 the people an error reaches"
+                    .into(),
+                format!("/projects/{project_id}/revenue/integrations"),
+            )
+        });
+        features.push(if facts.has_goals {
+            ready(InsightsFeature::PageSpeedConversion)
+        } else {
+            missing(
+                InsightsFeature::PageSpeedConversion,
+                "The project defines no conversion goals".into(),
+                format!("/projects/{project_id}/analytics/goals"),
+            )
+        });
         let backend = |in_clickhouse: bool| {
             if in_clickhouse {
                 "clickhouse"
@@ -264,6 +293,19 @@ mod tests {
         let find = |feature| caps.features.iter().find(|f| f.feature == feature).unwrap();
         assert!(find(InsightsFeature::ChangeImpact).configured);
         assert!(find(InsightsFeature::AnalyticsAlerts).configured);
+        assert!(find(InsightsFeature::ErrorImpact).configured);
+        assert_eq!(
+            find(InsightsFeature::ErrorRevenueImpact)
+                .setup_path
+                .as_deref(),
+            Some("/projects/7/revenue/integrations")
+        );
+        assert_eq!(
+            find(InsightsFeature::PageSpeedConversion)
+                .setup_path
+                .as_deref(),
+            Some("/projects/7/analytics/goals")
+        );
         assert_eq!(
             find(InsightsFeature::ConversionImpact)
                 .setup_path

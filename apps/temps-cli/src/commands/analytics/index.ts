@@ -26,6 +26,7 @@ import { registerAnalyticsIdentityCommands } from './identity.js'
 import { registerAnalyticsPersonsCommands } from './persons.js'
 import { registerAnalyticsImpactCommands } from './impact.js'
 import { registerAnalyticsDropOffCommands } from './drop-off.js'
+import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -45,6 +46,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsPersonsCommands(analytics)
   registerAnalyticsImpactCommands(analytics)
   registerAnalyticsDropOffCommands(analytics)
+  registerAnalyticsErrorImpactCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -509,6 +511,10 @@ Examples:
 
   Why sessions leave a funnel at a step:
   $ temps analytics drop-off 3 -p my-site --step 2
+
+  Errors by who they reach, and whether slow pages convert less:
+  $ temps analytics error-impact -p my-site --page-size 10
+  $ temps analytics page-speed -p my-site --goal-id 3
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

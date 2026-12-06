@@ -396,6 +396,13 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // device names, latency percentiles, and replay ids only, never their
     // DOM capture.
     "explain_funnel_drop_off",
+    // Errors by impact and page speed (ADR-126 D6): per error group its id,
+    // title and status (as list_error_groups returns them), counts of
+    // visitors, persons and paying customers, and revenue totals per
+    // currency; per page its pathname, LCP percentile and conversion
+    // rates. No customer reference, user id, email or event payload.
+    "rank_errors_by_impact",
+    "compare_page_speed_conversion",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
