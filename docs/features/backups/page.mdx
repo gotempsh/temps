@@ -66,7 +66,7 @@ Both commands start the backup in the background and print its ID. If `backups s
 
 Each managed service is backed up with its engine's own tooling:
 
-- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled
+- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled. An HA cluster's backups carry their own WAL and restore to the end of a backup: clusters do not archive WAL continuously, so they have no point-in-time recovery, and re-pointing their archive source answers `409` (`CONTINUOUS_ARCHIVE_UNSUPPORTED`)
 - **MariaDB** - Physical backups when the point-in-time tools are available, database dumps otherwise
 - **Redis** - RDB snapshots
 - **MongoDB** - Archive dumps
@@ -117,6 +117,8 @@ Without `--yes` and all of the flags above, `schedules create` asks for the miss
 
 **Frequency:**
 - Any cron expression whose runs are **at least one hour apart**. A more frequent schedule is rejected with `Backup schedule must be at least 1 hour apart`.
+- The expression has six fields with **seconds first** (`0 0 2 * * *` is 02:00 UTC daily). A standard five-field expression (`0 2 * * *`) is rejected with what to send instead.
+- A schedule takes base backups; it never turns on WAL archiving, so it does not by itself make a database point-in-time recoverable.
 
 **Targets:**
 - A schedule created from the CLI backs up every managed service on the host, including services created later, plus Temps' own database. To back up only selected databases, create the schedule from the database's **Backups** card in the console.
