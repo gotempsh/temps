@@ -33,6 +33,7 @@ pub mod internal_proxy;
 pub mod internal_redirect;
 pub mod internal_routing;
 pub mod labels;
+pub mod lifecycle_fence;
 pub mod mac_worker;
 pub mod mesh_listener;
 pub mod netpol_guard;

@@ -7,7 +7,7 @@
 //! (PostgreSQL, Redis, MongoDB, S3) on any node in the cluster.
 
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -1135,12 +1135,25 @@ pub async fn service_snapshot(
     }
 }
 
+/// When the control plane issued a start or stop of a service container,
+/// in milliseconds since the Unix epoch by its own clock. Orders the
+/// container's starts and stops (see [`crate::lifecycle_fence`]); absent
+/// from an older control plane, which leaves them unordered.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LifecycleOrder {
+    pub issued_at_ms: Option<i64>,
+}
+
 /// Stop a service container.
 #[utoipa::path(
     tag = "Services",
     post,
     path = "/agent/services/{name}/stop",
-    params(("name" = String, Path, description = "Service container name")),
+    params(
+        ("name" = String, Path, description = "Service container name"),
+        LifecycleOrder
+    ),
     responses(
         (status = 200, description = "Service stopped", body = AgentResponse<String>),
         (status = 401, description = "Unauthorized"),
@@ -1151,8 +1164,16 @@ pub async fn service_snapshot(
 pub async fn stop_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
+    Query(order): Query<LifecycleOrder>,
 ) -> impl IntoResponse {
-    tracing::info!(service = %name, "Stopping service container");
+    tracing::info!(service = %name, issued_at_ms = ?order.issued_at_ms, "Stopping service container");
+    // Recorded before the stop, after any start of this container in
+    // progress here: a start issued before this stop and arriving later
+    // is refused (see `crate::lifecycle_fence`).
+    state
+        .lifecycle_fence
+        .record_stop(&name, order.issued_at_ms)
+        .await;
 
     let docker = match state.docker.as_ref() {
         Some(d) => d,
@@ -1169,7 +1190,12 @@ pub async fn stop_service(
         .stop_container(&name, None::<StopContainerOptions>)
         .await
     {
-        Ok(()) => {
+        // 304: already stopped. The control plane sends a stop even then,
+        // so that it is recorded above.
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        }) => {
             tracing::info!(service = %name, "Service container stopped");
             ok_response("stopped".to_string()).into_response()
         }
@@ -1189,10 +1215,14 @@ pub async fn stop_service(
     tag = "Services",
     post,
     path = "/agent/services/{name}/start",
-    params(("name" = String, Path, description = "Service container name")),
+    params(
+        ("name" = String, Path, description = "Service container name"),
+        LifecycleOrder
+    ),
     responses(
         (status = 200, description = "Service started", body = AgentResponse<String>),
         (status = 401, description = "Unauthorized"),
+        (status = 409, description = "A stop issued after this start already reached the node"),
         (status = 500, description = "Start failed")
     ),
     security(("bearer_auth" = []))
@@ -1200,8 +1230,9 @@ pub async fn stop_service(
 pub async fn start_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
+    Query(order): Query<LifecycleOrder>,
 ) -> impl IntoResponse {
-    tracing::info!(service = %name, "Starting service container");
+    tracing::info!(service = %name, issued_at_ms = ?order.issued_at_ms, "Starting service container");
 
     let docker = match state.docker.as_ref() {
         Some(d) => d,
@@ -1211,6 +1242,19 @@ pub async fn start_service(
                 "Docker client not available".to_string(),
             )
             .into_response();
+        }
+    };
+
+    // Held until the container has started, so a stop of it waits.
+    let _permit = match state
+        .lifecycle_fence
+        .admit_start(&name, order.issued_at_ms)
+        .await
+    {
+        Ok(permit) => permit,
+        Err(stale) => {
+            tracing::warn!(service = %name, error = %stale, "Refused a start issued before a stop");
+            return error_response(StatusCode::CONFLICT, stale.to_string()).into_response();
         }
     };
 
@@ -1306,6 +1350,7 @@ pub async fn remove_service(
     {
         Ok(()) => {
             tracing::info!(service = %name, "Service container removed");
+            state.lifecycle_fence.forget(&name);
         }
         Err(e) => {
             tracing::error!(service = %name, "Failed to remove service: {}", e);

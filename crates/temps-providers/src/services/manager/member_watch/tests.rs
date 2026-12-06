@@ -351,7 +351,7 @@ fn a_member_restart_claim_expires_before_it_can_be_taken_over() {
     let claim = |age: Duration| MemberRestartClaim {
         service_id: 7,
         refreshed_at: now.checked_sub(age).expect("the clock is past it"),
-        written_at: Utc::now(),
+        token: uuid::Uuid::new_v4(),
     };
     assert!(claim(Duration::ZERO).is_current(now));
     assert!(claim(MEMBER_RESTART_CLAIM_SELF_EXPIRY - Duration::from_secs(1)).is_current(now));
@@ -828,9 +828,9 @@ mod docker {
         );
     }
 
-    /// Set cluster `service_id` to `status`, last changed `age` ago, and
-    /// return its row. `update_many`: a model save would stamp `updated_at`
-    /// with now.
+    /// Set cluster `service_id` to `status`, last changed (and its claim
+    /// last refreshed) `age` ago, and return its row. `update_many`: a
+    /// model save would stamp `updated_at` with now.
     async fn hold_cluster(
         manager: &ExternalServiceManager,
         service_id: i32,
@@ -847,6 +847,18 @@ mod docker {
                 sea_orm::sea_query::Expr::value(Utc::now() - age),
             )
             .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        // A claim that has a heartbeat is aged by it: age that too. One
+        // without (a claim from before the column) stays without.
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(Utc::now() - age)),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .filter(external_services::Column::ClaimHeartbeatAt.is_not_null())
             .exec(manager.db.as_ref())
             .await
             .unwrap();
@@ -1049,7 +1061,6 @@ mod docker {
         first.refreshed_at = Instant::now()
             .checked_sub(MEMBER_RESTART_CLAIM_SELF_EXPIRY + Duration::from_secs(1))
             .expect("the clock is past the self-expiry");
-        first.written_at = Utc::now() - (CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1));
         let stale = hold_cluster(
             &manager,
             service_id,
@@ -1095,12 +1106,48 @@ mod docker {
         manager.stop_role_reconciler(service_id).await;
     }
 
+    /// The claim's token, heartbeat and `updated_at` on cluster `service_id`.
+    async fn claim_row(
+        manager: &ExternalServiceManager,
+        service_id: i32,
+    ) -> (
+        Option<uuid::Uuid>,
+        Option<chrono::DateTime<Utc>>,
+        chrono::DateTime<Utc>,
+    ) {
+        let service = manager.get_service(service_id).await.unwrap();
+        (
+            service.claim_token,
+            service.claim_heartbeat_at,
+            service.updated_at,
+        )
+    }
+
+    /// Hand cluster `service_id`'s claim to another holder: a fresh token
+    /// and heartbeat, as a takeover writes.
+    async fn take_claim_over(manager: &ExternalServiceManager, service_id: i32) -> uuid::Uuid {
+        let token = uuid::Uuid::new_v4();
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::ClaimToken,
+                sea_orm::sea_query::Expr::value(Some(token)),
+            )
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(Utc::now())),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        token
+    }
+
     /// CodeRabbit on #2267: a claim taken over by another member restart
     /// looks the same in the row (`restarting`), so the old holder's
-    /// refresh or release would have taken it back. The write is fenced on
-    /// the row: a takeover wrote `updated_at` at least the stale window
-    /// after the old holder's last write, which then matches nothing,
-    /// however current the old holder's own clock says it is.
+    /// refresh or release would have taken it back. Both are fenced on the
+    /// claim's own token, which a takeover replaces, however current the
+    /// old holder's own clock says it is.
     #[tokio::test]
     async fn a_member_restart_claim_taken_over_in_the_database_is_not_written_back() {
         let (manager, _test_db) = setup_test_manager_or_skip!();
@@ -1112,11 +1159,9 @@ mod docker {
             .await
             .unwrap()
             .expect("a running cluster is claimed");
-        // The last write of `first` was a stale window ago; another member
-        // restart has since taken the cluster over and wrote just now.
-        first.written_at = Utc::now() - (CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1));
+        let new_token = take_claim_over(&manager, service_id).await;
         assert!(first.is_current(Instant::now()), "by its own clock");
-        let before = manager.get_service(service_id).await.unwrap().updated_at;
+        let before = claim_row(&manager, service_id).await;
 
         assert!(!manager
             .refresh_member_restart_claim(&mut first)
@@ -1125,9 +1170,464 @@ mod docker {
         assert!(!manager.release_member_restart_claim(&first).await.unwrap());
         let service = manager.get_service(service_id).await.unwrap();
         assert_eq!(service.status, MEMBER_RESTART_CLAIM_STATUS);
+        assert_eq!(service.claim_token, Some(new_token));
         assert_eq!(
-            service.updated_at, before,
+            claim_row(&manager, service_id).await,
+            before,
             "the new holder's claim is untouched"
+        );
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// Two stopped members of a cluster `name`, each with an exited
+    /// container: the monitor (started first) and the primary.
+    async fn two_stopped_members(
+        manager: &ExternalServiceManager,
+        containers: &mut Containers,
+        name: &str,
+    ) -> (i32, String, String) {
+        let service_id = insert_cluster_at_auth_version(
+            manager,
+            name,
+            None,
+            &[("monitor", "stopped"), ("primary", "stopped")],
+        )
+        .await;
+        let monitor = format!("postgres-{name}-0");
+        let primary = format!("postgres-{name}-1");
+        exited_container(containers, &monitor).await;
+        exited_container(containers, &primary).await;
+        (service_id, monitor, primary)
+    }
+
+    /// CodeRabbit on #2267 and #2293: a Start that stalled and was taken
+    /// over kept starting members the new holder now decides about. It
+    /// confirms its claim before every member, the first included, so it
+    /// starts none.
+    #[tokio::test]
+    async fn a_taken_over_start_acts_on_no_further_member() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("takenstart");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        // Another action took the cluster over while this Start stalled.
+        let new_token = take_claim_over(&manager, service_id).await;
+
+        let error = manager
+            .drive_cluster_members(&service, &claim)
+            .await
+            .expect_err("the Start lost its claim");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimTakenOver { service_id: id, done, .. }
+                    if *id == service_id && done == "none"
+            ),
+            "{error:?}"
+        );
+        assert!(!is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
+        assert!(!manager
+            .release_cluster_claim(&claim, "running", None)
+            .await
+            .unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(new_token));
+    }
+
+    /// Greptile on #2293: a takeover found after earlier members changed
+    /// was reported with "none" done, and the claim was handled as if
+    /// nothing had changed. The error names the members already started,
+    /// no further member is started, and the new holder keeps the cluster.
+    #[tokio::test]
+    async fn a_start_taken_over_between_members_reports_what_it_did() {
+        use sea_orm::ConnectionTrait;
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("between");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        // Another action takes the cluster over as soon as the first member
+        // is recorded running.
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION take_over_cluster() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.status = 'running' THEN \
+                 UPDATE external_services SET claim_token = gen_random_uuid() \
+                 WHERE id = NEW.service_id; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER take_over_cluster AFTER UPDATE ON service_members \
+                 FOR EACH ROW EXECUTE FUNCTION take_over_cluster();",
+            )
+            .await
+            .unwrap();
+
+        let error = manager
+            .drive_claimed_cluster(service, claim)
+            .await
+            .expect_err("the Start was taken over");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimTakenOver { service_id: id, done, .. }
+                    if *id == service_id && done == &monitor
+            ),
+            "{error:?}"
+        );
+        assert!(is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting", "left to the new holder");
+        assert_ne!(service.claim_token, Some(claim.token()));
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// CodeRabbit on #2293: a refresh that failed (the database write, not
+    /// a takeover) was only logged, and the Start went on to its next
+    /// member without knowing whether it still held the cluster. It stops.
+    #[tokio::test]
+    async fn a_start_that_cannot_confirm_its_claim_stops() {
+        use sea_orm::ConnectionTrait;
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let mut containers = containers_for(&manager);
+        let name = unique("unconfirmed");
+        let (service_id, monitor, primary) =
+            two_stopped_members(&manager, &mut containers, &name).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        // This test's schema refuses every heartbeat from now on.
+        manager
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_heartbeat() RETURNS trigger AS $$ \
+                 BEGIN IF NEW.claim_heartbeat_at IS DISTINCT FROM OLD.claim_heartbeat_at THEN \
+                 RAISE EXCEPTION 'test: refusing a claim heartbeat'; \
+                 END IF; RETURN NEW; END $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_heartbeat BEFORE UPDATE ON external_services \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_heartbeat();",
+            )
+            .await
+            .unwrap();
+
+        let error = manager
+            .drive_claimed_cluster(service, claim)
+            .await
+            .expect_err("the Start cannot confirm its claim");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimUnconfirmed { service_id: id, done, reason, .. }
+                    if *id == service_id && done == "none" && reason.contains("refusing")
+            ),
+            "{error:?}"
+        );
+        assert!(!is_running(&containers, &monitor).await);
+        assert!(!is_running(&containers, &primary).await);
+        // Greptile on #2293: the claim is not released to the previous
+        // status as if nothing had changed; it is left for stale recovery.
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(claim.token()));
+    }
+
+    /// CodeRabbit on #2293: a Start taken over after its last member had its
+    /// release match nothing, yet reported success. It reports the
+    /// takeover, and the new holder's claim stays.
+    #[tokio::test]
+    async fn a_start_whose_release_finds_the_claim_gone_reports_the_takeover() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        // No members: the Start reaches its release with nothing to act on.
+        let name = unique("lastmember");
+        let service_id = insert_cluster_at_auth_version(&manager, &name, None, &[]).await;
+        hold_cluster(&manager, service_id, "stopped", chrono::Duration::zero()).await;
+        let (service, claim) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        let new_token = take_claim_over(&manager, service_id).await;
+
+        let error = manager
+            .drive_claimed_cluster(service, claim)
+            .await
+            .expect_err("the Start's release found the claim taken over");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterClaimTakenOver { service_id: id, .. }
+                    if *id == service_id
+            ),
+            "{error:?}"
+        );
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting");
+        assert_eq!(service.claim_token, Some(new_token));
+    }
+
+    /// CodeRabbit on #2293: removing a member was admitted once a claim's
+    /// heartbeat was stale, but its holder may only have stalled, with the
+    /// member in a list it read before. Admitting the removal replaces the
+    /// token, so that holder's next refresh finds the claim gone.
+    #[tokio::test]
+    async fn removing_a_member_fences_a_stale_claim() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("removefence");
+        // Three data members, so removing one keeps quorum.
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("monitor", "running"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+            ],
+        )
+        .await;
+        let (_, stalled) = manager
+            .claim_cluster(service_id, ClusterLifecycleAction::Start, false)
+            .await
+            .unwrap();
+        hold_cluster(
+            &manager,
+            service_id,
+            "starting",
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        let replica = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Role.eq("replica"))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the replica");
+
+        manager
+            .hold_member_for_removal(service_id, &replica, false)
+            .await
+            .unwrap();
+        assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "starting", "stale recovery still sees it");
+        assert_ne!(service.claim_token, Some(stalled.token()));
+    }
+
+    /// Greptile on #2293: a cluster Stop skipped a worker member whose
+    /// container already read stopped, so the worker's agent never saw that
+    /// Stop and could not refuse a start issued before it and arriving
+    /// later. The stop is always sent, with the time it was issued.
+    #[tokio::test]
+    async fn a_stop_is_sent_to_a_worker_even_when_its_container_reads_stopped() {
+        use axum::extract::{Path as AxPath, Query as AxQuery, State as AxState};
+        use axum::routing::{get, post};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<i64>)>>>;
+        #[derive(serde::Deserialize)]
+        struct Order {
+            issued_at_ms: Option<i64>,
+        }
+        async fn status(AxPath(name): AxPath<String>) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "success": true,
+                "data": {
+                    "container_name": name,
+                    "container_id": "abc123",
+                    "running": false,
+                    "health": null,
+                    "state": "exited"
+                },
+                "error": null
+            }))
+        }
+        async fn lifecycle(
+            AxState(seen): AxState<Seen>,
+            AxPath((name, verb)): AxPath<(String, String)>,
+            AxQuery(order): AxQuery<Order>,
+        ) -> axum::Json<serde_json::Value> {
+            seen.lock()
+                .unwrap()
+                .push((format!("{name}/{verb}"), order.issued_at_ms));
+            axum::Json(serde_json::json!({"success": true, "data": "stopped", "error": null}))
+        }
+
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let seen: Seen = Default::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route("/agent/services/{name}/status", get(status))
+            .route("/agent/services/{name}/{verb}", post(lifecycle))
+            .with_state(seen.clone());
+        let agent = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let node_id = 4242;
+        let mut node = crate::services::test_support::nodes_test_model(node_id);
+        node.address = format!("http://{address}");
+        node.token_encrypted = Some(
+            manager
+                .encryption_service
+                .encrypt_string("node-token")
+                .unwrap(),
+        );
+        let node: temps_entities::nodes::ActiveModel = node.into();
+        temps_entities::nodes::Entity::insert(node)
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        let name = unique("workerstop");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("primary", "running")]).await;
+        let mut member = only_member(&manager, service_id).await;
+        let mut on_worker: service_members::ActiveModel = member.clone().into();
+        on_worker.node_id = Set(Some(node_id));
+        on_worker.update(manager.db.as_ref()).await.unwrap();
+        member.node_id = Some(node_id);
+
+        let before = Utc::now().timestamp_millis();
+        let outcome = manager
+            .set_cluster_member_running(&member, ClusterLifecycleAction::Stop)
+            .await;
+        agent.abort();
+
+        assert_eq!(outcome, Ok(()));
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            matches!(
+                &seen[..],
+                [(path, Some(issued))] if path == &format!("{}/stop", member.container_name)
+                    && *issued >= before
+            ),
+            "{seen:?}"
+        );
+    }
+
+    /// CodeRabbit on #2267: the claim was fenced on `updated_at`, which a
+    /// health result also stamps. A health write that took its timestamp
+    /// before a takeover and landed after it put back an `updated_at` the
+    /// old holder's fence still accepted, so its release ended the new
+    /// holder's claim. The token is written by claims alone.
+    #[tokio::test]
+    async fn a_late_health_write_never_lets_a_taken_over_claim_release() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("latewrite");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let first = manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("a running cluster is claimed");
+        let new_token = take_claim_over(&manager, service_id).await;
+        // The delayed health write lands now, carrying a timestamp from
+        // before the takeover.
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::HealthStatus,
+                sea_orm::sea_query::Expr::value(Some("operational".to_string())),
+            )
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::minutes(20)),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+
+        assert!(!manager.release_member_restart_claim(&first).await.unwrap());
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, MEMBER_RESTART_CLAIM_STATUS);
+        assert_eq!(service.claim_token, Some(new_token));
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// CodeRabbit on #2267: an abandoned claim was aged by `updated_at`, so
+    /// a settings save on the cluster kept it from going stale. It is aged
+    /// by its own heartbeat, which only its holder writes.
+    #[tokio::test]
+    async fn a_settings_save_does_not_keep_an_abandoned_claim_alive() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("abandoned");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        manager
+            .claim_running_cluster_for_member_restart(service_id)
+            .await
+            .unwrap()
+            .expect("a running cluster is claimed");
+        // Its holder died a stale window ago.
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::ClaimHeartbeatAt,
+                sea_orm::sea_query::Expr::value(Some(
+                    Utc::now() - (CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1)),
+                )),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .exec(manager.db.as_ref())
+            .await
+            .unwrap();
+        // An operator saves a setting (the model save stamps `updated_at`).
+        external_services::ActiveModel {
+            id: Set(service_id),
+            metrics_enabled: Set(false),
+            ..Default::default()
+        }
+        .update(manager.db.as_ref())
+        .await
+        .unwrap();
+
+        let service = manager.get_service(service_id).await.unwrap();
+        assert!(Utc::now() - service.updated_at < chrono::Duration::minutes(1));
+        assert_eq!(
+            manager.recover_abandoned_cluster_claim(&service).await,
+            Some(AbandonedClaim::MemberRestart)
+        );
+        let service = manager.get_service(service_id).await.unwrap();
+        assert_eq!(service.status, "running");
+        assert_eq!(service.claim_token, None);
+        assert_eq!(service.claim_heartbeat_at, None);
+        manager.stop_role_reconciler(service_id).await;
+    }
+
+    /// A claim left by a binary older than the token column has no token
+    /// and no heartbeat: it is aged by `updated_at` and recovered as before.
+    #[tokio::test]
+    async fn a_claim_from_before_the_token_column_is_still_recovered() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("legacy");
+        let service_id =
+            insert_cluster_at_auth_version(&manager, &name, None, &[("monitor", "running")]).await;
+        let stale = hold_cluster(
+            &manager,
+            service_id,
+            MEMBER_RESTART_CLAIM_STATUS,
+            CLUSTER_CLAIM_STALE_AFTER + chrono::Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(stale.claim_token, None);
+        assert_eq!(
+            manager.recover_abandoned_cluster_claim(&stale).await,
+            Some(AbandonedClaim::MemberRestart)
+        );
+        assert_eq!(
+            manager.get_service(service_id).await.unwrap().status,
+            "running"
         );
         manager.stop_role_reconciler(service_id).await;
     }

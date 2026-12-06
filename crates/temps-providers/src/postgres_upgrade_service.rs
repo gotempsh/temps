@@ -1170,6 +1170,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 
@@ -1355,6 +1357,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)

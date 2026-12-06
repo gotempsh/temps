@@ -356,14 +356,26 @@ impl SandboxService {
 
     /// Every node with its sandbox placement state (control plane first).
     pub async fn placement_nodes(&self) -> Result<Vec<placement::PlacementNode>, SandboxError> {
+        Ok(self.placement_overview().await?.nodes)
+    }
+
+    /// Every node with its sandbox placement state (control plane first),
+    /// and whether a sandbox created without a node could be placed.
+    pub async fn placement_overview(&self) -> Result<placement::PlacementOverview, SandboxError> {
         let policy = self.placement_policy().await?;
         let workers = self.placement_workers().await?;
-        let live = placement::live_counts(self.db.as_ref()).await?;
-        let mut nodes = placement::describe(&policy, &workers, &live);
+        let creating = self.creates_in_progress.snapshot();
+        let counts = placement::sandbox_counts(self.db.as_ref(), &creating).await?;
+        let mut nodes = placement::describe(&policy, &workers, &counts);
         if let Some(control_plane) = nodes.iter_mut().find(|n| n.is_control_plane) {
             control_plane.backends = self.control_plane_backends();
         }
-        Ok(nodes)
+        let automatic_placement =
+            placement::automatic_placement(&policy, &workers, &placement::hosted_counts(&counts));
+        Ok(placement::PlacementOverview {
+            nodes,
+            automatic_placement,
+        })
     }
 
     /// What the control plane's own provider can run, with the setup step

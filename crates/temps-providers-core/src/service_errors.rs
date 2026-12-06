@@ -263,6 +263,35 @@ pub enum ExternalServiceError {
         action: &'static str,
     },
 
+    /// A Stop or Start stalled past the claim's stale window and another
+    /// action took the cluster over; this one stopped before the member it
+    /// was on and left the cluster's status to the new holder.
+    #[error(
+        "The {action} of cluster service {service_id} was taken over by another action after it \
+         stalled; it stopped acting on members and left the cluster's status to that action. \
+         Members it had already acted on: {done}"
+    )]
+    ClusterClaimTakenOver {
+        service_id: i32,
+        action: &'static str,
+        done: String,
+    },
+
+    /// A Stop or Start could not refresh its claim (the database write
+    /// failed), so it cannot tell whether another action took the cluster
+    /// over; it stopped before its next member.
+    #[error(
+        "The {action} of cluster service {service_id} stopped before its next member: it could \
+         not confirm it still holds the cluster ({reason}). Members it had already acted on: \
+         {done}"
+    )]
+    ClusterClaimUnconfirmed {
+        service_id: i32,
+        action: &'static str,
+        done: String,
+        reason: String,
+    },
+
     /// A database lock this operation needs was still held by another
     /// transaction after `timeout_secs`. The wait is bounded so a stuck
     /// holder surfaces as this error naming the service and the operation,
@@ -640,6 +669,8 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterClaimTakenOver { .. }
+        | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::HealthcheckSettingsBusy { .. }
         | E::Engine { .. } => None,

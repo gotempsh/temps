@@ -1463,10 +1463,10 @@ impl ExternalServiceManager {
     /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
     /// member restart holds it ([`cluster_claim_is_held`]), or when removing
     /// `member` would break quorum ([`member_removal_breaks_quorum`]; a
-    /// `member_lost` one is on an offline node), else record `member` as
-    /// [`MEMBER_REMOVING_STATUS`]. The member restart claims the cluster
-    /// under the same lock, so either it sees the member being removed, or
-    /// the removal sees it busy.
+    /// `member_lost` one is on an offline node), else fence any stale claim
+    /// and record `member` as [`MEMBER_REMOVING_STATUS`]. The member restart
+    /// claims the cluster under the same lock, so either it sees the member
+    /// being removed, or the removal sees it busy.
     ///
     /// pg_auto_failover needs two data members (a primary and a standby)
     /// for HA. Members already being removed do not count, and the count is
@@ -1485,7 +1485,11 @@ impl ExternalServiceManager {
                 .one(&txn)
                 .await?
                 .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
-            if cluster_claim_is_held(&service.status, service.updated_at, Utc::now()) {
+            if cluster_claim_is_held(
+                &service.status,
+                cluster_claim_refreshed_at(&service),
+                Utc::now(),
+            ) {
                 return Err(ExternalServiceError::ClusterBusy {
                     service_id,
                     action: "remove a member from",
@@ -1511,6 +1515,24 @@ impl ExternalServiceManager {
                          replica first, then remove."
                     ),
                 });
+            }
+            // A stale claim's holder may only have stalled, with this
+            // member in a list it read before. Replacing the token fences
+            // it: its next refresh, made before it acts on any member,
+            // finds the claim gone. Stale recovery still finishes or
+            // returns the claim.
+            if matches!(
+                service.status.as_str(),
+                "stopping" | "starting" | MEMBER_RESTART_CLAIM_STATUS
+            ) {
+                external_services::Entity::update_many()
+                    .col_expr(
+                        external_services::Column::ClaimToken,
+                        sea_orm::sea_query::Expr::value(Some(uuid::Uuid::new_v4())),
+                    )
+                    .filter(external_services::Column::Id.eq(service_id))
+                    .exec(&txn)
+                    .await?;
             }
             service_members::Entity::update_many()
                 .col_expr(
