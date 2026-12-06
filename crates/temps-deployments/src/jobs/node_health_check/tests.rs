@@ -472,6 +472,14 @@ struct FakeTargets {
     placements_fail: bool,
     redeployed: std::sync::Mutex<Vec<i32>>,
     retired: std::sync::Mutex<Vec<i32>>,
+    /// `restore_capacity` finds the deployment built from source, with no
+    /// recorded image: it is rebuilt.
+    source_built: bool,
+    /// `restore_capacity` finds nothing to rebuild the deployment from.
+    unrebuildable: bool,
+    /// `restore_capacity` cannot queue the redeploy.
+    restore_fails: bool,
+    restored: std::sync::Mutex<Vec<i32>>,
 }
 
 #[async_trait::async_trait]
@@ -518,6 +526,28 @@ impl FailoverTargets for FakeTargets {
     }
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError> {
         Ok(self.nodes.clone())
+    }
+    async fn restore_capacity(
+        &self,
+        _project_id: i32,
+        environment_id: i32,
+        _deployment_id: i32,
+    ) -> Result<CapacityRestore, DeploymentError> {
+        if self.restore_fails {
+            return Err(DeploymentError::QueueError("queue unavailable".to_string()));
+        }
+        if self.unrebuildable {
+            return Ok(CapacityRestore::Impossible {
+                reason: "it records no Git repository, image reference or uploaded source bundle"
+                    .to_string(),
+            });
+        }
+        self.restored.lock().expect("lock").push(environment_id);
+        Ok(if self.source_built {
+            CapacityRestore::Rebuilt
+        } else {
+            CapacityRestore::FromImage
+        })
     }
 }
 
@@ -592,6 +622,7 @@ async fn a_pinned_environment_whose_node_is_offline_is_not_redeployed() {
         FailoverSummary {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
+            restored: vec!["project 3/environment 9".to_string()],
         }
     );
 }
@@ -632,6 +663,70 @@ async fn an_environment_already_handled_this_tick_is_not_alarmed_twice() {
     let pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
     assert!(pass.blocked.is_empty());
     assert_eq!(*targets.redeployed.lock().expect("lock"), vec![8]);
+}
+
+/// The reported failure: a node with one replica of every app died, and the
+/// apps kept serving from the other nodes with one replica fewer for as
+/// long as the node stayed down. Failover re-creates the lost replica on a
+/// healthy node.
+#[tokio::test]
+async fn a_lost_replica_of_an_environment_still_serving_is_re_created_elsewhere() {
+    let targets = two_environments_on_a_dead_node();
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+
+    assert!(pass.complete);
+    assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
+    assert_eq!(*targets.restored.lock().expect("lock"), vec![9]);
+    assert_eq!(
+        pass.summary.restored,
+        vec!["project 3/environment 9".to_string()]
+    );
+    // Once per environment per pass, even if a second due node hosted it.
+    let mut handled = HashSet::from([(3, 9)]);
+    let targets = two_environments_on_a_dead_node();
+    failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
+    assert!(targets.restored.lock().expect("lock").is_empty());
+}
+
+/// A deployment with no recorded image is rebuilt to re-create its lost
+/// replicas, rather than left one replica short while the node is down.
+#[tokio::test]
+async fn a_source_built_deployment_is_rebuilt_to_re_create_its_lost_replicas() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.source_built = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(pass.complete);
+    assert_eq!(*targets.restored.lock().expect("lock"), vec![9]);
+    assert_eq!(
+        pass.summary.restored,
+        vec!["project 3/environment 9".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(
+        pass.complete,
+        "nothing to retry: there is nothing to rebuild from"
+    );
+    assert!(pass.summary.restored.is_empty());
+    assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
+}
+
+#[tokio::test]
+async fn a_failed_re_creation_is_retried_on_the_next_pass() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.restore_fails = true;
+    let mut handled = HashSet::new();
+    let pass = failover_node(2, &targets, &mut handled, chrono::Utc::now()).await;
+    assert!(
+        !pass.complete,
+        "the node stays unstamped so the next tick retries"
+    );
+    assert!(!handled.contains(&(3, 9)));
 }
 
 /// Alarm service over `mock`, and what it wrote once dropped.

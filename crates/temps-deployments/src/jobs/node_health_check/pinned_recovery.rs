@@ -198,6 +198,9 @@ pub(crate) fn blocked_recovery_alarm(
 pub(crate) struct FailoverSummary {
     pub redeployed: Vec<String>,
     pub blocked: Vec<String>,
+    /// Environments that kept serving from other nodes and whose lost
+    /// replicas are being re-created on healthy nodes from their image.
+    pub restored: Vec<String>,
 }
 
 fn listed(labels: &[String]) -> String {
@@ -230,6 +233,12 @@ pub(crate) fn failover_alarm_text(
         outcome.push(format!(
             "Redeploying to healthy nodes: {}.",
             listed(&summary.redeployed)
+        ));
+    }
+    if !summary.restored.is_empty() {
+        outcome.push(format!(
+            "Still serving from other nodes; re-creating the lost replicas on healthy nodes: {}.",
+            listed(&summary.restored)
         ));
     }
     if !summary.blocked.is_empty() {
@@ -424,6 +433,7 @@ mod tests {
         let summary = FailoverSummary {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
+            restored: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert_eq!(
@@ -459,6 +469,7 @@ mod tests {
         let summary = FailoverSummary {
             redeployed: vec!["shop/staging".to_string()],
             blocked: Vec::new(),
+            restored: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, false, &summary);
         assert_eq!(title, "Failover from node 'worker-2' is incomplete");
@@ -471,6 +482,7 @@ mod tests {
         let summary = FailoverSummary {
             redeployed: (0..13).map(|i| format!("p/e{i}")).collect(),
             blocked: Vec::new(),
+            restored: Vec::new(),
         };
         let (_, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert!(message.contains("p/e9 and 3 more."), "{message}");
