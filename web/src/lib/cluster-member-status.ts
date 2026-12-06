@@ -298,10 +298,12 @@ function outOfQuorum(
         isMemberNode(candidate.nodename, member)
       )
     : undefined
+  // The server's `monitor_row_is_healthy_writer`: primary, single or
+  // wait_primary, not `apply_settings`.
   const serving =
     entry !== undefined &&
     isFreshRow(entry) &&
-    WRITABLE_STATES.includes(entry.reported_state)
+    isWritableState(entry.reported_state)
   if (
     member.status === 'unreachable' &&
     memberOnLostNode(member, nodes) &&
@@ -476,10 +478,12 @@ export function describeClusterMember(
         registered: true,
         isPrimary: false,
         lost,
-        // Until it counts as lost, a member that last reported a writable
-        // state may still be the writer: the server refuses its removal.
-        confirmedNotPrimary:
-          lost || !WRITABLE_STATES.includes(entry.reported_state),
+        // Silence alone does not lift the primary's protection, as on the
+        // server: a member that last reported a primary state may still be
+        // the writer (cut off from the monitor only) until its node fails
+        // over (`live_state` lost, above) or the monitor names another
+        // writer (a former primary, above). The server refuses its removal.
+        confirmedNotPrimary: !isWritableState(entry.reported_state),
       }
     }
     return {

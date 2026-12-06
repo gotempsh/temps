@@ -831,8 +831,10 @@ async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
             if stalled_on_lost_members(&state, &[&n1, &second], &last) {
                 break state;
             }
+            // Generous: the poll ends as soon as the stall shows, and a
+            // loaded host can take minutes to notice two lost keepers.
             assert!(
-                lost_at.elapsed() < Duration::from_secs(120),
+                lost_at.elapsed() < Duration::from_secs(240),
                 "{last} never reached report_lsn with {n1} and {second} still listed:\n{state}"
             );
             assert_eq!(

@@ -1481,8 +1481,9 @@ fn a_member_out_of_quorum_never_counts() {
         2,
         healthy.member_out_of_quorum
     ));
-    // Were 4 still protecting, it would count.
-    assert_eq!(protecting_data_members(&members, 3, &quorum(&[], false)), 3);
+    // Marked lost, 4 never counts for another's removal, even when the
+    // read before the lock did not count it out.
+    assert_eq!(protecting_data_members(&members, 3, &quorum(&[], false)), 2);
 
     // Removing the lost member 4 itself: it counts, and protects nothing,
     // so it may go while two members are left.
@@ -1511,6 +1512,25 @@ fn a_member_out_of_quorum_never_counts() {
     assert!(member_removal_breaks_quorum(2, read.member_out_of_quorum));
     // With the monitor unreadable, it would count.
     assert_eq!(protecting_data_members(&later, 3, &quorum(&[4], false)), 3);
+
+    // CodeRabbit on #2306: writer 2 and standbys 3 and 7. Removing 3 read 7
+    // as protecting; 7's node then failed over (marked lost, perhaps swept
+    // already) before the lock. Under the lock it no longer counts.
+    let mut swept = vec![
+        member(1, "monitor", "running"),
+        member(2, "replica", "running"),
+        member(3, "replica", "running"),
+        member(7, "replica", MEMBER_STATUS_UNREACHABLE),
+    ];
+    let read = RemovalQuorum {
+        protecting: Some([2, 3, 7].into_iter().collect()),
+        ..quorum(&[], false)
+    };
+    assert_eq!(protecting_data_members(&swept, 3, &read), 2);
+    assert!(member_removal_breaks_quorum(2, false));
+    // Back to running (its node returned): it counts again.
+    swept[3].status = "running".to_string();
+    assert_eq!(protecting_data_members(&swept, 3, &read), 3);
 }
 
 /// A member registered under the legacy `node-N` name is dropped under it
@@ -1697,8 +1717,11 @@ fn a_removal_keeps_the_member_while_the_monitor_still_lists_it() {
     let failed = Err(ExternalServiceError::InternalError {
         reason: "drop node timed out".to_string(),
     });
-    assert!(removal_left_registered(&failed, true).is_some_and(|r| r.contains("timed out")));
-    // Monitor down from the start: cleanup stays best-effort.
-    assert_eq!(removal_left_registered(&failed, false), None);
-    assert_eq!(removal_left_registered(&Ok(()), true), None);
+    assert!(removal_left_registered(&failed, true, false).is_some_and(|r| r.contains("timed out")));
+    // A first removal with the monitor down from the start: best-effort.
+    assert_eq!(removal_left_registered(&failed, false, false), None);
+    // CodeRabbit on #2306: a retry of a removal that already stopped keeps
+    // the row while the monitor is down, rather than end untracked.
+    assert!(removal_left_registered(&failed, false, true).is_some());
+    assert_eq!(removal_left_registered(&Ok(()), true, true), None);
 }

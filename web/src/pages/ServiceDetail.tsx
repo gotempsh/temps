@@ -13,6 +13,7 @@ import {
   describeClusterMember,
   memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
+import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -25,11 +26,9 @@ import {
   getRestoredDatabasesQueryKey,
   getServiceOptions,
   getServiceClusterDnsQueryKey,
-  getServiceQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
   listServiceProjectsOptions,
-  listServiceProjectsQueryKey,
   startServiceMutation,
   stopServiceMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -857,16 +856,11 @@ export function ServiceDetail() {
         actions={
           <>
             <RefreshButton
-              queryKeys={[
-                getServiceQueryKey({ path: { id: service.service.id } }),
-                listServiceProjectsQueryKey({
-                  path: { id: service.service.id },
-                }),
-                ['pg-upgrades', id],
-                externalServiceBackupsQueryKey(service.service.id),
-                // The header badge and the health strip.
-                ['service-health', service.service.id],
-              ]}
+              queryKeys={serviceRefreshQueryKeys(
+                service.service.id,
+                id,
+                externalServiceBackupsQueryKey(service.service.id)
+              )}
             />
             {/*
               Linked projects: collapsed into a header chip so the body of the

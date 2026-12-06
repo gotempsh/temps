@@ -278,9 +278,10 @@ test('a stale primary with no replacement is unreachable, not the primary', () =
   expect(view.role.label).toBe('unknown role')
   expect(view.role.title).toContain('last reported primary')
   expect(view.isPrimary).toBe(false)
-  // Silent and failing for ten minutes: lost, as the server counts it.
+  // Silent and failing for ten minutes: lost, as the server counts it, yet
+  // still protected as the primary until replaced or its node fails over.
   expect(view.lost).toBe(true)
-  expect(view.confirmedNotPrimary).toBe(true)
+  expect(view.confirmedNotPrimary).toBe(false)
   expect(clusterHasNoWritablePrimary(health)).toBe(true)
 })
 
@@ -835,4 +836,55 @@ test('a member reported lost never counts as the writer', () => {
       clusterHasNoWritablePrimary(health, [dataNode(1), dataNode(2)])
     ).toBe(false)
   }
+})
+
+// CodeRabbit on #2306: silence alone does not lift the primary's
+// protection, as on the server. A primary the monitor has not heard from
+// for a minute is not offered Remove or Promote until the monitor names
+// another writer or its node fails over.
+test('a silent primary stays protected until replaced or its node fails over', () => {
+  const silent = nodeHealth('postgres-orders-1', {
+    reported_state: 'primary',
+    health: 0,
+    seconds_since_report: 90,
+  })
+  const alone = describeClusterMember(dataNode(1), {
+    report: report([silent, nodeHealth('postgres-orders-2')]),
+  })
+  expect(alone.lost).toBe(true)
+  expect(alone.confirmedNotPrimary).toBe(false)
+  const replaced = describeClusterMember(dataNode(1), {
+    report: report([
+      silent,
+      nodeHealth('postgres-orders-2', { reported_state: 'wait_primary' }),
+    ]),
+  })
+  expect(replaced.confirmedNotPrimary).toBe(true)
+  const failedOver = describeClusterMember(
+    { ...dataNode(1), live_state: 'lost' },
+    { report: report([silent, nodeHealth('postgres-orders-2')]) }
+  )
+  expect(failedOver.confirmedNotPrimary).toBe(true)
+})
+
+// CodeRabbit on #2306: the quorum's "still serving" check is the server's
+// writer predicate, without apply_settings.
+test('a failed-over member applying settings is not counted as serving', () => {
+  const nodes = [
+    { id: 4, status: 'offline' },
+    { id: 5, status: 'active' },
+  ]
+  const marked = onNode(1, 4, 'unreachable')
+  const trio = [marked, onNode(2, 5), onNode(3, 5)]
+  const health = {
+    report: report([
+      nodeHealth('postgres-orders-1', {
+        reported_state: 'apply_settings',
+        seconds_since_report: 2,
+      }),
+      nodeHealth('postgres-orders-2', { reported_state: 'primary' }),
+      nodeHealth('postgres-orders-3'),
+    ]),
+  }
+  expect(memberRemovalBreaksQuorum(trio[2], trio, nodes, health)).toBe(true)
 })

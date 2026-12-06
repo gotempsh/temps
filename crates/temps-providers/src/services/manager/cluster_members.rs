@@ -1825,6 +1825,13 @@ impl ExternalServiceManager {
             .await;
 
         // 2. Stop and remove the container, noting whether it is known gone.
+        //    Its node is read again: a graceful drop may have waited a
+        //    while, and a node back meanwhile has its container removed
+        //    rather than recorded as orphaned.
+        let lost_node = match (&lost_node, member.node_id) {
+            (Some(_), Some(_)) => self.member_node_state(&member).await?.0,
+            _ => lost_node,
+        };
         let (removal, container_gone) = self
             .remove_member_container(service_id, &member, lost_node)
             .await;
@@ -1834,9 +1841,18 @@ impl ExternalServiceManager {
         // it any more, so it is forced. With the container possibly still
         // running, the registration stays rather than the monitor forgetting
         // a member that may still serve.
+        // The drop and the container removal may have taken a while: whether
+        // the member is still lost is read again, not taken from before them.
+        let lost_now = match (&drop_result, container_gone, standing.lost) {
+            (Err(_), false, true) => self
+                .member_standing(&service, &member)
+                .await
+                .is_ok_and(|now| now.lost),
+            _ => standing.lost,
+        };
         let final_drop = match drop_result {
             Ok(()) => Ok(()),
-            Err(e) if !may_force_drop_after_failed_drop(container_gone, standing.lost) => {
+            Err(e) if !may_force_drop_after_failed_drop(container_gone, lost_now) => {
                 warn!(
                     service_id,
                     member_id,
@@ -1869,7 +1885,11 @@ impl ExternalServiceManager {
         // it would leave a registration Temps no longer tracks, which the
         // other members may wait on in a failover. With the monitor down
         // from the start, cleanup stays best-effort.
-        if let Some(reason) = removal_left_registered(&final_drop, health.monitor_error.is_none()) {
+        if let Some(reason) = removal_left_registered(
+            &final_drop,
+            health.monitor_error.is_none(),
+            member.status == MEMBER_REMOVING_STATUS,
+        ) {
             warn!(
                 service_id,
                 member_id,
@@ -2381,14 +2401,18 @@ fn local_container_gone<T>(removal: &Result<T, bollard::errors::Error>) -> bool 
 
 /// Why a removal must stop and keep the member's row: its last monitor
 /// drop failed while the monitor answered the removal's health read, so the
-/// monitor still lists it. `None` once it is dropped (or absent), or when
-/// the monitor could not be read at all.
+/// monitor still lists it, or this retries a removal that already stopped
+/// for that reason (`retried`: the row was `removing`), which must not end
+/// untracked just because the monitor is down now. `None` once it is
+/// dropped (or absent), and for a first removal with the monitor unreadable
+/// from the start, which stays best-effort.
 pub(super) fn removal_left_registered(
     final_drop: &Result<(), ExternalServiceError>,
     monitor_readable: bool,
+    retried: bool,
 ) -> Option<String> {
     match final_drop {
-        Err(error) if monitor_readable => Some(error.to_string()),
+        Err(error) if monitor_readable || retried => Some(error.to_string()),
         _ => None,
     }
 }
@@ -2570,12 +2594,25 @@ pub(super) fn protecting_data_members(
             !is_role_monitor(&m.role)
                 && (m.id == member_id
                     || (m.status != MEMBER_REMOVING_STATUS
+                        && !lost_since_the_read(m, quorum)
                         && match &quorum.protecting {
                             Some(protecting) => protecting.contains(&m.id),
                             None => !quorum.not_protecting.contains(&m.id),
                         }))
         })
         .count()
+}
+
+/// Whether peer `m`, as read under the removal's lock, has been marked lost
+/// since the monitor read: the node failover marked it, and the sweep may
+/// already have dropped it from the monitor. Its row protects nothing then.
+/// The confirmed replacement is exempt: the monitor heard it writing in
+/// that same read, and the mark only lags a returning node.
+fn lost_since_the_read(m: &service_members::Model, quorum: &RemovalQuorum<'_>) -> bool {
+    m.status == MEMBER_STATUS_UNREACHABLE
+        && !quorum
+            .lost_replacement
+            .is_some_and(|primary| monitor_names(m).iter().any(|name| name == primary))
 }
 
 /// Every name the pg_auto_failover monitor may know `member` by: its

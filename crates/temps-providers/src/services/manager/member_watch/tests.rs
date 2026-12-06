@@ -1074,10 +1074,24 @@ mod docker {
         .await;
         let lost = member_at(&manager, service_id, 1).await;
         let promoted = member_at(&manager, service_id, 2).await;
-        manager
+        // CodeRabbit on #2306: the member marked lost protects nothing, so
+        // of these three only two count, and neither may go.
+        let refused = manager
             .hold_member_for_removal(service_id, &promoted, &RemovalQuorum::replaced_by(None))
-            .await
-            .expect("one of three data members may go");
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                    if reason.contains("2 data member(s) that still protect it")
+            ),
+            "a member marked lost does not count for another's removal: {refused:?}"
+        );
+        // A removal of the promoted member already under way (admitted
+        // before the other was lost).
+        let mut removing: service_members::ActiveModel = promoted.clone().into();
+        removing.status = Set(MEMBER_REMOVING_STATUS.to_string());
+        removing.update(manager.db.as_ref()).await.unwrap();
 
         for (replacement, why) in [
             (promoted.container_name.as_str(), "is itself being removed"),

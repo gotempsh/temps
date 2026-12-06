@@ -210,6 +210,107 @@ pub(crate) fn still_selected(
         .collect()
 }
 
+/// `lost` if it is still to be dropped given its row `current`, the nodes
+/// that failed over and the monitor's rows, all read again: the same row,
+/// still marked, its node still failed over, and still listed and not
+/// healthy (see [`members_to_drop`]). The monitor name is taken fresh.
+pub(crate) fn rechecked(
+    lost: LostClusterMember,
+    current: &service_members::Model,
+    failed_over: &HashSet<i32>,
+    monitor: &[ClusterMemberHealth],
+) -> Option<LostClusterMember> {
+    let current = std::slice::from_ref(current);
+    let lost = still_selected(vec![lost], current).pop()?;
+    members_to_drop(current, failed_over, monitor)
+        .into_iter()
+        .find(|fresh| fresh.member_id == lost.member_id && fresh.node_id == lost.node_id)
+}
+
+/// Force-drop each of `selected` within the sweep's `deadline`, checking
+/// it again with `recheck` right before its own drop: one that recovered
+/// while an earlier drop ran is skipped. What there is no time left for,
+/// or that cannot be checked, is recorded as failed, beside the failures
+/// already recorded, and retried on the next health check.
+pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
+    sweep: &mut LostMemberSweep,
+    service_id: i32,
+    selected: Vec<LostClusterMember>,
+    deadline: tokio::time::Instant,
+    budget: std::time::Duration,
+    mut recheck: R,
+    mut drop: D,
+) where
+    R: FnMut(LostClusterMember) -> RF,
+    RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
+    D: FnMut(String) -> DF,
+    DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
+{
+    let out_of_time = || {
+        format!(
+            "not attempted: the sweep's {}s budget ran out",
+            budget.as_secs()
+        )
+    };
+    for lost in selected {
+        let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
+            sweep.failed.push((lost, out_of_time()));
+            continue;
+        };
+        let checked = match tokio::time::timeout(attempt, recheck(lost.clone())).await {
+            Ok(checked) => checked,
+            Err(_) => Err(out_of_time()),
+        };
+        let lost = match checked {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => {
+                info!(
+                    service_id,
+                    member_id = lost.member_id,
+                    member = %lost.container_name,
+                    "A cluster member selected as lost recovered or changed before its drop; \
+                     leaving it registered"
+                );
+                continue;
+            }
+            Err(reason) => {
+                sweep.failed.push((lost, reason));
+                continue;
+            }
+        };
+        let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
+            sweep.failed.push((lost, out_of_time()));
+            continue;
+        };
+        match bounded_drop(attempt, drop(lost.monitor_name.clone())).await {
+            Ok(()) => {
+                warn!(
+                    service_id,
+                    member_id = lost.member_id,
+                    node_id = lost.node_id,
+                    member = %lost.container_name,
+                    "Dropped a cluster member lost with its node from the pg_auto_failover \
+                     monitor, so the remaining members can elect a primary; remove it and \
+                     add a replica on another node to restore the cluster's redundancy"
+                );
+                sweep.dropped.push(lost);
+            }
+            Err(error) => {
+                warn!(
+                    service_id,
+                    member_id = lost.member_id,
+                    node_id = lost.node_id,
+                    member = %lost.container_name,
+                    error = %error,
+                    "Could not drop a cluster member lost with its node from the monitor; \
+                     retrying on the next health check"
+                );
+                sweep.failed.push((lost, error));
+            }
+        }
+    }
+}
+
 /// What one sweep of a cluster's lost members did.
 #[derive(Debug, Default)]
 pub struct LostMemberSweep {
@@ -341,6 +442,34 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// `lost` as it stands now, read again right before its drop: `None`
+    /// once it recovered (unmarked, its node back, healthy to the monitor)
+    /// or its row changed or went; the reason when it cannot be told.
+    async fn recheck_lost_member(
+        &self,
+        service: &external_services::Model,
+        lost: LostClusterMember,
+    ) -> Result<Option<LostClusterMember>, String> {
+        let Some(current) = service_members::Entity::find_by_id(lost.member_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(|e| format!("could not re-read the member before its drop: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let failed_over = self
+            .failed_over_nodes(current.node_id)
+            .await
+            .map_err(|e| format!("could not re-read the member's node before its drop: {e}"))?;
+        let health = self.cluster_health(service).await;
+        if let Some(error) = health.monitor_error {
+            return Err(format!(
+                "the monitor could not be read again before the drop: {error}"
+            ));
+        }
+        Ok(rechecked(lost, &current, &failed_over, &health.members))
+    }
+
     /// Drop from the monitor, with `--force`, every data member of running
     /// cluster `service` marked lost with a node that is still lost and that
     /// the monitor still lists, so the remaining members can elect a
@@ -387,63 +516,23 @@ impl ExternalServiceManager {
         if selected.is_empty() {
             return Ok(sweep);
         }
-        // A node that came back while the monitor was read is not dropped,
-        // nor a member removed meanwhile: its name may already be reused.
-        let current = service_members::Entity::find()
-            .filter(service_members::Column::Id.is_in(selected.iter().map(|m| m.member_id)))
-            .all(self.db.as_ref())
-            .await?;
-        let still_lost = self.lost_node_ids(current.iter()).await?;
-        let selected: Vec<LostClusterMember> = still_selected(selected, &current)
-            .into_iter()
-            .filter(|lost| still_lost.contains(&lost.node_id))
-            .collect();
-        for lost in selected {
-            // Whatever this sweep has no time left for is reported as not
-            // attempted, beside the failures already recorded, and retried
-            // on the next check.
-            let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
-                sweep.failed.push((
-                    lost,
-                    format!(
-                        "not attempted: the sweep's {}s budget ran out",
-                        budget.as_secs()
-                    ),
-                ));
-                continue;
-            };
-            match bounded_drop(
-                attempt,
-                self.drop_node_from_monitor(service.id, &lost.monitor_name, MonitorDrop::Force),
-            )
-            .await
-            {
-                Ok(()) => {
-                    warn!(
-                        service_id = service.id,
-                        member_id = lost.member_id,
-                        node_id = lost.node_id,
-                        member = %lost.container_name,
-                        "Dropped a cluster member lost with its node from the pg_auto_failover \
-                         monitor, so the remaining members can elect a primary; remove it and \
-                         add a replica on another node to restore the cluster's redundancy"
-                    );
-                    sweep.dropped.push(lost);
-                }
-                Err(error) => {
-                    warn!(
-                        service_id = service.id,
-                        member_id = lost.member_id,
-                        node_id = lost.node_id,
-                        member = %lost.container_name,
-                        error = %error,
-                        "Could not drop a cluster member lost with its node from the monitor; \
-                         retrying on the next health check"
-                    );
-                    sweep.failed.push((lost, error));
-                }
-            }
-        }
+        // Each member is checked again right before its own drop: an
+        // earlier drop may take up to 30s, and a member that recovered or
+        // was removed (its name perhaps reused) meanwhile is left alone.
+        let service_id = service.id;
+        drop_each_rechecked(
+            &mut sweep,
+            service_id,
+            selected,
+            deadline,
+            budget,
+            move |lost| async move { self.recheck_lost_member(service, lost).await },
+            move |name| async move {
+                self.drop_node_from_monitor(service_id, &name, MonitorDrop::Force)
+                    .await
+            },
+        )
+        .await;
         if !sweep.dropped.is_empty() {
             info!(
                 service_id = service.id,
@@ -605,6 +694,108 @@ mod tests {
                 in_quorum: true
             }
         );
+    }
+
+    fn lost(ordinal: i32) -> LostClusterMember {
+        let member = marked_on_node(ordinal, 11);
+        LostClusterMember {
+            member_id: member.id,
+            container_name: member.container_name.clone(),
+            node_id: 11,
+            monitor_name: member.container_name,
+        }
+    }
+
+    /// Greptile on #2306: what is checked right before a drop is the
+    /// member as it stands then. Unmarked, its node back, healthy to the
+    /// monitor, or no longer listed: not dropped.
+    #[test]
+    fn a_member_is_dropped_only_if_it_is_still_lost_right_before() {
+        let failed_over = HashSet::from([11]);
+        let silent = vec![row("postgres-ha-1", 0, 300)];
+        assert_eq!(
+            rechecked(lost(1), &marked_on_node(1, 11), &failed_over, &silent),
+            Some(lost(1))
+        );
+        assert_eq!(
+            rechecked(lost(1), &on_node(1, 11), &failed_over, &silent),
+            None,
+            "its node's heartbeat cleared the mark"
+        );
+        assert_eq!(
+            rechecked(lost(1), &marked_on_node(1, 11), &HashSet::new(), &silent),
+            None,
+            "its node is back"
+        );
+        assert_eq!(
+            rechecked(
+                lost(1),
+                &marked_on_node(1, 11),
+                &failed_over,
+                &[row("postgres-ha-1", 1, 0)]
+            ),
+            None,
+            "the monitor hears it again"
+        );
+        assert_eq!(
+            rechecked(lost(1), &marked_on_node(1, 11), &failed_over, &[]),
+            None,
+            "no longer listed"
+        );
+    }
+
+    /// Greptile on #2306: a member that recovers while an earlier member's
+    /// drop runs is not force-dropped on the strength of the first check.
+    #[tokio::test]
+    async fn a_member_that_recovers_during_an_earlier_drop_is_left_alone() {
+        use std::sync::{Arc, Mutex};
+        let recovered: Arc<Mutex<HashSet<i32>>> = Arc::default();
+        let dropped_names: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (first, second) = (lost(1), lost(2));
+        let second_id = second.member_id;
+        let mut sweep = LostMemberSweep::default();
+        drop_each_rechecked(
+            &mut sweep,
+            31,
+            vec![first.clone(), second],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(90),
+            |lost| {
+                let recovered = recovered.clone();
+                async move {
+                    let back = recovered.lock().unwrap().contains(&lost.member_id);
+                    Ok((!back).then_some(lost))
+                }
+            },
+            |name| {
+                let (recovered, dropped_names) = (recovered.clone(), dropped_names.clone());
+                async move {
+                    // The second member's node comes back while this runs.
+                    recovered.lock().unwrap().insert(second_id);
+                    dropped_names.lock().unwrap().push(name);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(sweep.dropped, vec![first.clone()]);
+        assert!(sweep.failed.is_empty(), "{:?}", sweep.failed);
+        assert_eq!(*dropped_names.lock().unwrap(), vec![first.monitor_name]);
+
+        // A member that cannot be checked again is reported, not dropped.
+        let mut sweep = LostMemberSweep::default();
+        drop_each_rechecked(
+            &mut sweep,
+            31,
+            vec![lost(3)],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(90),
+            |_| async { Err("the monitor could not be read again".to_string()) },
+            |_| async { Ok(()) },
+        )
+        .await;
+        assert!(sweep.dropped.is_empty());
+        assert_eq!(sweep.failed.len(), 1);
     }
 
     /// CodeRabbit on #2306: a sweep never outlives its budget, and what it
