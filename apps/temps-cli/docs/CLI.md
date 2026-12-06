@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-05
+> Generated on: 2026-12-06
 
 ## Installation
 
@@ -4537,6 +4537,8 @@ View project analytics
 - `keys` - Manage analytics ingest keys (pa_...) for apps Temps does not deploy
 - `conversions` (`goals`) - Conversion goals: events or pages that count as success
 - `identity` - Whether visitors are recognised by a stored id or tracked cookieless, and who may identify them
+- `persons` - Find a person and read their profile and history across visitors
+- `capabilities` - Which analytics answers this project can give now, and what to set up for the rest
 - `overview` (`o`) - Show analytics dashboard overview
 - `top` - Show breakdown by dimension: pages, referrers, browsers, os, devices, countries, regions, cities, channels, events, languages, utm_source, utm_medium, utm_campaign
 - `outbound` - Show the outbound links visitors clicked (outbound_click events)
@@ -4775,6 +4777,124 @@ Switch between persistent and cookieless tracking, or accept/refuse browser iden
 | `--mode <mode>` | One of persistent, cookieless | - | No |
 | `--browser-identify <accept\|refuse>` | Whether identify() from the browser is applied; refuse leaves identify to the app's backend | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics persons`
+
+Find a person and read their profile and history across visitors
+
+**Subcommands:**
+
+- `search` - Find persons by user id, email, name, plan or customer reference
+- `show` - Show a person: traits, devices and how they first arrived
+- `timeline` - What a person did, newest first: pages, events, conversions, errors, emails, payments
+- `unlink` - Undo a wrong identify: the visitor stops belonging to the person it was identified as
+- `delete` - Delete a person: every visitor of a user id, or one anonymous visitor, in the background
+- `deletions` - List person deletion jobs, newest first
+- `deletion` - Show one person deletion job: status and what it removed
+
+#### `analytics persons search <query>`
+
+Find persons by user id, email, name, plan or customer reference
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--field <field>` | One of any, user_id, email, name, plan, customer_ref (default any) | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Results per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons show`
+
+Show a person: traits, devices and how they first arrived
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--user-id <id>` | The app's user id | - | No |
+| `--visitor-id <id>` | A visitor id, for a person who never identified | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons timeline`
+
+What a person did, newest first: pages, events, conversions, errors, emails, payments
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--user-id <id>` | The app's user id | - | No |
+| `--visitor-id <id>` | A visitor id, for a person who never identified | - | No |
+| `--start <iso>` | Window start (default 90 days before --end) | - | No |
+| `--end <iso>` | Window end (default now) | - | No |
+| `--cursor <cursor>` | Continue from a previous page | - | No |
+| `--limit <n>` | Entries per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons unlink <visitor-id>`
+
+Undo a wrong identify: the visitor stops belonging to the person it was identified as
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons delete`
+
+Delete a person: every visitor of a user id, or one anonymous visitor, in the background
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--user-id <id>` | The app's user id | - | No |
+| `--visitor-id <id>` | One anonymous visitor | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons deletions`
+
+List person deletion jobs, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--page <n>` | Page, from 1 | - | No |
+| `--page-size <n>` | Results per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics persons deletion <deletion-id>`
+
+Show one person deletion job: status and what it removed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `analytics capabilities`
+
+Which analytics answers this project can give now, and what to set up for the rest
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `analytics overview` (alias: `o`)

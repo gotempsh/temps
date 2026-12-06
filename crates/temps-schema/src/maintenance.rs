@@ -40,6 +40,10 @@ struct ReferenceIndex {
     /// Index only rows where the column is set. Most rows of the high-volume
     /// tables carry no address, so a partial index costs them nothing.
     partial: bool,
+    /// The partial index's condition, when it is not `column IS NOT NULL`
+    /// (an expression index over one key of a JSON column). Only read when
+    /// `partial` is set.
+    predicate: Option<&'static str>,
     /// TimescaleDB does not support `CREATE INDEX CONCURRENTLY` on a
     /// hypertable; it builds one chunk per transaction instead, so a write is
     /// only ever blocked behind a single chunk's build. Must match the
@@ -55,6 +59,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "last_seen",
         key: None,
         partial: false,
+        predicate: None,
         hypertable: false,
     },
     ReferenceIndex {
@@ -63,6 +68,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_geolocation_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: true,
     },
     ReferenceIndex {
@@ -71,6 +77,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_geolocation_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: true,
     },
     ReferenceIndex {
@@ -79,6 +86,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
     },
     ReferenceIndex {
@@ -87,6 +95,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
     },
     ReferenceIndex {
@@ -95,6 +104,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
     },
     // Not an IP reference: the deleted-project image cleanup and the nightly
@@ -107,6 +117,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "image_name",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
     },
     // Not an IP reference either: the visitors list filters by the user id
@@ -119,6 +130,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "user_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
     },
     // Not an IP reference either: records the platform observes about a
@@ -133,14 +145,41 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "workload_id",
         key: Some("workload_kind, workload_id, timestamp DESC"),
         partial: true,
+        predicate: None,
         hypertable: true,
+    },
+    // Not an IP reference either: person search finds visitors by the email
+    // trait `identify` sets (ADR-126 D3), case-insensitively, within one
+    // project. Only visitors that carry an email are indexed.
+    ReferenceIndex {
+        name: "idx_visitor_project_email",
+        table: "visitor",
+        column: "custom_data",
+        key: Some("project_id, lower(custom_data ->> 'email')"),
+        partial: true,
+        predicate: Some("(custom_data ->> 'email') IS NOT NULL"),
+        hypertable: false,
+    },
+    // Revenue joins a person through the `customer_ref` trait, the payment
+    // provider's customer id (ADR-126 D3).
+    ReferenceIndex {
+        name: "idx_visitor_project_customer_ref",
+        table: "visitor",
+        column: "custom_data",
+        key: Some("project_id, (custom_data ->> 'customer_ref')"),
+        partial: true,
+        predicate: Some("(custom_data ->> 'customer_ref') IS NOT NULL"),
+        hypertable: false,
     },
 ];
 
 impl ReferenceIndex {
     fn create_sql(&self) -> String {
         let predicate = if self.partial {
-            format!(" WHERE {} IS NOT NULL", self.column)
+            match self.predicate {
+                Some(predicate) => format!(" WHERE {predicate}"),
+                None => format!(" WHERE {} IS NOT NULL", self.column),
+            }
         } else {
             String::new()
         };
@@ -1615,10 +1654,37 @@ mod tests {
     }
 
     #[test]
+    fn visitors_are_indexed_by_email_and_customer_ref_for_person_search() {
+        let sql = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .find(|index| index.name == name)
+                .map(ReferenceIndex::create_sql)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            sql("idx_visitor_project_email"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_visitor_project_email ON visitor \
+             (project_id, lower(custom_data ->> 'email')) \
+             WHERE (custom_data ->> 'email') IS NOT NULL"
+        );
+        assert_eq!(
+            sql("idx_visitor_project_customer_ref"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_visitor_project_customer_ref ON visitor \
+             (project_id, (custom_data ->> 'customer_ref')) \
+             WHERE (custom_data ->> 'customer_ref') IS NOT NULL"
+        );
+    }
+
+    #[test]
     fn reference_indexes_are_partial_except_last_seen_and_names_are_unique() {
         for index in REFERENCE_INDEXES {
             let sql = index.create_sql();
-            let partial = sql.contains(&format!("WHERE {} IS NOT NULL", index.column));
+            let condition = match index.predicate {
+                Some(predicate) => format!("WHERE {predicate}"),
+                None => format!("WHERE {} IS NOT NULL", index.column),
+            };
+            let partial = sql.contains(&condition);
             assert_eq!(partial, index.column != "last_seen", "{sql}");
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");
         }

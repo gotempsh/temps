@@ -7,6 +7,7 @@ export const previewPermissions = {
   "admin": [
     "analytics:read",
     "analytics:write",
+    "analytics_persons:delete",
     "api_keys:create",
     "api_keys:delete",
     "api_keys:read",

@@ -1347,6 +1347,10 @@ mod tests {
             // Reachability (ADR 064) reads and changes how one project's
             // environment reaches visitors.
             "temps-ingress",
+            // Persons, their timelines and their deletion (ADR-126) are one
+            // project's visitor data: every handler narrows AnalyticsRead,
+            // AnalyticsWrite or AnalyticsPersonsDelete to that project.
+            "temps-insights",
             // Internal access grants (ADR 101) are a project's own setting:
             // listing them narrows ProjectsRead, and granting or revoking
             // narrows ProjectsWrite, to the project being called.

@@ -442,7 +442,7 @@ impl AnalyticsGoalService {
 
     /// Every goal of the project, oldest first; bounded by
     /// [`MAX_GOALS_PER_PROJECT`].
-    async fn all(&self, project_id: i32) -> Result<Vec<AnalyticsGoal>, AnalyticsGoalError> {
+    pub async fn all(&self, project_id: i32) -> Result<Vec<AnalyticsGoal>, AnalyticsGoalError> {
         analytics_goals::Entity::find()
             .filter(analytics_goals::Column::ProjectId.eq(project_id))
             .order_by_asc(analytics_goals::Column::CreatedAt)

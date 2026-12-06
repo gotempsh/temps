@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the insights API can answer for one project, and why not when it
+//! cannot (ADR-126 D1).
+//!
+//! An agent calls this first, so "not set up yet" (no goals, no revenue
+//! integration, cookieless tracking) and "not supported on this storage
+//! backend" are told apart from "does not exist" without inferring it from a
+//! 404 or a 500.
+
+use std::sync::Arc;
+
+use sea_orm::{DatabaseConnection, FromQueryResult};
+use serde::Serialize;
+use utoipa::ToSchema;
+
+use crate::common::{statement, Binds, StorageProfile};
+use crate::error::InsightsError;
+
+/// One insight the API can compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InsightsFeature {
+    /// Search persons, read a profile and a timeline, unlink a visitor.
+    Persons,
+    /// Conversions in a person's timeline and first-touch summary.
+    PersonConversions,
+    /// Revenue in a person's timeline, linked through the `customer_ref` trait.
+    PersonRevenue,
+    /// Delete a person and all their analytics data.
+    PersonDeletion,
+}
+
+/// Whether one feature works for this project now.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FeatureCapability {
+    pub feature: InsightsFeature,
+    /// True when the feature answers with data right now.
+    pub configured: bool,
+    /// True when this installation's storage can compute it at all. False
+    /// means a typed "not supported on this backend" error, never wrong data.
+    pub supported_on_backend: bool,
+    /// Why it is not available, when it is not.
+    pub reason: Option<String>,
+    /// Where to set it up (API path), when something is missing.
+    pub setup_path: Option<String>,
+}
+
+/// What the insights API can answer for a project.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct InsightsCapabilities {
+    pub project_id: i32,
+    /// Where analytics events are read from: `postgres` or `clickhouse`.
+    pub events_backend: String,
+    /// Where request logs (latency, status codes) live: `postgres` or `clickhouse`.
+    pub request_logs_backend: String,
+    /// `persistent` or `cookieless`. Cookieless projects cannot follow a
+    /// visitor across days, so retention and person history are limited.
+    pub identity_mode: String,
+    pub features: Vec<FeatureCapability>,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Facts {
+    identity_mode: String,
+    has_goals: bool,
+    has_revenue_integration: bool,
+}
+
+pub struct CapabilityService {
+    db: Arc<DatabaseConnection>,
+    storage: StorageProfile,
+}
+
+impl CapabilityService {
+    pub fn new(db: Arc<DatabaseConnection>, storage: StorageProfile) -> Self {
+        Self { db, storage }
+    }
+
+    pub fn storage(&self) -> StorageProfile {
+        self.storage
+    }
+
+    async fn facts(&self, project_id: i32) -> Result<Facts, InsightsError> {
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let sql = format!(
+            "SELECT p.analytics_identity_mode::text AS identity_mode, \
+                 EXISTS (SELECT 1 FROM analytics_goals g WHERE g.project_id = p.id) AS has_goals, \
+                 EXISTS (SELECT 1 FROM revenue_integrations r WHERE r.project_id = p.id) AS has_revenue_integration \
+             FROM projects p WHERE p.id = {p} AND NOT p.is_deleted"
+        );
+        Facts::find_by_statement(statement(sql, b))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "read insight capabilities"))?
+            .ok_or(InsightsError::ProjectNotFound { project_id })
+    }
+
+    pub async fn for_project(
+        &self,
+        project_id: i32,
+    ) -> Result<InsightsCapabilities, InsightsError> {
+        let facts = self.facts(project_id).await?;
+        Ok(self.assemble(project_id, facts))
+    }
+
+    fn assemble(&self, project_id: i32, facts: Facts) -> InsightsCapabilities {
+        let ready = |feature| FeatureCapability {
+            feature,
+            configured: true,
+            supported_on_backend: true,
+            reason: None,
+            setup_path: None,
+        };
+        let missing = |feature, reason: String, setup_path: String| FeatureCapability {
+            feature,
+            configured: false,
+            supported_on_backend: true,
+            reason: Some(reason),
+            setup_path: Some(setup_path),
+        };
+        let mut features = vec![ready(InsightsFeature::Persons)];
+        features.push(if facts.has_goals {
+            ready(InsightsFeature::PersonConversions)
+        } else {
+            missing(
+                InsightsFeature::PersonConversions,
+                "The project defines no conversion goals".into(),
+                format!("/projects/{project_id}/analytics/goals"),
+            )
+        });
+        features.push(if facts.has_revenue_integration {
+            ready(InsightsFeature::PersonRevenue)
+        } else {
+            missing(
+                InsightsFeature::PersonRevenue,
+                "The project has no revenue integration, so there are no revenue events to link"
+                    .into(),
+                format!("/projects/{project_id}/revenue/integrations"),
+            )
+        });
+        features.push(ready(InsightsFeature::PersonDeletion));
+        let backend = |in_clickhouse: bool| {
+            if in_clickhouse {
+                "clickhouse"
+            } else {
+                "postgres"
+            }
+        };
+        InsightsCapabilities {
+            project_id,
+            events_backend: backend(self.storage.events_in_clickhouse).into(),
+            request_logs_backend: backend(self.storage.request_logs_in_clickhouse).into(),
+            identity_mode: facts.identity_mode,
+            features,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::collections::BTreeMap;
+
+    fn facts_row(goals: bool, revenue: bool) -> BTreeMap<String, sea_orm::Value> {
+        BTreeMap::from([
+            ("identity_mode".to_string(), "persistent".into()),
+            ("has_goals".to_string(), goals.into()),
+            ("has_revenue_integration".to_string(), revenue.into()),
+        ])
+    }
+
+    fn service(db: MockDatabase, storage: StorageProfile) -> CapabilityService {
+        CapabilityService::new(Arc::new(db.into_connection()), storage)
+    }
+
+    #[tokio::test]
+    async fn missing_setup_is_reported_with_where_to_fix_it() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![facts_row(false, false)]]);
+        let caps = service(db, StorageProfile::postgres_only())
+            .for_project(7)
+            .await
+            .unwrap();
+        let conversions = caps
+            .features
+            .iter()
+            .find(|f| f.feature == InsightsFeature::PersonConversions)
+            .unwrap();
+        assert!(!conversions.configured);
+        assert_eq!(
+            conversions.setup_path.as_deref(),
+            Some("/projects/7/analytics/goals")
+        );
+        let revenue = caps
+            .features
+            .iter()
+            .find(|f| f.feature == InsightsFeature::PersonRevenue)
+            .unwrap();
+        assert!(!revenue.configured);
+        assert!(revenue
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("revenue integration"));
+        assert_eq!(caps.events_backend, "postgres");
+    }
+
+    #[tokio::test]
+    async fn configured_features_carry_no_reason() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![facts_row(true, true)]]);
+        let caps = service(db, StorageProfile::clickhouse())
+            .for_project(7)
+            .await
+            .unwrap();
+        assert!(caps
+            .features
+            .iter()
+            .all(|f| f.configured && f.reason.is_none()));
+        assert_eq!(caps.request_logs_backend, "clickhouse");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_project_is_not_found_with_its_id() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]);
+        let error = service(db, StorageProfile::postgres_only())
+            .for_project(404)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Project 404 not found");
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_names_the_operation() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())]);
+        let error = service(db, StorageProfile::postgres_only())
+            .for_project(7)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("read insight capabilities for project 7"));
+    }
+}

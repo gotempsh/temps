@@ -10011,6 +10011,17 @@ export type CreateOidcRoleMappingRequest = {
     role: string;
 };
 
+export type CreatePersonDeletionRequest = {
+    /**
+     * Delete every visitor identified with this user id.
+     */
+    user_id?: string | null;
+    /**
+     * Delete one anonymous visitor.
+     */
+    visitor_id?: number | null;
+};
+
 /**
  * Request to create an import plan
  */
@@ -12783,6 +12794,14 @@ export type DeviceCount = {
     count: number;
     device_type: string;
     percentage: number;
+};
+
+/**
+ * The device a timeline entry came from.
+ */
+export type DeviceLabel = {
+    label: string;
+    visitor_id: number;
 };
 
 /**
@@ -17386,6 +17405,30 @@ export type FailureReportPreviewResponse = {
  */
 export type FailureSettingsSection = 'source' | 'build' | 'deploy' | 'environment_variables' | 'git' | 'docker_registry' | 'build_limits' | 'container_security';
 
+/**
+ * Whether one feature works for this project now.
+ */
+export type FeatureCapability = {
+    /**
+     * True when the feature answers with data right now.
+     */
+    configured: boolean;
+    feature: InsightsFeature;
+    /**
+     * Why it is not available, when it is not.
+     */
+    reason?: string | null;
+    /**
+     * Where to set it up (API path), when something is missing.
+     */
+    setup_path?: string | null;
+    /**
+     * True when this installation's storage can compute it at all. False
+     * means a typed "not supported on this backend" error, never wrong data.
+     */
+    supported_on_backend: boolean;
+};
+
 export type FeatureMaturity = {
     docs_path: string;
     key: string;
@@ -17603,6 +17646,34 @@ export type FiringSeriesEntry = {
      * The human-readable joined label, e.g. `endpoint=/checkout, region=eu-west`.
      */
     series_label: string;
+};
+
+export type FirstConversion = {
+    at: string;
+    goal_id: number;
+    goal_name: string;
+};
+
+/**
+ * How the person first arrived and when they first converted.
+ */
+export type FirstTouch = {
+    channel?: string | null;
+    first_conversion?: FirstConversion | null;
+    first_seen: string;
+    referrer?: string | null;
+    referrer_hostname?: string | null;
+    /**
+     * Seconds from first seen to the first conversion.
+     */
+    seconds_to_first_conversion?: number | null;
+    utm_campaign?: string | null;
+    utm_medium?: string | null;
+    utm_source?: string | null;
+    /**
+     * The visitor the person was first seen as.
+     */
+    visitor_id: number;
 };
 
 export type FlagEnvironmentResponse = {
@@ -21750,6 +21821,32 @@ export type InsightSeverity = 'low' | 'medium' | 'high' | 'critical';
  * Status of an insight.
  */
 export type InsightStatus = 'active' | 'resolved';
+
+/**
+ * What the insights API can answer for a project.
+ */
+export type InsightsCapabilities = {
+    /**
+     * Where analytics events are read from: `postgres` or `clickhouse`.
+     */
+    events_backend: string;
+    features: Array<FeatureCapability>;
+    /**
+     * `persistent` or `cookieless`. Cookieless projects cannot follow a
+     * visitor across days, so retention and person history are limited.
+     */
+    identity_mode: string;
+    project_id: number;
+    /**
+     * Where request logs (latency, status codes) live: `postgres` or `clickhouse`.
+     */
+    request_logs_backend: string;
+};
+
+/**
+ * One insight the API can compute.
+ */
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion';
 
 export type InsightsResponse = {
     count: number;
@@ -28305,6 +28402,130 @@ export type PermissionRequestedEvent = {
 };
 
 export type PermissionState = 'present' | 'missing' | 'unverified';
+
+export type PersonDeletionListResponse = {
+    deletions: Array<PersonDeletionResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type PersonDeletionResponse = {
+    attempts: number;
+    completed_at?: string | null;
+    created_at: string;
+    events_deleted: number;
+    id: number;
+    last_error?: string | null;
+    project_id: number;
+    replays_deleted: number;
+    started_at?: string | null;
+    status: PersonDeletionStatus;
+    /**
+     * `user_id` or `visitor`. The user id itself is never stored.
+     */
+    subject_kind: string;
+    visitors_deleted: number;
+    visitors_requested: number;
+};
+
+export type PersonDeletionStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+/**
+ * One visitor of a person, labelled so an agent can tell devices apart.
+ */
+export type PersonDevice = {
+    browser?: string | null;
+    device_type?: string | null;
+    first_seen: string;
+    /**
+     * `server` when the app's backend identified this visitor, `browser`
+     * when the page claimed it.
+     */
+    identity_source?: string | null;
+    /**
+     * `"Chrome on macOS (desktop)"`, from the visitor's latest event.
+     */
+    label: string;
+    last_seen: string;
+    operating_system?: string | null;
+    visitor_id: number;
+};
+
+export type PersonProfile = {
+    /**
+     * At most 100 visitors, most recently seen first.
+     */
+    devices: Array<PersonDevice>;
+    /**
+     * `true` when the person has more visitors than `devices` lists.
+     */
+    devices_truncated: boolean;
+    first_touch: FirstTouch;
+    person: PersonSummary;
+    /**
+     * Other traits set by `identify` or enrichment, as text, at most 50.
+     */
+    traits: {
+        [key: string]: string;
+    };
+};
+
+/**
+ * Which trait a search matched on.
+ */
+export type PersonSearchField = 'any' | 'user_id' | 'email' | 'name' | 'plan' | 'customer_ref';
+
+export type PersonSearchResponse = {
+    page: number;
+    page_size: number;
+    persons: Array<PersonSummary>;
+    /**
+     * Persons matching, across pages. Matching stops at 5,000 visitors.
+     */
+    total: number;
+    total_pages: number;
+};
+
+/**
+ * Who a person request is about: exactly one of the two.
+ */
+export type PersonSelector = {
+    /**
+     * The app's user id. Every visitor identified with it is the person.
+     */
+    user_id?: string | null;
+    /**
+     * A visitor's numeric id, for a person who never identified.
+     */
+    visitor_id?: number | null;
+};
+
+/**
+ * One person: a user id with every visitor that carries it, or one
+ * anonymous visitor.
+ */
+export type PersonSummary = {
+    customer_ref?: string | null;
+    email?: string | null;
+    first_seen: string;
+    last_seen: string;
+    name?: string | null;
+    plan?: string | null;
+    /**
+     * The app's user id; `None` for an anonymous visitor.
+     */
+    user_id?: string | null;
+    /**
+     * Visitors (devices and browsers) that belong to the person.
+     */
+    visitor_count: number;
+    /**
+     * The visitor id when the person is anonymous.
+     */
+    visitor_id?: number | null;
+};
 
 export type PgUpgradeLogResponse = {
     content: string;
@@ -40733,6 +40954,106 @@ export type TimeBucketStatsResponse = {
     stats: Array<TimeBucketStats>;
 };
 
+/**
+ * What a timeline entry is about. One variant per kind.
+ */
+export type TimelineDetail = {
+    channel?: string | null;
+    path: string;
+    referrer_hostname?: string | null;
+    session_id?: string | null;
+    /**
+     * The first page of a session.
+     */
+    starts_session: boolean;
+    title?: string | null;
+    type: 'page_view';
+    utm_campaign?: string | null;
+} | {
+    event_name: string;
+    /**
+     * Top-level properties as text, at most 20, values cut at 200 characters.
+     */
+    properties: {
+        [key: string]: string;
+    };
+    session_id?: string | null;
+    type: 'custom_event';
+} | {
+    event_id: number;
+    goal_id: number;
+    goal_name: string;
+    type: 'conversion';
+} | {
+    event_id: number;
+    survey_id?: string | null;
+    type: 'survey_response';
+} | {
+    flag_key?: string | null;
+    type: 'flag_evaluation';
+    variant?: string | null;
+} | {
+    error_event_id: number;
+    error_group_id: number;
+    exception_type: string;
+    message?: string | null;
+    type: 'error';
+} | {
+    duration_ms?: number | null;
+    replay_id: string;
+    type: 'replay';
+    url?: string | null;
+} | {
+    email_id: string;
+    link_url?: string | null;
+    status: string;
+    subject: string;
+    type: 'email';
+} | {
+    amount_minor?: number | null;
+    currency?: string | null;
+    event_type: string;
+    mrr_minor?: number | null;
+    provider: string;
+    revenue_event_id: number;
+    type: 'revenue';
+};
+
+export type TimelineItem = {
+    /**
+     * The API path with the full record, when one exists.
+     */
+    api_path?: string | null;
+    at: string;
+    detail: TimelineDetail;
+    device?: DeviceLabel | null;
+    kind: TimelineKind;
+};
+
+/**
+ * Kinds of timeline entries, in the order ties at the same instant sort.
+ */
+export type TimelineKind = 'page_view' | 'custom_event' | 'conversion' | 'survey_response' | 'flag_evaluation' | 'error' | 'replay' | 'email_sent' | 'email_opened' | 'email_clicked' | 'revenue';
+
+export type TimelineResponse = {
+    first_touch: FirstTouch;
+    /**
+     * Newest first.
+     */
+    items: Array<TimelineItem>;
+    /**
+     * Pass as `cursor` for the next page; `None` on the last page.
+     */
+    next_cursor?: string | null;
+    person: PersonSummary;
+    /**
+     * Sources left out, such as emails when the person has no `email` trait.
+     */
+    unavailable_sources: Array<UnavailableSource>;
+    window_end: string;
+    window_start: string;
+};
+
 export type TimeseriesBucket = {
     avg_latency_ms: number;
     /**
@@ -41494,6 +41815,14 @@ export type TxtRecord = {
 };
 
 /**
+ * A source the timeline could not include, and why.
+ */
+export type UnavailableSource = {
+    kind: TimelineKind;
+    reason: string;
+};
+
+/**
  * What undoing one resource did.
  */
 export type UndoResult = {
@@ -41583,6 +41912,21 @@ export type UniqueCountsQuery = {
 
 export type UniqueCountsResponse = {
     count: number;
+};
+
+export type UnlinkVisitorRequest = {
+    /**
+     * The visitor whose `user_id` to clear.
+     */
+    visitor_id: number;
+};
+
+export type UnlinkVisitorResponse = {
+    /**
+     * The user id the visitor carried before; `None` if it had none.
+     */
+    previous_user_id?: string | null;
+    visitor_id: number;
 };
 
 /**
@@ -84410,6 +84754,352 @@ export type RotateAnalyticsIngestKeyResponses = {
 
 export type RotateAnalyticsIngestKeyResponse = RotateAnalyticsIngestKeyResponses[keyof RotateAnalyticsIngestKeyResponses];
 
+export type SearchAnalyticsPersonsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * Text to look for, 1 to 256 characters. Example: `ada@example.com`.
+         */
+        q: string;
+        /**
+         * Restrict the search to one field. Default `any`.
+         */
+        field?: PersonSearchField;
+        /**
+         * 1-based page. Default 1.
+         */
+        page?: number;
+        /**
+         * Page size, 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons';
+};
+
+export type SearchAnalyticsPersonsErrors = {
+    /**
+     * Empty or too long query, or an invalid page
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SearchAnalyticsPersonsResponses = {
+    /**
+     * Matching persons, most recently seen first
+     */
+    200: PersonSearchResponse;
+};
+
+export type SearchAnalyticsPersonsResponse = SearchAnalyticsPersonsResponses[keyof SearchAnalyticsPersonsResponses];
+
+export type ListAnalyticsPersonDeletionsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        page?: number;
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/deletions';
+};
+
+export type ListAnalyticsPersonDeletionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListAnalyticsPersonDeletionsResponses = {
+    /**
+     * Deletions, newest first
+     */
+    200: PersonDeletionListResponse;
+};
+
+export type ListAnalyticsPersonDeletionsResponse = ListAnalyticsPersonDeletionsResponses[keyof ListAnalyticsPersonDeletionsResponses];
+
+export type DeleteAnalyticsPersonData = {
+    body: CreatePersonDeletionRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/deletions';
+};
+
+export type DeleteAnalyticsPersonErrors = {
+    /**
+     * Neither or both of user_id and visitor_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics_persons:delete), or an assistant call without a person's confirmation
+     */
+    403: unknown;
+    /**
+     * No visitor carries this user_id, or the visitor does not exist
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteAnalyticsPersonResponses = {
+    /**
+     * Deletion queued
+     */
+    202: PersonDeletionResponse;
+};
+
+export type DeleteAnalyticsPersonResponse = DeleteAnalyticsPersonResponses[keyof DeleteAnalyticsPersonResponses];
+
+export type GetAnalyticsPersonDeletionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Deletion ID
+         */
+        deletion_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/deletions/{deletion_id}';
+};
+
+export type GetAnalyticsPersonDeletionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Deletion not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonDeletionResponses = {
+    /**
+     * The deletion
+     */
+    200: PersonDeletionResponse;
+};
+
+export type GetAnalyticsPersonDeletionResponse = GetAnalyticsPersonDeletionResponses[keyof GetAnalyticsPersonDeletionResponses];
+
+export type GetAnalyticsPersonData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The app's user id. Every visitor identified with it is the person.
+         */
+        user_id?: string;
+        /**
+         * A visitor's numeric id, for a person who never identified.
+         */
+        visitor_id?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/profile';
+};
+
+export type GetAnalyticsPersonErrors = {
+    /**
+     * Neither or both of user_id and visitor_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * No visitor carries this user_id, or the visitor does not exist
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonResponses = {
+    /**
+     * The person
+     */
+    200: PersonProfile;
+};
+
+export type GetAnalyticsPersonResponse = GetAnalyticsPersonResponses[keyof GetAnalyticsPersonResponses];
+
+export type GetAnalyticsPersonTimelineData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The app's user id (or give `visitor_id`).
+         */
+        user_id?: string;
+        /**
+         * A visitor's numeric id, for a person who never identified.
+         */
+        visitor_id?: number;
+        /**
+         * ISO 8601 start. Default: 90 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * `next_cursor` of the previous page.
+         */
+        cursor?: string;
+        /**
+         * Entries per page, 1 to 100. Default 20.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/timeline';
+};
+
+export type GetAnalyticsPersonTimelineErrors = {
+    /**
+     * Invalid selector, window, limit or cursor
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Person not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonTimelineResponses = {
+    /**
+     * One page of the person's timeline, newest first
+     */
+    200: TimelineResponse;
+};
+
+export type GetAnalyticsPersonTimelineResponse = GetAnalyticsPersonTimelineResponses[keyof GetAnalyticsPersonTimelineResponses];
+
+export type UnlinkAnalyticsVisitorData = {
+    body: UnlinkVisitorRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/unlink';
+};
+
+export type UnlinkAnalyticsVisitorErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write)
+     */
+    403: unknown;
+    /**
+     * Visitor not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UnlinkAnalyticsVisitorResponses = {
+    /**
+     * The visitor and the user id it carried before
+     */
+    200: UnlinkVisitorResponse;
+};
+
+export type UnlinkAnalyticsVisitorResponse = UnlinkAnalyticsVisitorResponses[keyof UnlinkAnalyticsVisitorResponses];
+
 export type GetProjectAnalyticsSettingsData = {
     body?: never;
     path: {
@@ -97608,6 +98298,46 @@ export type GetInheritedEnvVarsResponses = {
 };
 
 export type GetInheritedEnvVarsResponse = GetInheritedEnvVarsResponses[keyof GetInheritedEnvVarsResponses];
+
+export type GetInsightsCapabilitiesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/insights/capabilities';
+};
+
+export type GetInsightsCapabilitiesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetInsightsCapabilitiesResponses = {
+    /**
+     * What can be answered for the project
+     */
+    200: InsightsCapabilities;
+};
+
+export type GetInsightsCapabilitiesResponse = GetInsightsCapabilitiesResponses[keyof GetInsightsCapabilitiesResponses];
 
 export type ListInternalAccessGrantsData = {
     body?: never;

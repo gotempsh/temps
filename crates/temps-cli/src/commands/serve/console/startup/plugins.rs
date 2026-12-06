@@ -380,6 +380,8 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         // revenue into one event stream). Read-only, no outbound calls; depends
         // on the database only.
         || Box::new(ObservabilityPlugin::new()),
+        // Agent analytics API (ADR-126); runs the person deletion worker.
+        || Box::new(temps_insights::InsightsPlugin::new()),
         // Persistent AI debugging conversations (ADR-023). After the AI gateway
         // so the AiService it provides is registered.
         || Box::new(temps_ai_chat::AiChatPlugin::new()),
@@ -553,6 +555,7 @@ mod tests {
         "backup",
         "revenue",
         "observability",
+        "insights",
         "ai_chat",
         "apikey",
         "proxy",

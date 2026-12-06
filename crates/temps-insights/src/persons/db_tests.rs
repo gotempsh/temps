@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The person queries against a migrated PostgreSQL: they are raw SQL, so
+//! only a real database proves they run and join what they claim to.
+
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
+use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
+use temps_entities::{environments, events, projects, upstream_config::UpstreamList, visitor};
+use temps_test_utils::TestDatabase;
+
+use super::deletion::PersonDeletionService;
+use super::service::{PersonKey, PersonService};
+use super::types::*;
+
+async fn test_db() -> Option<TestDatabase> {
+    match TestDatabase::with_migrations().await {
+        Ok(db) => Some(db),
+        Err(e) => {
+            println!("Test database unavailable ({e}), skipping");
+            None
+        }
+    }
+}
+
+async fn create_project(db: &DatabaseConnection, slug: &str) -> (i32, i32) {
+    let project = projects::ActiveModel {
+        name: Set(slug.to_string()),
+        slug: Set(slug.to_string()),
+        repo_owner: Set("owner".to_string()),
+        repo_name: Set(slug.to_string()),
+        preset: Set(temps_entities::preset::Preset::NextJs),
+        directory: Set("/".to_string()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        main_branch: Set("main".to_string()),
+        is_deleted: Set(false),
+        is_public_repo: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("project");
+    let environment = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("production".to_string()),
+        slug: Set(format!("{slug}-production")),
+        subdomain: Set(format!("{slug}.temps.localhost")),
+        host: Set("localhost".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("environment");
+    (project.id, environment.id)
+}
+
+async fn create_visitor(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    key: &str,
+    user_id: Option<&str>,
+    traits: Option<serde_json::Value>,
+    days_ago: i64,
+) -> i32 {
+    visitor::ActiveModel {
+        visitor_id: Set(key.to_string()),
+        project_id: Set(project_id),
+        environment_id: Set(Some(environment_id)),
+        first_seen: Set(Utc::now() - Duration::days(days_ago)),
+        last_seen: Set(Utc::now() - Duration::hours(1)),
+        is_crawler: Set(false),
+        has_activity: Set(true),
+        first_channel: Set(Some("Organic Search".to_string())),
+        first_referrer_hostname: Set(Some("search.example".to_string())),
+        user_id: Set(user_id.map(str::to_string)),
+        custom_data: Set(traits),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("visitor")
+    .id
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test fixture: one argument per event column the scenarios vary"
+)]
+async fn create_event(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    visitor_id: i32,
+    event_type: &str,
+    event_name: Option<&str>,
+    pathname: &str,
+    browser: &str,
+    hours_ago: i64,
+) {
+    events::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(Some(environment_id)),
+        session_id: Set(Some(format!("s-{visitor_id}"))),
+        visitor_id: Set(Some(visitor_id)),
+        event_type: Set(event_type.to_string()),
+        event_name: Set(event_name.map(str::to_string)),
+        pathname: Set(pathname.to_string()),
+        page_path: Set(pathname.to_string()),
+        hostname: Set("site.example".to_string()),
+        href: Set(format!("https://site.example{pathname}")),
+        timestamp: Set(Utc::now() - Duration::hours(hours_ago)),
+        browser: Set(Some(browser.to_string())),
+        operating_system: Set(Some("Linux".to_string())),
+        device_type: Set(Some("desktop".to_string())),
+        is_crawler: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("event");
+}
+
+struct Scenario {
+    _test_db: TestDatabase,
+    db: Arc<DatabaseConnection>,
+    project_id: i32,
+    laptop: i32,
+    phone: i32,
+    stranger: i32,
+    persons: PersonService,
+}
+
+/// One user on two devices (a laptop and a phone), one anonymous visitor, a
+/// signup goal the user converted on from the phone.
+async fn scenario(slug: &str) -> Option<Scenario> {
+    let test_db = test_db().await?;
+    let db = test_db.db.clone();
+    let (project_id, env) = create_project(db.as_ref(), slug).await;
+    let traits = serde_json::json!({
+        "email": "Ada@Example.com",
+        "name": "Ada Lovelace",
+        "plan": "pro",
+        "customer_ref": "cus_test_1"
+    });
+    let laptop = create_visitor(
+        db.as_ref(),
+        project_id,
+        env,
+        "v-laptop",
+        Some("u-1"),
+        Some(traits.clone()),
+        10,
+    )
+    .await;
+    let phone = create_visitor(
+        db.as_ref(),
+        project_id,
+        env,
+        "v-phone",
+        Some("u-1"),
+        Some(traits),
+        2,
+    )
+    .await;
+    let stranger = create_visitor(db.as_ref(), project_id, env, "v-anon", None, None, 1).await;
+    create_event(
+        db.as_ref(),
+        project_id,
+        env,
+        laptop,
+        "page_view",
+        None,
+        "/",
+        "Firefox",
+        48,
+    )
+    .await;
+    create_event(
+        db.as_ref(),
+        project_id,
+        env,
+        laptop,
+        "page_view",
+        None,
+        "/pricing",
+        "Firefox",
+        47,
+    )
+    .await;
+    create_event(
+        db.as_ref(),
+        project_id,
+        env,
+        phone,
+        "page_view",
+        None,
+        "/signup",
+        "Safari",
+        5,
+    )
+    .await;
+    create_event(
+        db.as_ref(),
+        project_id,
+        env,
+        phone,
+        "custom",
+        Some("signup"),
+        "/signup",
+        "Safari",
+        4,
+    )
+    .await;
+    create_event(
+        db.as_ref(),
+        project_id,
+        env,
+        stranger,
+        "page_view",
+        None,
+        "/",
+        "Chrome",
+        3,
+    )
+    .await;
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    goals
+        .create(
+            project_id,
+            AnalyticsGoalInput {
+                name: "Signup".into(),
+                kind: AnalyticsGoalKind::Event,
+                event_name: Some("signup".into()),
+                event_filter: vec![],
+                page_path: None,
+                revenue_property: None,
+                revenue_currency: None,
+            },
+        )
+        .await
+        .expect("goal");
+    let persons = PersonService::new(db.clone(), goals);
+    Some(Scenario {
+        _test_db: test_db,
+        db,
+        project_id,
+        laptop,
+        phone,
+        stranger,
+        persons,
+    })
+}
+
+fn search(q: &str, field: Option<PersonSearchField>) -> PersonSearchQuery {
+    PersonSearchQuery {
+        q: q.into(),
+        field,
+        page: None,
+        page_size: None,
+    }
+}
+
+fn timeline(user_id: &str, cursor: Option<String>, limit: u64) -> TimelineQuery {
+    TimelineQuery {
+        user_id: Some(user_id.into()),
+        visitor_id: None,
+        start: None,
+        end: None,
+        cursor,
+        limit: Some(limit),
+    }
+}
+
+#[tokio::test]
+async fn visitors_sharing_a_user_id_are_found_as_one_person() {
+    let Some(s) = scenario("persons-search").await else {
+        return;
+    };
+    let by_email = s
+        .persons
+        .search(
+            s.project_id,
+            &search("ada@example.com", Some(PersonSearchField::Email)),
+        )
+        .await
+        .expect("search by email");
+    assert_eq!(by_email.total, 1);
+    assert_eq!(by_email.persons[0].user_id.as_deref(), Some("u-1"));
+    assert_eq!(by_email.persons[0].visitor_count, 2);
+    assert_eq!(by_email.persons[0].plan.as_deref(), Some("pro"));
+
+    let by_name = s
+        .persons
+        .search(
+            s.project_id,
+            &search("lovelace", Some(PersonSearchField::Name)),
+        )
+        .await
+        .expect("search by name");
+    assert_eq!(by_name.total, 1);
+
+    let by_prefix = s
+        .persons
+        .search(s.project_id, &search("u-", None))
+        .await
+        .expect("search any");
+    assert_eq!(by_prefix.total, 1, "{by_prefix:?}");
+
+    let nobody = s
+        .persons
+        .search(
+            s.project_id,
+            &search("grace@example.com", Some(PersonSearchField::Email)),
+        )
+        .await
+        .expect("search with no hit");
+    assert_eq!(nobody.total, 0);
+}
+
+#[tokio::test]
+async fn a_profile_lists_every_device_and_the_first_touch() {
+    let Some(s) = scenario("persons-profile").await else {
+        return;
+    };
+    let profile = s
+        .persons
+        .profile(s.project_id, &PersonKey::User("u-1".into()))
+        .await
+        .expect("profile");
+    assert_eq!(profile.devices.len(), 2);
+    let ids: Vec<i32> = profile.devices.iter().map(|d| d.visitor_id).collect();
+    assert!(ids.contains(&s.laptop) && ids.contains(&s.phone));
+    assert_eq!(profile.first_touch.visitor_id, s.laptop);
+    assert_eq!(
+        profile.first_touch.channel.as_deref(),
+        Some("Organic Search")
+    );
+    let conversion = profile
+        .first_touch
+        .first_conversion
+        .expect("first conversion");
+    assert_eq!(conversion.goal_name, "Signup");
+    // Known traits are on the summary; `traits` holds the rest.
+    assert_eq!(profile.person.email.as_deref(), Some("Ada@Example.com"));
+    assert!(!profile.traits.contains_key("email"));
+
+    let missing = s
+        .persons
+        .profile(s.project_id, &PersonKey::User("ghost".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.to_string(),
+        format!("No person with user_id 'ghost' in project {}", s.project_id)
+    );
+}
+
+#[tokio::test]
+async fn the_timeline_merges_devices_and_pages_without_gaps_or_repeats() {
+    let Some(s) = scenario("persons-timeline").await else {
+        return;
+    };
+    let full = s
+        .persons
+        .timeline(s.project_id, &timeline("u-1", None, 100))
+        .await
+        .expect("timeline");
+    let kinds: Vec<TimelineKind> = full.items.iter().map(|i| i.kind).collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| **k == TimelineKind::PageView)
+            .count(),
+        3,
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&TimelineKind::CustomEvent));
+    assert!(kinds.contains(&TimelineKind::Conversion));
+    assert!(
+        full.items.windows(2).all(|w| w[0].at >= w[1].at),
+        "newest first"
+    );
+    assert!(full.items.iter().all(|i| i.device.is_some()));
+    // The stranger's page view is not part of this person.
+    assert!(full
+        .items
+        .iter()
+        .all(|i| i.device.as_ref().map(|d| d.visitor_id) != Some(s.stranger)));
+
+    let mut paged = Vec::new();
+    let mut cursor = None;
+    for _ in 0..10 {
+        let page = s
+            .persons
+            .timeline(s.project_id, &timeline("u-1", cursor.clone(), 2))
+            .await
+            .expect("page");
+        assert!(page.items.len() <= 2);
+        paged.extend(page.items.into_iter().map(|i| (i.kind, i.at)));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let expected: Vec<_> = full.items.iter().map(|i| (i.kind, i.at)).collect();
+    assert_eq!(paged, expected);
+}
+
+#[tokio::test]
+async fn unlinking_a_visitor_takes_it_out_of_the_person() {
+    let Some(s) = scenario("persons-unlink").await else {
+        return;
+    };
+    let unlinked = s
+        .persons
+        .unlink_visitor(s.project_id, s.phone)
+        .await
+        .expect("unlink");
+    assert_eq!(unlinked.previous_user_id.as_deref(), Some("u-1"));
+    let profile = s
+        .persons
+        .profile(s.project_id, &PersonKey::User("u-1".into()))
+        .await
+        .expect("profile");
+    assert_eq!(profile.devices.len(), 1);
+    assert_eq!(profile.devices[0].visitor_id, s.laptop);
+}
+
+#[tokio::test]
+async fn deleting_a_person_removes_every_visitor_and_event_and_nothing_else() {
+    let Some(s) = scenario("persons-delete").await else {
+        return;
+    };
+    let deletions = PersonDeletionService::new(s.db.clone(), None);
+    let queued = deletions
+        .request(s.project_id, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert_eq!(queued.visitors_requested, 2);
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions
+        .get(s.project_id, queued.id)
+        .await
+        .expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(done.visitors_deleted, 2);
+    assert_eq!(done.events_deleted, 4);
+
+    let remaining =
+        s.db.query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT (SELECT COUNT(*) FROM visitor WHERE project_id = $1)::bigint AS visitors, \
+                    (SELECT COUNT(*) FROM events WHERE project_id = $1)::bigint AS events",
+            [s.project_id.into()],
+        ))
+        .await
+        .expect("count")
+        .expect("row");
+    assert_eq!(remaining.try_get::<i64>("", "visitors").unwrap(), 1);
+    assert_eq!(remaining.try_get::<i64>("", "events").unwrap(), 1);
+    assert!(
+        !deletions.run_once().await.expect("idle"),
+        "nothing left to do"
+    );
+
+    let listed = deletions
+        .list(s.project_id, None, None)
+        .await
+        .expect("list");
+    assert_eq!(listed.total, 1);
+}

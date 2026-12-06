@@ -23,6 +23,7 @@ import { enrichVisitorAction } from './enrich.js'
 import { registerAnalyticsKeysCommands } from './keys.js'
 import { registerAnalyticsConversionsCommands } from './conversions.js'
 import { registerAnalyticsIdentityCommands } from './identity.js'
+import { registerAnalyticsPersonsCommands } from './persons.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -39,6 +40,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsKeysCommands(analytics)
   registerAnalyticsConversionsCommands(analytics)
   registerAnalyticsIdentityCommands(analytics)
+  registerAnalyticsPersonsCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -489,6 +491,12 @@ Examples:
   $ temps analytics identity set -p my-site --mode cookieless
   $ temps analytics identity set -p my-site --browser-identify refuse
   $ temps analytics identify enc_AbC123 -p my-site --user-id user_123
+
+  Persons (every visitor identified with one user id):
+  $ temps analytics persons search ada@example.com -p my-site
+  $ temps analytics persons show -p my-site --user-id user_123
+  $ temps analytics persons timeline -p my-site --user-id user_123 --limit 50
+  $ temps analytics capabilities -p my-site
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

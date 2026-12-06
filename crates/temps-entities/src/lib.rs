@@ -33,6 +33,7 @@ pub mod analytics_goals;
 pub mod analytics_identity_mode;
 pub mod analytics_identity_salts;
 pub mod analytics_ingest_keys;
+pub mod analytics_person_deletions;
 pub mod analytics_traffic_filters;
 pub mod audience;
 // Signed-in addresses (ADR 065 D8).

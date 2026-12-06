@@ -13258,6 +13258,7 @@ dependencies = [
  "temps-import",
  "temps-infra",
  "temps-ingress",
+ "temps-insights",
  "temps-kv",
  "temps-log-aggregator",
  "temps-mcp-server",
@@ -14635,6 +14636,34 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "temps-insights"
+version = "0.1.0-beta.67"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "clickhouse",
+ "hex",
+ "sea-orm 1.1.20",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "temps-analytics-backend",
+ "temps-analytics-funnels",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-entities",
+ "temps-test-utils",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

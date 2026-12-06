@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Analytics that join Temps' own signals, as an API agents can use
+//! (ADR-126).
+//!
+//! Persons resolved from visitors, the impact of a deployment, flag change
+//! or incident, funnel drop-off explanations, errors ranked by impact,
+//! experiments with safety checks, cost per customer, "what changed", and
+//! retention. Every endpoint is API only, typed, bounded and paginated, and
+//! `GET /projects/{project_id}/insights/capabilities` says what a project can
+//! answer and why not.
+
+pub mod capabilities;
+pub mod common;
+pub mod error;
+pub mod handlers;
+pub mod persons;
+pub mod plugin;
+
+pub use error::InsightsError;
+pub use plugin::InsightsPlugin;

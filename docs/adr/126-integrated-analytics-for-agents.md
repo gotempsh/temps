@@ -88,11 +88,12 @@ features reuse the exact matching the Conversions card uses.
   `user_id` of one visitor (audited as `ANALYTICS_PERSON_UNLINKED`), so a
   wrong `identify` is undone by detaching that visitor. The next server
   identify can set it again.
-- **Search.** By `user_id` (exact or prefix), and by a fixed set of indexed
-  traits: `email` (case-insensitive), `name`, `plan` and `customer_ref`.
-  `idx_visitor_project_email` is built `CONCURRENTLY` after boot with the
-  other deferred indexes. The set stays small and fixed: an arbitrary trait
-  would need an arbitrary index.
+- **Search.** By `user_id` (exact or prefix), and by a fixed set of traits:
+  `email` (case-insensitive) and `customer_ref` through indexes
+  (`idx_visitor_project_email`, `idx_visitor_project_customer_ref`, built
+  `CONCURRENTLY` after boot with the other deferred indexes), and `name` and
+  `plan` (substring) among the project's identified visitors. The set stays
+  small and fixed: an arbitrary trait would need an arbitrary index.
 - **Timeline.** One time-ordered, cursor-paginated list of what happened to
   the person: session starts and page views (each labelled with the device,
   browser and visitor they came from), custom events, conversions (the goals

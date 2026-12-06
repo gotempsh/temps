@@ -372,6 +372,18 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_live_visitors_list",
     "get_visitor_by_id",
     "get_visitor_by_guid",
+    // Persons (ADR-126 D3): visitors grouped by user id, with the traits,
+    // devices and timeline the per-visitor tools above already expose, plus
+    // error messages, email subjects and revenue amounts the error, email
+    // and revenue tools expose. Replays appear as ids only, never their
+    // DOM capture. Deletion reads carry counts and a status, never the
+    // deleted user id. Capabilities say what is configured, no credential.
+    "search_analytics_persons",
+    "get_analytics_person",
+    "get_analytics_person_timeline",
+    "list_analytics_person_deletions",
+    "get_analytics_person_deletion",
+    "get_insights_capabilities",
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
@@ -1499,6 +1511,12 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "create_analytics_goal",
     "update_analytics_goal",
     "delete_analytics_goal",
+    // Unlinking a visitor undoes a wrong identify; identifying again
+    // links it back.
+    "unlink_analytics_visitor",
+    // Deleting a person is irreversible. Proposable, and the handler also
+    // demands a person's confirmation (HUMAN_CONSENT_OPERATIONS).
+    "delete_analytics_person",
     "update_project_cloud_telemetry",
     // Which traffic analytics counts: reversible (a rule is deleted, a
     // switch flipped back) and takes no credential.

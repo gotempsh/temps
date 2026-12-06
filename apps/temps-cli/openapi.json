@@ -20663,6 +20663,26 @@
         ],
         "type": "object"
       },
+      "CreatePersonDeletionRequest": {
+        "properties": {
+          "user_id": {
+            "description": "Delete every visitor identified with this user id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_id": {
+            "description": "Delete one anonymous visitor.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CreatePlanRequest": {
         "description": "Request to create an import plan",
         "properties": {
@@ -26327,6 +26347,23 @@
           "device_type",
           "count",
           "percentage"
+        ],
+        "type": "object"
+      },
+      "DeviceLabel": {
+        "description": "The device a timeline entry came from.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "visitor_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitor_id",
+          "label"
         ],
         "type": "object"
       },
@@ -36503,6 +36540,42 @@
         ],
         "type": "string"
       },
+      "FeatureCapability": {
+        "description": "Whether one feature works for this project now.",
+        "properties": {
+          "configured": {
+            "description": "True when the feature answers with data right now.",
+            "type": "boolean"
+          },
+          "feature": {
+            "$ref": "#/components/schemas/InsightsFeature"
+          },
+          "reason": {
+            "description": "Why it is not available, when it is not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Where to set it up (API path), when something is missing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supported_on_backend": {
+            "description": "True when this installation's storage can compute it at all. False\nmeans a typed \"not supported on this backend\" error, never wrong data.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "feature",
+          "configured",
+          "supported_on_backend"
+        ],
+        "type": "object"
+      },
       "FeatureMaturity": {
         "properties": {
           "docs_path": {
@@ -37139,6 +37212,101 @@
         "required": [
           "series_key",
           "series_label"
+        ],
+        "type": "object"
+      },
+      "FirstConversion": {
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "goal_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "goal_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "goal_id",
+          "goal_name",
+          "at"
+        ],
+        "type": "object"
+      },
+      "FirstTouch": {
+        "description": "How the person first arrived and when they first converted.",
+        "properties": {
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_conversion": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FirstConversion",
+                "description": "The earliest conversion on any goal, within the last 366 days."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "referrer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "referrer_hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seconds_to_first_conversion": {
+            "description": "Seconds from first seen to the first conversion.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "utm_campaign": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "utm_medium": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "utm_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_id": {
+            "description": "The visitor the person was first seen as.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitor_id",
+          "first_seen"
         ],
         "type": "object"
       },
@@ -45732,6 +45900,51 @@
         "enum": [
           "active",
           "resolved"
+        ],
+        "type": "string"
+      },
+      "InsightsCapabilities": {
+        "description": "What the insights API can answer for a project.",
+        "properties": {
+          "events_backend": {
+            "description": "Where analytics events are read from: `postgres` or `clickhouse`.",
+            "type": "string"
+          },
+          "features": {
+            "items": {
+              "$ref": "#/components/schemas/FeatureCapability"
+            },
+            "type": "array"
+          },
+          "identity_mode": {
+            "description": "`persistent` or `cookieless`. Cookieless projects cannot follow a\nvisitor across days, so retention and person history are limited.",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "request_logs_backend": {
+            "description": "Where request logs (latency, status codes) live: `postgres` or `clickhouse`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "events_backend",
+          "request_logs_backend",
+          "identity_mode",
+          "features"
+        ],
+        "type": "object"
+      },
+      "InsightsFeature": {
+        "description": "One insight the API can compute.",
+        "enum": [
+          "persons",
+          "person_conversions",
+          "person_revenue",
+          "person_deletion"
         ],
         "type": "string"
       },
@@ -60289,6 +60502,356 @@
           "unverified"
         ],
         "type": "string"
+      },
+      "PersonDeletionListResponse": {
+        "properties": {
+          "deletions": {
+            "items": {
+              "$ref": "#/components/schemas/PersonDeletionResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deletions",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "PersonDeletionResponse": {
+        "properties": {
+          "attempts": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "events_deleted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "replays_deleted": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/PersonDeletionStatus"
+          },
+          "subject_kind": {
+            "description": "`user_id` or `visitor`. The user id itself is never stored.",
+            "type": "string"
+          },
+          "visitors_deleted": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "visitors_requested": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "subject_kind",
+          "status",
+          "visitors_requested",
+          "visitors_deleted",
+          "events_deleted",
+          "replays_deleted",
+          "attempts",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PersonDeletionStatus": {
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "PersonDevice": {
+        "description": "One visitor of a person, labelled so an agent can tell devices apart.",
+        "properties": {
+          "browser": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "identity_source": {
+            "description": "`server` when the app's backend identified this visitor, `browser`\nwhen the page claimed it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "description": "`\"Chrome on macOS (desktop)\"`, from the visitor's latest event.",
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "operating_system": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitor_id",
+          "label",
+          "first_seen",
+          "last_seen"
+        ],
+        "type": "object"
+      },
+      "PersonProfile": {
+        "properties": {
+          "devices": {
+            "description": "At most 100 visitors, most recently seen first.",
+            "items": {
+              "$ref": "#/components/schemas/PersonDevice"
+            },
+            "type": "array"
+          },
+          "devices_truncated": {
+            "description": "`true` when the person has more visitors than `devices` lists.",
+            "type": "boolean"
+          },
+          "first_touch": {
+            "$ref": "#/components/schemas/FirstTouch"
+          },
+          "person": {
+            "$ref": "#/components/schemas/PersonSummary"
+          },
+          "traits": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Other traits set by `identify` or enrichment, as text, at most 50.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "person",
+          "devices",
+          "devices_truncated",
+          "first_touch",
+          "traits"
+        ],
+        "type": "object"
+      },
+      "PersonSearchField": {
+        "description": "Which trait a search matched on.",
+        "enum": [
+          "any",
+          "user_id",
+          "email",
+          "name",
+          "plan",
+          "customer_ref"
+        ],
+        "type": "string"
+      },
+      "PersonSearchResponse": {
+        "properties": {
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "persons": {
+            "items": {
+              "$ref": "#/components/schemas/PersonSummary"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Persons matching, across pages. Matching stops at 5,000 visitors.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "persons",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "PersonSelector": {
+        "description": "Who a person request is about: exactly one of the two.",
+        "properties": {
+          "user_id": {
+            "description": "The app's user id. Every visitor identified with it is the person.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_id": {
+            "description": "A visitor's numeric id, for a person who never identified.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PersonSummary": {
+        "description": "One person: a user id with every visitor that carries it, or one\nanonymous visitor.",
+        "properties": {
+          "customer_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_seen": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "description": "The app's user id; `None` for an anonymous visitor.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_count": {
+            "description": "Visitors (devices and browsers) that belong to the person.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "visitor_id": {
+            "description": "The visitor id when the person is anonymous.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "visitor_count",
+          "first_seen",
+          "last_seen"
+        ],
+        "type": "object"
       },
       "PgUpgradeLogResponse": {
         "properties": {
@@ -86378,6 +86941,425 @@
         ],
         "type": "object"
       },
+      "TimelineDetail": {
+        "description": "What a timeline entry is about. One variant per kind.",
+        "oneOf": [
+          {
+            "properties": {
+              "channel": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "referrer_hostname": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "starts_session": {
+                "description": "The first page of a session.",
+                "type": "boolean"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "page_view"
+                ],
+                "type": "string"
+              },
+              "utm_campaign": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "starts_session",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_name": {
+                "type": "string"
+              },
+              "properties": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Top-level properties as text, at most 20, values cut at 200 characters.",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "session_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "custom_event"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "event_name",
+              "properties",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "goal_id": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "goal_name": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "conversion"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "goal_id",
+              "goal_name",
+              "event_id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "event_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "survey_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "survey_response"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "event_id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "flag_key": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "flag_evaluation"
+                ],
+                "type": "string"
+              },
+              "variant": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "error_event_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "error_group_id": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "exception_type": {
+                "type": "string"
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "error_group_id",
+              "error_event_id",
+              "exception_type",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "duration_ms": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "replay_id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "replay"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "replay_id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "email_id": {
+                "type": "string"
+              },
+              "link_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "email"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "email_id",
+              "subject",
+              "status",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "amount_minor": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "currency": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "event_type": {
+                "type": "string"
+              },
+              "mrr_minor": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "revenue_event_id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "type": {
+                "enum": [
+                  "revenue"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "revenue_event_id",
+              "event_type",
+              "provider",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TimelineItem": {
+        "properties": {
+          "api_path": {
+            "description": "The API path with the full record, when one exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/TimelineDetail"
+          },
+          "device": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeviceLabel",
+                "description": "The visitor (device) the entry came from, when it has one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TimelineKind"
+          }
+        },
+        "required": [
+          "kind",
+          "at",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "TimelineKind": {
+        "description": "Kinds of timeline entries, in the order ties at the same instant sort.",
+        "enum": [
+          "page_view",
+          "custom_event",
+          "conversion",
+          "survey_response",
+          "flag_evaluation",
+          "error",
+          "replay",
+          "email_sent",
+          "email_opened",
+          "email_clicked",
+          "revenue"
+        ],
+        "type": "string"
+      },
+      "TimelineResponse": {
+        "properties": {
+          "first_touch": {
+            "$ref": "#/components/schemas/FirstTouch"
+          },
+          "items": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/components/schemas/TimelineItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; `None` on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "person": {
+            "$ref": "#/components/schemas/PersonSummary"
+          },
+          "unavailable_sources": {
+            "description": "Sources left out, such as emails when the person has no `email` trait.",
+            "items": {
+              "$ref": "#/components/schemas/UnavailableSource"
+            },
+            "type": "array"
+          },
+          "window_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "window_start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "person",
+          "first_touch",
+          "items",
+          "window_start",
+          "window_end",
+          "unavailable_sources"
+        ],
+        "type": "object"
+      },
       "TimeseriesBucket": {
         "properties": {
           "avg_latency_ms": {
@@ -88179,6 +89161,22 @@
         ],
         "type": "object"
       },
+      "UnavailableSource": {
+        "description": "A source the timeline could not include, and why.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/TimelineKind"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "reason"
+        ],
+        "type": "object"
+      },
       "UndoResult": {
         "description": "What undoing one resource did.",
         "properties": {
@@ -88352,6 +89350,38 @@
         },
         "required": [
           "count"
+        ],
+        "type": "object"
+      },
+      "UnlinkVisitorRequest": {
+        "properties": {
+          "visitor_id": {
+            "description": "The visitor whose `user_id` to clear.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitor_id"
+        ],
+        "type": "object"
+      },
+      "UnlinkVisitorResponse": {
+        "properties": {
+          "previous_user_id": {
+            "description": "The user id the visitor carried before; `None` if it had none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visitor_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitor_id"
         ],
         "type": "object"
       },
@@ -161666,6 +162696,535 @@
         ]
       }
     },
+    "/projects/{project_id}/analytics/persons": {
+      "get": {
+        "description": "Answers \"who is ada@example.com?\" or \"which users are on the pro plan?\".\nMatches the app's `user_id` (exact or prefix), the `email` trait\n(case-insensitive, exact), `customer_ref` (exact), `plan` (exact) and\n`name` (substring, identified visitors only). Visitors sharing a `user_id`\ncome back as one person with their visitor count. Example:\n`GET /projects/12/analytics/persons?q=ada@example.com&field=email`.",
+        "operationId": "search_analytics_persons",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Text to look for, 1 to 256 characters. Example: `ada@example.com`.",
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Restrict the search to one field. Default `any`.",
+            "in": "query",
+            "name": "field",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PersonSearchField"
+            }
+          },
+          {
+            "description": "1-based page. Default 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size, 1 to 100. Default 20.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonSearchResponse"
+                }
+              }
+            },
+            "description": "Matching persons, most recently seen first"
+          },
+          "400": {
+            "description": "Empty or too long query, or an invalid page"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Search persons.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/persons/deletions": {
+      "get": {
+        "description": "Answers \"were the data-subject requests carried out?\": every deletion of\nthe project, newest first, with its status and what it deleted. Example:\n`GET /projects/12/analytics/persons/deletions?page_size=20`.",
+        "operationId": "list_analytics_person_deletions",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonDeletionListResponse"
+                }
+              }
+            },
+            "description": "Deletions, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List person deletions.",
+        "tags": [
+          "Persons"
+        ]
+      },
+      "post": {
+        "description": "For a data-subject request: deletes every visitor carrying the `user_id`\n(or the one `visitor_id`), their events and their session replays, in the\nbackground. Error events and request logs stay, with the visitor link\ncleared. Returns `202` with a deletion whose status to poll with\n`get_analytics_person_deletion`. Irreversible: an assistant must get a\nperson's confirmation first. Example body: `{\"user_id\": \"u_123\"}`.",
+        "operationId": "delete_analytics_person",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePersonDeletionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonDeletionResponse"
+                }
+              }
+            },
+            "description": "Deletion queued"
+          },
+          "400": {
+            "description": "Neither or both of user_id and visitor_id"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics_persons:delete), or an assistant call without a person's confirmation"
+          },
+          "404": {
+            "description": "No visitor carries this user_id, or the visitor does not exist"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a person and all their analytics data.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/persons/deletions/{deletion_id}": {
+      "get": {
+        "description": "Answers \"is the deletion done?\": `pending`, `running`, `completed` or\n`failed` (with `last_error`), and how many visitors, events and replays\nit deleted. Example: `GET /projects/12/analytics/persons/deletions/7`.",
+        "operationId": "get_analytics_person_deletion",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Deletion ID",
+            "in": "path",
+            "name": "deletion_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonDeletionResponse"
+                }
+              }
+            },
+            "description": "The deletion"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Deletion not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read one person deletion.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/persons/profile": {
+      "get": {
+        "description": "Answers \"what do we know about this user?\": every device (visitor) with\nits browser, OS and when it was seen, the traits set by `identify`, and the\nfirst touch: the first visit's referrer, channel and campaign, and the\nfirst conversion with the time it took. Give exactly one of `user_id` and\n`visitor_id`. Example:\n`GET /projects/12/analytics/persons/profile?user_id=u_123`.",
+        "operationId": "get_analytics_person",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The app's user id. Every visitor identified with it is the person.",
+            "in": "query",
+            "name": "user_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A visitor's numeric id, for a person who never identified.",
+            "in": "query",
+            "name": "visitor_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonProfile"
+                }
+              }
+            },
+            "description": "The person"
+          },
+          "400": {
+            "description": "Neither or both of user_id and visitor_id"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "No visitor carries this user_id, or the visitor does not exist"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read a person's profile.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/persons/timeline": {
+      "get": {
+        "description": "Answers \"what did this user do before they churned / hit the error /\npaid?\": page views labelled by device, custom events, conversions, survey\nresponses, flag evaluations, errors, replays, emails sent, opened and\nclicked, and revenue, newest first. Bounded to a window (default the last\n90 days, at most 366) and paginated with `cursor`. Sources that cannot be\nlinked (no goals defined, no `email` or `customer_ref` trait) are listed\nin `unavailable_sources` with the reason. Example:\n`GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.",
+        "operationId": "get_analytics_person_timeline",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The app's user id (or give `visitor_id`).",
+            "in": "query",
+            "name": "user_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A visitor's numeric id, for a person who never identified.",
+            "in": "query",
+            "name": "visitor_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start. Default: 90 days before `end`. At most 366 days.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end. Default: now.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Entries per page, 1 to 100. Default 20.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimelineResponse"
+                }
+              }
+            },
+            "description": "One page of the person's timeline, newest first"
+          },
+          "400": {
+            "description": "Invalid selector, window, limit or cursor"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Person not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read a person's timeline.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/persons/unlink": {
+      "post": {
+        "description": "Undoes a wrong `identify`: clears the visitor's `user_id`, so it becomes\nan anonymous person again and stops counting towards the user it was\nlinked to. Nothing else is rewritten. Example body: `{\"visitor_id\": 4812}`.",
+        "operationId": "unlink_analytics_visitor",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnlinkVisitorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnlinkVisitorResponse"
+                }
+              }
+            },
+            "description": "The visitor and the user id it carried before"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:write)"
+          },
+          "404": {
+            "description": "Visitor not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Unlink a visitor from its person.",
+        "tags": [
+          "Persons"
+        ]
+      }
+    },
     "/projects/{project_id}/analytics/settings": {
       "get": {
         "operationId": "get_project_analytics_settings",
@@ -182784,6 +184343,57 @@
           "Project Groups"
         ],
         "x-maturity": "experimental"
+      }
+    },
+    "/projects/{project_id}/insights/capabilities": {
+      "get": {
+        "description": "Call this first. For each insight it says whether it works now\n(`configured`), whether this installation's storage can compute it at all\n(`supported_on_backend`), and when not, why (`reason`) and where to set it\nup (`setup_path`). Also reports where events and request logs are stored\nand whether the project tracks visitors cookieless. Example:\n`GET /projects/12/insights/capabilities`.",
+        "operationId": "get_insights_capabilities",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InsightsCapabilities"
+                }
+              }
+            },
+            "description": "What can be answered for the project"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires analytics:read)"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What the insights API can answer for a project.",
+        "tags": [
+          "Insights"
+        ]
       }
     },
     "/projects/{project_id}/internal-access": {
@@ -209389,6 +210999,14 @@
     {
       "description": "Unified observability event stream — runtime logs, requests, spans, errors, revenue",
       "name": "Observability"
+    },
+    {
+      "description": "Analytics joined with deployments, errors, revenue, flags, replays and AI cost, for agents",
+      "name": "Insights"
+    },
+    {
+      "description": "People behind visitors: search, profile, timeline, unlink and deletion",
+      "name": "Persons"
     },
     {
       "description": "Crash autofix incidents run as workspace chats",

@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A request to delete one person and everything recorded about them
+//! (ADR-126 D3), and how far the background job has got.
+//!
+//! The row never holds the user id it deletes, only its SHA-256.
+
+use sea_orm::entity::prelude::*;
+use serde::{Deserialize, Serialize};
+use temps_core::DBDateTime;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
+#[sea_orm(table_name = "analytics_person_deletions")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub project_id: i32,
+    /// `user_id` (every visitor identified as the person) or `visitor` (one
+    /// anonymous visitor).
+    pub subject_kind: String,
+    /// Hex SHA-256 of the deleted user id; set exactly when `subject_kind` is
+    /// `user_id`. Used to find visitors identified after the request.
+    pub user_id_sha256: Option<String>,
+    /// Visitors resolved when the request was made.
+    pub visitor_ids: Vec<i32>,
+    /// `pending`, `running`, `completed` or `failed`.
+    pub status: String,
+    pub visitors_deleted: i32,
+    pub events_deleted: i64,
+    pub replays_deleted: i32,
+    pub attempts: i32,
+    pub last_error: Option<String>,
+    /// A worker owns the job until this time; another may take it after.
+    pub lease_until: Option<DBDateTime>,
+    pub requested_by: Option<i32>,
+    pub created_at: DBDateTime,
+    pub started_at: Option<DBDateTime>,
+    pub completed_at: Option<DBDateTime>,
+    pub updated_at: DBDateTime,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::projects::Entity",
+        from = "Column::ProjectId",
+        to = "super::projects::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    Project,
+}
+
+impl Related<super::projects::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Project.def()
+    }
+}
+
+impl ActiveModelBehavior for ActiveModel {}
