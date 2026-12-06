@@ -280,10 +280,17 @@ pub async fn unlink_analytics_visitor(
 
 /// Delete a person and all their analytics data.
 ///
-/// For a data-subject request: deletes every visitor carrying the `user_id`
-/// (or the one `visitor_id`), their events and their session replays, in the
-/// background. Error events and request logs stay, with the visitor link
-/// cleared. Returns `202` with a deletion whose status to poll with
+/// For a data-subject request, in the background. The person is every
+/// visitor carrying the `user_id`; a `visitor_id` that carries a `user_id`
+/// stands for that whole person, an anonymous one for itself. Deleted: the
+/// visitors, their events, session replays, error events, request logs
+/// (PostgreSQL and ClickHouse), request sessions, web-vitals samples, and
+/// sent emails addressed only to their `email` trait. Redacted: shared
+/// emails lose their address and their opens and clicks. Anonymised and
+/// kept for accounting: revenue records of their `customer_ref` trait keep
+/// amount, currency and time without any customer reference or payload; AI
+/// usage keeps its cost without their `user:` tag. Returns `202` with a
+/// deletion whose counts and status to poll with
 /// `get_analytics_person_deletion`. Irreversible: an assistant must get a
 /// person's confirmation first. Example body: `{"user_id": "u_123"}`.
 #[utoipa::path(
@@ -570,6 +577,14 @@ mod tests {
             ("visitors_deleted".to_string(), 0.into()),
             ("events_deleted".to_string(), 0i64.into()),
             ("replays_deleted".to_string(), 0.into()),
+            ("error_events_deleted".to_string(), 0i64.into()),
+            ("request_logs_deleted".to_string(), 0i64.into()),
+            ("sessions_deleted".to_string(), 0i64.into()),
+            ("performance_metrics_deleted".to_string(), 0i64.into()),
+            ("emails_deleted".to_string(), 0i64.into()),
+            ("emails_redacted".to_string(), 0i64.into()),
+            ("revenue_events_anonymized".to_string(), 0i64.into()),
+            ("ai_usage_untagged".to_string(), 0i64.into()),
             ("attempts".to_string(), 0.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (
@@ -588,6 +603,11 @@ mod tests {
             ),
         ]);
         let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // visitor 5 is anonymous: it is its own person
+            .append_query_results([vec![BTreeMap::from([(
+                "user_id".to_string(),
+                sea_orm::Value::from(Option::<String>::None),
+            )])]])
             .append_query_results([vec![BTreeMap::from([(
                 "id".to_string(),
                 sea_orm::Value::from(5),

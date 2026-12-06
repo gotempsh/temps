@@ -30,6 +30,21 @@ pub struct Model {
     pub visitors_deleted: i32,
     pub events_deleted: i64,
     pub replays_deleted: i32,
+    pub error_events_deleted: i64,
+    /// Request logs (PostgreSQL `proxy_logs` and `request_logs`).
+    pub request_logs_deleted: i64,
+    /// Request sessions (IP address, user agent, referrer).
+    pub sessions_deleted: i64,
+    pub performance_metrics_deleted: i64,
+    /// Emails addressed only to the person.
+    pub emails_deleted: i64,
+    /// Emails also addressed to others, with the person's address removed.
+    pub emails_redacted: i64,
+    /// Revenue records kept for accounting with every customer identifier
+    /// and the provider payload removed.
+    pub revenue_events_anonymized: i64,
+    /// AI usage rows whose `user:<user id>` tag was removed.
+    pub ai_usage_untagged: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// A worker owns the job until this time; another may take it after.

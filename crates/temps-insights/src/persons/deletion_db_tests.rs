@@ -228,3 +228,377 @@ async fn a_batch_over_the_decompression_limit_is_halved_and_completes() {
         0
     );
 }
+
+async fn exec(db: &DatabaseConnection, sql: &str, values: Vec<sea_orm::Value>) {
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn scalar(db: &DatabaseConnection, sql: &str, values: Vec<sea_orm::Value>) -> i64 {
+    db.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    .expect("row")
+    .try_get::<i64>("", "n")
+    .expect("n")
+}
+
+async fn text(db: &DatabaseConnection, sql: &str, values: Vec<sea_orm::Value>) -> String {
+    db.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        values,
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    .expect("row")
+    .try_get::<String>("", "t")
+    .expect("t")
+}
+
+/// Everything recorded about one visitor, outside `events`.
+async fn seed_linked_rows(
+    db: &DatabaseConnection,
+    project_id: i32,
+    visitor: i32,
+    key: &str,
+    group: i32,
+) {
+    let session = format!("sess-{key}");
+    exec(
+        db,
+        "INSERT INTO request_sessions (session_id, started_at, last_accessed_at, ip_address, user_agent, data, visitor_id) \
+         VALUES ($1, now() - interval '1 hour', now(), '203.0.113.7', 'Mozilla/5.0', '{}', $2)",
+        vec![session.clone().into(), visitor.into()],
+    )
+    .await;
+    // One request log linked by visitor, one only through the session.
+    for (linked_visitor, path) in [(Some(visitor), "/by-visitor"), (None, "/by-session")] {
+        exec(
+            db,
+            "INSERT INTO proxy_logs (timestamp, method, path, host, status_code, request_source, is_system_request, \
+                                     routing_status, request_id, created_date, project_id, visitor_id, session_id, client_ip, user_agent) \
+             VALUES (now() - interval '30 minutes', 'GET', $1, 'site.example', 200, 'proxy', false, 'routed', \
+                     $2, current_date, $3, $4, (SELECT id FROM request_sessions WHERE session_id = $5), '203.0.113.7', 'Mozilla/5.0')",
+            vec![
+                path.into(),
+                format!("req-{key}-{path}").into(),
+                project_id.into(),
+                linked_visitor.into(),
+                session.clone().into(),
+            ],
+        )
+        .await;
+    }
+    exec(
+        db,
+        "INSERT INTO performance_metrics (project_id, recorded_at, is_crawler, visitor_id, pathname, lcp) \
+         VALUES ($1, now() - interval '20 minutes', false, $2, '/', 1200)",
+        vec![project_id.into(), visitor.into()],
+    )
+    .await;
+    exec(
+        db,
+        "INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, timestamp, exception_type, \
+                                   exception_value, data, source, created_at) \
+         VALUES ($1, $2, $3, 'fp', now() - interval '10 minutes', 'TypeError', 'cannot read user', \
+                 '{\"user\": {\"email\": \"someone@example.com\"}}'::jsonb, 'custom', now())",
+        vec![group.into(), project_id.into(), visitor.into()],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_a_person_clears_every_table_that_records_them() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-complete").await;
+    let laptop = create_visitor(
+        &db,
+        p,
+        env,
+        "laptop",
+        Some("u-1"),
+        Some(serde_json::json!({"email": "Ana@Example.com", "customer_ref": "cus_1"})),
+        3,
+    )
+    .await;
+    let phone = create_visitor(&db, p, env, "phone", Some("u-1"), None, 3).await;
+    let stranger = create_visitor(
+        &db,
+        p,
+        env,
+        "stranger",
+        Some("u-2"),
+        Some(serde_json::json!({"email": "bob@example.com", "customer_ref": "cus_2"})),
+        3,
+    )
+    .await;
+    let group = scalar(
+        &db,
+        "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, ignore_user_count, \
+                                   ignore_forever, resolved_in_next_release, issue_type, project_id, created_at, updated_at) \
+         VALUES ('TypeError', 'TypeError', now(), now(), 3, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+         RETURNING id::bigint AS n",
+        vec![p.into()],
+    )
+    .await as i32;
+    for (visitor, key) in [(laptop, "laptop"), (phone, "phone"), (stranger, "stranger")] {
+        create_event(&db, p, env, visitor, "page_view", None, "/", "Firefox", 1).await;
+        seed_linked_rows(&db, p, visitor, key, group).await;
+    }
+    // Emails: one only to the person, one shared with the stranger, one
+    // only to the stranger. The person opened the shared one.
+    let email = |to: serde_json::Value| {
+        let db = db.clone();
+        async move {
+            text(
+                &db,
+                "INSERT INTO emails (id, project_id, from_address, to_addresses, subject, status, created_at, \
+                                     track_opens, track_clicks, open_count, click_count) \
+                 VALUES (gen_random_uuid(), $1, 'hello@site.example', $2, 'Welcome', 'sent', now(), true, true, 0, 0) \
+                 RETURNING id::text AS t",
+                vec![p.into(), to.into()],
+            )
+            .await
+        }
+    };
+    let only_person = email(serde_json::json!(["Ana <ana@example.com>"])).await;
+    let shared = email(serde_json::json!(["ana@example.com", "bob@example.com"])).await;
+    let only_stranger = email(serde_json::json!(["bob@example.com"])).await;
+    for (email_id, recipient) in [
+        (&only_person, "ana@example.com"),
+        (&shared, "ANA@example.com"),
+        (&shared, "bob@example.com"),
+    ] {
+        exec(
+            &db,
+            "INSERT INTO email_events (email_id, event_type, recipient, ip_address, user_agent, created_at) \
+             VALUES ($1::uuid, 'opened', $2, '203.0.113.7', 'Mail', now())",
+            vec![email_id.clone().into(), recipient.into()],
+        )
+        .await;
+    }
+    // Revenue: the person's payment, a renewal of their subscription that
+    // carries no customer reference, and the stranger's payment.
+    let integration = scalar(
+        &db,
+        "INSERT INTO revenue_integrations (project_id, provider, webhook_path_token, webhook_signing_secret_encrypted, \
+                                           status, created_at, updated_at) \
+         VALUES ($1, 'stripe', 'tok-deletion', 'enc', 'active', now(), now()) RETURNING id::bigint AS n",
+        vec![p.into()],
+    )
+    .await as i32;
+    for (event_id, customer, subscription) in [
+        ("evt_1", Some("cus_1"), Some("sub_1")),
+        ("evt_2", None, Some("sub_1")),
+        ("evt_3", Some("cus_2"), Some("sub_2")),
+    ] {
+        exec(
+            &db,
+            "INSERT INTO revenue_events (project_id, integration_id, provider, provider_event_id, event_type, customer_ref, \
+                                         subscription_ref, amount_minor, currency, occurred_at, payload, created_at, trace_id) \
+             VALUES ($1, $2, 'stripe', $3, 'payment_succeeded', $4, $5, 1500, 'EUR', now(), \
+                     '{\"customer_email\": \"someone@example.com\"}'::jsonb, now(), 'trace-1')",
+            vec![
+                p.into(),
+                integration.into(),
+                event_id.into(),
+                customer.into(),
+                subscription.into(),
+            ],
+        )
+        .await;
+    }
+    // AI usage tagged with each user.
+    for tags in [vec!["user:u-1", "env:prod"], vec!["user:u-2"]] {
+        exec(
+            &db,
+            "INSERT INTO ai_usage_logs (timestamp, provider, model, input_tokens, output_tokens, cache_read_tokens, \
+                                        cache_write_tokens, latency_ms, estimated_cost_microcents, status, is_streaming, \
+                                        is_byok, tags, project_id) \
+             VALUES (now(), 'anthropic', 'model', 10, 20, 0, 0, 100, 5, 200, false, false, $1, $2)",
+            vec![
+                tags.iter().map(|t| t.to_string()).collect::<Vec<_>>().into(),
+                p.into(),
+            ],
+        )
+        .await;
+    }
+
+    // Requested by one device: the whole person goes.
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::Visitor(phone), None)
+        .await
+        .expect("request");
+    assert_eq!(queued.subject_kind, "user_id");
+    assert_eq!(queued.visitors_requested, 2);
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(
+        (
+            done.visitors_deleted,
+            done.events_deleted,
+            done.error_events_deleted,
+            done.request_logs_deleted,
+            done.sessions_deleted,
+            done.performance_metrics_deleted,
+        ),
+        (2, 2, 2, 4, 2, 2),
+        "{done:?}"
+    );
+    assert_eq!(
+        (
+            done.emails_deleted,
+            done.emails_redacted,
+            done.revenue_events_anonymized,
+            done.ai_usage_untagged
+        ),
+        (1, 1, 2, 1),
+        "{done:?}"
+    );
+
+    let person = vec![laptop.into(), phone.into()];
+    let left = |sql: &'static str| {
+        let db = db.clone();
+        let person = person.clone();
+        async move { scalar(&db, sql, person).await }
+    };
+    assert_eq!(
+        left("SELECT COUNT(*)::bigint AS n FROM visitor WHERE id IN ($1, $2)").await,
+        0
+    );
+    assert_eq!(
+        left("SELECT COUNT(*)::bigint AS n FROM events WHERE visitor_id IN ($1, $2)").await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM error_events WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        1,
+        "only the stranger's error event is left"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM request_sessions WHERE session_id IN ('sess-laptop', 'sess-phone')",
+            vec![]
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM proxy_logs WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        2,
+        "only the stranger's two request logs are left"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM performance_metrics WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        1
+    );
+    // Emails: the person's own is gone, the shared one no longer names
+    // them or their open, the stranger's is untouched.
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM emails WHERE id = $1::uuid",
+            vec![only_person.into()]
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT to_addresses::text AS t FROM emails WHERE id = $1::uuid",
+            vec![shared.clone().into()]
+        )
+        .await,
+        r#"["bob@example.com"]"#
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(recipient, ',') AS t FROM email_events WHERE email_id = $1::uuid",
+            vec![shared.into()]
+        )
+        .await,
+        "bob@example.com"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM emails WHERE id = $1::uuid",
+            vec![only_stranger.into()]
+        )
+        .await,
+        1
+    );
+    // Revenue: amounts kept, identifiers and payload gone, the stranger's
+    // record untouched.
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM revenue_events WHERE project_id = $1 AND amount_minor = 1500",
+            vec![p.into()]
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM revenue_events WHERE provider_event_id IN ('evt_1', 'evt_2') \
+               AND customer_ref IS NULL AND subscription_ref IS NULL AND trace_id IS NULL AND payload = '{}'::jsonb",
+            vec![]
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT customer_ref AS t FROM revenue_events WHERE provider_event_id = 'evt_3'",
+            vec![]
+        )
+        .await,
+        "cus_2"
+    );
+    // AI usage: the person's tag is gone, the cost and other tags stay.
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(array_to_string(tags, '|'), ',' ORDER BY id) AS t FROM ai_usage_logs WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        "env:prod,user:u-2"
+    );
+}

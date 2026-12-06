@@ -354,6 +354,27 @@ pub struct PersonDeletionResponse {
     pub visitors_deleted: i32,
     pub events_deleted: i64,
     pub replays_deleted: i32,
+    pub error_events_deleted: i64,
+    /// Request logs deleted (PostgreSQL `proxy_logs` and `request_logs`;
+    /// the ClickHouse copies are purged with the events).
+    pub request_logs_deleted: i64,
+    /// Request sessions deleted (IP address, user agent, referrer).
+    pub sessions_deleted: i64,
+    /// Web-vitals samples deleted.
+    pub performance_metrics_deleted: i64,
+    /// Sent emails addressed only to the person, deleted with their opens
+    /// and clicks.
+    pub emails_deleted: i64,
+    /// Sent emails also addressed to others: the person's address and their
+    /// opens and clicks were removed, the email kept for the others.
+    pub emails_redacted: i64,
+    /// Revenue records kept for accounting (amount, currency, time,
+    /// product) with the customer and subscription references, trace id and
+    /// raw provider payload removed.
+    pub revenue_events_anonymized: i64,
+    /// AI usage rows whose `user:<user id>` tag was removed; token counts
+    /// and cost stay.
+    pub ai_usage_untagged: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// When a `pending` job that failed a pass is tried again. Each failure

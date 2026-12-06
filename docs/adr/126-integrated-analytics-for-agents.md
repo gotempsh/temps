@@ -112,10 +112,40 @@ features reuse the exact matching the Conversions card uses.
   is easier to explain than two. The capability endpoint says how to set the
   trait.
 - **Deletion.** `POST /projects/{project_id}/analytics/persons/deletions`
-  queues a job that deletes every visitor of the person, their events (in
-  PostgreSQL and, when enabled, ClickHouse) and their replays; error events
-  and request logs keep their rows with the visitor link cleared by the
-  existing `ON DELETE SET NULL`. It needs its own permission,
+  queues a job that removes everything recorded about the person. A request
+  by `visitor_id` for a visitor that carries a `user_id` deletes the whole
+  person, every device. Per batch of their visitors, in one transaction:
+  - **deleted:** the visitors; their events and replays; their error events,
+    whole (the payload holds user context, headers and breadcrumbs, so
+    clearing the visitor link alone kept personal data); their request logs
+    (`proxy_logs`, linked by visitor or by one of their sessions, and the
+    legacy `request_logs`); their request sessions (IP address, user agent,
+    referrer); their web-vitals samples; and the sent emails addressed only
+    to their `email` trait, with those emails' opens and clicks;
+  - **redacted:** sent emails also addressed to others lose the person's
+    address and the person's opens and clicks, and stay for the others;
+  - **anonymised, kept:** revenue records of their `customer_ref` trait, and
+    renewals of the same subscriptions, keep amount, currency, time, product
+    and event type, because accounting rules may require keeping a record of
+    a payment; the customer and subscription references, the trace id and
+    the provider's raw payload are removed, so nothing left identifies the
+    person. AI usage rows keep tokens and cost and lose the `user:<user id>`
+    tag.
+  - **ClickHouse:** the person's `events` and `proxy_logs` rows are deleted
+    there too. Request logs in ClickHouse have no foreign key, so nothing
+    clears their visitor link on its own: without the purge they would keep
+    the person's IP address, user agent and paths. The ClickHouse `sessions`
+    table was dropped unused (analytics migration 0005), so there is nothing
+    to purge there.
+  - **Not covered:** records that never name the visitor, a session of
+    theirs, their email or customer reference, or their user id (an error
+    reported by a backend SDK without the visitor link, an email to an
+    address the app never set as the trait).
+
+  Each count is reported on the job. Request logs are matched from one day
+  before the visitor was first seen, which bounds the scan of a high-volume
+  table; the proxy writes them at request time, after the visitor exists.
+  It needs its own permission,
   `analytics_persons:delete` (admins), is audited, and through the assistant
   always needs the owner's confirmation of the card
   (`HUMAN_CONSENT_OPERATIONS`). The job row keeps a SHA-256 of the user id,

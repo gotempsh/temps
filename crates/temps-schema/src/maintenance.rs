@@ -171,6 +171,27 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         predicate: Some("(custom_data ->> 'customer_ref') IS NOT NULL"),
         hypertable: false,
     },
+    // Deleting a person (ADR-126 D3) deletes their request sessions and
+    // web-vitals samples by visitor, and deleting a visitor makes
+    // PostgreSQL look for both through their foreign keys.
+    ReferenceIndex {
+        name: "idx_request_sessions_visitor",
+        table: "request_sessions",
+        column: "visitor_id",
+        key: None,
+        partial: true,
+        predicate: None,
+        hypertable: false,
+    },
+    ReferenceIndex {
+        name: "idx_performance_metrics_visitor",
+        table: "performance_metrics",
+        column: "visitor_id",
+        key: None,
+        partial: true,
+        predicate: None,
+        hypertable: false,
+    },
 ];
 
 impl ReferenceIndex {
@@ -1650,6 +1671,27 @@ mod tests {
             index.create_sql(),
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_visitor_user_id ON visitor \
              (user_id) WHERE user_id IS NOT NULL"
+        );
+    }
+
+    #[test]
+    fn person_deletion_finds_sessions_and_web_vitals_by_visitor() {
+        let sql = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .find(|index| index.name == name)
+                .map(ReferenceIndex::create_sql)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            sql("idx_request_sessions_visitor"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_sessions_visitor ON request_sessions \
+             (visitor_id) WHERE visitor_id IS NOT NULL"
+        );
+        assert_eq!(
+            sql("idx_performance_metrics_visitor"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_performance_metrics_visitor ON performance_metrics \
+             (visitor_id) WHERE visitor_id IS NOT NULL"
         );
     }
 

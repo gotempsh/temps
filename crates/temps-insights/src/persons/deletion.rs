@@ -12,8 +12,11 @@
 //!    `events.visitor_id` foreign key and fails once the visitor is gone;
 //! 2. fences ClickHouse delivery while it deletes, so the replica never
 //!    receives a row this batch removed;
-//! 3. deletes the visitors' `events`, their replays (through the visitor's
-//!    `ON DELETE CASCADE`) and the visitor rows;
+//! 3. deletes, redacts or anonymises everything recorded about them (see
+//!    [`delete_person_rows`] and ADR-126 D3 for the full list): events,
+//!    replays, error events, request logs and sessions, web vitals and
+//!    emails go; revenue keeps its amounts without customer identifiers; AI
+//!    usage loses its `user:` tag; then the visitor rows go;
 //! 4. records its progress and, when the ClickHouse replica is enabled, the
 //!    visitors whose replica copies still have to be purged.
 //!
@@ -43,6 +46,7 @@ use tracing::{debug, error, info, warn};
 
 use super::service::PersonKey;
 use super::types::*;
+use crate::ai_cost::types::PERSON_TAG_PREFIX;
 use crate::common::{normalize_page, statement, Binds};
 use crate::error::InsightsError;
 
@@ -91,7 +95,10 @@ pub trait ReplicaPurge: Send + Sync {
     ) -> Result<(), InsightsError>;
 }
 
-/// The ClickHouse replica of `events`.
+/// The ClickHouse copies of a person's data: their `events`, and their
+/// request logs (`proxy_logs`), which live in the same database when
+/// ClickHouse is enabled. (The ClickHouse `sessions` table was dropped
+/// unused; sessions live in PostgreSQL.)
 pub struct ClickHouseReplica {
     client: clickhouse::Client,
 }
@@ -102,6 +109,15 @@ impl ClickHouseReplica {
     }
 }
 
+/// Deletes one project's request logs for `visitors` visitor ids, waiting
+/// for the mutation like the events purge does.
+pub fn request_log_purge_sql(visitors: usize) -> String {
+    format!(
+        "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND visitor_id IN ({})",
+        vec!["?"; visitors.max(1)].join(", ")
+    )
+}
+
 #[async_trait]
 impl ReplicaPurge for ClickHouseReplica {
     async fn purge_visitors(
@@ -109,26 +125,38 @@ impl ReplicaPurge for ClickHouseReplica {
         project_id: i32,
         visitor_ids: &[i32],
     ) -> Result<(), InsightsError> {
-        let operation = format!(
-            "delete ClickHouse events for {} visitors",
-            visitor_ids.len()
-        );
+        if visitor_ids.is_empty() {
+            return Ok(());
+        }
+        let failed = |what: &str, reason: String| InsightsError::ClickHouse {
+            project_id,
+            operation: format!(
+                "delete ClickHouse {what} for {} visitors",
+                visitor_ids.len()
+            ),
+            reason,
+        };
+        let timed_out = "timed out after 120s; the purge is retried on the next pass";
         let pairs: Vec<(i32, i32)> = visitor_ids.iter().map(|id| (project_id, *id)).collect();
         tokio::time::timeout(
             CLICKHOUSE_TIMEOUT,
             temps_analytics_backend::retention::delete_visitor_events(&self.client, &pairs),
         )
         .await
-        .map_err(|_| InsightsError::ClickHouse {
-            project_id,
-            operation: operation.clone(),
-            reason: "timed out after 120s; the purge is retried on the next pass".into(),
-        })?
-        .map_err(|e| InsightsError::ClickHouse {
-            project_id,
-            operation,
-            reason: e.to_string(),
-        })
+        .map_err(|_| failed("events", timed_out.into()))?
+        .map_err(|e| failed("events", e.to_string()))?;
+        let mut query = self
+            .client
+            .query(&request_log_purge_sql(visitor_ids.len()))
+            .with_setting("mutations_sync", "2")
+            .bind(project_id);
+        for id in visitor_ids {
+            query = query.bind(*id);
+        }
+        tokio::time::timeout(CLICKHOUSE_TIMEOUT, query.execute())
+            .await
+            .map_err(|_| failed("request logs", timed_out.into()))?
+            .map_err(|e| failed("request logs", e.to_string()))
     }
 }
 
@@ -143,6 +171,14 @@ struct JobRow {
     visitors_deleted: i32,
     events_deleted: i64,
     replays_deleted: i32,
+    error_events_deleted: i64,
+    request_logs_deleted: i64,
+    sessions_deleted: i64,
+    performance_metrics_deleted: i64,
+    emails_deleted: i64,
+    emails_redacted: i64,
+    revenue_events_anonymized: i64,
+    ai_usage_untagged: i64,
     attempts: i32,
     last_error: Option<String>,
     retry_after: Option<DateTime<Utc>>,
@@ -153,7 +189,9 @@ struct JobRow {
 }
 
 const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor_ids, status, \
-     visitors_deleted, events_deleted, replays_deleted, attempts, last_error, retry_after, \
+     visitors_deleted, events_deleted, replays_deleted, error_events_deleted, \
+     request_logs_deleted, sessions_deleted, performance_metrics_deleted, emails_deleted, \
+     emails_redacted, revenue_events_anonymized, ai_usage_untagged, attempts, last_error, retry_after, \
      replica_pending, created_at, started_at, completed_at";
 
 impl JobRow {
@@ -168,6 +206,14 @@ impl JobRow {
             visitors_deleted: self.visitors_deleted,
             events_deleted: self.events_deleted,
             replays_deleted: self.replays_deleted,
+            error_events_deleted: self.error_events_deleted,
+            request_logs_deleted: self.request_logs_deleted,
+            sessions_deleted: self.sessions_deleted,
+            performance_metrics_deleted: self.performance_metrics_deleted,
+            emails_deleted: self.emails_deleted,
+            emails_redacted: self.emails_redacted,
+            revenue_events_anonymized: self.revenue_events_anonymized,
+            ai_usage_untagged: self.ai_usage_untagged,
             attempts: self.attempts,
             last_error: self.last_error,
             retry_after: self.retry_after,
@@ -199,12 +245,259 @@ struct PendingRow {
     replica_pending: Vec<i32>,
 }
 
-/// What one batch deleted.
+/// What one batch deleted or anonymised.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DeletionProgress {
     pub visitors: i32,
     pub events: i64,
     pub replays: i32,
+    pub error_events: i64,
+    pub request_logs: i64,
+    pub sessions: i64,
+    pub performance_metrics: i64,
+    pub emails_deleted: i64,
+    pub emails_redacted: i64,
+    pub revenue_events_anonymized: i64,
+    pub ai_usage_untagged: i64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct LockedVisitor {
+    id: i32,
+    user_id: Option<String>,
+    first_seen: DateTime<Utc>,
+    email: Option<String>,
+    customer_ref: Option<String>,
+}
+
+/// What links a person's rows outside the visitor id: their `user:` AI
+/// tags, lower-cased email traits and `customer_ref` traits (ADR-126 D3).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PersonTraits {
+    pub ai_tags: Vec<String>,
+    pub emails: Vec<String>,
+    pub customer_refs: Vec<String>,
+}
+
+impl PersonTraits {
+    fn of(rows: &[LockedVisitor]) -> Self {
+        fn distinct(values: impl Iterator<Item = String>) -> Vec<String> {
+            let mut values: Vec<String> = values.filter(|v| !v.trim().is_empty()).collect();
+            values.sort_unstable();
+            values.dedup();
+            values
+        }
+        Self {
+            ai_tags: distinct(
+                rows.iter()
+                    .filter_map(|r| r.user_id.as_ref())
+                    .map(|id| format!("{PERSON_TAG_PREFIX}{id}")),
+            ),
+            emails: distinct(rows.iter().filter_map(|r| r.email.clone())),
+            customer_refs: distinct(rows.iter().filter_map(|r| r.customer_ref.clone())),
+        }
+    }
+}
+
+/// An email address as recorded, lower-cased, from `a@b.c` or
+/// `Name <a@b.c>`.
+const NORMALIZED_ADDRESS: &str = "lower(btrim(CASE WHEN a.addr LIKE '%<%' \
+     THEN rtrim(split_part(a.addr, '<', 2), '> ') ELSE a.addr END))";
+
+/// A JSON column of addresses as a JSON array, empty when unset.
+fn address_array(column: &str) -> String {
+    format!("(CASE WHEN jsonb_typeof({column}) = 'array' THEN {column} ELSE '[]'::jsonb END)")
+}
+
+/// Every recipient of `emails m` (to, cc and bcc), normalised, as `a.addr`.
+fn all_recipients() -> String {
+    format!(
+        "(SELECT {NORMALIZED_ADDRESS} AS r FROM jsonb_array_elements_text({} || {} || {}) AS a(addr))",
+        address_array("m.to_addresses"),
+        address_array("m.cc_addresses"),
+        address_array("m.bcc_addresses")
+    )
+}
+
+/// `column` without the addresses in `list`.
+fn without_addresses(column: &str, list: &str) -> String {
+    format!(
+        "COALESCE((SELECT jsonb_agg(a.addr) FROM jsonb_array_elements_text({}) AS a(addr) \
+                   WHERE {NORMALIZED_ADDRESS} <> ALL({list}::text[])), '[]'::jsonb)",
+        address_array(column)
+    )
+}
+
+/// Delete or anonymise every row of a batch of a person's visitors, in the
+/// caller's transaction. Errors carry what was being deleted.
+async fn delete_person_rows<C: ConnectionTrait>(
+    txn: &C,
+    project_id: i32,
+    ids: &[i32],
+    since: DateTime<Utc>,
+    traits: &PersonTraits,
+) -> Result<DeletionProgress, (&'static str, sea_orm::DbErr)> {
+    async fn run<C: ConnectionTrait>(
+        txn: &C,
+        what: &'static str,
+        sql: String,
+        b: Binds,
+    ) -> Result<u64, (&'static str, sea_orm::DbErr)> {
+        txn.execute(statement(sql, b))
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| (what, e))
+    }
+    let mut progress = DeletionProgress::default();
+
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT COUNT(*)::bigint AS count FROM session_replay_sessions WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
+        b.push(project_id),
+        b.push(ids.to_vec())
+    );
+    progress.replays = CountRow::find_by_statement(statement(sql, b))
+        .one(txn)
+        .await
+        .map_err(|e| ("count replays", e))?
+        .map_or(0, |r| r.count as i32);
+
+    let mut b = Binds::default();
+    let sql = format!(
+        "DELETE FROM events WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
+        b.push(project_id),
+        b.push(ids.to_vec())
+    );
+    progress.events = run(txn, "delete events", sql, b).await? as i64;
+
+    // The whole payload goes, not only the visitor link: user context,
+    // request headers and breadcrumbs identify the person.
+    let mut b = Binds::default();
+    let sql = format!(
+        "DELETE FROM error_events WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
+        b.push(project_id),
+        b.push(ids.to_vec())
+    );
+    progress.error_events = run(txn, "delete error events", sql, b).await? as i64;
+
+    // Request logs carry the IP address, user agent and paths. Each one is
+    // linked to the visitor or to one of its sessions, and written by the
+    // proxy at request time, after the visitor was first seen (a day of
+    // margin bounds the scan of a high-volume table).
+    let mut b = Binds::default();
+    let ids_bind = b.push(ids.to_vec());
+    let sessions =
+        format!("(SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[]))");
+    let sql = format!(
+        "DELETE FROM proxy_logs WHERE project_id = {} AND timestamp >= {} \
+           AND (visitor_id = ANY({ids_bind}::int4[]) OR session_id IN {sessions})",
+        b.push(project_id),
+        b.push(since - chrono::Duration::days(1)),
+    );
+    progress.request_logs = run(txn, "delete request logs", sql, b).await? as i64;
+    let mut b = Binds::default();
+    let ids_bind = b.push(ids.to_vec());
+    let sql = format!(
+        "DELETE FROM request_logs WHERE visitor_id = ANY({ids_bind}::int4[]) \
+            OR session_id IN (SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[]))"
+    );
+    progress.request_logs += run(txn, "delete legacy request logs", sql, b).await? as i64;
+    let mut b = Binds::default();
+    let ids_bind = b.push(ids.to_vec());
+    let sql = format!(
+        "DELETE FROM performance_metrics WHERE visitor_id = ANY({ids_bind}::int4[]) \
+            OR session_id IN (SELECT id FROM request_sessions WHERE visitor_id = ANY({ids_bind}::int4[]))"
+    );
+    progress.performance_metrics = run(txn, "delete web vitals", sql, b).await? as i64;
+    let mut b = Binds::default();
+    let sql = format!(
+        "DELETE FROM request_sessions WHERE visitor_id = ANY({}::int4[])",
+        b.push(ids.to_vec())
+    );
+    progress.sessions = run(txn, "delete request sessions", sql, b).await? as i64;
+
+    if !traits.emails.is_empty() {
+        // Sent only to the person: the record goes, with its opens and
+        // clicks (cascade).
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let list = b.push(traits.emails.clone());
+        let recipients = all_recipients();
+        let sql = format!(
+            "DELETE FROM emails m WHERE m.project_id = {p} \
+               AND EXISTS (SELECT 1 FROM {recipients} x WHERE x.r = ANY({list}::text[])) \
+               AND NOT EXISTS (SELECT 1 FROM {recipients} x WHERE x.r <> ALL({list}::text[]))"
+        );
+        progress.emails_deleted =
+            run(txn, "delete emails sent to the person", sql, b).await? as i64;
+        // Also sent to others: their record stays without the person's
+        // address, opens or clicks.
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let list = b.push(traits.emails.clone());
+        let normalized_recipient = NORMALIZED_ADDRESS.replace("a.addr", "e.recipient");
+        let sql = format!(
+            "DELETE FROM email_events e USING emails m \
+             WHERE e.email_id = m.id AND m.project_id = {p} AND {normalized_recipient} = ANY({list}::text[])"
+        );
+        run(txn, "delete the person's email opens and clicks", sql, b).await?;
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let list = b.push(traits.emails.clone());
+        let sql = format!(
+            "UPDATE emails m SET to_addresses = {}, \
+                 cc_addresses = CASE WHEN m.cc_addresses IS NULL THEN NULL ELSE {} END, \
+                 bcc_addresses = CASE WHEN m.bcc_addresses IS NULL THEN NULL ELSE {} END \
+             WHERE m.project_id = {p} \
+               AND EXISTS (SELECT 1 FROM {} x WHERE x.r = ANY({list}::text[]))",
+            without_addresses("m.to_addresses", &list),
+            without_addresses("m.cc_addresses", &list),
+            without_addresses("m.bcc_addresses", &list),
+            all_recipients(),
+        );
+        progress.emails_redacted =
+            run(txn, "remove the person from shared emails", sql, b).await? as i64;
+    }
+
+    if !traits.customer_refs.is_empty() {
+        // Kept for accounting: amount, currency, time, product and event
+        // type. Gone: the customer and subscription references, the trace
+        // id that links a request, and the provider's raw payload (names,
+        // addresses, cards).
+        let mut b = Binds::default();
+        let p = b.push(project_id);
+        let refs = b.push(traits.customer_refs.clone());
+        let sql = format!(
+            "UPDATE revenue_events SET customer_ref = NULL, subscription_ref = NULL, trace_id = NULL, \
+                 payload = '{{}}'::jsonb \
+             WHERE project_id = {p} AND (customer_ref = ANY({refs}::text[]) \
+               OR subscription_ref IN (SELECT subscription_ref FROM revenue_events \
+                                       WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
+                                         AND subscription_ref IS NOT NULL))"
+        );
+        progress.revenue_events_anonymized =
+            run(txn, "anonymise the person's revenue", sql, b).await? as i64;
+    }
+
+    if !traits.ai_tags.is_empty() {
+        let mut b = Binds::default();
+        let tags = b.push(traits.ai_tags.clone());
+        let sql = format!(
+            "UPDATE ai_usage_logs SET tags = ARRAY(SELECT t FROM unnest(tags) AS t WHERE t <> ALL({tags}::text[])) \
+             WHERE project_id = {} AND tags && {tags}::text[]",
+            b.push(project_id)
+        );
+        progress.ai_usage_untagged = run(txn, "untag the person's AI usage", sql, b).await? as i64;
+    }
+
+    let mut b = Binds::default();
+    let sql = format!(
+        "DELETE FROM visitor WHERE project_id = {} AND id = ANY({}::int4[])",
+        b.push(project_id),
+        b.push(ids.to_vec())
+    );
+    progress.visitors = run(txn, "delete visitors", sql, b).await? as i32;
+    Ok(progress)
 }
 
 /// How one worker pass went, for logs and tests.
@@ -263,9 +556,20 @@ impl PersonDeletionService {
         key: &PersonKey,
         requested_by: Option<i32>,
     ) -> Result<PersonDeletionResponse, InsightsError> {
+        // A visitor that belongs to an identified person stands for the whole
+        // person: deleting one device and keeping the others would leave the
+        // data subject in the data.
+        let subject = match key {
+            PersonKey::User(user_id) => PersonKey::User(user_id.clone()),
+            PersonKey::Visitor(visitor_id) => match self.user_id_of(project_id, *visitor_id).await?
+            {
+                Some(user_id) => PersonKey::User(user_id),
+                None => PersonKey::Visitor(*visitor_id),
+            },
+        };
         let mut b = Binds::default();
         let p = b.push(project_id);
-        let (kind, hash, condition) = match key {
+        let (kind, hash, condition) = match &subject {
             PersonKey::User(user_id) => (
                 "user_id",
                 Some(sha256_hex(user_id)),
@@ -323,6 +627,33 @@ impl PersonDeletionService {
             "Person deletion queued"
         );
         Ok(row.into_response())
+    }
+
+    /// The user id of one visitor, if it is identified.
+    async fn user_id_of(
+        &self,
+        project_id: i32,
+        visitor_id: i32,
+    ) -> Result<Option<String>, InsightsError> {
+        #[derive(Debug, FromQueryResult)]
+        struct UserRow {
+            user_id: Option<String>,
+        }
+        let mut b = Binds::default();
+        let sql = format!(
+            "SELECT user_id FROM visitor WHERE project_id = {} AND id = {}",
+            b.push(project_id),
+            b.push(visitor_id)
+        );
+        Ok(UserRow::find_by_statement(statement(sql, b))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("resolve the person of visitor {visitor_id}"),
+            ))?
+            .and_then(|r| r.user_id)
+            .filter(|id| !id.is_empty()))
     }
 
     pub async fn get(
@@ -594,20 +925,21 @@ impl PersonDeletionService {
         // the foreign key until this transaction ends, then fails.
         let mut b = Binds::default();
         let sql = format!(
-            "SELECT id FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) ORDER BY id FOR UPDATE",
+            "SELECT id, user_id, first_seen, lower(custom_data ->> 'email') AS email, \
+                    (custom_data ->> 'customer_ref') AS customer_ref \
+             FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) ORDER BY id FOR UPDATE",
             b.push(project_id),
             b.push(visitor_ids.to_vec())
         );
-        let locked: Vec<i32> = IdRow::find_by_statement(statement(sql, b))
+        let rows = LockedVisitor::find_by_statement(statement(sql, b))
             .all(&txn)
             .await
-            .map_err(InsightsError::db(project_id, op("lock visitors")))?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        if locked.is_empty() {
+            .map_err(InsightsError::db(project_id, op("lock visitors")))?;
+        let Some(since) = rows.iter().map(|r| r.first_seen).min() else {
             return Ok(DeletionProgress::default());
-        }
+        };
+        let locked: Vec<i32> = rows.iter().map(|r| r.id).collect();
+        let traits = PersonTraits::of(&rows);
         if self.replica.is_some() {
             temps_analytics_backend::retention::lock_event_delivery(&txn, true)
                 .await
@@ -616,44 +948,9 @@ impl PersonDeletionService {
                     op("fence ClickHouse delivery"),
                 ))?;
         }
-        let mut b = Binds::default();
-        let sql = format!(
-            "SELECT COUNT(*)::bigint AS count FROM session_replay_sessions WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
-            b.push(project_id),
-            b.push(locked.clone())
-        );
-        let replays = CountRow::find_by_statement(statement(sql, b))
-            .one(&txn)
+        let progress = delete_person_rows(&txn, project_id, &locked, since, &traits)
             .await
-            .map_err(InsightsError::db(project_id, op("count replays")))?
-            .map_or(0, |r| r.count);
-        let mut b = Binds::default();
-        let sql = format!(
-            "DELETE FROM events WHERE project_id = {} AND visitor_id = ANY({}::int4[])",
-            b.push(project_id),
-            b.push(locked.clone())
-        );
-        let events = txn
-            .execute(statement(sql, b))
-            .await
-            .map_err(InsightsError::db(project_id, op("delete events")))?
-            .rows_affected();
-        let mut b = Binds::default();
-        let sql = format!(
-            "DELETE FROM visitor WHERE project_id = {} AND id = ANY({}::int4[])",
-            b.push(project_id),
-            b.push(locked.clone())
-        );
-        let visitors = txn
-            .execute(statement(sql, b))
-            .await
-            .map_err(InsightsError::db(project_id, op("delete visitors")))?
-            .rows_affected();
-        let progress = DeletionProgress {
-            visitors: visitors as i32,
-            events: events as i64,
-            replays: replays as i32,
-        };
+            .map_err(|(what, e)| InsightsError::db(project_id, op(what))(e))?;
         let owed: Vec<i32> = if self.replica.is_some() {
             locked
         } else {
@@ -663,12 +960,27 @@ impl PersonDeletionService {
         let sql = format!(
             "UPDATE analytics_person_deletions SET visitors_deleted = visitors_deleted + {}, \
                  events_deleted = events_deleted + {}, replays_deleted = replays_deleted + {}, \
+                 error_events_deleted = error_events_deleted + {}, \
+                 request_logs_deleted = request_logs_deleted + {}, \
+                 sessions_deleted = sessions_deleted + {}, \
+                 performance_metrics_deleted = performance_metrics_deleted + {}, \
+                 emails_deleted = emails_deleted + {}, emails_redacted = emails_redacted + {}, \
+                 revenue_events_anonymized = revenue_events_anonymized + {}, \
+                 ai_usage_untagged = ai_usage_untagged + {}, \
                  replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
                  lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
              WHERE id = {}",
             b.push(progress.visitors),
             b.push(progress.events),
             b.push(progress.replays),
+            b.push(progress.error_events),
+            b.push(progress.request_logs),
+            b.push(progress.sessions),
+            b.push(progress.performance_metrics),
+            b.push(progress.emails_deleted),
+            b.push(progress.emails_redacted),
+            b.push(progress.revenue_events_anonymized),
+            b.push(progress.ai_usage_untagged),
             b.push(owed),
             b.push(job.id)
         );
@@ -764,6 +1076,14 @@ mod tests {
             ("visitors_deleted".to_string(), 0.into()),
             ("events_deleted".to_string(), 0i64.into()),
             ("replays_deleted".to_string(), 0.into()),
+            ("error_events_deleted".to_string(), 0i64.into()),
+            ("request_logs_deleted".to_string(), 0i64.into()),
+            ("sessions_deleted".to_string(), 0i64.into()),
+            ("performance_metrics_deleted".to_string(), 0i64.into()),
+            ("emails_deleted".to_string(), 0i64.into()),
+            ("emails_redacted".to_string(), 0i64.into()),
+            ("revenue_events_anonymized".to_string(), 0i64.into()),
+            ("ai_usage_untagged".to_string(), 0i64.into()),
             ("attempts".to_string(), 1.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (
@@ -781,6 +1101,26 @@ mod tests {
                 Option::<DateTime<Utc>>::None.into(),
             ),
         ])
+    }
+
+    /// A locked visitor with no user id or traits, so the batch skips the
+    /// email, revenue and AI usage statements.
+    fn locked(id: i32) -> BTreeMap<String, sea_orm::Value> {
+        BTreeMap::from([
+            ("id".to_string(), id.into()),
+            ("user_id".to_string(), Option::<String>::None.into()),
+            ("first_seen".to_string(), Utc::now().into()),
+            ("email".to_string(), Option::<String>::None.into()),
+            ("customer_ref".to_string(), Option::<String>::None.into()),
+        ])
+    }
+
+    #[test]
+    fn the_request_log_purge_binds_one_project_and_every_visitor() {
+        assert_eq!(
+            request_log_purge_sql(3),
+            "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND visitor_id IN (?, ?, ?)"
+        );
     }
 
     fn service(db: MockDatabase) -> PersonDeletionService {
@@ -855,37 +1195,30 @@ mod tests {
                 BTreeMap::from([("id".to_string(), sea_orm::Value::from(11))]),
             ]])
             // the same visitors, locked
-            .append_query_results([vec![
-                BTreeMap::from([("id".to_string(), sea_orm::Value::from(10))]),
-                BTreeMap::from([("id".to_string(), sea_orm::Value::from(11))]),
-            ]])
+            .append_query_results([vec![locked(10), locked(11)]])
             // replay count
             .append_query_results([vec![BTreeMap::from([(
                 "count".to_string(),
                 sea_orm::Value::from(2i64),
             )])]])
-            .append_exec_results([
-                MockExecResult {
+            .append_exec_results(
+                [
+                    1,  // set_config
+                    40, // events
+                    3,  // error events
+                    7,  // request logs
+                    0,  // legacy request logs
+                    2,  // web vitals
+                    2,  // request sessions
+                    2,  // visitors
+                    1,  // progress
+                    1,  // completed
+                ]
+                .map(|rows_affected| MockExecResult {
                     last_insert_id: 0,
-                    rows_affected: 1,
-                }, // set_config
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 40,
-                }, // events
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 2,
-                }, // visitors
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }, // progress
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }, // completed
-            ]);
+                    rows_affected,
+                }),
+            );
         let report = service(db).run_pass().await.unwrap().unwrap();
         assert!(report.completed);
         assert_eq!(report.batch_halvings, 0);
