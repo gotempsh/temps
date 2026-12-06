@@ -73055,7 +73055,7 @@
         "description": "How the caller reaches a sandbox.",
         "properties": {
           "actions": {
-            "description": "What the caller may do with this credential: `read` (see it, read\nfiles and logs, open its preview), `write` (write files, pause,\nresume, restart, extend, snapshot, mint an expiring preview link),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nBoth what the sandbox allows the caller (the creator: all four; a\nproject member: what their project role allows) and what the\ncredential's scopes allow, so a read-only API key reports `read` only.",
+            "description": "What the caller may do with this credential: `read` (see it, read\nfiles and logs, open its preview), `write` (write files, pause,\nresume, restart, extend, snapshot, mint an expiring preview link),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nBoth what the sandbox allows the caller (the creator: all four; a\nproject member: what their project role allows) and what the\ncredential's scopes allow, so a read-only API key reports `read` only.\nTaking a snapshot needs the `sandboxes:write` scope itself: a key\nthat reports `write` through the older `projects:write` scope alone\ncan do everything else `write` lists, but not snapshot.",
             "items": {
               "$ref": "#/components/schemas/SandboxAction"
             },
