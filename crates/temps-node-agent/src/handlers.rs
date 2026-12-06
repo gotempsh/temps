@@ -298,6 +298,9 @@ pub struct AgentState {
     /// on the WireGuard mesh; never `"0.0.0.0"` — see
     /// `crate::network_sync::initial_bind_address`.
     pub host_bind_address: crate::network_sync::SharedBindAddress,
+    /// Orders each service container's starts and stops by when the
+    /// control plane issued them (see [`crate::lifecycle_fence`]).
+    pub lifecycle_fence: Arc<crate::lifecycle_fence::LifecycleFence>,
 }
 
 impl AgentState {
@@ -451,6 +454,7 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         crate::service_data_handlers::data_restore,
         crate::service_data_handlers::postgres_walg_backup,
         crate::service_data_handlers::postgres_walg_backup_outcome,
+        crate::service_data_handlers::postgres_walg_backup_cancel,
         crate::service_data_handlers::postgres_cluster_walg_backup,
         crate::service_data_handlers::postgres_walg_restore,
         crate::service_data_handlers::worker_restore_outcome,
@@ -553,6 +557,7 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         temps_service_protocol::PostgresClusterWalgBackupRequest,
         temps_service_protocol::PostgresWalgBackupOutcomeRequest,
         temps_service_protocol::PostgresWalgBackupProgress,
+        temps_service_protocol::PostgresWalgBackupCancel,
         temps_service_protocol::PostgresWalgBackupResult,
         temps_service_protocol::PostgresWalgRestoreRequest,
         temps_service_protocol::PostgresWalgArchiveRequest,
@@ -939,6 +944,7 @@ mod container_error_tests {
             .expect("create deployer"),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: runtime.clone(),
@@ -1013,6 +1019,7 @@ mod container_error_tests {
             .expect("create deployer"),
         );
         let state = Arc::new(AgentState {
+            lifecycle_fence: Default::default(),
             service_runtime: crate::test_engines::service_runtime(),
             plugin_builder: crate::test_engines::plugin_builder(),
             container_deployer: runtime.clone(),

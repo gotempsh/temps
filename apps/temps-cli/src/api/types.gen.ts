@@ -4091,6 +4091,24 @@ export type AutofixerRunWithLogsResponse = {
     run: AutofixerRunResponse;
 };
 
+/**
+ * Whether a sandbox created without a node could be placed right now, and
+ * why not. Shown on the placement settings so an allow-list that leaves
+ * automatic placement nowhere to go (only dedicated workers, say) is caught
+ * when it is saved rather than on the next create.
+ */
+export type AutomaticPlacement = {
+    /**
+     * A create that names no node would find a node.
+     */
+    available: boolean;
+    /**
+     * Why it would not, phrased as the create would fail; `null` when
+     * `available`.
+     */
+    reason?: string | null;
+};
+
 export type AvailableAiProviderDto = {
     /**
      * `configured_key` for an encrypted gateway key.
@@ -28489,12 +28507,21 @@ export type PlacementNode = {
      */
     eligible: boolean;
     /**
+     * Every sandbox the node holds that is not destroyed: running, stopped
+     * and starting.
+     */
+    hosted_sandboxes: number;
+    /**
      * Node id; `0` for the control plane.
      */
     id: number;
     is_control_plane: boolean;
     /**
-     * Sandboxes currently hosted on the node (not destroyed).
+     * Deprecated: the same number as `hosted_sandboxes`. It counts stopped
+     * sandboxes too, which the name did not say; read `running_sandboxes`
+     * and `stopped_sandboxes` instead.
+     *
+     * @deprecated
      */
     live_sandboxes: number;
     name: string;
@@ -28503,10 +28530,33 @@ export type PlacementNode = {
      */
     reason?: string | null;
     /**
+     * Sandboxes on the node whose compute is running.
+     */
+    running_sandboxes: number;
+    /**
+     * Sandboxes on the node still being created: the image is being pulled
+     * or the container started. Their rows already say `running`, so they
+     * are counted here instead of in `running_sandboxes`.
+     */
+    starting_sandboxes?: number;
+    /**
      * Node status (`active`, `offline`, `draining`, …). Always `active`
      * for the control plane.
      */
     status: string;
+    /**
+     * Sandboxes on the node that are stopped: they keep their files and
+     * placement and can be resumed, but use no CPU or memory.
+     */
+    stopped_sandboxes: number;
+    /**
+     * Whether the node would take a sandbox created without a node, were it
+     * allowed: `false` for a dedicated worker, a control plane that runs no
+     * workloads, and a node that cannot take sandboxes right now (offline,
+     * build-only, being evicted). Lets a client tell, before saving an
+     * allow-list, whether sandboxes created without a node would fail.
+     */
+    takes_unrequested_sandboxes?: boolean;
 };
 
 /**
@@ -34605,6 +34655,14 @@ export type SandboxPlacementResponse = {
      * `0` is the control plane.
      */
     allowed_node_ids?: Array<number> | null;
+    /**
+     * Whether a sandbox created without a node can be placed under this
+     * allow-list. `available: false` with a reason when, for example, every
+     * allowed node is a dedicated worker that only takes sandboxes that
+     * request it: such a save is kept, since creates that name a node still
+     * work, but every create without one fails.
+     */
+    automatic_placement: AutomaticPlacement;
     /**
      * Every node (control plane first) with its placement state.
      */

@@ -61,6 +61,7 @@ fn agent_state(docker: Docker, host_ip: &str) -> Arc<AgentState> {
         .expect("build an unused remote deployer"),
     );
     Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer: remote.clone(),
         service_runtime: Arc::new(temps_providers::node_runtime::ProvidersNodeRuntime),
         plugin_builder: Arc::new(NoPluginBuilds),
@@ -365,6 +366,8 @@ fn row(id: i32, name: &str, node_id: Option<i32>) -> external_services::Model {
         healthcheck_start_period_secs: None,
         healthcheck_timeout_secs: None,
         healthcheck_retries: None,
+        claim_token: None,
+        claim_heartbeat_at: None,
     }
 }
 
