@@ -3989,6 +3989,93 @@ mod tests {
         Ok(())
     }
 
+    /// A destroyed sandbox's events, as its owner gets them over HTTP: the
+    /// route, the permission guard and the ownership check, not only the
+    /// service. Another user gets a 404, as for any sandbox not theirs.
+    #[tokio::test]
+    async fn the_owner_reads_a_destroyed_sandboxes_events_over_http(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tower::ServiceExt;
+        const ID: &str = "sbx_00000000000000a1";
+        let now = Utc::now();
+        let destroyed = temps_entities::sandboxes::Model {
+            id: 41,
+            node_id: None,
+            public_id: ID.to_string(),
+            user_id: Some(test_user().id),
+            agent_run_id: None,
+            name: "retained".to_string(),
+            status: "destroyed".to_string(),
+            image: None,
+            work_dir: "/workspace".to_string(),
+            timeout_secs: 3000,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: None,
+            preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "ephemeral".to_string(),
+            project_id: None,
+            source_repo_url: None,
+        };
+        let event = temps_entities::sandbox_events::Model {
+            id: 9,
+            sandbox_id: 41,
+            event_type: "destroyed_by_retention".to_string(),
+            detail: Some(serde_json::json!({ "stopped_at": now, "idle_deadline": now })),
+            created_at: now,
+        };
+        let request = || {
+            axum::http::Request::builder()
+                .uri(format!("/v1/sandboxes/{ID}/events"))
+                .body(axum::body::Body::empty())
+        };
+        let empty =
+            || sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+
+        let response = sandbox_router(empty()).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let no_scope =
+            AuthContext::new_api_key(test_user(), None, Some(vec![]), "sandbox-test".into(), 7);
+        let response = sandbox_router(empty())
+            .layer(axum::Extension(no_scope))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed.clone()]])
+            .append_query_results([vec![event]])
+            .into_connection();
+        let response = create_app(db).oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["events"][0]["event_type"], "destroyed_by_retention");
+        assert!(body["events"][0]["detail"]["stopped_at"].is_string());
+
+        let mut someone_else = test_user();
+        someone_else.id += 1;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![destroyed]])
+            .into_connection();
+        let response = sandbox_router(db)
+            .layer(axum::Extension(AuthContext::new_session(
+                someone_else,
+                Role::User,
+            )))
+            .oneshot(request()?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
     /// Status and parsed Problem body of `POST /v1/sandboxes`.
     async fn post_create(
         app: axum::Router,
