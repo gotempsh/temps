@@ -50,7 +50,7 @@
 
 use crate::config::Peer;
 use ipnet::Ipv4Net;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use uuid::Uuid;
@@ -220,7 +220,7 @@ pub fn install_peer(
 ) -> Vec<KernelCommand> {
     let mac = bridge_mac(peer.compute_cidr).to_string();
     let underlay = peer.underlay_address.to_string();
-    let cidr = peer.compute_cidr.to_string();
+    let cidr = route_destination(peer.compute_cidr);
     let via = gateway(peer.compute_cidr).to_string();
     let mut route = vec![
         "route",
@@ -268,11 +268,19 @@ pub fn install_peer(
     ]
 }
 
-/// Everything [`install_peer`] wrote for `peer`, route first so nothing is
-/// routed towards forwarding entries that are going away.
-pub fn remove_peer(devices: Devices<'_>, peer: &Peer) -> Vec<KernelCommand> {
+/// The route destination for `cidr`, host bits cleared: the kernel refuses
+/// a route whose destination has any.
+fn route_destination(cidr: Ipv4Net) -> String {
+    cidr.trunc().to_string()
+}
+
+/// The route and unicast entries [`install_peer`] wrote for `peer`, route
+/// first so nothing is routed towards entries that are going away. The
+/// broadcast entry is keyed by underlay address, which another peer may
+/// share, so [`remove_peer`] and the plans decide about it separately.
+fn remove_peer_entries(devices: Devices<'_>, peer: &Peer) -> Vec<KernelCommand> {
     let mac = bridge_mac(peer.compute_cidr).to_string();
-    let cidr = peer.compute_cidr.to_string();
+    let cidr = route_destination(peer.compute_cidr);
     vec![
         KernelCommand::delete(Program::Ip, &["route", "del", &cidr, "dev", devices.bridge]),
         KernelCommand::delete(
@@ -283,8 +291,49 @@ pub fn remove_peer(devices: Devices<'_>, peer: &Peer) -> Vec<KernelCommand> {
             Program::Bridge,
             &["fdb", "delete", &mac, "dev", devices.vxlan, "self"],
         ),
-        remove_flood_entry(devices.vxlan, peer.underlay_address),
     ]
+}
+
+/// Everything [`install_peer`] wrote for `peer`, assuming no other peer
+/// shares its underlay address.
+pub fn remove_peer(devices: Devices<'_>, peer: &Peer) -> Vec<KernelCommand> {
+    let mut commands = remove_peer_entries(devices, peer);
+    commands.push(remove_flood_entry(devices.vxlan, peer.underlay_address));
+    commands
+}
+
+/// Removals for the peers in `stale`, whose state is to go, against the
+/// peers in `desired`, whose state stays or is installed afterwards. A
+/// broadcast entry goes only when no desired peer uses its underlay address.
+fn removals<'p>(
+    devices: Devices<'_>,
+    stale: impl IntoIterator<Item = (&'p Peer, StaleState)>,
+    desired: &[Peer],
+) -> Vec<KernelCommand> {
+    let kept_underlays: HashSet<IpAddr> = desired.iter().map(|p| p.underlay_address).collect();
+    let mut dropped_underlays: HashSet<IpAddr> = HashSet::new();
+    let mut commands = Vec::new();
+    for (peer, state) in stale {
+        if state == StaleState::Everything {
+            commands.extend(remove_peer_entries(devices, peer));
+        }
+        if !kept_underlays.contains(&peer.underlay_address)
+            && dropped_underlays.insert(peer.underlay_address)
+        {
+            commands.push(remove_flood_entry(devices.vxlan, peer.underlay_address));
+        }
+    }
+    commands
+}
+
+/// What of a stale peer's state has to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleState {
+    /// Route and unicast entries too: the peer left or its subnet changed.
+    Everything,
+    /// Only its broadcast entry: same subnet, so the same MAC and route,
+    /// which the install that follows points at the new underlay address.
+    BroadcastOnly,
 }
 
 /// Stop the bridge flooding unknown unicast out of the VXLAN port.
@@ -316,10 +365,12 @@ pub fn bootstrap(
         .collect()
 }
 
-/// The commands that move a node from peer set `current` to `desired`:
-/// removals first, then peers whose subnet or underlay changed, then new
-/// peers, so a subnet handed from a departed peer to a new one ends up
-/// routed to the new one. Unchanged peers produce nothing.
+/// The commands that move a node from peer set `current` to `desired`.
+///
+/// Every removal runs before any install, so a subnet that changes hands in
+/// one snapshot (handed from a departed peer to a new one, or swapped between
+/// two peers) is removed from its old owner first and stays routed to its new
+/// one. Unchanged peers produce nothing.
 pub fn reconcile(
     devices: Devices<'_>,
     local_source: Option<Ipv4Addr>,
@@ -329,44 +380,53 @@ pub fn reconcile(
     let current_by_id: HashMap<Uuid, &Peer> = current.iter().map(|p| (p.node_id, p)).collect();
     let desired_by_id: HashMap<Uuid, &Peer> = desired.iter().map(|p| (p.node_id, p)).collect();
 
-    let mut removed: Vec<&Peer> = current
+    let mut stale: Vec<(&Peer, StaleState)> = current
         .iter()
-        .filter(|peer| !desired_by_id.contains_key(&peer.node_id))
-        .collect();
-    let mut changed: Vec<(&Peer, &Peer)> = desired
-        .iter()
-        .filter_map(|want| {
-            current_by_id
-                .get(&want.node_id)
-                .filter(|have| **have != want)
-                .map(|have| (*have, want))
+        .filter_map(|have| match desired_by_id.get(&have.node_id) {
+            None => Some((have, StaleState::Everything)),
+            Some(want) if want.compute_cidr != have.compute_cidr => {
+                Some((have, StaleState::Everything))
+            }
+            Some(want) if want.underlay_address != have.underlay_address => {
+                Some((have, StaleState::BroadcastOnly))
+            }
+            Some(_) => None,
         })
         .collect();
-    let mut added: Vec<&Peer> = desired
+    let mut installs: Vec<&Peer> = desired
         .iter()
-        .filter(|peer| !current_by_id.contains_key(&peer.node_id))
+        .filter(|want| current_by_id.get(&want.node_id) != Some(want))
         .collect();
-    removed.sort_by_key(|peer| peer.node_id);
-    changed.sort_by_key(|(_, want)| want.node_id);
-    added.sort_by_key(|peer| peer.node_id);
+    stale.sort_by_key(|(peer, _)| peer.node_id);
+    installs.sort_by_key(|peer| peer.node_id);
 
-    let mut commands = Vec::new();
-    for peer in removed {
-        commands.extend(remove_peer(devices, peer));
-    }
-    for (have, want) in changed {
-        if have.compute_cidr != want.compute_cidr {
-            commands.extend(remove_peer(devices, have));
-        } else if have.underlay_address != want.underlay_address {
-            // Same subnet, so the same MAC: the replace below points it at
-            // the new underlay; only the old broadcast entry has to go.
-            commands.push(remove_flood_entry(devices.vxlan, have.underlay_address));
-        }
-        commands.extend(install_peer(devices, local_source, want));
-    }
-    for peer in added {
+    let mut commands = removals(devices, stale, desired);
+    for peer in installs {
         commands.extend(install_peer(devices, local_source, peer));
     }
+    commands
+}
+
+/// The commands that bring a node to `desired` from a state nobody knows
+/// exactly: an apply that failed part-way, leaving some of the entries of
+/// the peers in `seen` (everything the node held or was moving to) written
+/// and others not. Removes what any `seen` peer that is not wanted as it is
+/// may have left, then installs every desired peer in full.
+pub fn repair(
+    devices: Devices<'_>,
+    local_source: Option<Ipv4Addr>,
+    seen: &[Peer],
+    desired: &[Peer],
+) -> Vec<KernelCommand> {
+    let mut stale: Vec<&Peer> = seen.iter().filter(|peer| !desired.contains(peer)).collect();
+    stale.sort_by_key(|peer| (peer.node_id, peer.compute_cidr, peer.underlay_address));
+    stale.dedup();
+    let mut commands = removals(
+        devices,
+        stale.into_iter().map(|peer| (peer, StaleState::Everything)),
+        desired,
+    );
+    commands.extend(bootstrap(devices, local_source, desired));
     commands
 }
 
@@ -541,10 +601,10 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_with_a_new_subnet_is_removed_then_installed() {
+    fn a_peer_with_a_new_subnet_is_removed_then_installed_keeping_its_broadcast_entry() {
         let have = peer(2, "10.244.2.0/24", "192.0.2.12");
         let want = peer(2, "10.244.9.0/24", "192.0.2.12");
-        let mut expected = remove_peer(DEVICES, &have);
+        let mut expected = remove_peer_entries(DEVICES, &have);
         expected.extend(install_peer(DEVICES, source(), &want));
         assert_eq!(reconcile(DEVICES, source(), &[have], &[want]), expected);
     }
@@ -556,6 +616,128 @@ mod tests {
         let mut expected = remove_peer(DEVICES, &gone);
         expected.extend(install_peer(DEVICES, source(), &new));
         assert_eq!(reconcile(DEVICES, source(), &[gone], &[new]), expected);
+    }
+
+    #[test]
+    fn peers_swapping_subnets_are_both_removed_before_either_is_installed() {
+        let a_have = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let b_have = peer(3, "10.244.3.0/24", "192.0.2.13");
+        let a_want = peer(2, "10.244.3.0/24", "192.0.2.12");
+        let b_want = peer(3, "10.244.2.0/24", "192.0.2.13");
+        let commands = reconcile(
+            DEVICES,
+            source(),
+            &[a_have.clone(), b_have.clone()],
+            &[a_want.clone(), b_want.clone()],
+        );
+        let mut expected = remove_peer_entries(DEVICES, &a_have);
+        expected.extend(remove_peer_entries(DEVICES, &b_have));
+        expected.extend(install_peer(DEVICES, source(), &a_want));
+        expected.extend(install_peer(DEVICES, source(), &b_want));
+        assert_eq!(commands, expected);
+        // The last thing written for each subnet is its new owner's route.
+        let last_route = |cidr: &str| {
+            lines(&commands)
+                .into_iter()
+                .rev()
+                .find(|line| {
+                    line.starts_with(&format!("ip route replace {cidr} "))
+                        || line.starts_with(&format!("ip route del {cidr} "))
+                })
+                .unwrap()
+        };
+        assert!(last_route("10.244.2.0/24").starts_with("ip route replace"));
+        assert!(last_route("10.244.3.0/24").starts_with("ip route replace"));
+    }
+
+    #[test]
+    fn a_broadcast_entry_shared_with_a_remaining_peer_is_kept() {
+        let leaving = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let staying = peer(3, "10.244.3.0/24", "192.0.2.12");
+        let commands = reconcile(
+            DEVICES,
+            source(),
+            &[leaving.clone(), staying.clone()],
+            std::slice::from_ref(&staying),
+        );
+        assert_eq!(commands, remove_peer_entries(DEVICES, &leaving));
+        assert!(!lines(&commands)
+            .iter()
+            .any(|l| l.contains("00:00:00:00:00:00")));
+    }
+
+    #[test]
+    fn a_moved_peer_keeps_a_broadcast_entry_another_peer_still_uses() {
+        let have = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let want = peer(2, "10.244.2.0/24", "192.0.2.22");
+        let other = peer(3, "10.244.3.0/24", "192.0.2.12");
+        let commands = reconcile(
+            DEVICES,
+            source(),
+            &[have, other.clone()],
+            &[want.clone(), other],
+        );
+        assert_eq!(commands, install_peer(DEVICES, source(), &want));
+    }
+
+    #[test]
+    fn two_departing_peers_sharing_an_underlay_remove_its_broadcast_entry_once() {
+        let a = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let b = peer(3, "10.244.3.0/24", "192.0.2.12");
+        let commands = reconcile(DEVICES, source(), &[a.clone(), b.clone()], &[]);
+        let mut expected = remove_peer_entries(DEVICES, &a);
+        expected.push(remove_flood_entry(DEVICES.vxlan, a.underlay_address));
+        expected.extend(remove_peer_entries(DEVICES, &b));
+        assert_eq!(commands, expected);
+    }
+
+    #[test]
+    fn route_destinations_have_their_host_bits_cleared() {
+        let p = peer(2, "10.244.2.77/24", "192.0.2.12");
+        let installed = lines(&install_peer(DEVICES, source(), &p));
+        assert!(installed.contains(&"ip route replace 10.244.2.0/24 via 10.244.2.1 dev br-temps0 onlink src 10.244.1.1".to_string()), "{installed:?}");
+        assert!(
+            installed.iter().all(|l| !l.contains("10.244.2.77")),
+            "{installed:?}"
+        );
+        let removed = lines(&remove_peer(DEVICES, &p));
+        assert_eq!(removed[0], "ip route del 10.244.2.0/24 dev br-temps0");
+        assert_eq!(
+            bridge_mac(p.compute_cidr),
+            bridge_mac("10.244.2.0/24".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn repair_removes_everything_a_failed_apply_may_have_left_and_reinstalls_the_desired_set() {
+        let kept = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let half_added = peer(4, "10.244.4.0/24", "192.0.2.14");
+        let half_moved = peer(3, "10.244.3.0/24", "192.0.2.23");
+        let was = peer(3, "10.244.3.0/24", "192.0.2.13");
+        // The node held `kept` and `was`, and failed moving to `kept`,
+        // `half_moved` and `half_added`; the next snapshot is the old one.
+        let seen = [
+            kept.clone(),
+            was.clone(),
+            kept.clone(),
+            half_moved.clone(),
+            half_added.clone(),
+        ];
+        let desired = [kept.clone(), was.clone()];
+        let commands = repair(DEVICES, source(), &seen, &desired);
+
+        let mut expected = remove_peer_entries(DEVICES, &half_moved);
+        expected.push(remove_flood_entry(
+            DEVICES.vxlan,
+            half_moved.underlay_address,
+        ));
+        expected.extend(remove_peer_entries(DEVICES, &half_added));
+        expected.push(remove_flood_entry(
+            DEVICES.vxlan,
+            half_added.underlay_address,
+        ));
+        expected.extend(bootstrap(DEVICES, source(), &desired));
+        assert_eq!(commands, expected);
     }
 
     #[test]

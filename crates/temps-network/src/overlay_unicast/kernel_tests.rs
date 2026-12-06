@@ -12,12 +12,14 @@
 //! node's VXLAN device is read from its interface counters, which is how
 //! traffic copied to the wrong node shows up.
 //!
-//! Skips, with a message, when Docker is unreachable or cannot run a
-//! privileged container with iproute2.
+//! Skips, with a message, only when Docker is unreachable. Once Docker
+//! answers, anything that keeps the lab from coming up (the privileged
+//! container, iproute2, network namespaces) fails the test rather than
+//! letting it pass without having run.
 
 use super::{
     arp_notify_path, bootstrap, bridge_mac, bridge_mac_update, flood_entry, gateway, reconcile,
-    Devices, KernelCommand,
+    repair, Devices, KernelCommand,
 };
 use crate::config::Peer;
 use bollard::container::LogOutput;
@@ -117,34 +119,23 @@ impl Lab {
             eprintln!("skipping overlay kernel test: Docker is unreachable: {error}");
             return None;
         }
-        let container = match GenericImage::new("alpine", "3.22")
+        let container = GenericImage::new("alpine", "3.22")
             .with_cmd(["sleep", "900"])
             .with_privileged(true)
             .with_test_labels()
             .start()
             .await
-        {
-            Ok(container) => container,
-            Err(error) => {
-                eprintln!(
-                    "skipping overlay kernel test: cannot start a privileged container: {error}"
-                );
-                return None;
-            }
-        };
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Docker is reachable but the privileged lab container did not start: {error}"
+                )
+            });
         let lab = Self { docker, container };
-        let ready = lab
-            .sh("apk add --no-cache iproute2 >/dev/null && ip netns add probe && ip netns del probe")
-            .await;
-        if ready.code != 0 {
-            eprintln!(
-                "skipping overlay kernel test: no iproute2 or network namespaces in the container: {}",
-                ready.stderr
-            );
-            return None;
-        }
-        lab.ok("ip link add ul0 type bridge && ip link set ul0 up")
-            .await;
+        lab.ok(
+            "apk add --no-cache iproute2 >/dev/null && ip netns add probe && ip netns del probe \
+             && ip link add ul0 type bridge && ip link set ul0 up",
+        )
+        .await;
         Some(lab)
     }
 
@@ -370,15 +361,18 @@ impl Lab {
         (answered, received)
     }
 
-    /// The VXLAN port's configured forwarding entries; entries the bridge
-    /// learned from passing traffic come and go and are left out.
+    /// The VXLAN port's configured forwarding entries, sorted; entries the
+    /// bridge learned from passing traffic come and go and are left out.
     async fn fdb(&self, node: Node) -> String {
-        self.ok(&format!("bridge -n {} fdb show dev vx0", node.ns()))
-            .await
+        let shown = self
+            .ok(&format!("bridge -n {} fdb show dev vx0", node.ns()))
+            .await;
+        let mut lines: Vec<&str> = shown
             .lines()
             .filter(|line| line.contains("static") || line.contains("permanent"))
-            .map(|line| format!("{line}\n"))
-            .collect()
+            .collect();
+        lines.sort_unstable();
+        lines.iter().map(|line| format!("{line}\n")).collect()
     }
 
     async fn bridge_address(&self, node: Node) -> String {
@@ -592,6 +586,41 @@ async fn a_peer_that_moves_or_leaves_has_only_its_own_entries_rewritten() {
         "and does not touch the MAC"
     );
     assert!(lab.ping("w1", n2.workload_ip(10)).await);
+
+    // An apply that fails part-way, then the control plane sends the old
+    // peer list again: the repair restores exactly the healthy state. Here
+    // n2's removal stops after its route and bridge entry are gone.
+    let healthy_fdb = lab.fdb(n1).await;
+    let healthy_routes = lab.routes(n1).await;
+    let attempted = peers_of(n1, &[n1, n3]);
+    let removal = reconcile(
+        DEVICES,
+        Some(n1.gateway()),
+        &peers_of(n1, &nodes),
+        &attempted,
+    );
+    lab.apply(n1, &removal[..2]).await;
+    assert!(
+        !lab.ping("w1", n2.workload_ip(10)).await,
+        "the half-applied removal cut n2 off"
+    );
+    let mut seen = peers_of(n1, &nodes);
+    seen.extend(attempted);
+    lab.apply(
+        n1,
+        &repair(DEVICES, Some(n1.gateway()), &seen, &peers_of(n1, &nodes)),
+    )
+    .await;
+    assert_eq!(
+        lab.fdb(n1).await,
+        healthy_fdb,
+        "the repair restores every entry"
+    );
+    assert_eq!(lab.routes(n1).await, healthy_routes, "and every route");
+    assert!(
+        lab.ping("w1", n2.workload_ip(10)).await,
+        "n2 is reachable again"
+    );
 
     // n2 moves to a new underlay address.
     let moved = Node::new(2, 22);

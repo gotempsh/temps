@@ -119,9 +119,11 @@ pub struct NodeAlloc {
     /// CIDR this node uses for container IPs. Other nodes route this CIDR
     /// to us via the transport.
     pub compute_cidr: Ipv4Net,
-    /// Address the node should assign to its bridge — typically the first
-    /// usable host in `compute_cidr`. Provided explicitly rather than derived so
-    /// that the allocator stays the single source of truth.
+    /// Address the node should assign to its bridge: always the first host
+    /// of `compute_cidr`, which is what the allocator assigns and what
+    /// [`NetworkConfig::validate_with`] requires. Peers route this node's
+    /// subnet through that address without being told it
+    /// (`crate::overlay_unicast`), and `Peer` does not carry it.
     pub bridge_address: IpAddr,
     /// Address other nodes use to reach this one over the underlay. For
     /// Hetzner private networks this is the private IP; for public-internet
@@ -291,6 +293,19 @@ impl NetworkConfig {
                 reason: format!(
                     "bridge_address {} is not inside compute_cidr {}",
                     alloc.bridge_address, alloc.compute_cidr
+                ),
+            });
+        }
+        // Every peer routes this subnet through its first host, the address
+        // the allocator always assigns (`allocator::bridge_address_for`); a
+        // bridge on any other address would leave this node unreachable.
+        let first_host = crate::overlay_unicast::gateway(alloc.compute_cidr);
+        if bridge_v4 != first_host {
+            return Err(NetworkError::InvalidConfig {
+                reason: format!(
+                    "bridge_address {} must be the first host of compute_cidr {} ({}): \
+                     peers route the subnet through that address",
+                    alloc.bridge_address, alloc.compute_cidr, first_host
                 ),
             });
         }
@@ -490,6 +505,20 @@ mod tests {
         };
         c.validate().unwrap();
         assert_eq!(c.transport.bridge_mtu(c.underlay_mtu), 1280);
+    }
+
+    #[test]
+    fn validate_with_rejects_a_bridge_off_the_first_host() {
+        let cfg = NetworkConfig::default();
+        let a = alloc("172.20.5.0/24", "172.20.5.254");
+        let err = cfg.validate_with(&a, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must be the first host of compute_cidr 172.20.5.0/24 (172.20.5.1)"),
+            "{err}"
+        );
+        cfg.validate_with(&alloc("172.20.5.0/24", "172.20.5.1"), &[])
+            .unwrap();
     }
 
     #[test]

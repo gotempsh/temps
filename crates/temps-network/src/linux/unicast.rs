@@ -8,8 +8,15 @@ use crate::error::NetworkError;
 use crate::overlay_unicast::{self, Devices, KernelCommand};
 use ipnet::Ipv4Net;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 use tracing::{debug, info};
+
+/// How long one `ip` or `bridge` command may take. Each is a single netlink
+/// request that answers in milliseconds; one still running after this is
+/// stuck, and holding bootstrap or a peer update behind it would stall the
+/// node's overlay.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run `commands` in order, stopping at the first failure. A delete whose
 /// object is already gone counts as done.
@@ -47,14 +54,37 @@ pub async fn ensure_bridge_mac(devices: Devices<'_>, local_cidr: Ipv4Net) -> cra
 }
 
 async fn run(command: &KernelCommand) -> crate::Result<()> {
-    let output = Command::new(command.program.as_str())
+    run_program(command.program.as_str(), command, COMMAND_TIMEOUT).await
+}
+
+/// Run `command` as `program`, killing it if it outlives `timeout`.
+async fn run_program(
+    program: &str,
+    command: &KernelCommand,
+    timeout: Duration,
+) -> crate::Result<()> {
+    let child = Command::new(program)
         .args(&command.args)
         .stdin(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| NetworkError::OverlayCommand {
             command: command.to_string(),
-            reason: format!("could not start {}: {e}", command.program.as_str()),
+            reason: format!("could not start {program}: {e}"),
+        })?;
+    // On timeout the future, and with it the child, is dropped: kill_on_drop
+    // ends the process.
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| NetworkError::OverlayCommand {
+            command: command.to_string(),
+            reason: format!("did not finish within {timeout:?} and was killed"),
+        })?
+        .map_err(|e| NetworkError::OverlayCommand {
+            command: command.to_string(),
+            reason: format!("waiting for {program}: {e}"),
         })?;
     if output.status.success() {
         return Ok(());
@@ -68,4 +98,50 @@ async fn run(command: &KernelCommand) -> crate::Result<()> {
         command: command.to_string(),
         reason: format!("{}: {}", output.status, stderr.trim()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_that_outlives_its_timeout_is_killed_and_reported() {
+        let command = overlay_unicast::flood_entry("vx-test0", "192.0.2.1".parse().unwrap());
+        // `sleep 5` stands in for a stuck `bridge`.
+        let stuck = KernelCommand {
+            args: vec!["5".to_string()],
+            ..command
+        };
+        let started = std::time::Instant::now();
+        let error = run_program("sleep", &stuck, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "it was not waited for"
+        );
+        let message = error.to_string();
+        assert!(message.contains("did not finish within 200ms"), "{message}");
+        assert!(
+            message.contains("`bridge 5`"),
+            "names the command: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_delete_of_something_absent_succeeds() {
+        let command = KernelCommand {
+            args: vec![
+                "-c".to_string(),
+                "echo 'RTNETLINK answers: No such process' >&2; exit 2".to_string(),
+            ],
+            ..overlay_unicast::remove_flood_entry("vx-test0", "192.0.2.1".parse().unwrap())
+        };
+        run_program("sh", &command, COMMAND_TIMEOUT).await.unwrap();
+        let install = KernelCommand {
+            args: command.args.clone(),
+            ..overlay_unicast::flood_entry("vx-test0", "192.0.2.1".parse().unwrap())
+        };
+        assert!(run_program("sh", &install, COMMAND_TIMEOUT).await.is_err());
+    }
 }

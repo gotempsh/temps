@@ -149,6 +149,47 @@ pub async fn reconcile_peers(
     Ok(true)
 }
 
+/// Bring the kernel to `desired` after an apply that failed part-way, when
+/// which of the entries of the peers in `seen` are written is unknown.
+/// Removes what any `seen` peer not wanted as it is may have left, then
+/// writes every desired peer in full, then the firewall. Idempotent.
+pub async fn repair_peers(
+    config: &NetworkConfig,
+    alloc: &NodeAlloc,
+    seen: &[Peer],
+    desired: &[Peer],
+) -> crate::Result<()> {
+    match config.transport {
+        Transport::Vxlan { .. } => {
+            unicast::apply(&overlay_unicast::repair(
+                overlay_devices(config),
+                local_source(alloc),
+                seen,
+                desired,
+            ))
+            .await?;
+        }
+        Transport::Native => {
+            let (handle, _conn) = open_handle().await?;
+            // A stale route may point at an old underlay address, which an
+            // add would keep (it exists): remove it first.
+            for peer in seen.iter().filter(|peer| !desired.contains(peer)) {
+                route::remove(&handle, peer.compute_cidr).await?;
+            }
+            for peer in desired {
+                route::add_via_gateway(&handle, peer.compute_cidr, peer.underlay_address).await?;
+            }
+        }
+    }
+    firewall::install_baseline(config, alloc, desired).await?;
+    info!(
+        seen = seen.len(),
+        desired = desired.len(),
+        "repaired peer state after a partial apply"
+    );
+    Ok(())
+}
+
 /// The bridge and VXLAN device names the unicast plans address.
 fn overlay_devices(config: &NetworkConfig) -> overlay_unicast::Devices<'_> {
     overlay_unicast::Devices {

@@ -61,6 +61,58 @@ struct State {
     /// needless production load.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_firewall_check: Option<Instant>,
+    /// Peers whose kernel state may be half-written: everything involved in
+    /// an apply that failed part-way. Non-empty means the next reconcile
+    /// repairs in full, even for a peer list equal to `peers`, which a diff
+    /// against `peers` alone would take for a no-op.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unsettled: Vec<Peer>,
+}
+
+/// What a reconcile has to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Step {
+    /// Nothing changed and nothing is due.
+    Skip,
+    /// Apply the diff from the recorded peers.
+    Diff,
+    /// An earlier apply failed part-way: remove whatever any of these peers
+    /// may have left and install the desired set in full.
+    Repair { seen: Vec<Peer> },
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn next_step(state: &State, desired: &[Peer], firewall_check_due: bool) -> Step {
+    if !state.unsettled.is_empty() {
+        return Step::Repair {
+            seen: union(&state.unsettled, &state.peers),
+        };
+    }
+    if state.peers == desired && !firewall_check_due {
+        return Step::Skip;
+    }
+    Step::Diff
+}
+
+/// After a failed apply from `state.peers` towards `attempted`, any of
+/// those peers' entries may be on the kernel, half-written.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn record_failure(state: &mut State, attempted: &[Peer]) {
+    let seen = union(&state.unsettled, &state.peers);
+    state.unsettled = union(&seen, attempted);
+}
+
+/// `a` followed by the peers of `b` not already in it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn union(a: &[Peer], b: &[Peer]) -> Vec<Peer> {
+    let mut all = a.to_vec();
+    for peer in b {
+        if !all.contains(peer) {
+            all.push(peer.clone());
+        }
+    }
+    all
 }
 
 #[cfg(target_os = "linux")]
@@ -136,22 +188,40 @@ impl NetworkManager {
 
         #[cfg(target_os = "linux")]
         {
-            let (current, firewall_check_due) = {
+            let (current, step) = {
                 let state = self.inner.state.lock().await;
                 let due = state
                     .last_firewall_check
                     .is_none_or(|checked| checked.elapsed() >= FIREWALL_DRIFT_CHECK_INTERVAL);
-                (state.peers.clone(), due)
+                (state.peers.clone(), next_step(&state, &peers, due))
             };
-            if current == peers && !firewall_check_due {
-                return Ok(false);
-            }
-            let changed =
-                crate::linux::reconcile_peers(&self.inner.config, &alloc, &current, &peers).await?;
+            let config = &self.inner.config;
+            let applied = match &step {
+                Step::Skip => return Ok(false),
+                Step::Diff => crate::linux::reconcile_peers(config, &alloc, &current, &peers).await,
+                Step::Repair { seen } => crate::linux::repair_peers(config, &alloc, seen, &peers)
+                    .await
+                    .map(|()| true),
+            };
             let mut state = self.inner.state.lock().await;
-            state.peers = peers;
-            state.last_firewall_check = Some(Instant::now());
-            Ok(changed)
+            match applied {
+                Ok(changed) => {
+                    if !state.unsettled.is_empty() {
+                        info!(
+                            peers = peers.len(),
+                            "repaired the overlay after an apply that failed part-way"
+                        );
+                    }
+                    state.peers = peers;
+                    state.unsettled.clear();
+                    state.last_firewall_check = Some(Instant::now());
+                    Ok(changed)
+                }
+                Err(error) => {
+                    record_failure(&mut state, &peers);
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -171,6 +241,7 @@ impl NetworkManager {
             let mut state = self.inner.state.lock().await;
             state.alloc = None;
             state.peers.clear();
+            state.unsettled.clear();
             state.last_firewall_check = None;
             Ok(())
         }
@@ -187,6 +258,50 @@ mod tests {
         cfg.bridge_name.clear();
         let err = NetworkManager::new(cfg).unwrap_err();
         assert!(matches!(err, NetworkError::InvalidConfig { .. }));
+    }
+
+    fn peer(id: u128, cidr: &str, underlay: &str) -> Peer {
+        Peer {
+            node_id: uuid::Uuid::from_u128(id),
+            compute_cidr: cidr.parse().unwrap(),
+            underlay_address: underlay.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_peer_list_is_skipped_until_the_firewall_check_is_due() {
+        let state = State {
+            peers: vec![peer(2, "10.244.2.0/24", "192.0.2.12")],
+            ..State::default()
+        };
+        let same = state.peers.clone();
+        assert_eq!(next_step(&state, &same, false), Step::Skip);
+        assert_eq!(next_step(&state, &same, true), Step::Diff);
+        assert_eq!(next_step(&state, &[], false), Step::Diff);
+    }
+
+    #[test]
+    fn after_a_failed_apply_an_equal_snapshot_repairs_everything_involved() {
+        let kept = peer(2, "10.244.2.0/24", "192.0.2.12");
+        let added = peer(3, "10.244.3.0/24", "192.0.2.13");
+        let mut state = State {
+            peers: vec![kept.clone()],
+            ..State::default()
+        };
+        // Adding `added` failed part-way; the control plane then sends the
+        // old list again, which a diff against `peers` calls a no-op.
+        record_failure(&mut state, &[kept.clone(), added.clone()]);
+        assert_eq!(
+            next_step(&state, std::slice::from_ref(&kept), false),
+            Step::Repair {
+                seen: vec![kept.clone(), added.clone()]
+            }
+        );
+
+        // A second failure widens what has to be repaired.
+        let other = peer(4, "10.244.4.0/24", "192.0.2.14");
+        record_failure(&mut state, std::slice::from_ref(&other));
+        assert_eq!(state.unsettled, vec![kept.clone(), added, other]);
     }
 
     #[test]
