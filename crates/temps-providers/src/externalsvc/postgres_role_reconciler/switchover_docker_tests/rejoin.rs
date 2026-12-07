@@ -48,6 +48,14 @@ impl MemberFence for RepairingFence {
         Ok(Some(RestoreOutcome::AlreadyWritable))
     }
 
+    async fn still_demoting(
+        &self,
+        _service_id: i32,
+        _nodename: &str,
+    ) -> Result<bool, MemberScriptError> {
+        Ok(true)
+    }
+
     async fn repair_rejoin(
         &self,
         _service_id: i32,

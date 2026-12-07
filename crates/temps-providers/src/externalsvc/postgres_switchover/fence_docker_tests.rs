@@ -487,7 +487,7 @@ async fn fences_applied_at_once_leave_one_valid_block() {
             .map(|i| {
                 let script = fence_script(FenceToken {
                     process: 1,
-                    switchover: i,
+                    issued: i,
                 });
                 let (docker, name) = (&docker, &name);
                 async move { exec(docker, name, "postgres", &script).await }
@@ -527,7 +527,7 @@ async fn fences_applied_at_once_leave_one_valid_block() {
         // (none here) is what comes back.
         let last = FenceToken {
             process: 1,
-            switchover: 7,
+            issued: 7,
         };
         let (code, out) = exec(&docker, &name, "postgres", &unfence_script(last)).await;
         assert_eq!(code, 0, "{out}");
@@ -554,10 +554,7 @@ async fn a_restore_decided_before_a_fence_leaves_it_alone() {
         return;
     };
     let name = postgres(&docker).await;
-    let token = |process, switchover| FenceToken {
-        process,
-        switchover,
-    };
+    let token = |process, issued| FenceToken { process, issued };
     let result = std::panic::AssertUnwindSafe(async {
         let fence = |t| fence_script(t);
         let restore = |t| restore_if_fenced_script(t);
@@ -614,10 +611,7 @@ async fn a_late_fence_keeps_the_newer_switchovers_token() {
         return;
     };
     let name = postgres(&docker).await;
-    let token = |switchover| FenceToken {
-        process: 7,
-        switchover,
-    };
+    let token = |issued| FenceToken { process: 7, issued };
     let result = std::panic::AssertUnwindSafe(async {
         for t in [token(2), token(1)] {
             let (code, out) = exec(&docker, &name, "postgres", &fence_script(t)).await;
@@ -649,6 +643,69 @@ async fn a_late_fence_keeps_the_newer_switchovers_token() {
         assert_eq!(code, 0, "{out}");
         parse_unfence(&out).expect("lifted");
         assert_eq!(read_only(&docker, &name).await, "off");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// An operator's read-only mode set in postgresql.conf, not through
+/// `ALTER SYSTEM`: the fence records `unset` (no postgresql.auto.conf entry),
+/// and its lift resets the entry and confirms the mode the file sets, `on`,
+/// rather than waiting for `off` and failing with the fence's record left.
+#[tokio::test]
+async fn a_lift_confirms_the_read_only_mode_postgresql_conf_sets() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "echo 'default_transaction_read_only = on' >> \"$(psql -X -At -d postgres -c 'SHOW config_file')\" \
+             && psql -X -v ON_ERROR_STOP=1 -d postgres -c 'SELECT pg_reload_conf()'",
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        for _ in 0..50 {
+            if read_only(&docker, &name).await == "on" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(read_only(&docker, &name).await, "on");
+
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &unfence_script(FenceToken::default()),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        parse_unfence(&out).expect("lifted");
+        assert_eq!(read_only(&docker, &name).await, "on");
+        let (_, blocks) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "grep -c '^# temps-fence begin' \"$(psql -X -At -d postgres -c 'SHOW hba_file')\"",
+        )
+        .await;
+        assert_eq!(blocks.trim(), "0", "the fence's record was left");
     })
     .catch_unwind()
     .await;

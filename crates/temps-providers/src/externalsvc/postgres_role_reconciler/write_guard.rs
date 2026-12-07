@@ -23,11 +23,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::MonitorNode;
 use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
-use crate::externalsvc::postgres_switchover::fence::{FenceReport, FenceToken, RestoreOutcome};
+use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
 use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuck_demotions};
 
 /// How often a stuck member is fenced again, ending sessions opened since
@@ -92,6 +92,17 @@ pub trait MemberFence: Send + Sync {
         node: &MonitorNode,
     ) -> Result<FenceReport, MemberScriptError>;
 
+    /// Whether the failover monitor, read now, still shows the member it
+    /// calls `nodename` being demoted while it reports a writable state
+    /// ([`stuck_demotions`]): the guard's last check before it fences it, so
+    /// a demotion the monitor abandoned since its rows were read does not
+    /// fence the primary it kept.
+    async fn still_demoting(
+        &self,
+        service_id: i32,
+        nodename: &str,
+    ) -> Result<bool, MemberScriptError>;
+
     /// Lift a fence on `node` if one is set and it is a primary, unless a
     /// switchover of `service_id` is running or began after `seen` was read:
     /// then `Ok(None)` and nothing is done, because that switchover owns the
@@ -99,8 +110,8 @@ pub trait MemberFence: Send + Sync {
     /// start, so a restore in flight can never lift a fence a switchover
     /// that began meanwhile set; the monitor, read again inside that, must
     /// confirm `node` may take writes; and the command must leave alone a
-    /// fence applied for a switchover that began after `seen`, should it run
-    /// late ([`SwitchoverEpoch::token`]).
+    /// fence issued after this restore, should it run late (its
+    /// [`FenceToken`](crate::externalsvc::postgres_switchover::fence::FenceToken)).
     async fn restore_if_fenced(
         &self,
         service_id: i32,
@@ -131,20 +142,9 @@ pub struct SwitchoverEpoch {
     pub active: bool,
     /// How many switchovers have begun (since the process started).
     pub begun: u64,
-    /// The Temps process (a random id drawn when it starts): with `begun`,
-    /// the [`FenceToken`] of a fence applied now, and what a restore decided
-    /// on this compares a fence's token with.
+    /// The Temps process (a random id drawn when it starts), the one in
+    /// every [`FenceToken`] it issues.
     pub process: u64,
-}
-
-impl SwitchoverEpoch {
-    /// The token of a fence applied now, or the decision a restore checks.
-    pub fn token(self) -> FenceToken {
-        FenceToken {
-            process: self.process,
-            switchover: self.begun,
-        }
-    }
 }
 
 /// What the guard remembers between ticks of one reconciler.
@@ -254,6 +254,32 @@ pub async fn guard_writes(
             .is_none_or(|at| at.elapsed() >= REFENCE_INTERVAL);
         if !due {
             continue;
+        }
+        // The rows may be seconds old: fence only a demotion the monitor,
+        // read again now, still shows. A monitor that cannot be read leaves
+        // the decision as it was: fencing is the safe side.
+        match bounded(
+            "the demotion check",
+            &node.nodename,
+            fence.still_demoting(service_id, &node.nodename),
+        )
+        .await
+        {
+            Ok(false) => {
+                info!(
+                    service_id,
+                    member = %node.nodename,
+                    "Did not fence a member: the failover monitor no longer demotes it"
+                );
+                continue;
+            }
+            Ok(true) => {}
+            Err(error) => debug!(
+                service_id,
+                member = %node.nodename,
+                %error,
+                "Could not read the failover monitor again before fencing; fencing as decided"
+            ),
         }
         // A fence, even one that fails part way, may leave this member
         // read-only: if the demotion is then abandoned and it settles as
@@ -429,6 +455,8 @@ mod tests {
         /// Only the ownership repair hangs.
         repair_hangs: bool,
         fence_fails: bool,
+        /// The monitor, read again before a fence, no longer demotes it.
+        demotion_over: bool,
         restore: Option<RestoreOutcome>,
         still: Mutex<Vec<String>>,
         /// The epoch each restore was asked to check.
@@ -467,6 +495,10 @@ mod tests {
                 sessions_ended: 1,
                 lsn: 1,
             })
+        }
+
+        async fn still_demoting(&self, _: i32, _: &str) -> Result<bool, MemberScriptError> {
+            Ok(!self.demotion_over)
         }
 
         async fn restore_if_fenced(
@@ -544,6 +576,22 @@ mod tests {
         // The next tick does not fence it again before the interval.
         guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["fence:old"]);
+    }
+
+    /// The monitor's rows the pass started from showed a demotion that the
+    /// monitor abandoned since: read again just before the fence, it keeps
+    /// the member as the primary, so the guard does not fence it, and fences
+    /// it on a later pass if the demotion comes back.
+    #[tokio::test]
+    async fn a_demotion_the_monitor_abandoned_since_its_rows_were_read_is_not_fenced() {
+        let fence = Recorder {
+            demotion_over: true,
+            ..Default::default()
+        };
+        let nodes = [node("old", "primary", "draining")];
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
+        assert!(fence.calls().is_empty(), "{:?}", fence.calls());
     }
 
     /// F-ha-21: an old primary the monitor wants back as a standby that

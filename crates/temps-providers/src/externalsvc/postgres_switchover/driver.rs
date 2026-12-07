@@ -530,6 +530,24 @@ pub async fn start_switchover(
 
     // ---- 5. promote ----
     on_stage(SwitchoverStage::Promote);
+    // The catch-up can take seconds, in which the target can lose its
+    // candidacy (a priority set to 0, a failed health check) or the cluster
+    // change: read the monitor again, as close to the call as possible.
+    let recheck_result = match read_monitor(host, timings).await {
+        Ok(nodes) => recheck(&nodes, &primary, &target).map_err(|r| r.to_string()),
+        Err(error) => Err(format!("could not read the failover monitor: {error}")),
+    };
+    if let Err(reason) = recheck_result {
+        let after = release_fence(host, timings, &primary).await;
+        return Err(failed(
+            SwitchoverStage::Promote,
+            format!(
+                "the failover monitor no longer allows promoting '{target}' after it caught up: \
+                 {reason}"
+            ),
+            after,
+        ));
+    }
     let promoted = bounded(
         timings.step,
         "the failover monitor's perform_promotion",
