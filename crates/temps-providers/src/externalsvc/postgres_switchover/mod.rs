@@ -349,6 +349,29 @@ pub fn promotion_is_safe(
     max_lag_bytes: u64,
 ) -> Result<(), SwitchoverRefusal> {
     let primary_lsn = primary_allows_promotion(primary)?;
+    let target_lsn = target_allows_promotion(target)?;
+    let lag_bytes = primary_lsn.saturating_sub(target_lsn);
+    if lag_bytes > max_lag_bytes {
+        return Err(SwitchoverRefusal::TargetBehind {
+            target: target.nodename().to_string(),
+            primary: primary.nodename().to_string(),
+            target_lsn,
+            primary_lsn,
+            lag_bytes,
+            max: max_lag_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `target` may be promoted, whatever the primary: it passes its
+/// health check, reported within the last 30 s (the cluster health view's
+/// bound), is a settled `secondary` in the replication quorum, the monitor
+/// may promote it (candidate priority above 0), and the monitor has its WAL
+/// position, which it returns. Part of [`promotion_is_safe`], and checked
+/// again on its own after a switchover's fence, when the primary may no
+/// longer replicate synchronously.
+pub fn target_allows_promotion(target: &impl PromotionMember) -> Result<u64, SwitchoverRefusal> {
     let name = || target.nodename().to_string();
     if target.health() != 1 {
         return Err(SwitchoverRefusal::Unhealthy {
@@ -374,21 +397,9 @@ pub fn promotion_is_safe(
     if !target.replication_quorum() {
         return Err(SwitchoverRefusal::TargetNotInQuorum { target: name() });
     }
-    let target_lsn = target
+    target
         .reported_lsn()
-        .ok_or_else(|| SwitchoverRefusal::NoWalPosition { node: name() })?;
-    let lag_bytes = primary_lsn.saturating_sub(target_lsn);
-    if lag_bytes > max_lag_bytes {
-        return Err(SwitchoverRefusal::TargetBehind {
-            target: name(),
-            primary: primary.nodename().to_string(),
-            target_lsn,
-            primary_lsn,
-            lag_bytes,
-            max: max_lag_bytes,
-        });
-    }
-    Ok(())
+        .ok_or_else(|| SwitchoverRefusal::NoWalPosition { node: name() })
 }
 
 /// Nodes the monitor is demoting (goal `draining`, `demote_timeout` or
@@ -443,7 +454,8 @@ pub fn primary_may_resume_writes(nodes: &[MonitorNode], primary: &str) -> bool {
 /// the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionProgress {
-    /// The target is settled writable: the switchover is done.
+    /// The target is settled writable and passes the monitor's health
+    /// check: the switchover is done.
     Promoted,
     /// The monitor gave the old primary back its writable goal and nothing
     /// is being promoted ([`primary_may_resume_writes`]): the promotion was
@@ -460,7 +472,7 @@ pub fn promotion_progress(
     target: &str,
 ) -> PromotionProgress {
     let find = |name: &str| nodes.iter().find(|n| n.nodename == name);
-    if find(target).is_some_and(settled_writable) {
+    if find(target).is_some_and(|n| settled_writable(n) && n.health == 1) {
         return PromotionProgress::Promoted;
     }
     if primary_may_resume_writes(nodes, old_primary) {
@@ -873,6 +885,27 @@ mod tests {
         assert_eq!(
             promotion_progress(&starting, "old", "new"),
             PromotionProgress::InProgress
+        );
+    }
+
+    /// A target the monitor shows settled writable but failing its health
+    /// check is not yet a primary the operator can be told about: the
+    /// switchover stays in progress until it passes.
+    #[test]
+    fn an_unhealthy_writable_target_is_not_reported_promoted() {
+        let mut nodes = vec![
+            node(1, "old", "demoted", "catchingup"),
+            node(2, "new", "wait_primary", "wait_primary"),
+        ];
+        nodes[1].health = 0;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::InProgress
+        );
+        nodes[1].health = 1;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::Promoted
         );
     }
 

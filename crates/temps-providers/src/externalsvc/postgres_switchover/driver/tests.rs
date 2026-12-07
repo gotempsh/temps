@@ -237,6 +237,76 @@ async fn a_primary_leaving_synchronous_mode_during_the_fence_aborts_and_unfences
     );
 }
 
+/// After the fence the primary's replication may read asynchronous, which
+/// the catch-up wait covers, but the target must still be one the monitor
+/// may promote: one whose candidate priority dropped to 0 is refused, and
+/// the fence lifted, since the same primary is still the only writer.
+#[tokio::test]
+async fn a_target_the_monitor_may_no_longer_promote_is_refused_after_the_fence() {
+    let mut after = protected();
+    after[0].replication_state = "async".to_string();
+    after[1].candidate_priority = 0;
+    let host = Scripted::new(vec![protected(), after]);
+    let error = start(&host).await.expect_err("refused");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        reason,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert_eq!(primary_after, PrimaryAfterFailure::WritableAgain);
+    assert!(reason.contains("candidate priority 0"), "{reason}");
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("promote")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// The monitor made another member primary while Temps fenced `pg-1`: the
+/// fence position bounds only `pg-1`'s writes, so promoting the target over
+/// the new primary could lose what that one acknowledged. Refused, and
+/// `pg-1`'s fence kept, since it is no longer the primary.
+#[tokio::test]
+async fn a_different_primary_after_the_fence_is_refused() {
+    let mut other = node(3, "pg-3", "primary", "primary");
+    other.replication_state = "async".to_string();
+    let after = vec![
+        node(1, "pg-1", "demoted", "demoted"),
+        node(2, "pg-2", "secondary", "secondary"),
+        other,
+    ];
+    let host = Scripted::new(vec![protected(), after]);
+    let error = start(&host).await.expect_err("refused");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        reason,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert!(reason.contains("pg-3"), "{reason}");
+    assert!(
+        matches!(primary_after, PrimaryAfterFailure::KeptReadOnly { .. }),
+        "{primary_after:?}"
+    );
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("promote") || c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+}
+
 /// Another promotion started while Temps fenced the primary: the monitor is
 /// replacing it, so lifting the fence would let it acknowledge writes the
 /// new primary never gets. The fence stays, and the failure says why.

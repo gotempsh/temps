@@ -31,8 +31,8 @@ use super::fence::{
     FENCE_SCRIPT, UNFENCE_SCRIPT,
 };
 use super::{
-    format_lsn, preflight, primary_may_resume_writes, promotion_progress, stuck_demotions,
-    PromotionProgress, SwitchoverRefusal,
+    format_lsn, preflight, primary_may_resume_writes, promotion_progress, settled_writable,
+    stuck_demotions, target_allows_promotion, PromotionProgress, SwitchoverRefusal,
 };
 use crate::externalsvc::postgres_role_reconciler::MonitorNode;
 
@@ -274,20 +274,48 @@ async fn read_monitor(
 }
 
 /// After the fence: the monitor must still show the same pair, settled.
-/// Replication may be asynchronous by now and the target a little behind:
-/// the fence stopped writes and the catch-up wait covers both.
+/// The primary's replication may read asynchronous by now and the target
+/// trail a little (the fence stopped writes, and the catch-up wait covers
+/// both), but nothing else is relaxed: no member is moving; the fenced
+/// member is the only writable one and still in state `primary` (a
+/// `wait_primary` means the monitor no longer counts the standby as
+/// synchronous); and the target is still one the monitor may promote.
 fn recheck(nodes: &[MonitorNode], primary: &str, target: &str) -> Result<(), SwitchoverRefusal> {
-    match preflight(nodes, target, |name| name == target) {
-        Ok(pair) if pair.primary.nodename == primary => Ok(()),
-        Ok(pair) => Err(SwitchoverRefusal::NoSettledPrimary {
-            found: format!("'{}' as 'primary'", pair.primary.nodename),
-        }),
-        Err(
-            SwitchoverRefusal::PrimaryNotSynchronous { .. }
-            | SwitchoverRefusal::TargetBehind { .. },
-        ) => Ok(()),
-        Err(refusal) => Err(refusal),
+    if let Some(moving) = nodes.iter().find(|n| n.reported_state != n.goal_state) {
+        return Err(SwitchoverRefusal::InTransition {
+            node: moving.nodename.clone(),
+            reported: moving.reported_state.clone(),
+            goal: moving.goal_state.clone(),
+        });
     }
+    let writers: Vec<&MonitorNode> = nodes.iter().filter(|n| settled_writable(n)).collect();
+    if !matches!(writers.as_slice(), [only] if only.nodename == primary) {
+        return Err(SwitchoverRefusal::NoSettledPrimary {
+            found: if writers.is_empty() {
+                "no writable node".to_string()
+            } else {
+                writers
+                    .iter()
+                    .map(|n| format!("'{}' as '{}'", n.nodename, n.reported_state))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        });
+    }
+    if let Some(fenced) = writers.first() {
+        if fenced.reported_state != "primary" {
+            return Err(SwitchoverRefusal::PrimaryNotSynchronousState {
+                primary: fenced.nodename.clone(),
+                reported: fenced.reported_state.clone(),
+            });
+        }
+    }
+    let target_node = nodes.iter().find(|n| n.nodename == target).ok_or_else(|| {
+        SwitchoverRefusal::TargetNotListed {
+            target: target.to_string(),
+        }
+    })?;
+    target_allows_promotion(target_node).map(|_| ())
 }
 
 /// Preflight, fence, catch up and ask the monitor to promote the member

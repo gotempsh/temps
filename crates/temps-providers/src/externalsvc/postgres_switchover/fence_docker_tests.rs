@@ -13,7 +13,10 @@ use bollard::query_parameters::{
 use bollard::Docker;
 use futures::{FutureExt, StreamExt};
 
-use super::fence::{parse_fence, parse_unfence, FenceReport, FENCE_SCRIPT, UNFENCE_SCRIPT};
+use super::fence::{
+    parse_fence, parse_restore, parse_unfence, FenceReport, RestoreOutcome, FENCE_SCRIPT,
+    RESTORE_IF_FENCED_SCRIPT, UNFENCE_SCRIPT,
+};
 
 const IMAGE: &str = "postgres:18-alpine";
 
@@ -307,6 +310,110 @@ async fn a_client_overriding_read_only_after_the_fence_cannot_write() {
         )
         .await;
         assert_eq!(hba.trim(), "0", "the fence's rule was left in pg_hba.conf");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn read_only(docker: &Docker, name: &str) -> String {
+    let (_, out) = exec(
+        docker,
+        name,
+        "postgres",
+        "psql -X -At -d postgres -c 'SHOW default_transaction_read_only'",
+    )
+    .await;
+    out.trim().to_string()
+}
+
+/// Temps lifts only a fence it recorded. A read-only mode an operator set
+/// (here through `ALTER SYSTEM`, as Temps' own fence once looked) is left
+/// alone by both the guard's restore and an unfence, and a fence laid over
+/// it puts it back when lifted, rather than making the member writable.
+#[tokio::test]
+async fn a_read_only_mode_an_operator_set_is_left_alone() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "psql -X -v ON_ERROR_STOP=1 -d postgres \
+             -c 'ALTER SYSTEM SET default_transaction_read_only = on' -c 'SELECT pg_reload_conf()'",
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        for _ in 0..50 {
+            if read_only(&docker, &name).await == "on" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(read_only(&docker, &name).await, "on");
+
+        let (code, out) = exec(&docker, &name, "postgres", RESTORE_IF_FENCED_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(parse_restore(&out), Ok(RestoreOutcome::AlreadyWritable));
+        assert_eq!(read_only(&docker, &name).await, "on", "restore lifted it");
+
+        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(read_only(&docker, &name).await, "on", "unfence lifted it");
+
+        let (code, out) = exec(&docker, &name, "postgres", FENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        parse_fence(&out).expect("a fence report");
+        let (code, out) = exec(&docker, &name, "postgres", RESTORE_IF_FENCED_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(parse_restore(&out), Ok(RestoreOutcome::Restored));
+        assert_eq!(
+            read_only(&docker, &name).await,
+            "on",
+            "lifting Temps' fence also lifted the operator's read-only mode"
+        );
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// `pg_reload_conf()` only signals, and a server whose configuration has an
+/// error keeps its old values. Lifting the fence then must not report the
+/// member writable while new sessions are still read-only.
+#[tokio::test]
+async fn an_unfence_the_server_did_not_apply_is_not_reported_lifted() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let (code, out) = exec(&docker, &name, "postgres", FENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        parse_fence(&out).expect("a fence report");
+        // An error in postgresql.conf: the server refuses the next reload.
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "echo 'shared_buffers = = broken' >> \"$(psql -X -At -d postgres -c 'SHOW config_file')\"",
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+
+        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        assert_ne!(code, 0, "the unfence reported success: {out}");
+        assert!(parse_unfence(&out).is_err(), "{out}");
+        assert_eq!(read_only(&docker, &name).await, "on");
     })
     .catch_unwind()
     .await;
