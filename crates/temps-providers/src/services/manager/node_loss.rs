@@ -1488,6 +1488,108 @@ mod tests {
         );
     }
 
+    /// Greptile on #2322: a drop called off takes back only its own record.
+    /// Attempt A's drop timed out here and may still run on the monitor;
+    /// attempt B, on the next sweep, records and is called off. A's record
+    /// survives B's take-back, so the member's recovery still leaves it
+    /// lost; with no earlier record, the take-back clears it.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_drop_called_off_never_erases_an_earlier_attempts_record() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "partitioned-worker", "offline").await;
+        let cluster =
+            insert_worker_service(&manager, db.as_ref(), "ledger-ha", node.id, "cluster").await;
+        let insert = |ordinal: i32| service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set(format!("ledger-ha-{ordinal}")),
+            status: Set(MEMBER_STATUS_UNREACHABLE.to_string()),
+            ordinal: Set(ordinal),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let member = insert(1).insert(db.as_ref()).await.expect("insert member");
+        let fresh = insert(2).insert(db.as_ref()).await.expect("insert member");
+        let dropped_at = |id: i32| {
+            let db = db.clone();
+            async move {
+                service_members::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("member")
+                    .monitor_dropped_at
+            }
+        };
+
+        // Attempt A records its drop; the drop then times out here.
+        let a = manager
+            .record_monitor_drop(cluster.id, member.id, &member.container_name, node.id)
+            .await
+            .expect("record attempt A");
+        assert_eq!(a.previous, None);
+        assert_eq!(dropped_at(member.id).await, Some(a.written_at));
+        // Attempt B records, then a writer appears and B is called off.
+        let b = manager
+            .record_monitor_drop(cluster.id, member.id, &member.container_name, node.id)
+            .await
+            .expect("record attempt B");
+        assert_eq!(b.previous, Some(a.written_at), "B sees A's record");
+        assert_eq!(dropped_at(member.id).await, Some(b.written_at));
+        manager
+            .take_back_monitor_drop(cluster.id, member.id, b)
+            .await
+            .expect("take back attempt B");
+        assert_eq!(
+            dropped_at(member.id).await,
+            Some(a.written_at),
+            "A's record, covering a drop that may still run, survives B's take-back"
+        );
+        // A take-back whose record was since replaced changes nothing.
+        manager
+            .take_back_monitor_drop(cluster.id, member.id, b)
+            .await
+            .expect("take back B again");
+        assert_eq!(dropped_at(member.id).await, Some(a.written_at));
+        // The node returns: the member stays lost, as A's drop may have run.
+        let mut back: nodes::ActiveModel = node.into();
+        back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(Utc::now()));
+        back.update(db.as_ref()).await.expect("node back");
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore");
+        let after = service_members::Entity::find_by_id(member.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("member");
+        assert_eq!(after.status, MEMBER_STATUS_UNREACHABLE);
+
+        // With no earlier record, a take-back clears its own.
+        let only = manager
+            .record_monitor_drop(
+                cluster.id,
+                fresh.id,
+                &fresh.container_name,
+                fresh.node_id.unwrap_or_default(),
+            )
+            .await
+            .expect("record");
+        manager
+            .take_back_monitor_drop(cluster.id, fresh.id, only)
+            .await
+            .expect("take back");
+        assert_eq!(dropped_at(fresh.id).await, None);
+    }
+
     /// The marking and restoring SQL against a real database, end to end:
     /// failover marks, a deploy is refused naming the node, the node's
     /// heartbeat restores.

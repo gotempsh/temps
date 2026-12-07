@@ -295,7 +295,7 @@ pub(crate) fn rechecked(
     clippy::too_many_arguments,
     reason = "the sweep's state, its bounds and the three steps it runs per member"
 )]
-pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
+pub(crate) async fn drop_each_rechecked<R, RF, K, M, MF, U, UF, D, DF>(
     sweep: &mut LostMemberSweep,
     service_id: i32,
     selected: Vec<LostClusterMember>,
@@ -309,8 +309,8 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
     R: FnMut(LostClusterMember) -> RF,
     RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
     M: FnMut(LostClusterMember) -> MF,
-    MF: std::future::Future<Output = Result<(), ExternalServiceError>>,
-    U: FnMut(LostClusterMember) -> UF,
+    MF: std::future::Future<Output = Result<K, ExternalServiceError>>,
+    U: FnMut(LostClusterMember, K) -> UF,
     UF: std::future::Future<Output = Result<(), ExternalServiceError>>,
     D: FnMut(LostClusterMember) -> DF,
     DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
@@ -336,21 +336,24 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
                 MARK_TIMEOUT.as_secs()
             )),
         };
-        if let Err(reason) = marked {
-            warn!(
-                service_id,
-                member_id = lost.member_id,
-                member = %lost.container_name,
-                error = %reason,
-                "Not dropping a lost cluster member from the monitor: its drop could not be \
-                 recorded first; retrying on the next health check"
-            );
-            sweep.failed.push((
-                lost,
-                format!("not dropped, as it could not be recorded: {reason}"),
-            ));
-            continue;
-        }
+        let token = match marked {
+            Ok(token) => token,
+            Err(reason) => {
+                warn!(
+                    service_id,
+                    member_id = lost.member_id,
+                    member = %lost.container_name,
+                    error = %reason,
+                    "Not dropping a lost cluster member from the monitor: its drop could not be \
+                     recorded first; retrying on the next health check"
+                );
+                sweep.failed.push((
+                    lost,
+                    format!("not dropped, as it could not be recorded: {reason}"),
+                ));
+                continue;
+            }
+        };
         // 2. Check it again after the record, right before the drop: a
         // writer that appeared, or the member's recovery, while the record
         // was written calls the drop off, and the record is taken back.
@@ -368,11 +371,11 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
                     "A cluster member selected as lost recovered or changed before its drop; \
                      leaving it registered"
                 );
-                take_back(service_id, &lost, &mut unmark).await;
+                take_back(service_id, &lost, token, &mut unmark).await;
                 continue;
             }
             Err(reason) => {
-                take_back(service_id, &lost, &mut unmark).await;
+                take_back(service_id, &lost, token, &mut unmark).await;
                 sweep.failed.push((lost, reason));
                 continue;
             }
@@ -410,16 +413,27 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
     }
 }
 
-/// Take back the drop record of `lost`, whose drop was called off after
-/// the record was written. Bounded by [`MARK_TIMEOUT`] and logged, never
-/// failed: a record left behind is cleared once the monitor vouches for
-/// the member again.
-async fn take_back<U, UF>(service_id: i32, lost: &LostClusterMember, unmark: &mut U)
+/// What [`ExternalServiceManager::record_monitor_drop`] wrote, so a drop
+/// called off takes back exactly its own record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonitorDropRecord {
+    /// The value written, to the microsecond as stored.
+    pub written_at: chrono::DateTime<chrono::Utc>,
+    /// The member's record before it: an earlier attempt's, whose drop
+    /// may still be running.
+    pub previous: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Take back the drop record `token` of `lost`, whose drop was called off
+/// after the record was written. Bounded by [`MARK_TIMEOUT`] and logged,
+/// never failed: a record left behind is cleared once the monitor vouches
+/// for the member again.
+async fn take_back<K, U, UF>(service_id: i32, lost: &LostClusterMember, token: K, unmark: &mut U)
 where
-    U: FnMut(LostClusterMember) -> UF,
+    U: FnMut(LostClusterMember, K) -> UF,
     UF: std::future::Future<Output = Result<(), ExternalServiceError>>,
 {
-    let outcome = match tokio::time::timeout(MARK_TIMEOUT, unmark(lost.clone())).await {
+    let outcome = match tokio::time::timeout(MARK_TIMEOUT, unmark(lost.clone(), token)).await {
         Ok(outcome) => outcome.map_err(|error| error.to_string()),
         Err(_) => Err(format!(
             "it did not finish within {}s",
@@ -607,18 +621,50 @@ impl ExternalServiceManager {
     /// statement marks a `running` member lost again, so whichever runs
     /// first, a dropped member ends lost. Any other status (being removed)
     /// is left as it is.
+    ///
+    /// Returns what it wrote, and the member's record before it (an
+    /// earlier drop's that timed out, perhaps still running), for
+    /// [`Self::take_back_monitor_drop`].
     pub(crate) async fn record_monitor_drop(
         &self,
         service_id: i32,
         member_id: i32,
         member: &str,
         node_id: i32,
-    ) -> Result<(), ExternalServiceError> {
-        let now = chrono::Utc::now();
-        let recorded = service_members::Entity::update_many()
+    ) -> Result<MonitorDropRecord, ExternalServiceError> {
+        use chrono::SubsecRound;
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let not_recorded = |source| ExternalServiceError::MonitorDropNotRecorded {
+            service_id,
+            member_id,
+            member: member.to_string(),
+            source,
+        };
+        // Microseconds, as PostgreSQL stores it, so the take-back matches
+        // exactly the value written here.
+        let written_at = chrono::Utc::now().trunc_subsecs(6);
+        let txn = self.db.begin().await.map_err(not_recorded)?;
+        // The same registration the sweep selected: same row, cluster, node
+        // and name, locked until the record commits. A row removed
+        // meanwhile, or replaced under the same name, is not recorded, and
+        // its drop is called off (dropping `txn` rolls back).
+        let current = service_members::Entity::find()
+            .filter(service_members::Column::Id.eq(member_id))
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::NodeId.eq(node_id))
+            .filter(service_members::Column::ContainerName.eq(member))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(not_recorded)?
+            .ok_or(ExternalServiceError::ClusterMemberNotFound {
+                service_id,
+                member_id,
+            })?;
+        service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::MonitorDroppedAt,
-                sea_orm::sea_query::Expr::value(now),
+                sea_orm::sea_query::Expr::value(written_at),
             )
             .col_expr(
                 service_members::Column::Status,
@@ -632,50 +678,42 @@ impl ExternalServiceManager {
             )
             .col_expr(
                 service_members::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(now),
+                sea_orm::sea_query::Expr::value(written_at),
             )
-            // The same registration the sweep selected: same row, cluster,
-            // node and name. A row removed meanwhile, or replaced under the
-            // same name, is not recorded, and its drop is called off.
             .filter(service_members::Column::Id.eq(member_id))
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .filter(service_members::Column::NodeId.eq(node_id))
-            .filter(service_members::Column::ContainerName.eq(member))
-            .exec(self.db.as_ref())
-            .await;
-        let recorded = recorded.map_err(|source| ExternalServiceError::MonitorDropNotRecorded {
-            service_id,
-            member_id,
-            member: member.to_string(),
-            source,
-        })?;
-        // No row: the member was removed meanwhile, and its name may already
-        // be reused by a replacement; the drop is called off.
-        if recorded.rows_affected == 0 {
-            return Err(ExternalServiceError::ClusterMemberNotFound {
-                service_id,
-                member_id,
-            });
-        }
-        Ok(())
+            .exec(&txn)
+            .await
+            .map_err(not_recorded)?;
+        txn.commit().await.map_err(not_recorded)?;
+        Ok(MonitorDropRecord {
+            written_at,
+            previous: current.monitor_dropped_at,
+        })
     }
 
-    /// Take back the drop record of member `member_id`, written by
+    /// Take back `record`, the drop record of member `member_id` written by
     /// [`Self::record_monitor_drop`] for a drop that was then called off
-    /// (see [`drop_each_rechecked`]). The member is still registered with
-    /// the monitor: only members it lists are selected for a drop.
+    /// (see [`drop_each_rechecked`]): the member's earlier record, if it
+    /// had one, is put back, and only while `record` is still the one
+    /// stored, so an attempt only ever takes back its own record.
+    ///
+    /// An earlier record may cover a drop that timed out here but is still
+    /// running on the monitor: erasing it would let the member's node
+    /// recovery put a dropped member back to `running`.
     pub(crate) async fn take_back_monitor_drop(
         &self,
         service_id: i32,
         member_id: i32,
+        record: MonitorDropRecord,
     ) -> Result<(), ExternalServiceError> {
         service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::MonitorDroppedAt,
-                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+                sea_orm::sea_query::Expr::value(record.previous),
             )
             .filter(service_members::Column::Id.eq(member_id))
             .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::MonitorDroppedAt.eq(record.written_at))
             .exec(self.db.as_ref())
             .await?;
         Ok(())
@@ -750,8 +788,8 @@ impl ExternalServiceManager {
                 )
                 .await
             },
-            move |lost| async move {
-                self.take_back_monitor_drop(service_id, lost.member_id)
+            move |lost, record| async move {
+                self.take_back_monitor_drop(service_id, lost.member_id, record)
                     .await
             },
             move |lost| async move {
@@ -995,7 +1033,7 @@ mod tests {
                 }
             },
             |_| async { Ok(()) },
-            |_| async { Ok(()) },
+            |_, ()| async { Ok(()) },
             |lost: LostClusterMember| {
                 let (recovered, dropped_names) = (recovered.clone(), dropped_names.clone());
                 async move {
@@ -1021,7 +1059,7 @@ mod tests {
             std::time::Duration::from_secs(90),
             |_| async { Err("the monitor could not be read again".to_string()) },
             |_| async { Ok(()) },
-            |_| async { Ok(()) },
+            |_, ()| async { Ok(()) },
             |_| async { Ok(()) },
         )
         .await;
@@ -1060,7 +1098,7 @@ mod tests {
                             Ok(())
                         }
                     },
-                    |_| async { Ok(()) },
+                    |_, ()| async { Ok(()) },
                     move |_| {
                         let steps = drop_steps.clone();
                         async move {
@@ -1109,14 +1147,14 @@ mod tests {
             Duration::from_secs(30),
             |lost| async move { Ok(Some(lost)) },
             |lost: LostClusterMember| async move {
-                Err(ExternalServiceError::MonitorDropNotRecorded {
+                Err::<(), _>(ExternalServiceError::MonitorDropNotRecorded {
                     service_id: 31,
                     member_id: lost.member_id,
                     member: lost.container_name,
                     source: sea_orm::DbErr::Custom("connection reset".to_string()),
                 })
             },
-            |_| async { Ok(()) },
+            |_, ()| async { Ok(()) },
             move |_| {
                 let ran = ran.clone();
                 async move {
@@ -1165,7 +1203,7 @@ mod tests {
                     Ok(())
                 }
             },
-            move |_| {
+            move |_, ()| {
                 let steps = unmark_steps.clone();
                 async move {
                     steps.lock().unwrap().push("taken back");
@@ -1451,31 +1489,48 @@ mod tests {
 
     /// The forced drop is recorded on the member's row, so its node's
     /// recovery leaves it marked lost (F-ha-18); a failed write is an error
-    /// that calls the drop off.
+    /// that calls the drop off. The record returns what it wrote and the
+    /// member's earlier record, so a drop called off takes back only its
+    /// own (Greptile on #2322).
     #[tokio::test]
     async fn a_forced_drop_is_recorded_on_the_members_row() {
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let earlier = chrono::Utc::now() - chrono::Duration::minutes(3);
+        let mut row = on_node(7, 11);
+        row.id = 7;
+        row.monitor_dropped_at = Some(earlier);
         let db = std::sync::Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row]])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
-                .append_exec_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                }])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([Vec::<service_members::Model>::new()])
                 .into_connection(),
         );
         let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
             println!("Docker client configuration unavailable, skipping");
             return;
         };
-        assert!(manager
+        let record = manager
             .record_monitor_drop(31, 7, "postgres-ha-7", 11)
-            .await
-            .is_ok());
+            .await;
+        match record {
+            Ok(MonitorDropRecord {
+                written_at,
+                previous,
+            }) => {
+                assert_eq!(previous, Some(earlier), "the earlier record is returned");
+                assert_eq!(
+                    written_at.timestamp_subsec_nanos() % 1_000,
+                    0,
+                    "written to the microsecond, as stored, so a take-back matches it"
+                );
+            }
+            other => panic!("the record it wrote: {other:?}"),
+        }
         let failed = manager
             .record_monitor_drop(31, 8, "postgres-ha-8", 11)
             .await;
@@ -1516,17 +1571,37 @@ mod tests {
         let log = std::sync::Arc::try_unwrap(db)
             .expect("manager released the database")
             .into_transaction_log();
-        assert_eq!(log.len(), 3, "{log:?}");
-        let first = log[0].statements()[0].to_string();
+        let statements: Vec<String> = log
+            .iter()
+            .flat_map(|t| t.statements().iter().map(|s| s.to_string()))
+            .filter(|s| !matches!(s.as_str(), "BEGIN" | "COMMIT" | "ROLLBACK"))
+            .collect();
+        let select = statements.first().cloned().unwrap_or_default();
         assert!(
-            first.starts_with("UPDATE \"service_members\" SET \"monitor_dropped_at\"")
-                && first.contains(
+            select.starts_with("SELECT")
+                && select.contains("\"service_members\".\"node_id\" = 11")
+                && select.contains("\"service_members\".\"container_name\" = 'postgres-ha-7'")
+                && select.ends_with("FOR UPDATE"),
+            "the registration is read and locked first: {select}"
+        );
+        let update = statements.get(1).cloned().unwrap_or_default();
+        assert!(
+            update.starts_with("UPDATE \"service_members\" SET \"monitor_dropped_at\"")
+                && update.contains(
                     "\"status\" = CASE WHEN \"status\" = 'running' THEN 'unreachable' \
                      ELSE \"status\" END"
                 )
-                && first.contains("WHERE \"service_members\".\"id\" = 7"),
+                && update.contains("WHERE \"service_members\".\"id\" = 7"),
             "a member its node's recovery put back to running is marked lost again \
-             (Greptile on #2322): {first}"
+             (Greptile on #2322): {update}"
+        );
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|s| s.starts_with("UPDATE"))
+                .count(),
+            1,
+            "nothing written for a record that failed: {statements:?}"
         );
     }
 
