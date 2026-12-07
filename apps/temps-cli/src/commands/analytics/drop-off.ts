@@ -50,7 +50,7 @@ export function describeDropOff(response: DropOffResponse): string[] {
     if (list.length > 0) lines.push(`${label}: ${list.slice(0, 3).map(describeShare).join('; ')}`)
   }
   if (response.replays.dropped.length > 0) {
-    lines.push(`Replays of dropped sessions: ${response.replays.dropped.join(', ')}`)
+    lines.push(`Replays of dropped sessions: ${response.replays.dropped.map((r) => r.session_replay_id).join(', ')}`)
   }
   for (const missing of response.unavailable) lines.push(`${missing.section} unavailable: ${missing.reason}`)
   return lines

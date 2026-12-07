@@ -30665,18 +30665,43 @@
         ],
         "type": "object"
       },
+      "DropOffReplay": {
+        "description": "One replay of a compared session, with the ids its console page takes.",
+        "properties": {
+          "id": {
+            "description": "The replay record's id.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "session_replay_id": {
+            "description": "The recorder's own session id.",
+            "type": "string"
+          },
+          "visitor_id": {
+            "description": "The visitor whose session it recorded.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "visitor_id",
+          "session_replay_id"
+        ],
+        "type": "object"
+      },
       "DropOffReplays": {
-        "description": "Replays recorded during sampled sessions, ids only, most recent first.",
+        "description": "Replays recorded during sampled sessions, most recent first.",
         "properties": {
           "continued": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/DropOffReplay"
             },
             "type": "array"
           },
           "dropped": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/DropOffReplay"
             },
             "type": "array"
           }
@@ -189099,7 +189124,7 @@
     },
     "/projects/{project_id}/insights/funnels/{funnel_id}/drop-off": {
       "get": {
-        "description": "Splits the sessions that reached `step` into those that went on to the\nnext step and those that did not (the most recent 2,000 of each, in a\nwindow of at most 90 days), and compares them: the error groups they\nhit, the latency of their requests, their browsers and devices, and the\nreplays recorded meanwhile (ids only). `findings` lists the largest\ndifferences in plain sentences. Example:\n`GET /projects/12/insights/funnels/3/drop-off?step=2`.",
+        "description": "Splits the sessions that reached `step` into those that went on to the\nnext step and those that did not (the most recent 2,000 of each, in a\nwindow of at most 90 days), and compares them: the error groups they\nhit, the latency of their requests, their browsers and devices, and the\nreplays recorded meanwhile, with the record and visitor ids a replay\npage takes. `findings` lists the largest differences in plain sentences. Example:\n`GET /projects/12/insights/funnels/3/drop-off?step=2`.",
         "operationId": "explain_funnel_drop_off",
         "parameters": [
           {

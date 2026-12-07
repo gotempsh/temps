@@ -14752,11 +14752,29 @@ export type DropOffPoint = {
 };
 
 /**
- * Replays recorded during sampled sessions, ids only, most recent first.
+ * One replay of a compared session, with the ids its console page takes.
+ */
+export type DropOffReplay = {
+    /**
+     * The replay record's id.
+     */
+    id: number;
+    /**
+     * The recorder's own session id.
+     */
+    session_replay_id: string;
+    /**
+     * The visitor whose session it recorded.
+     */
+    visitor_id: number;
+};
+
+/**
+ * Replays recorded during sampled sessions, most recent first.
  */
 export type DropOffReplays = {
-    continued: Array<string>;
-    dropped: Array<string>;
+    continued: Array<DropOffReplay>;
+    dropped: Array<DropOffReplay>;
 };
 
 export type DropOffResponse = {

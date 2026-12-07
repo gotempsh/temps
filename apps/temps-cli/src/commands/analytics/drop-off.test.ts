@@ -35,7 +35,10 @@ describe('describeDropOff', () => {
       latency: null,
       browsers: [{ value: 'Safari', continued_share: 0, dropped_share: 1, difference: 1 }],
       devices: [],
-      replays: { continued: [], dropped: ['r-1'] },
+      replays: {
+        continued: [],
+        dropped: [{ id: 4, visitor_id: 7, session_replay_id: 'r-1' }],
+      },
       unavailable: [{ section: 'latency', reason: 'Request logs are stored in ClickHouse' }],
       findings: ['2 of 4 sessions (50.0%) stopped at view_cart before pay'],
     })
