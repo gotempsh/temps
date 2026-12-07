@@ -237,3 +237,19 @@ test('with nothing changed there is no "What changed" line, and Ask AI is still 
   // Everything loaded: the chat starts from this range's numbers.
   expect(opened[0].context?.startPrompt).toContain('"visitors": 10')
 })
+
+test('zoomed, the caption wraps its controls instead of clipping them on a phone', async () => {
+  mockOverview()
+  renderCard(
+    '?filter=custom&from=2026-11-09T10%3A00%3A00.000Z&to=2026-11-09T12%3A00%3A00.000Z&before_zoom=6hours'
+  )
+  const reset = await screen.findByRole('button', { name: 'Reset zoom' })
+  const ask = screen.getByRole('button', { name: 'Ask about traffic' })
+  const controls = reset.parentElement as HTMLElement
+  expect(ask.parentElement).toBe(controls)
+  // Layout is not computed here: assert the wrapping the 320px check needs.
+  expect(controls.className).toContain('flex-wrap')
+  expect((controls.parentElement as HTMLElement).className).toContain(
+    'flex-wrap'
+  )
+})

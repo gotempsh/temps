@@ -184,7 +184,9 @@ export function OverviewTrendCard({
             aria-labelledby={`overview-tab-${metric}`}
             className="border-t px-4 pb-3 pt-2"
           >
-            <div className="flex min-h-7 items-center justify-between gap-3 text-xs text-muted-foreground">
+            {/* Wraps at 320px when a zoom adds Reset zoom beside Ask: the
+                controls move under the label instead of being clipped. */}
+            <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
               <span>
                 Hourly {label.toLowerCase()}
                 <span className="max-sm:hidden">
@@ -192,7 +194,7 @@ export function OverviewTrendCard({
                   · changes against {comparison}
                 </span>
               </span>
-              <span className="flex shrink-0 items-center gap-3">
+              <span className="ml-auto flex flex-wrap items-center justify-end gap-2 sm:gap-3">
                 {zoomed ? (
                   <Button
                     variant="outline"
