@@ -21922,7 +21922,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer on another host reach it by its internal name instead.",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer reach it by its internal name instead, unless both run on the control plane.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -30403,12 +30403,19 @@
         "description": "Progress of a node drain operation.",
         "properties": {
           "can_remove": {
-            "description": "Can the node be safely removed?",
+            "description": "Can the node be safely removed? Never while it hosts sandboxes or\nmanaged services (`hosted_services`).",
             "type": "boolean"
           },
           "drain_complete": {
             "description": "Whether the source node is empty and safe to remove. Replacement\ndeployments may still be converging asynchronously on other nodes.",
             "type": "boolean"
+          },
+          "hosted_services": {
+            "description": "Managed services and cluster members still on the node. Draining does\nnot move them; each has to be moved or deleted before the node can be\nremoved.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": "array"
           },
           "message": {
             "type": "string"
@@ -44299,6 +44306,47 @@
         ],
         "type": "object"
       },
+      "HostedServiceResponse": {
+        "description": "A managed service on a node, or a member of one, that draining does not\nmove: the node cannot be removed while any remain (F-node-2).",
+        "properties": {
+          "description": {
+            "description": "One line naming it, e.g. `postgres 'orders' (id 4) member\n'orders-node-2' (replica)`.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The cluster member's container on the node; absent for a service that\nruns on the node as a whole.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member_role": {
+            "description": "The member's role in its cluster (`primary`, `replica`, `monitor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres`, `redis`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "description"
+        ],
+        "type": "object"
+      },
       "Hosting": {
         "description": "Whether Temps runs a project's app.\n\n`External` projects run elsewhere (Vercel, Netlify, a VPS) and only send\nTemps their analytics, errors and traces; they are never deployed.",
         "enum": [
@@ -56353,6 +56401,16 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "hosted_services": {
+            "description": "Managed services and cluster members on this node (F-node-2).\nDraining does not move them: a node with any cannot be removed. `None`\nfor the control plane, or when they could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "id": {
             "format": "int32",
@@ -71746,6 +71804,13 @@
               "$ref": "#/components/schemas/NodePlacementReference"
             },
             "type": "array"
+          },
+          "retired_members": {
+            "description": "Cluster members of managed services that ran on the node, retired with\nit when it was removed as gone (`force=true` on an unreachable node,\nF-node-8): dropped from their cluster's monitor and deleted. Add a\nmember on another node to restore each cluster's redundancy.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -75634,7 +75699,7 @@
             "type": "boolean"
           },
           "service_endpoint": {
-            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name when it runs on another host.",
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name unless both run on the control plane.",
             "type": [
               "string",
               "null"

@@ -418,6 +418,10 @@ pub struct DownDataMember {
     /// Lost with its node (offline past the failover grace period): neither
     /// a Start nor waiting brings it back; it has to be removed and replaced.
     pub lost: bool,
+    /// Its row says running, but the monitor, read fine, does not list it
+    /// past its join window (F-ha-18): dropped from the monitor, or never
+    /// joined. Not being set up; it has to be removed and replaced.
+    pub unregistered: bool,
     /// Older clusters registered the member with the monitor as
     /// `node-<ordinal>` rather than by its container name.
     pub ordinal: i32,
@@ -475,6 +479,32 @@ impl ClusterHealthReport {
     /// lists every member as running, yet a primary failure cannot fail over,
     /// which is what this tells the operator.
     pub fn protection(&self) -> ClusterProtection {
+        let protection = self.protection_with_lost_members();
+        let unregistered = self.unregistered_member_names();
+        if unregistered.is_empty() || protection.state == ClusterProtectionState::Unknown {
+            return protection;
+        }
+        ClusterProtection {
+            state: protection.state,
+            detail: format!(
+                "{}. {}",
+                crate::services::manager::unregistered_members_note(&unregistered),
+                protection.detail
+            ),
+        }
+    }
+
+    /// Running data members the monitor does not list past their join
+    /// window (see [`DownDataMember::unregistered`]), in a stable order.
+    pub fn unregistered_member_names(&self) -> Vec<String> {
+        self.down_members
+            .iter()
+            .filter(|m| m.unregistered)
+            .map(|m| m.container_name.clone())
+            .collect()
+    }
+
+    fn protection_with_lost_members(&self) -> ClusterProtection {
         let protection = self.protection_verdict();
         let lost = self.lost_member_names();
         if lost.is_empty() || protection.state == ClusterProtectionState::Unknown {
@@ -591,10 +621,11 @@ impl ClusterHealthReport {
         // A lost member is reported by `protection` itself, with its own
         // remedy: starting the stopped members cannot bring it back.
         let lost = self.lost_member_names();
+        let unregistered = self.unregistered_member_names();
         let down: Vec<&DownDataMember> = self
             .down_members
             .iter()
-            .filter(|m| !m.lost && !lost.contains(&m.container_name))
+            .filter(|m| !m.lost && !m.unregistered && !lost.contains(&m.container_name))
             .collect();
         if self.configured_standbys > 0 && !down.is_empty() {
             let names = |failed: bool| {
@@ -626,15 +657,29 @@ impl ClusterHealthReport {
             };
         }
         if standbys.is_empty() {
+            // F-ha-18: only members neither lost nor unregistered past their
+            // join window can still be joining. The others are named, with
+            // their remedy, by `protection`; waiting does not fix them.
+            // Only members of the roster count against it: a monitor
+            // registration with no member behind it (left by a removal while
+            // the monitor was unreadable) is named as lost, but it never
+            // took a configured slot.
+            let lost_in_roster = self.down_members.iter().filter(|m| m.lost).count();
+            let joining = self
+                .configured_standbys
+                .saturating_sub(lost_in_roster + unregistered.len());
             return ClusterProtection {
                 state: ClusterProtectionState::NotProtected,
-                detail: if self.configured_standbys > 0 {
+                detail: if joining > 0 {
                     format!(
-                        "Not yet protected: {} standby member(s) are still being set up and \
-                         have not registered with the monitor. The cluster cannot fail over \
-                         until a standby reaches secondary",
-                        self.configured_standbys
+                        "Not yet protected: {joining} standby member(s) are still being set up \
+                         and have not registered with the monitor. The cluster cannot fail over \
+                         until a standby reaches secondary"
                     )
+                } else if self.configured_standbys > 0 {
+                    "Not protected: no standby is registered with the monitor, so a primary \
+                     failure cannot fail over"
+                        .to_string()
                 } else {
                     "Not protected: the cluster has no standby, so a primary failure \
                      cannot fail over. Add a replica member"
@@ -709,6 +754,16 @@ pub struct ServiceMemberInfo {
     /// canonical names. NULL for members created before steps were recorded.
     pub provisioning_step: Option<String>,
     pub provisioning_error: Option<String>,
+    /// When Temps force-dropped this member from the pg_auto_failover
+    /// monitor while it was lost with its node (see
+    /// `service_members.monitor_dropped_at`). Internal: feeds the health
+    /// verdict, not part of any response.
+    #[serde(skip)]
+    pub monitor_dropped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the member's row was created. Internal: tells a member still
+    /// joining the monitor from one that should have joined long ago.
+    #[serde(skip)]
+    pub created_at: chrono::DateTime<chrono::Utc>,
     /// Live FSM state from the pg_auto_failover monitor (`primary`,
     /// `secondary`, `catchingup`, `report_lsn`, …). `None` when the
     /// monitor is unreachable, not applicable (non-cluster service), or
@@ -1196,6 +1251,83 @@ mod tests {
         );
     }
 
+    /// F-ha-18: a two-member cluster after its old primary (app-ha-1) was
+    /// dropped from the monitor while lost and its node came back. The
+    /// monitor lists only the promoted member. Kept lost, app-ha-1 is named
+    /// with its remedy; nothing claims a standby is still being set up.
+    #[test]
+    fn a_member_dropped_while_lost_is_not_a_standby_being_set_up() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-2", "wait_primary")]);
+        report.configured_standbys = 1;
+        report.down_members = vec![lost("app-ha-1")];
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-1)")
+                && detail.contains("no standby is registered with the monitor")
+                && !detail.contains("being set up"),
+            "{detail}"
+        );
+    }
+
+    /// F-ha-18, a cluster an earlier release left behind: the dropped member
+    /// was put back to `running`, so the row looks healthy while the monitor
+    /// does not list it. Past its join window it is reported as not
+    /// registered, with what to do, never as being set up.
+    #[test]
+    fn a_running_member_the_monitor_does_not_list_is_named_not_being_set_up() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-2", "wait_primary")]);
+        report.configured_standbys = 1;
+        report.down_members = vec![DownDataMember {
+            unregistered: true,
+            ..stopped("app-ha-1")
+        }];
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+        assert!(
+            protection.detail.starts_with(
+                "Degraded: data member(s) app-ha-1 is running but not registered with the \
+                 pg_auto_failover monitor"
+            ) && protection.detail.contains("remove it and add a replica")
+                && protection
+                    .detail
+                    .contains("no standby is registered with the monitor")
+                && !protection.detail.contains("being set up")
+                && !protection.detail.contains("are not running: start"),
+            "{}",
+            protection.detail
+        );
+
+        // One member still joining beside it is still counted as joining.
+        report.configured_standbys = 2;
+        let detail = report.protection().detail;
+        assert!(
+            detail.contains("app-ha-1 is running but not registered")
+                && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
+            "{detail}"
+        );
+    }
+
+    /// CodeRabbit on #2322: a stale monitor registration with no member
+    /// behind it is named as lost, but the new standby still joining is
+    /// still reported as joining.
+    #[test]
+    fn a_registration_with_no_member_does_not_hide_a_standby_still_joining() {
+        let mut stale = cluster_member_health("app-ha-old", "primary");
+        stale.health = 0;
+        stale.seconds_since_report = 600;
+        let mut report = health_report(vec![
+            stale,
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(
+            detail.contains("lost (app-ha-old)")
+                && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
+            "{detail}"
+        );
+    }
+
     /// The ordinal a test member name such as `app-ha-2` ends with.
     fn ordinal_of(name: &str) -> i32 {
         name.rsplit('-')
@@ -1209,6 +1341,7 @@ mod tests {
             container_name: name.to_string(),
             provisioning_failed: false,
             lost: false,
+            unregistered: false,
             ordinal: ordinal_of(name),
         }
     }
@@ -1218,6 +1351,7 @@ mod tests {
             container_name: name.to_string(),
             provisioning_failed: false,
             lost: true,
+            unregistered: false,
             ordinal: ordinal_of(name),
         }
     }
@@ -1370,6 +1504,7 @@ mod tests {
                 container_name: "app-ha-3".to_string(),
                 provisioning_failed: true,
                 lost: false,
+                unregistered: false,
                 ordinal: 3,
             },
         ];

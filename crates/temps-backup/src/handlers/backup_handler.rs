@@ -453,7 +453,7 @@ pub struct CreateS3SourceRequest {
     /// one, `use_tls` decides it (plain `http://` when that is unset too).
     /// With `backing_service_id` and no endpoint, the address the control
     /// plane reaches the managed service at is used; backups that run in a
-    /// container on another host reach it by its internal name instead.
+    /// container reach it by its internal name instead, unless both run on the control plane.
     #[schema(example = "http://minio.example.com:9000")]
     pub endpoint: Option<String>,
     /// Whether the endpoint is reached over TLS. Only needed for an endpoint
@@ -889,7 +889,7 @@ pub struct S3ConnectionTestResponse {
     /// Where the connection was checked from.
     pub checked_from: S3ConnectionCheckOrigin,
     /// With `service_id`: the endpoint that service's backups use, which is
-    /// the managed store's internal name when it runs on another host.
+    /// the managed store's internal name unless both run on the control plane.
     pub service_endpoint: Option<String>,
 }
 

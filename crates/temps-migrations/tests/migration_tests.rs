@@ -12484,3 +12484,59 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
     Ok(())
 }
+
+/// F-ha-18: `service_members.monitor_dropped_at` is added nullable, so a
+/// member existing at the upgrade reads as never dropped, and `down`
+/// removes it.
+#[tokio::test]
+async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow::Result<()> {
+    let container =
+        start_pg_container!("test_service_member_monitor_dropped_at_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000001_service_member_monitor_dropped_at";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    db.execute_unprepared(
+        "INSERT INTO external_services \
+         (name, service_type, status, topology, created_at, updated_at) \
+         VALUES ('orders-ha', 'postgres', 'running', 'cluster', now(), now()); \
+         INSERT INTO service_members \
+         (service_id, role, container_name, status, ordinal, created_at, updated_at) \
+         SELECT id, 'replica', 'orders-ha-1', 'unreachable', 1, now(), now() \
+         FROM external_services WHERE name = 'orders-ha'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM service_members WHERE monitor_dropped_at IS NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        1,
+        "an existing member reads as never dropped"
+    );
+    db.execute_unprepared("UPDATE service_members SET monitor_dropped_at = now()")
+        .await?;
+
+    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Ok(())
+}

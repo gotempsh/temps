@@ -23,14 +23,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use temps_core::managed_service_pki::{generate_managed_services_ca, issue_server_certificate};
 
-struct Harness {
-    docker: Arc<Docker>,
-    containers: Vec<String>,
-    volumes: Vec<String>,
+pub(crate) struct Harness {
+    pub(crate) docker: Arc<Docker>,
+
+    pub(crate) containers: Vec<String>,
+    pub(crate) volumes: Vec<String>,
 }
 
 impl Harness {
-    async fn new() -> Option<Self> {
+    pub(crate) async fn new() -> Option<Self> {
         let docker = match Docker::connect_with_local_defaults() {
             Ok(docker) => Arc::new(docker),
             Err(e) => {
@@ -72,7 +73,12 @@ impl Harness {
 
     /// Run a member in the host's network namespace with its own volume at
     /// the production mount point, so the test needs no Docker network.
-    async fn run_member(&mut self, name: &str, env: &HashMap<String, String>, cmd: Vec<String>) {
+    pub(crate) async fn run_member(
+        &mut self,
+        name: &str,
+        env: &HashMap<String, String>,
+        cmd: Vec<String>,
+    ) {
         let volume = format!("{name}_data");
         self.containers.push(name.to_string());
         self.volumes.push(volume.clone());
@@ -102,7 +108,7 @@ impl Harness {
 
     /// Run `cmd` as root in `container` with `env`: `(exit, stdout+stderr)`,
     /// `(-1, reason)` when it cannot run, never a panic.
-    async fn exec(
+    pub(crate) async fn exec(
         &self,
         container: &str,
         cmd: Vec<String>,
@@ -144,7 +150,7 @@ impl Harness {
         (code, out)
     }
 
-    async fn sh(&self, container: &str, script: &str) -> (i64, String) {
+    pub(crate) async fn sh(&self, container: &str, script: &str) -> (i64, String) {
         self.exec(
             container,
             vec!["bash".into(), "-c".into(), script.into()],
@@ -153,7 +159,13 @@ impl Harness {
         .await
     }
 
-    async fn wait_for(&self, what: &str, timeout: Duration, container: &str, script: &str) {
+    pub(crate) async fn wait_for(
+        &self,
+        what: &str,
+        timeout: Duration,
+        container: &str,
+        script: &str,
+    ) {
         let start = Instant::now();
         loop {
             let (code, out) = self.sh(container, script).await;
@@ -237,19 +249,31 @@ const LINKED_PAIR: &str =
 const SLOTS_PRESENT: &str =
     "ls -d /var/lib/postgresql/tls-a /var/lib/postgresql/tls-b 2>/dev/null | wc -l";
 
-#[tokio::test]
-async fn data_node_switches_to_the_managed_certificate_and_back_while_running() {
-    let Some(mut h) = Harness::new().await else {
-        return;
-    };
+/// A running pg_auto_failover monitor and one data node in `single`
+/// state, accepting the application user in plaintext.
+pub(crate) struct SingleDataNode {
+    /// The monitor's container.
+    pub(crate) monitor: String,
+    /// The data node's container.
+    pub(crate) node: String,
+    /// The data node's environment (`POSTGRES_USER`, `POSTGRES_PASSWORD`,
+    /// `POSTGRES_DB`, `NODE_PORT`, ...).
+    pub(crate) node_env: HashMap<String, String>,
+    /// Shell, run in the monitor, exiting 0 while the node is `single`.
+    pub(crate) node_is_single: String,
+}
+
+/// Start a monitor and a data node from the production member commands,
+/// named `<prefix>-<random>`, and wait until the node is `single`.
+pub(crate) async fn start_single_data_node(h: &mut Harness, prefix: &str) -> SingleDataNode {
     let entropy = uuid::Uuid::new_v4();
-    let name = format!("tls-ha-{}", &entropy.simple().to_string()[..8]);
+    let name = format!("{prefix}-{}", &entropy.simple().to_string()[..8]);
     let base_port = 30000 + u16::try_from(entropy.as_u128() % 2000).unwrap_or(0) * 10;
     let cluster = PostgresClusterService::new(name);
     let config: PostgresClusterConfig = serde_json::from_value(serde_json::json!({
         "password": "cluster-tls-test-password"
     }))
-    .unwrap();
+    .unwrap_or_else(|e| panic!("cluster config: {e}"));
     let auth = ClusterAuthSecrets::generate();
     let spec = |role: &str, ordinal| ClusterMemberSpec {
         role: role.to_string(),
@@ -270,7 +294,10 @@ async fn data_node_switches_to_the_managed_certificate_and_back_while_running() 
     h.run_member(
         &monitor.container_name,
         &monitor.environment,
-        monitor.command.clone().unwrap(),
+        monitor
+            .command
+            .clone()
+            .unwrap_or_else(|| panic!("the monitor has no command")),
     )
     .await;
     h.wait_for(
@@ -291,7 +318,11 @@ async fn data_node_switches_to_the_managed_certificate_and_back_while_running() 
         &auth,
     );
     let node_name = node.container_name.clone();
-    h.run_member(&node_name, &node.environment, node.command.clone().unwrap())
+    let node_command = node
+        .command
+        .clone()
+        .unwrap_or_else(|| panic!("the data node has no command"));
+    h.run_member(&node_name, &node.environment, node_command)
         .await;
     let node_is_single = format!(
         "[ \"$(gosu postgres psql -X -At -p {base_port} -d pg_auto_failover \
@@ -313,6 +344,21 @@ async fn data_node_switches_to_the_managed_certificate_and_back_while_running() 
     )
     .await;
     eprintln!("{node_name} is `single` and accepts plaintext");
+    SingleDataNode {
+        monitor: monitor.container_name,
+        node: node_name,
+        node_env: node.environment,
+        node_is_single,
+    }
+}
+
+#[tokio::test]
+async fn data_node_switches_to_the_managed_certificate_and_back_while_running() {
+    let Some(mut h) = Harness::new().await else {
+        return;
+    };
+    let member = start_single_data_node(&mut h, "tls-ha").await;
+    let node_name = member.node.clone();
 
     let now = chrono::Utc::now();
     let ca = generate_managed_services_ca(now).unwrap();
@@ -425,8 +471,8 @@ async fn data_node_switches_to_the_managed_certificate_and_back_while_running() 
     h.wait_for(
         "node still healthy on the monitor",
         Duration::from_secs(30),
-        &monitor.container_name,
-        &node_is_single,
+        &member.monitor,
+        &member.node_is_single,
     )
     .await;
 
@@ -499,7 +545,7 @@ async fn data_node_switches_to_the_managed_certificate_and_back_while_running() 
     // The monitor is refused: it is not a data node.
     let (code, out) = h
         .exec(
-            &monitor.container_name,
+            &member.monitor,
             server_tls_apply_command(ClusterServerCertificate::Managed),
             &material,
         )

@@ -881,6 +881,7 @@ mod command_tree_tests {
             "agent labels list",
             "agent labels set",
             "agent labels unset",
+            "agent leave",
             "agent service install",
             "agent service status",
             "agent service uninstall",
