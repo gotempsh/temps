@@ -27,8 +27,7 @@
 //! is in sync.
 
 use crate::services::cluster_state::{
-    is_role_data_member, is_role_monitor, keeper_reports, live_state_is_writable_primary,
-    unwritable_primary,
+    is_role_data_member, is_role_monitor, keeper_reports, reports_writer_state, unwritable_primary,
 };
 use crate::services::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
@@ -140,7 +139,7 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
     let writers: Vec<&str> = report
         .members
         .iter()
-        .filter(|m| live_state_is_writable_primary(Some(&m.reported_state)))
+        .filter(|m| reports_writer_state(&m.reported_state))
         .map(|m| m.nodename.as_str())
         .collect();
     if writers.len() > 1 {
@@ -341,7 +340,8 @@ impl UnwritablePrimaryEpisodes {
     /// for a [`UnwritablePrimaryVerdict::FailOver`] whose primary has taken
     /// no writes, with no member changing state, for
     /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`], and at most once per
-    /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`]. A `true` counts as asked.
+    /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`]. A `true` counts as asked, until
+    /// [`Self::release`] gives it back because no promotion was sent.
     pub fn should_ask(
         &self,
         service_id: i32,
@@ -414,6 +414,19 @@ impl UnwritablePrimaryEpisodes {
                 && now.saturating_duration_since(episode.since) >= UNWRITABLE_PRIMARY_FAILOVER_AFTER
         });
         due.then_some(permit)
+    }
+
+    /// Give back the ask of episode `generation` of `service_id` when no
+    /// promotion was sent (the fresh read under the lock no longer
+    /// qualified, or the request was dropped while queued): the retry
+    /// cooldown is for requests the monitor received, so the next check
+    /// that qualifies asks at once. A later episode is left alone.
+    pub fn release(&self, service_id: i32, generation: u64) {
+        if let Some(episode) = self.lock().get_mut(&service_id) {
+            if episode.generation == generation {
+                episode.asked_at = None;
+            }
+        }
     }
 
     /// How long `service_id`'s primary has taken no writes, as of `now`.
@@ -574,6 +587,22 @@ fn data_member_listed_as<'a>(
         .or_else(|| data().find(|m| format!("node-{}", m.ordinal) == nodename))
 }
 
+/// Whether data member `member` may be promoted by Temps on its own: it
+/// is recorded `running`. A member being removed (`removing`), failed,
+/// stopped or in any other lifecycle state is not, even while the monitor
+/// still reports it a healthy standby: its teardown may be under way.
+pub(crate) fn standby_member_allows_promotion(
+    member: &service_members::Model,
+) -> Result<(), String> {
+    if member.status != "running" {
+        return Err(format!(
+            "standby member {} (id {}) is '{}', not running",
+            member.container_name, member.id, member.status
+        ));
+    }
+    Ok(())
+}
+
 /// Whether cluster `service`, as read under its row lock, may still be
 /// failed over: it is a running Postgres cluster. Any other status is a
 /// lifecycle action (Stop, Start, Retry, a member restart, an upgrade) or
@@ -726,6 +755,17 @@ impl ExternalServiceManager {
             );
             return None;
         };
+        if let Err(reason) = standby_member_allows_promotion(member) {
+            info!(
+                service_id = service.id,
+                primary = %primary,
+                standby = %standby,
+                reason = %reason,
+                "Not asking for a failover to a standby Temps does not record as running"
+            );
+            episodes.release(service.id, generation);
+            return None;
+        }
         warn!(
             service_id = service.id,
             primary = %primary,
@@ -749,11 +789,14 @@ impl ExternalServiceManager {
                 "Dropping the queued failover request: the cluster wrote again or changed \
                  while it waited"
             );
+            episodes.release(service.id, generation);
             return None;
         };
         let outcome = match tokio::time::timeout(
             UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT,
-            self.request_promotion_from_monitor(service.id, &members, &decided, &formation),
+            self.request_promotion_from_monitor(
+                service.id, &members, member.id, &decided, &formation,
+            ),
         )
         .await
         {
@@ -780,6 +823,7 @@ impl ExternalServiceManager {
                     "Not asking for the failover away from the unwritable primary: the cluster \
                      changed right before"
                 );
+                episodes.release(service.id, generation);
                 return None;
             }
             Err(error) => warn!(
@@ -812,6 +856,7 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         members: &[service_members::Model],
+        standby_member_id: i32,
         decided: &UnwritablePrimaryVerdict,
         formation: &FormationState,
     ) -> Result<(), UnwritablePrimaryFailoverError> {
@@ -888,6 +933,16 @@ impl ExternalServiceManager {
         };
 
         self.with_running_cluster_held(service_id, &not_eligible, || async {
+            // A removal marks its member under this same lock and commits
+            // before tearing it down, so what is read here is final.
+            let standby_member = service_members::Entity::find_by_id(standby_member_id)
+                .one(self.db.as_ref())
+                .await
+                .map_err(|source| UnwritablePrimaryFailoverError::Database { service_id, source })?
+                .ok_or_else(|| {
+                    not_eligible(format!("standby member {standby_member_id} was removed"))
+                })?;
+            standby_member_allows_promotion(&standby_member).map_err(not_eligible)?;
             let rows = client
                 .query(super::health::MONITOR_NODES_QUERY, &[])
                 .await

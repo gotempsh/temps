@@ -590,10 +590,13 @@ impl ClusterHealthReport {
             _ if ready.is_empty() => "No standby is ready to take over: bring the primary \
                  back (check its node's free disk space and its PostgreSQL log)."
                 .to_string(),
-            _ if keeper_reporting => format!(
-                "Standby {standbys} can take over: promote it to fail over. A full disk on \
-                 the primary's node is the usual cause."
-            ),
+            crate::services::UnwritablePrimaryVerdict::Hold { reason, .. } if keeper_reporting => {
+                format!(
+                    "Temps is not asking the monitor to fail over on its own: {reason}. \
+                     Standby {standbys} can take over: promote it to fail over. A full disk on \
+                     the primary's node is the usual cause."
+                )
+            }
             _ => format!(
                 "The monitor promotes standby {standbys} once it gives up on the primary; \
                  promote it now to fail over sooner."
@@ -671,6 +674,9 @@ impl ClusterHealthReport {
                     && m.goal_state == "secondary"
                     && m.health == 1
                     && m.candidate_priority > 0
+                    // A standby whose keeper went quiet is not known to be
+                    // in sync: the failover eligibility uses the same bound.
+                    && crate::services::cluster_state::keeper_reports(m)
             })
             .map(|m| m.nodename.as_str())
             .collect();
@@ -678,6 +684,39 @@ impl ClusterHealthReport {
         // takes no writes "Protected"; that is an outage, said first.
         if let Some(primary) = crate::services::cluster_state::unwritable_primary(self) {
             return Self::not_accepting_writes(self, primary, &ready);
+        }
+        // No member reports a writable state, as mid-failover (`demoted`
+        // next to `prepare_promotion`): writes fail until one does,
+        // whatever standbys stand ready. A cluster still starting (`init`)
+        // keeps its own verdict below.
+        let no_writer = !self
+            .members
+            .iter()
+            .any(|m| crate::services::cluster_state::reports_writer_state(&m.reported_state));
+        let failing_over = self.members.iter().any(|m| {
+            crate::services::cluster_state::cluster_states::TRANSITIONAL
+                .contains(&m.reported_state.as_str())
+        });
+        if no_writer && (failing_over || !ready.is_empty()) {
+            let states = self
+                .members
+                .iter()
+                .map(|m| format!("{}={}", m.nodename, m.reported_state))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return ClusterProtection {
+                state: ClusterProtectionState::NotProtected,
+                detail: format!(
+                    "{NOT_ACCEPTING_WRITES}: no member reports a writable state ({states}). {}",
+                    if failing_over {
+                        "A failover is in progress; this normally clears within seconds. If it \
+                         persists, promote a running standby."
+                    } else {
+                        "The monitor has no primary: promote a running standby, or start the \
+                         cluster's stopped members first."
+                    }
+                ),
+            };
         }
         if !ready.is_empty() {
             return ClusterProtection {

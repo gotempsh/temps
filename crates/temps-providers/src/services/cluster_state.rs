@@ -21,6 +21,16 @@ pub(super) fn live_state_is_writable_primary(state: Option<&str>) -> bool {
         .is_some_and(PgAutoFailoverState::is_primary)
 }
 
+/// Whether a member reporting `state` is the writer as the health probe
+/// counts it ([`cluster_states::WRITABLE`]): [`live_state_is_writable_primary`]
+/// plus `apply_settings`, the state a primary passes through while it
+/// applies a new replication setting. Outage detection uses this one, so a
+/// primary failing its check mid-`apply_settings` is still an outage; the
+/// automatic failover keeps requiring a `primary`.
+pub(crate) fn reports_writer_state(state: &str) -> bool {
+    cluster_states::WRITABLE.contains(&state)
+}
+
 /// Return the monitor identity of the sole healthy, recently reporting writer.
 ///
 /// pg_auto_failover retains a stopped node's last `reported_state`, so a stale
@@ -58,7 +68,7 @@ pub(crate) fn unwritable_primary(health: &ClusterHealthReport) -> Option<&Cluste
     let writers: Vec<&ClusterMemberHealth> = health
         .members
         .iter()
-        .filter(|m| live_state_is_writable_primary(Some(&m.reported_state)))
+        .filter(|m| reports_writer_state(&m.reported_state))
         .collect();
     if writers.iter().any(|m| monitor_hears(m)) {
         return None;

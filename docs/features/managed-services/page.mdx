@@ -692,6 +692,10 @@ What your app should do:
   committed.
 - Keep using `POSTGRES_PRIMARY_URL` or `POSTGRES_URL` as they are; do not cache
   a member's address.
+- Leave `synchronous_commit` at its default for data you cannot lose: a
+  transaction committed with it set to `local` or `off` is acknowledged before
+  a standby has it, so any failover, pg_auto_failover's own or one Temps asks
+  the monitor for, can lose it.
 - Connect to the database at run time, not while the image builds: a build step
   cannot resolve `temps-node.internal`. A build that must query the database
   should use `POSTGRES_URL`, whose members follow the endpoint.

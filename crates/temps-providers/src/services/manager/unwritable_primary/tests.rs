@@ -648,3 +648,164 @@ async fn a_queued_request_is_dropped_when_its_episode_ended_while_it_waited() {
         .await
         .is_some());
 }
+
+/// CodeRabbit on #2323: a primary failing its check while it applies a new
+/// setting (`apply_settings`, writable to the probe) takes no writes, so
+/// the console shows the outage. Temps' own failover still waits for a
+/// `primary`.
+#[test]
+fn a_primary_failing_its_check_mid_apply_settings_is_an_outage() {
+    let mut report = stuck_primary_report();
+    report.members[0].reported_state = "apply_settings".to_string();
+    report.members[0].goal_state = "apply_settings".to_string();
+    assert_eq!(
+        crate::services::cluster_state::unwritable_primary(&report).map(|m| m.nodename.as_str()),
+        Some("app-ha-1")
+    );
+    let protection = report.protection();
+    assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+    assert!(
+        protection.detail.starts_with(NOT_ACCEPTING_WRITES),
+        "{}",
+        protection.detail
+    );
+    assert!(matches!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::Hold { .. }
+    ));
+}
+
+/// CodeRabbit on #2323: the retry cooldown is for requests the monitor
+/// received. When the fresh read skips the request, the ask is given back
+/// and the next check that qualifies asks at once; a stale give-back does
+/// not touch a later episode.
+#[test]
+fn a_request_that_was_not_sent_starts_no_cooldown() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let generation = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    // Without the give-back the next ask waits the full cooldown.
+    assert!(!episodes.should_ask(
+        7,
+        &fail_over(),
+        &formation(),
+        start + Duration::from_secs(90)
+    ));
+    episodes.release(7, generation);
+    assert!(episodes.should_ask(
+        7,
+        &fail_over(),
+        &formation(),
+        start + Duration::from_secs(90)
+    ));
+
+    // A give-back of an ended episode leaves the current one's ask alone.
+    episodes.should_ask(7, &UnwritablePrimaryVerdict::Writable, &formation(), start);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let current = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    assert_ne!(current, generation);
+    episodes.release(7, generation);
+    assert!(!episodes.should_ask(
+        7,
+        &fail_over(),
+        &formation(),
+        start + Duration::from_secs(90)
+    ));
+}
+
+/// CodeRabbit on #2323: a standby whose removal began (`removing`), or in
+/// any lifecycle state but running, is never promoted by Temps, even while
+/// the monitor still reports it healthy.
+#[test]
+fn only_a_running_standby_is_promoted() {
+    let mut member = crate::services::test_support::cluster_member(2, "replica", "running");
+    assert_eq!(standby_member_allows_promotion(&member), Ok(()));
+    for status in [
+        crate::services::MEMBER_REMOVING_STATUS,
+        "failed",
+        "stopped",
+        "creating",
+    ] {
+        member.status = status.to_string();
+        let refused = standby_member_allows_promotion(&member).expect_err(status);
+        assert!(
+            refused.contains(status) && refused.contains("postgres-ha-2"),
+            "{refused}"
+        );
+    }
+}
+
+/// CodeRabbit on #2323: a standby whose keeper report is stale is not
+/// offered as the one to promote, the same bound the failover uses; and a
+/// failover Temps holds says why instead of an unconditional instruction.
+#[test]
+fn a_stale_standby_is_not_offered_and_a_held_failover_says_why() {
+    let mut report = stuck_primary_report();
+    report.members[1].seconds_since_report = 40;
+    assert!(matches!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::Hold { .. }
+    ));
+    let detail = report.protection().detail;
+    assert!(
+        detail.contains("No standby is ready to take over"),
+        "{detail}"
+    );
+    assert!(!detail.contains("app-ha-2 can take over"), "{detail}");
+
+    let mut report = stuck_primary_report();
+    report.members[0].reported_state = "wait_primary".to_string();
+    report.members[0].goal_state = "wait_primary".to_string();
+    let detail = report.protection().detail;
+    assert!(
+        detail.contains("Temps is not asking the monitor to fail over on its own")
+            && detail.contains("app-ha-2 can take over"),
+        "{detail}"
+    );
+
+    // A healthy primary with only a stale standby is not protected either.
+    let mut healthy = health_report(vec![
+        cluster_member_health("app-ha-1", "primary"),
+        cluster_member_health("app-ha-2", "secondary"),
+    ]);
+    healthy.members[1].seconds_since_report = 40;
+    assert_ne!(
+        healthy.protection().state,
+        ClusterProtectionState::Protected
+    );
+}
+
+/// CodeRabbit on #2323: mid-failover (`demoted` next to
+/// `prepare_promotion`) no member takes writes, so the outage stays shown
+/// until one reports a writable state, a ready standby notwithstanding.
+#[test]
+fn a_failover_without_a_writer_is_not_protected() {
+    let report = health_report(vec![
+        cluster_member_health("app-ha-1", "demoted"),
+        cluster_member_health("app-ha-2", "prepare_promotion"),
+        cluster_member_health("app-ha-3", "secondary"),
+    ]);
+    let protection = report.protection();
+    assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+    assert!(
+        protection.detail.starts_with(NOT_ACCEPTING_WRITES)
+            && protection.detail.contains("failover is in progress"),
+        "{}",
+        protection.detail
+    );
+}
