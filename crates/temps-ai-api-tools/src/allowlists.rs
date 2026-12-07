@@ -162,6 +162,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "getErrorEventBySdkId",
     "list_alert_rules",
     "get_alert_rule",
+    "list_alert_rule_fires",
     // ── Metric alert rules (OTel) — the rules themselves, so the AI can
     //    see what is already alerted on before proposing anything new.
     //    Without these it proposes duplicates of rules that exist.
