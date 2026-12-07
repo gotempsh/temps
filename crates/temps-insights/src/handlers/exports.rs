@@ -110,7 +110,7 @@ fn csv_response(export: CsvExport) -> Response {
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "Project not found"),
-        (status = 429, description = "Two event exports are already running on this server; a stalled one frees its slot within a minute"),
+        (status = 429, description = "Two event exports are already running on this server; a stalled one frees its slot within a minute. `Retry-After` says how many seconds to wait"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))

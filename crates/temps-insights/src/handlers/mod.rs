@@ -43,6 +43,10 @@ use crate::retention::RetentionService;
 use crate::saved_insights::SavedInsightService;
 use crate::what_changed::WhatChangedService;
 
+/// `Retry-After` on a 429 for too many concurrent exports: a stalled
+/// export frees its slot within a minute.
+pub const BUSY_RETRY_AFTER_SECS: u64 = 60;
+
 pub struct InsightsAppState {
     pub persons: Arc<PersonService>,
     pub deletions: Arc<PersonDeletionService>,
@@ -167,9 +171,11 @@ impl From<InsightsError> for Problem {
                     .with_title("Unavailable In Cookieless Mode")
                     .with_detail(error.to_string())
             }
+            // A stalled export frees its slot within a minute.
             InsightsError::Busy { .. } => problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
                 .with_title("Too Many Exports Running")
-                .with_detail(error.to_string()),
+                .with_detail(error.to_string())
+                .with_retry_after(BUSY_RETRY_AFTER_SECS),
             InsightsError::Database { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")
@@ -423,5 +429,30 @@ pub(crate) mod test_support {
             .expect("body");
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+}
+
+#[cfg(test)]
+mod problem_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn too_many_exports_says_when_to_retry() {
+        let problem = Problem::from(InsightsError::Busy {
+            project_id: 4,
+            operation: "Event export",
+            limit: 2,
+        });
+        assert_eq!(problem.status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(problem.retry_after_secs(), Some(BUSY_RETRY_AFTER_SECS));
+        let response = problem.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
     }
 }
