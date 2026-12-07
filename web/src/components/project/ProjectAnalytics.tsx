@@ -97,6 +97,8 @@ import { AnalyticsOnboardingGate } from '@/components/analytics/AnalyticsOnboard
 import { RequestLogsRedirect } from '@/components/analytics/RequestLogsRedirect'
 import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { Button } from '@/components/ui/button'
+import { EventsExportDialog } from '@/components/analytics/EventsExportDialog'
+import { BreakdownActions } from '@/components/analytics/BreakdownActions'
 import { analyticsAlertHref } from '@/lib/alert-analytics'
 import {
   Card,
@@ -197,6 +199,7 @@ import {
   ArrowRight,
   Ban,
   BellPlus,
+  Download,
   Check,
   Code2,
   FileCode,
@@ -723,6 +726,14 @@ function DimensionTab({ project }: DimensionTabProps) {
           queryKeyPrefix(getEventsCountQueryKey),
         ]}
         onRefresh={advance}
+      />
+
+      <BreakdownActions
+        project={project}
+        dimension={dimension}
+        startDate={startDate}
+        endDate={endDate}
+        environmentId={selectedEnvironment ?? undefined}
       />
 
       <DimensionList
@@ -1272,6 +1283,7 @@ export function ProjectAnalyticsOverview({
   const [insightsOpen, setInsightsOpen] = useInsightsOpen()
   // A relative range moves forward on its own; Refresh moves it right away.
   const { startDate, endDate, advance } = useAdvancingDateRange(dateFilter)
+  const [eventsExportOpen, setEventsExportOpen] = React.useState(false)
 
   // Keep chart selections provisional until the user reviews the timestamps.
   const handleChartZoom = React.useCallback((from: Date, to: Date) => {
@@ -1345,6 +1357,22 @@ export function ProjectAnalyticsOverview({
                   queryKeyPrefix(getAiAgentBreakdownQueryKey),
                 ]}
                 onRefresh={advance}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setEventsExportOpen(true)}
+              >
+                <Download className="h-4 w-4" />
+                Export CSV
+              </Button>
+              <EventsExportDialog
+                open={eventsExportOpen}
+                onOpenChange={setEventsExportOpen}
+                projectId={project.id}
+                startDate={startDate}
+                endDate={endDate}
+                environmentId={selectedEnvironment ?? undefined}
               />
               <Button variant="outline" size="sm" asChild>
                 <Link
