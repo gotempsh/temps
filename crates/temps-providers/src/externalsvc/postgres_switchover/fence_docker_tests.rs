@@ -14,8 +14,8 @@ use bollard::Docker;
 use futures::{FutureExt, StreamExt};
 
 use super::fence::{
-    fence_script, now_ms, parse_fence, parse_restore, parse_unfence, restore_if_fenced_script,
-    FenceReport, RestoreOutcome, LIFT_CUT_SHORT_BEFORE_THE_RELOAD, UNFENCE_SCRIPT,
+    fence_script, parse_fence, parse_restore, parse_unfence, restore_if_fenced_script,
+    unfence_script, FenceReport, FenceToken, RestoreOutcome, LIFT_CUT_SHORT_BEFORE_THE_RELOAD,
 };
 
 const IMAGE: &str = "postgres:18-alpine";
@@ -26,6 +26,8 @@ async fn docker_or_skip() -> Option<Docker> {
         eprintln!("Docker unavailable, skipping");
         return None;
     }
+    // Docker is up: an image that cannot be pulled is a setup failure, not
+    // a reason to pass without running anything.
     let mut pull = docker.create_image(
         Some(CreateImageOptionsBuilder::new().from_image(IMAGE).build()),
         None,
@@ -33,8 +35,7 @@ async fn docker_or_skip() -> Option<Docker> {
     );
     while let Some(item) = pull.next().await {
         if let Err(error) = item {
-            eprintln!("could not pull {IMAGE}, skipping: {error}");
-            return None;
+            panic!("Docker is available but {IMAGE} could not be pulled: {error}");
         }
     }
     Some(docker)
@@ -202,7 +203,13 @@ async fn a_client_named_like_the_keeper_is_still_ended_by_the_fence() {
     let name = postgres(&docker).await;
     let result = std::panic::AssertUnwindSafe(async {
         let writer = open_writer(&docker, &name, "pg_autoctl_writer").await;
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         let report = parse_fence(&out).expect("a fence report");
         assert!(
@@ -245,7 +252,13 @@ async fn the_fence_fails_while_an_ended_session_has_not_exited() {
         let (code, out) = exec(&docker, &name, "postgres", &format!("kill -STOP {writer}")).await;
         assert_eq!(code, 0, "{out}");
 
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
         let _ = exec(&docker, &name, "postgres", &format!("kill -CONT {writer}")).await;
         assert_ne!(code, 0, "the fence reported a position: {out}");
         assert!(parse_fence(&out).is_err(), "{out}");
@@ -280,7 +293,13 @@ async fn a_client_overriding_read_only_after_the_fence_cannot_write() {
                  -c 'BEGIN READ WRITE' -c 'INSERT INTO writes VALUES (1)' -c 'COMMIT'"
             )
         };
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         parse_fence(&out).expect("a fence report");
 
@@ -297,7 +316,13 @@ async fn a_client_overriding_read_only_after_the_fence_cannot_write() {
         .await;
         assert_eq!(rows.trim(), "0", "a write landed after the fence");
 
-        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &unfence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         parse_unfence(&out).expect("unfenced");
         let (code, out) = exec(&docker, &name, "postgres", &write("appuser")).await;
@@ -362,25 +387,37 @@ async fn a_read_only_mode_an_operator_set_is_left_alone() {
             &docker,
             &name,
             "postgres",
-            &restore_if_fenced_script(now_ms()),
+            &restore_if_fenced_script(FenceToken::default()),
         )
         .await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(parse_restore(&out), Ok(RestoreOutcome::AlreadyWritable));
         assert_eq!(read_only(&docker, &name).await, "on", "restore lifted it");
 
-        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &unfence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(read_only(&docker, &name).await, "on", "unfence lifted it");
 
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         parse_fence(&out).expect("a fence report");
         let (code, out) = exec(
             &docker,
             &name,
             "postgres",
-            &restore_if_fenced_script(now_ms()),
+            &restore_if_fenced_script(FenceToken::default()),
         )
         .await;
         assert_eq!(code, 0, "{out}");
@@ -409,7 +446,7 @@ async fn an_unfence_the_server_did_not_apply_is_not_reported_lifted() {
     };
     let name = postgres(&docker).await;
     let result = std::panic::AssertUnwindSafe(async {
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(&docker, &name, "postgres", &fence_script(FenceToken::default())).await;
         assert_eq!(code, 0, "{out}");
         parse_fence(&out).expect("a fence report");
         // An error in postgresql.conf: the server refuses the next reload.
@@ -422,7 +459,7 @@ async fn an_unfence_the_server_did_not_apply_is_not_reported_lifted() {
         .await;
         assert_eq!(code, 0, "{out}");
 
-        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        let (code, out) = exec(&docker, &name, "postgres", &unfence_script(FenceToken::default())).await;
         assert_ne!(code, 0, "the unfence reported success: {out}");
         assert!(parse_unfence(&out).is_err(), "{out}");
         assert_eq!(read_only(&docker, &name).await, "on");
@@ -448,7 +485,10 @@ async fn fences_applied_at_once_leave_one_valid_block() {
     let result = std::panic::AssertUnwindSafe(async {
         let fences: Vec<_> = (0..8u64)
             .map(|i| {
-                let script = fence_script(now_ms() + i);
+                let script = fence_script(FenceToken {
+                    process: 1,
+                    switchover: i,
+                });
                 let (docker, name) = (&docker, &name);
                 async move { exec(docker, name, "postgres", &script).await }
             })
@@ -485,7 +525,11 @@ async fn fences_applied_at_once_leave_one_valid_block() {
 
         // One unfence lifts it all, and the operator's own read-only mode
         // (none here) is what comes back.
-        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        let last = FenceToken {
+            process: 1,
+            switchover: 7,
+        };
+        let (code, out) = exec(&docker, &name, "postgres", &unfence_script(last)).await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(read_only(&docker, &name).await, "off");
     })
@@ -497,29 +541,31 @@ async fn fences_applied_at_once_leave_one_valid_block() {
     }
 }
 
-/// A restore the write guard decided before a switchover fenced the member
-/// can still run after it (the guard stopped waiting, but the command ran
-/// in the container): it leaves that newer fence alone. A restore decided
-/// after the fence lifts it.
+/// A restore the write guard decided before a switchover fenced the member,
+/// or an unfence of an earlier switchover, can still run after it (its
+/// caller stopped waiting, but the command ran in the container): it leaves
+/// that newer fence alone. The order is by
+/// switchover count within one Temps process, never by clock. A restore
+/// decided after the fence lifts it, as it lifts a fence another Temps
+/// process (before a restart) left.
 #[tokio::test]
 async fn a_restore_decided_before_a_fence_leaves_it_alone() {
     let Some(docker) = docker_or_skip().await else {
         return;
     };
     let name = postgres(&docker).await;
+    let token = |process, switchover| FenceToken {
+        process,
+        switchover,
+    };
     let result = std::panic::AssertUnwindSafe(async {
-        let decided_at = now_ms();
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(decided_at + 1)).await;
+        let fence = |t| fence_script(t);
+        let restore = |t| restore_if_fenced_script(t);
+        let (code, out) = exec(&docker, &name, "postgres", &fence(token(7, 2))).await;
         assert_eq!(code, 0, "{out}");
         parse_fence(&out).expect("a fence report");
 
-        let (code, out) = exec(
-            &docker,
-            &name,
-            "postgres",
-            &restore_if_fenced_script(decided_at),
-        )
-        .await;
+        let (code, out) = exec(&docker, &name, "postgres", &restore(token(7, 1))).await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(parse_restore(&out), Ok(RestoreOutcome::FencedSince));
         assert_eq!(
@@ -527,17 +573,28 @@ async fn a_restore_decided_before_a_fence_leaves_it_alone() {
             "on",
             "a stale restore lifted it"
         );
+        // So does an unfence of the switchover before it, still running in
+        // the member after its answer was lost.
+        let (code, out) = exec(&docker, &name, "postgres", &unfence_script(token(7, 1))).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(parse_unfence(&out).is_err(), "{out}");
+        assert_eq!(
+            read_only(&docker, &name).await,
+            "on",
+            "a stale unfence lifted it"
+        );
 
-        let (code, out) = exec(
-            &docker,
-            &name,
-            "postgres",
-            &restore_if_fenced_script(decided_at + 2),
-        )
-        .await;
+        let (code, out) = exec(&docker, &name, "postgres", &restore(token(7, 2))).await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(parse_restore(&out), Ok(RestoreOutcome::Restored));
         assert_eq!(read_only(&docker, &name).await, "off");
+
+        // A fence an earlier Temps process left, whatever its count.
+        let (code, out) = exec(&docker, &name, "postgres", &fence(token(3, 40))).await;
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = exec(&docker, &name, "postgres", &restore(token(7, 0))).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(parse_restore(&out), Ok(RestoreOutcome::Restored));
     })
     .catch_unwind()
     .await;
@@ -560,7 +617,13 @@ async fn a_lift_cut_short_is_finished_by_the_next() {
     let result = std::panic::AssertUnwindSafe(async {
         let write = "psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U appuser -d postgres \
                      -c 'INSERT INTO writes VALUES (1)'";
-        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         parse_fence(&out).expect("a fence report");
 
@@ -572,7 +635,13 @@ async fn a_lift_cut_short_is_finished_by_the_next() {
             "the server still enforces the fence until it reloads"
         );
 
-        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &unfence_script(FenceToken::default()),
+        )
+        .await;
         assert_eq!(code, 0, "{out}");
         parse_unfence(&out).expect("unfenced");
         let (code, out) = exec(&docker, &name, "postgres", write).await;
@@ -592,6 +661,61 @@ async fn a_lift_cut_short_is_finished_by_the_next() {
             hba.trim(),
             "0",
             "the fence's record was left in pg_hba.conf"
+        );
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The member's own `ALTER SYSTEM` read-only mode, hidden from Temps'
+/// session by a per-role setting, is still what a lift puts back: the fence
+/// records the file's entry, not what its session sees.
+#[tokio::test]
+async fn a_lift_puts_back_the_files_read_only_mode_a_role_setting_hides() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let file_value = "psql -X -At -d postgres -c \"SELECT setting FROM pg_file_settings \
+                          WHERE name = 'default_transaction_read_only' \
+                          AND sourcefile LIKE '%postgresql.auto.conf'\"";
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "psql -X -v ON_ERROR_STOP=1 -d postgres \
+             -c 'ALTER SYSTEM SET default_transaction_read_only = on' \
+             -c 'ALTER ROLE postgres SET default_transaction_read_only = off' \
+             -c 'SELECT pg_reload_conf()'",
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &fence_script(FenceToken::default()),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let (code, out) = exec(
+            &docker,
+            &name,
+            "postgres",
+            &unfence_script(FenceToken::default()),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let (_, value) = exec(&docker, &name, "postgres", file_value).await;
+        assert_eq!(
+            value.trim(),
+            "on",
+            "the lift reset the member's own setting"
         );
     })
     .catch_unwind()

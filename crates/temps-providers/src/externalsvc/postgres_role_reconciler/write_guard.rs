@@ -27,7 +27,7 @@ use tracing::{info, warn};
 
 use super::MonitorNode;
 use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
-use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
+use crate::externalsvc::postgres_switchover::fence::{FenceReport, FenceToken, RestoreOutcome};
 use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuck_demotions};
 
 /// How often a stuck member is fenced again, ending sessions opened since
@@ -85,7 +85,8 @@ pub trait MemberFence: Send + Sync {
     /// start, so a restore in flight can never lift a fence a switchover
     /// that began meanwhile set; the monitor, read again inside that, must
     /// confirm `node` may take writes; and the command must leave alone a
-    /// fence applied after `seen.read_at_ms`, should it run late.
+    /// fence applied for a switchover that began after `seen`, should it run
+    /// late ([`SwitchoverEpoch::token`]).
     async fn restore_if_fenced(
         &self,
         service_id: i32,
@@ -108,9 +109,20 @@ pub struct SwitchoverEpoch {
     pub active: bool,
     /// How many switchovers have begun (since the process started).
     pub begun: u64,
-    /// When this was read, in ms since the Unix epoch: a restore decided
-    /// on it leaves alone any fence applied since.
-    pub read_at_ms: u64,
+    /// The Temps process (a random id drawn when it starts): with `begun`,
+    /// the [`FenceToken`] of a fence applied now, and what a restore decided
+    /// on this compares a fence's token with.
+    pub process: u64,
+}
+
+impl SwitchoverEpoch {
+    /// The token of a fence applied now, or the decision a restore checks.
+    pub fn token(self) -> FenceToken {
+        FenceToken {
+            process: self.process,
+            switchover: self.begun,
+        }
+    }
 }
 
 /// What the guard remembers between ticks of one reconciler.
@@ -124,6 +136,68 @@ pub struct GuardMemory {
     /// could not lift, so the primary is checked again, as it is once
     /// [`CONFIRMATION_TTL`] has passed.
     confirmed_writable: Option<(String, u64, Instant)>,
+}
+
+/// The write guard of one cluster's reconciler. [`Self::start_pass`] runs
+/// a pass over the monitor's rows in its own task and returns at once, so
+/// routing (the primary endpoint, role DNS) never waits on a member command,
+/// however long a member's host takes to answer. One pass at a time: a
+/// pass started while the previous one still runs is skipped, and the next
+/// tick tries again with fresh rows. Dropping it aborts the pass in flight.
+pub struct WriteGuard {
+    fence: std::sync::Arc<dyn MemberFence>,
+    memory: std::sync::Arc<std::sync::Mutex<GuardMemory>>,
+    pass: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl WriteGuard {
+    pub fn new(fence: std::sync::Arc<dyn MemberFence>) -> Self {
+        Self {
+            fence,
+            memory: Default::default(),
+            pass: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The cluster's switchover state now: read it before the monitor.
+    pub fn switchover_epoch(&self, service_id: i32) -> SwitchoverEpoch {
+        self.fence.switchover_epoch(service_id)
+    }
+
+    /// Start a pass of [`guard_writes`] over `nodes` in its own task,
+    /// unless the previous pass still runs. Whether one started.
+    pub fn start_pass(
+        &self,
+        service_id: i32,
+        nodes: Vec<MonitorNode>,
+        epoch: SwitchoverEpoch,
+    ) -> bool {
+        let mut pass = self
+            .pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pass.as_ref().is_some_and(|task| !task.is_finished()) {
+            return false;
+        }
+        let (fence, memory) = (self.fence.clone(), self.memory.clone());
+        *pass = Some(tokio::spawn(async move {
+            guard_writes(fence.as_ref(), service_id, &nodes, &memory, epoch).await;
+        }));
+        true
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .pass
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 /// One pass of the guard over the monitor's `nodes`. `epoch` is the
@@ -356,7 +430,7 @@ mod tests {
             SwitchoverEpoch {
                 active: self.active,
                 begun: self.begun,
-                read_at_ms: 0,
+                process: 0,
             }
         }
 
@@ -444,7 +518,7 @@ mod tests {
         let before_the_monitor = SwitchoverEpoch {
             active: false,
             begun: 0,
-            read_at_ms: 5,
+            process: 5,
         };
         guard_writes(
             &fence,
@@ -469,6 +543,34 @@ mod tests {
         )
         .await;
         assert_eq!(fence.calls(), ["restore:a"]);
+    }
+
+    /// A member command that never returns holds only the guard's own
+    /// task: starting a pass returns at once, so the reconciler publishes
+    /// the primary's routes without waiting, and the next tick does not
+    /// pile a second pass on the stuck one.
+    #[tokio::test]
+    async fn a_member_command_that_never_returns_never_holds_up_the_tick() {
+        let fence = std::sync::Arc::new(Recorder {
+            hangs: true,
+            ..Default::default()
+        });
+        let guard = WriteGuard::new(fence.clone());
+        let stuck = vec![node("old", "wait_primary", "demote_timeout")];
+        let started = tokio::time::timeout(Duration::from_millis(100), async {
+            guard.start_pass(7, stuck.clone(), guard.switchover_epoch(7))
+        })
+        .await
+        .expect("starting a pass does not wait for the member");
+        assert!(started);
+        // Let the pass reach the member command, which never returns.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(fence.calls(), ["fence:old"]);
+        assert!(
+            !guard.start_pass(7, stuck, guard.switchover_epoch(7)),
+            "a second pass started on top of the stuck one"
+        );
+        assert_eq!(fence.calls(), ["fence:old"]);
     }
 
     /// A confirmation expires: a command that ran in the member after the

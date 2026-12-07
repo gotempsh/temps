@@ -175,6 +175,10 @@ impl SwitchoverHost for RacingHost {
         // psql prints the function's result, then the UPDATE's tag.
         Ok(out.stdout.lines().any(|line| line.trim() == "t"))
     }
+
+    fn fence_token(&self) -> crate::externalsvc::postgres_switchover::fence::FenceToken {
+        Default::default()
+    }
 }
 
 /// A writer like the incident's app: a new connection per write, the
@@ -412,12 +416,12 @@ impl super::super::MemberFence for RecordingFence<'_> {
         node: &MonitorNode,
     ) -> Result<crate::externalsvc::postgres_switchover::fence::FenceReport, MemberScriptError>
     {
-        use crate::externalsvc::postgres_switchover::fence::{fence_script, now_ms, parse_fence};
+        use crate::externalsvc::postgres_switchover::fence::{fence_script, parse_fence};
         let report = member_script(
             self.host,
             &node.nodename,
             "the fence",
-            &fence_script(now_ms()),
+            &fence_script(Default::default()),
             parse_fence,
         )
         .await?;
@@ -439,13 +443,13 @@ impl super::super::MemberFence for RecordingFence<'_> {
         MemberScriptError,
     > {
         use crate::externalsvc::postgres_switchover::fence::{
-            now_ms, parse_restore, restore_if_fenced_script,
+            parse_restore, restore_if_fenced_script,
         };
         member_script(
             self.host,
             &node.nodename,
             "the read-write check",
-            &restore_if_fenced_script(now_ms()),
+            &restore_if_fenced_script(Default::default()),
             parse_restore,
         )
         .await

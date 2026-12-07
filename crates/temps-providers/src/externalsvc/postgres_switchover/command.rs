@@ -15,6 +15,13 @@ use std::time::Duration;
 /// what the monitor shows is final.
 pub const MONITOR_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long after a promotion call was sent, or abandoned, it may still
+/// commit: the monitor's statement timeout and a margin for the call to
+/// reach it. A monitor read that began before then may show the cluster as
+/// it was before the promotion committed.
+pub const PROMOTION_OUTCOME_SETTLES: Duration =
+    Duration::from_secs(MONITOR_STATEMENT_TIMEOUT.as_secs() + 5);
+
 /// A command to a member (a script) or the monitor that did not answer with
 /// a result, by what it may have done.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

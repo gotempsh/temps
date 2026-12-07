@@ -48,7 +48,7 @@ use tracing::{debug, info, warn};
 
 mod write_guard;
 pub use write_guard::{
-    guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, GUARD_COMMAND_TIMEOUT,
+    guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, WriteGuard, GUARD_COMMAND_TIMEOUT,
     REFENCE_INTERVAL,
 };
 
@@ -222,6 +222,16 @@ pub enum ReconcilerError {
 
     #[error("Monitor query failed for service {service_id}: {reason}")]
     MonitorQuery { service_id: i32, reason: String },
+
+    #[error(
+        "The monitor at {host}:{port} for service {service_id} did not answer within {seconds}s"
+    )]
+    MonitorTimeout {
+        service_id: i32,
+        host: String,
+        port: i32,
+        seconds: u64,
+    },
 
     #[error("Failed to load monitor credentials for cluster service {service_id}: {reason}")]
     ClusterAuth { service_id: i32, reason: String },
@@ -557,8 +567,7 @@ pub async fn reconcile_once(
     encryption: &temps_core::EncryptionService,
     registry: &DnsRegistry,
     endpoints: &PrimaryEndpointTable,
-    fence: &dyn MemberFence,
-    guard: &std::sync::Mutex<GuardMemory>,
+    guard: &WriteGuard,
     service_id: i32,
     service_name: &str,
 ) -> Result<(), ReconcilerError> {
@@ -633,7 +642,7 @@ pub async fn reconcile_once(
         })?;
     // Before the monitor read: the write guard's restore must refuse if a
     // switchover began after it (see `guard_writes`).
-    let switchover_epoch = fence.switchover_epoch(service_id);
+    let switchover_epoch = guard.switchover_epoch(service_id);
     let monitor_nodes =
         match query_monitor(service_id, &monitor_host, monitor_port, auth.as_ref()).await {
             Ok(rows) => rows,
@@ -674,9 +683,9 @@ pub async fn reconcile_once(
     //
     // The endpoint and DNS only stop routing new connections to it, while a
     // fence also stops its open sessions and the apps that reach it
-    // directly (F-ha-21). Every command it runs is bounded
-    // (`GUARD_COMMAND_TIMEOUT`).
-    guard_writes(fence, service_id, &monitor_nodes, guard, switchover_epoch).await;
+    // directly (F-ha-21). The guard runs its member commands in its own
+    // task: routing below never waits on a member.
+    guard.start_pass(service_id, monitor_nodes.clone(), switchover_epoch);
 
     // ---- 3. Compute desired records + apply ----
     let drafts = drafts_for_snapshot(service_id, service_name, &monitor_nodes, &ip_by_hostname);
@@ -791,7 +800,39 @@ fn format_pg_error<E: std::error::Error>(err: &E) -> String {
 /// monitor traffic is minuscule (one SELECT every 5 s per cluster). The
 /// alternative — a long-lived connection — would need separate liveness
 /// management for failures we already handle by simply retrying next tick.
+/// How long one read of the failover monitor (connect and query) may take.
+/// A monitor that stops answering must not hold up the tick that publishes
+/// the cluster's routes, nor a switchover step or a write-guard pass.
+pub(crate) const MONITOR_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The failover monitor's rows, within [`MONITOR_QUERY_TIMEOUT`].
 pub(crate) async fn query_monitor(
+    service_id: i32,
+    host: &str,
+    port: i32,
+    auth: Option<&super::postgres_cluster::ClusterAuthSecrets>,
+) -> Result<Vec<MonitorNode>, ReconcilerError> {
+    query_monitor_within(MONITOR_QUERY_TIMEOUT, service_id, host, port, auth).await
+}
+
+async fn query_monitor_within(
+    limit: Duration,
+    service_id: i32,
+    host: &str,
+    port: i32,
+    auth: Option<&super::postgres_cluster::ClusterAuthSecrets>,
+) -> Result<Vec<MonitorNode>, ReconcilerError> {
+    tokio::time::timeout(limit, query_monitor_unbounded(service_id, host, port, auth))
+        .await
+        .map_err(|_| ReconcilerError::MonitorTimeout {
+            service_id,
+            host: host.to_string(),
+            port,
+            seconds: limit.as_secs(),
+        })?
+}
+
+async fn query_monitor_unbounded(
     service_id: i32,
     host: &str,
     port: i32,
@@ -900,14 +941,13 @@ pub async fn run(
     service_name: String,
     shutdown: Arc<ReconcilerShutdown>,
 ) {
-    let guard = std::sync::Mutex::new(GuardMemory::default());
+    let guard = WriteGuard::new(deps.fence.clone());
     run_loop(&shutdown, service_id, &service_name, || async {
         if let Err(e) = reconcile_once(
             &deps.db,
             &deps.encryption,
             &deps.registry,
             &deps.endpoints,
-            deps.fence.as_ref(),
             &guard,
             service_id,
             &service_name,
@@ -1015,6 +1055,37 @@ mod switchover_docker_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A monitor that accepts the connection and never answers must not
+    /// hold the tick that publishes routes: the read gives up within its
+    /// bound with an error naming the monitor.
+    #[tokio::test]
+    async fn a_monitor_that_never_answers_does_not_hold_the_tick() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = i32::from(listener.local_addr().expect("addr").port());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = query_monitor_within(Duration::from_millis(300), 7, "127.0.0.1", port, None)
+            .await
+            .expect_err("no answer");
+        silent.abort();
+        assert!(
+            matches!(&error, ReconcilerError::MonitorTimeout { service_id: 7, port: p, .. } if *p == port),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     fn published(draft: &EndpointDraft) -> service_endpoints::Model {
         let now = chrono::Utc::now();

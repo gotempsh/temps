@@ -41,10 +41,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use super::command::{CommandError, MemberScriptError, MONITOR_STATEMENT_TIMEOUT};
+use super::command::{CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES};
 use super::fence::{
-    catch_up_script, fence_script, now_ms, parse_catch_up, parse_fence, parse_unfence, CatchUp,
-    FenceReport, UNFENCE_SCRIPT,
+    catch_up_script, fence_script, parse_catch_up, parse_fence, parse_unfence, unfence_script,
+    CatchUp, FenceReport, FenceToken,
 };
 use super::{
     format_lsn, preflight, primary_may_resume_writes, promotion_progress, settled_writable,
@@ -82,6 +82,9 @@ pub trait SwitchoverHost: Send + Sync {
         formation: &str,
         nodename: &str,
     ) -> Result<bool, CommandError>;
+
+    /// The token this switchover's fences carry ([`FenceToken`]).
+    fn fence_token(&self) -> FenceToken;
 }
 
 /// The bounds of each step.
@@ -111,7 +114,7 @@ impl Default for SwitchoverTimings {
             catch_up: Duration::from_secs(10),
             poll: Duration::from_millis(200),
             promotion: Duration::from_secs(120),
-            promotion_outcome_settles: MONITOR_STATEMENT_TIMEOUT + Duration::from_secs(5),
+            promotion_outcome_settles: PROMOTION_OUTCOME_SETTLES,
         }
     }
 }
@@ -156,6 +159,10 @@ pub enum PrimaryAfterFailure {
     /// primary may take writes again (`reason`). The write guard lifts it
     /// once the monitor shows it as the cluster's settled primary.
     KeptReadOnly { reason: String },
+    /// The fence was lifted, but an earlier re-application of it did not
+    /// answer (`reason`) and may still apply after the lift. It carries this
+    /// switchover's token, so the write guard lifts it if it does.
+    MayBeFencedAgain { reason: String },
 }
 
 impl PrimaryAfterFailure {
@@ -169,13 +176,23 @@ impl PrimaryAfterFailure {
             ),
             Self::StillReadOnly { reason } => format!(
                 "'{primary}' is still the primary but is READ-ONLY: Temps could not turn writes \
-                 back on ({reason}). Run `ALTER SYSTEM RESET default_transaction_read_only; \
-                 SELECT pg_reload_conf();` on it, or retry the switchover"
+                 back on ({reason}). Temps keeps retrying while the failover monitor shows it as \
+                 the settled primary. To lift it by hand, delete the block from `# temps-fence \
+                 begin` to `# temps-fence end` in its pg_hba.conf, set \
+                 default_transaction_read_only back to the `prior-read-only` value that block \
+                 recorded (`ALTER SYSTEM RESET` only if it says `unset`), then run \
+                 `SELECT pg_reload_conf();`"
             ),
             Self::KeptReadOnly { reason } => format!(
                 "'{primary}' stays READ-ONLY because the failover monitor does not confirm it \
                  may take writes again ({reason}). Temps lifts the fence once the monitor shows \
                  it as the cluster's settled primary with nothing being promoted"
+            ),
+            Self::MayBeFencedAgain { reason } => format!(
+                "'{primary}' is still the primary and its fence was lifted, but an earlier \
+                 re-application of the fence did not answer ({reason}) and may still make it \
+                 READ-ONLY. If it does, Temps lifts it again while the failover monitor shows \
+                 '{primary}' as the settled primary"
             ),
         }
     }
@@ -302,7 +319,7 @@ async fn lift_fence(
         timings.step,
         primary,
         "lifting the read-only fence",
-        UNFENCE_SCRIPT,
+        &unfence_script(host.fence_token()),
         parse_unfence,
     )
     .await;
@@ -410,7 +427,7 @@ pub async fn start_switchover(
         timings.step,
         &primary,
         "making the primary read-only",
-        &fence_script(now_ms()),
+        &fence_script(host.fence_token()),
         parse_fence,
     )
     .await;
@@ -600,13 +617,28 @@ pub async fn supervise_promotion(
         Instant::now()
     };
     let mut last_fence = Instant::now();
+    // A re-fence whose answer was lost may still be waiting for the fence
+    // lock, and apply after a lift: the lift cannot be reported final.
+    let mut refence_in_doubt: Option<String> = None;
     loop {
+        // When the read began, not when it answered: a read that began
+        // before the cutoff may show rows from before the promotion
+        // committed, however late its answer comes.
+        let read_began = Instant::now();
         let last_seen = match read_monitor(host, timings).await {
             Ok(nodes) => {
                 match promotion_progress(&nodes, &started.primary, &started.target) {
                     PromotionProgress::Promoted => return PromotionEnd::Completed,
-                    PromotionProgress::Abandoned if Instant::now() >= abandoned_is_final_at => {
-                        let primary_after = lift_fence(host, timings, &started.primary).await;
+                    PromotionProgress::Abandoned if read_began >= abandoned_is_final_at => {
+                        let primary_after = match (
+                            lift_fence(host, timings, &started.primary).await,
+                            refence_in_doubt,
+                        ) {
+                            (PrimaryAfterFailure::WritableAgain, Some(reason)) => {
+                                PrimaryAfterFailure::MayBeFencedAgain { reason }
+                            }
+                            (after, _) => after,
+                        };
                         return PromotionEnd::Abandoned { primary_after };
                     }
                     PromotionProgress::Abandoned | PromotionProgress::InProgress => {}
@@ -621,7 +653,7 @@ pub async fn supervise_promotion(
                         timings.step,
                         &started.primary,
                         "re-applying the read-only fence",
-                        &fence_script(now_ms()),
+                        &fence_script(host.fence_token()),
                         parse_fence,
                     )
                     .await
@@ -629,6 +661,9 @@ pub async fn supervise_promotion(
                         // Stopped PostgreSQL (the keeper finally demoting it)
                         // also lands here: nothing takes writes then.
                         info!(primary = %started.primary, %error, "Could not re-apply the fence to the old primary");
+                        if error.outcome_unknown() {
+                            refence_in_doubt = Some(error.to_string());
+                        }
                     }
                 }
                 describe(&nodes)

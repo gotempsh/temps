@@ -26,13 +26,15 @@ use utoipa::ToSchema;
 use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BACKOFF};
 use super::unwritable_primary::UnwritablePrimaryFailoverError;
 use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
-use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
+use crate::externalsvc::postgres_switchover::command::{
+    CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES,
+};
 use crate::externalsvc::postgres_switchover::driver::{
     start_switchover, supervise_promotion, PrimaryAfterFailure, PromotionEnd, ScriptOutput,
     SwitchoverError, SwitchoverHost, SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    fence_script, now_ms, parse_fence, parse_restore, restore_if_fenced_script, FenceReport,
+    fence_script, parse_fence, parse_restore, restore_if_fenced_script, FenceReport, FenceToken,
     RestoreOutcome,
 };
 use crate::externalsvc::postgres_switchover::{
@@ -130,6 +132,10 @@ struct ClusterSwitchoverState {
     /// Held by a switchover's start and by the write guard's restore of a
     /// fenced primary, so neither runs inside the other.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Until when a promotion call sent to the monitor may still commit
+    /// ([`PromotionCall`]): a restore before then could read the monitor
+    /// from before it did.
+    promotion_may_commit_until: Option<tokio::time::Instant>,
 }
 
 /// Each cluster's last switchover and fenced members, in memory: a
@@ -137,9 +143,20 @@ struct ClusterSwitchoverState {
 /// lives in the member's configuration, not here. Shared by every clone of
 /// the manager. Its lock is never held across an `.await`; each cluster's
 /// `gate` is.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SwitchoverRegistry {
     clusters: std::sync::Mutex<HashMap<i32, ClusterSwitchoverState>>,
+    /// This process's id in every [`FenceToken`] it writes.
+    process: u64,
+}
+
+impl Default for SwitchoverRegistry {
+    fn default() -> Self {
+        Self {
+            clusters: Default::default(),
+            process: rand::random(),
+        }
+    }
 }
 
 impl SwitchoverRegistry {
@@ -200,13 +217,31 @@ impl SwitchoverRegistry {
                 .as_ref()
                 .is_some_and(|s| s.phase.is_active()),
             begun: state.begun,
-            read_at_ms: now_ms(),
+            process: self.process,
+        })
+    }
+
+    /// Record that a promotion call of `service_id` is being sent, or has
+    /// just ended or been abandoned: it may commit for
+    /// [`PROMOTION_OUTCOME_SETTLES`] from now.
+    fn promotion_call(&self, service_id: i32) {
+        let until = tokio::time::Instant::now() + PROMOTION_OUTCOME_SETTLES;
+        self.with(service_id, |state| {
+            state.promotion_may_commit_until = Some(
+                state
+                    .promotion_may_commit_until
+                    .map_or(until, |earlier| earlier.max(until)),
+            )
         })
     }
 
     /// Run `restore` unless a switchover of `service_id` is running or began
-    /// after `seen` was read: then `None`, and `restore` never runs. A
-    /// switchover's [`Self::begin`] waits until `restore` has finished.
+    /// after `seen` was read, or a promotion call it sent may still commit:
+    /// then `None`, and `restore` never runs (the write guard tries again on
+    /// its next pass). So a restore's monitor read always begins after any
+    /// promotion's outcome is final, however the switchover that sent it
+    /// ended. A switchover's [`Self::begin`] waits until `restore` has
+    /// finished.
     pub async fn unless_switchover_began<T>(
         &self,
         service_id: i32,
@@ -216,7 +251,12 @@ impl SwitchoverRegistry {
         let gate = self.with(service_id, |state| state.gate.clone());
         let _held = gate.lock().await;
         let now = self.epoch(service_id);
-        if now.active || now.begun != seen.begun {
+        let promotion_may_commit = self.with(service_id, |state| {
+            state
+                .promotion_may_commit_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
+        });
+        if now.active || now.begun != seen.begun || promotion_may_commit {
             return None;
         }
         Some(restore.await)
@@ -389,6 +429,37 @@ impl ManagerHost<'_> {
     }
 }
 
+/// The exit status the local exec reports when Docker gave none (the exec
+/// had not finished when its result was read). A worker's agent answers
+/// with an error instead, already an unknown outcome. A script killed by a
+/// signal exits 128 + the signal, never below zero.
+const NO_EXIT_STATUS: i64 = -1;
+
+/// A finished exec as the script's output, or, when Docker gave no exit
+/// status, an outcome unknown: the script may still be running, and a fence
+/// that seemed to stop part way must not be undone as if it had stopped.
+fn script_output(
+    exit_code: i64,
+    stdout: String,
+    stderr: String,
+) -> Result<ScriptOutput, CommandError> {
+    if exit_code == NO_EXIT_STATUS {
+        return Err(CommandError::OutcomeUnknown {
+            command: "the member command".to_string(),
+            reason: format!(
+                "the exec reported no exit status, so the script may still be running \
+                 (stderr: '{}')",
+                stderr.trim()
+            ),
+        });
+    }
+    Ok(ScriptOutput {
+        exit_code,
+        stdout,
+        stderr,
+    })
+}
+
 /// A member command that failed, by what it may have done: a node agent
 /// busy with other work ran nothing; any other failure may have come after
 /// the command started.
@@ -432,10 +503,7 @@ impl SwitchoverHost for ManagerHost<'_> {
                 command: "the member command".to_string(),
                 reason: error.to_string(),
             })?;
-        self.manager
-            .run_script_in_member(&member, script)
-            .await
-            .map_err(member_command_error)
+        self.manager.run_script_in_member(&member, script).await
     }
 
     async fn perform_promotion(
@@ -448,6 +516,9 @@ impl SwitchoverHost for ManagerHost<'_> {
             self.monitor_port,
             self.auth.as_ref(),
         );
+        // Recorded when the call is sent and again when it ends, however it
+        // ends (an answer, an error, or the driver abandoning it).
+        let _call = PromotionCall::new(&self.manager.switchovers, self.service_id);
         let Some(member_id) = self.target_member_id else {
             return perform_promotion_on_monitor(&conn, formation, nodename).await;
         };
@@ -466,6 +537,34 @@ impl SwitchoverHost for ManagerHost<'_> {
             )
             .await;
         held_promotion_outcome(held, nodename)
+    }
+
+    fn fence_token(&self) -> FenceToken {
+        self.manager.switchovers.epoch(self.service_id).token()
+    }
+}
+
+/// A promotion call in flight: recorded in the registry when it is sent and
+/// again when it is dropped, so the write guard's restore waits until the
+/// call can no longer commit ([`SwitchoverRegistry::unless_switchover_began`]).
+struct PromotionCall<'a> {
+    registry: &'a SwitchoverRegistry,
+    service_id: i32,
+}
+
+impl<'a> PromotionCall<'a> {
+    fn new(registry: &'a SwitchoverRegistry, service_id: i32) -> Self {
+        registry.promotion_call(service_id);
+        Self {
+            registry,
+            service_id,
+        }
+    }
+}
+
+impl Drop for PromotionCall<'_> {
+    fn drop(&mut self) {
+        self.registry.promotion_call(self.service_id);
     }
 }
 
@@ -559,14 +658,27 @@ where
 
 impl ExternalServiceManager {
     /// Run `script` with `sh -c` as `postgres` in `member`'s container,
-    /// through the node's agent for a member on a worker.
+    /// through the node's agent for a member on a worker, saying what a
+    /// failure may have done.
     pub(super) async fn run_script_in_member(
         &self,
         member: &service_members::Model,
         script: &str,
-    ) -> Result<ScriptOutput, ExternalServiceError> {
+    ) -> Result<ScriptOutput, CommandError> {
+        let (exit_code, stdout, stderr) = self
+            .exec_script_in_member(member, script)
+            .await
+            .map_err(member_command_error)?;
+        script_output(exit_code, stdout, stderr)
+    }
+
+    async fn exec_script_in_member(
+        &self,
+        member: &service_members::Model,
+        script: &str,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
         let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        let (exit_code, stdout, stderr) = if let Some(node_id) = member.node_id {
+        Ok(if let Some(node_id) = member.node_id {
             let client = self.get_remote_client(node_id).await?;
             let params = crate::remote_service_client::RemoteExecParams {
                 container_name: member.container_name.clone(),
@@ -583,11 +695,6 @@ impl ExternalServiceManager {
         } else {
             self.exec_in_local_container(&member.container_name, &cmd, Some("postgres"))
                 .await?
-        };
-        Ok(ScriptOutput {
-            exit_code,
-            stdout,
-            stderr,
         })
     }
 
@@ -922,10 +1029,10 @@ async fn guard_script<T>(
     let output = manager
         .run_script_in_member(member, script)
         .await
-        .map_err(|error| MemberScriptError::Command {
+        .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
             member: nodename.to_string(),
-            source: member_command_error(error),
+            source,
         })?;
     if output.exit_code != 0 {
         return Err(MemberScriptError::Exited {
@@ -972,7 +1079,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             &member,
             &node.nodename,
             WHAT,
-            &fence_script(now_ms()),
+            &fence_script(self.switchovers.epoch(service_id).token()),
             parse_fence,
         )
         .await?;
@@ -1014,7 +1121,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
                 &member,
                 &node.nodename,
                 WHAT,
-                &restore_if_fenced_script(seen.read_at_ms),
+                &restore_if_fenced_script(seen.token()),
                 parse_restore,
             )
             .await
@@ -1037,6 +1144,29 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exec Docker gave no exit status for may still be running: the
+    /// switchover must treat it as maybe applied (keep the fence), never as
+    /// a script that stopped part way (undo it). A real non-zero exit stays
+    /// an ordinary result.
+    #[test]
+    fn an_exec_without_an_exit_status_is_an_unknown_outcome() {
+        let unknown = script_output(
+            NO_EXIT_STATUS,
+            String::new(),
+            "inspect failed\n".to_string(),
+        )
+        .expect_err("no exit status is no result");
+        assert!(
+            matches!(&unknown, CommandError::OutcomeUnknown { reason, .. }
+                if reason.contains("inspect failed")),
+            "{unknown:?}"
+        );
+        assert!(!unknown.changed_nothing());
+        let exited = script_output(3, String::new(), "reload refused".to_string())
+            .expect("a script that exited");
+        assert_eq!(exited.exit_code, 3);
+    }
 
     #[test]
     fn an_unknown_member_error_names_the_cluster_and_the_monitor_name() {
@@ -1133,6 +1263,38 @@ mod tests {
         assert_eq!(
             registry
                 .unless_switchover_began(7, registry.epoch(7), async { "restored" })
+                .await,
+            Some("restored")
+        );
+    }
+
+    /// A switchover that ended while its promotion call may still commit
+    /// (its task died, or it gave up first) must not let the guard read the
+    /// monitor and lift the fence on rows from before the commit: the restore
+    /// waits until the call, counted from when it was abandoned, has surely
+    /// ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_waits_until_an_abandoned_promotion_call_can_no_longer_commit() {
+        let registry = SwitchoverRegistry::default();
+        registry.begin(7, "pg-2").await.expect("begins");
+        let call = PromotionCall::new(&registry, 7);
+        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        drop(call);
+        registry.update(7, |s| s.phase = SwitchoverPhase::Failed);
+        let seen = registry.epoch(7);
+
+        tokio::time::advance(PROMOTION_OUTCOME_SETTLES - std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            registry
+                .unless_switchover_began(7, seen, async { "restored" })
+                .await,
+            None,
+            "counted from when the call was abandoned, it may still commit"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            registry
+                .unless_switchover_began(7, seen, async { "restored" })
                 .await,
             Some("restored")
         );

@@ -76,6 +76,13 @@ pub enum SwitchoverRefusal {
     TargetNotListed { target: String },
 
     #[error(
+        "the failover monitor shows '{node}' as '{state}', not a standby: if the switchover \
+         stopped part way, Temps could not confirm the primary may take writes again and would \
+         have to leave it read-only, so it does not start"
+    )]
+    UnrestorableMember { node: String, state: String },
+
+    #[error(
         "the failover monitor shows '{node}' moving from '{reported}' to '{goal}'; a switchover \
          only starts from a settled cluster"
     )]
@@ -208,6 +215,21 @@ pub fn preflight<'a>(
         return Err(SwitchoverRefusal::StaleReport {
             node: primary.nodename.clone(),
             seconds: primary.seconds_since_report,
+        });
+    }
+    // A switchover that stops part way lifts its fence only if the cluster
+    // is back as it is now and [`primary_may_resume_writes`] holds: start
+    // only from a cluster where it does.
+    if let Some(other) = nodes.iter().find(|n| {
+        n.nodename != primary.nodename
+            && !matches!(
+                n.goal(),
+                PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
+            )
+    }) {
+        return Err(SwitchoverRefusal::UnrestorableMember {
+            node: other.nodename.clone(),
+            state: other.goal_state.clone(),
         });
     }
     promotion_is_safe(primary, target, MAX_PREFLIGHT_LAG_BYTES)?;
@@ -897,6 +919,28 @@ mod tests {
     /// A target the monitor shows settled writable but failing its health
     /// check is not yet a primary the operator can be told about: the
     /// switchover stays in progress until it passes.
+    /// A third member in `maintenance` would keep the primary read-only if
+    /// the switchover stopped part way (the lift rule wants every other
+    /// member a standby), so the switchover does not start; once it is a
+    /// standby again, it may.
+    #[test]
+    fn a_formation_a_rollback_could_not_restore_is_refused_before_the_fence() {
+        let mut nodes = protected();
+        nodes.push(node(3, "pg-3", "maintenance", "maintenance"));
+        assert!(
+            matches!(
+                preflight(&nodes, "pg-2", is("pg-2")),
+                Err(SwitchoverRefusal::UnrestorableMember { node, state })
+                    if node == "pg-3" && state == "maintenance"
+            ),
+            "{:?}",
+            preflight(&nodes, "pg-2", is("pg-2")).err()
+        );
+        nodes[2].reported_state = "secondary".to_string();
+        nodes[2].goal_state = "secondary".to_string();
+        assert!(preflight(&nodes, "pg-2", is("pg-2")).is_ok());
+    }
+
     #[test]
     fn an_unhealthy_writable_target_is_not_reported_promoted() {
         let mut nodes = vec![
