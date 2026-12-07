@@ -16,6 +16,7 @@ import {
   updateErrorGroup,
   listErrorEvents,
   getErrorEvent,
+  getErrorEventBySdkId,
   getErrorStats,
   getErrorTimeSeries,
   getErrorDashboardStats,
@@ -177,9 +178,40 @@ interface EventsListOptions {
 
 interface EventShowOptions {
   projectId: string
-  groupId: string
+  groupId?: string
   eventId: string
   json?: boolean
+}
+
+/** How `errors event` finds an event: by the ID Temps stored it under
+ * (with its group), or by the 32-hex-digit ID the SDK returned. */
+export type EventLookup =
+  | { kind: 'stored'; eventId: number; groupId: number }
+  | { kind: 'sdk'; sdkEventId: string }
+
+/** Read `--event-id` (and `--group-id`): a 32-hex-digit SDK event ID, with or
+ * without dashes, needs no group; a stored numeric ID needs its group. */
+export function parseEventLookup(eventId: string, groupId?: string): EventLookup {
+  const trimmed = eventId.trim()
+  const hex = trimmed.replace(/-/g, '')
+  if (/^[0-9a-fA-F]{32}$/.test(hex) && !/^\d+$/.test(trimmed)) {
+    return { kind: 'sdk', sdkEventId: hex.toLowerCase() }
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `--event-id must be a stored event ID (a number) or the 32-hex-digit ID the SDK returned, not "${eventId}"`,
+    )
+  }
+  const group = groupId === undefined ? NaN : Number(groupId.trim())
+  if (!Number.isInteger(group) || group <= 0) {
+    throw new Error('--group-id is required with a stored event ID; an SDK event ID needs no group')
+  }
+  return { kind: 'stored', eventId: Number(trimmed), groupId: group }
+}
+
+/** A group's label: its short ID (`SLUG-12`), or `#id` for a group without one. */
+export function groupLabel(group: Pick<ErrorGroupResponse, 'id' | 'short_id'>): string {
+  return group.short_id ?? `#${group.id}`
 }
 
 interface StatsOptions {
@@ -599,10 +631,10 @@ export function registerErrorsCommands(program: Command): void {
 
   errors
     .command('event')
-    .description('Show a specific error event')
+    .description('Show a specific error event, by its stored ID or the ID the SDK returned')
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
-    .requiredOption('--event-id <id>', 'Error event ID')
+    .option('--group-id <id>', 'Error group ID (needed with a stored event ID)')
+    .requiredOption('--event-id <id>', 'Stored event ID, or the 32-hex-digit event ID the SDK returned')
     .option('--json', 'Output in JSON format')
     .action(showErrorEvent)
 
@@ -798,6 +830,7 @@ async function listErrorGroupsAction(flags: ListOptions): Promise<void> {
 
   const columns: TableColumn<ErrorGroupResponse>[] = [
     { header: 'ID', key: 'id', width: 6 },
+    { header: 'Short ID', accessor: (g) => g.short_id ?? '-' },
     { header: 'Title', key: 'title', color: (v) => colors.bold(v.length > 50 ? v.slice(0, 50) + '...' : v) },
     { header: 'Type', key: 'error_type' },
     { header: 'Count', accessor: (g) => g.total_count.toString(), color: (v) => parseInt(v, 10) > 100 ? colors.error(v) : v },
@@ -893,7 +926,11 @@ async function showErrorGroup(options: ShowOptions): Promise<void> {
   }
 
   newline()
-  header(`${icons.info} Error Group #${group.id}`)
+  header(`${icons.info} Error Group ${groupLabel(group)}`)
+  keyValue('ID', group.id.toString())
+  if (group.short_id) {
+    keyValue('Short ID', group.short_id)
+  }
   keyValue('Title', group.title)
   keyValue('Type', group.error_type)
   keyValue('Status', statusBadge(group.status === 'resolved' ? 'success' : group.status === 'ignored' ? 'inactive' : 'error'))
@@ -1311,32 +1348,50 @@ async function showErrorEvent(options: EventShowOptions): Promise<void> {
   await setupClient()
 
   const projectId = parseInt(options.projectId, 10)
-  const groupId = parseInt(options.groupId, 10)
-  const eventId = parseInt(options.eventId, 10)
-  if (isNaN(projectId) || isNaN(groupId) || isNaN(eventId)) {
-    warning('Invalid project, group, or event ID')
+  if (isNaN(projectId)) {
+    warning('Invalid project ID')
+    return
+  }
+  let lookup: EventLookup
+  try {
+    lookup = parseEventLookup(options.eventId, options.groupId)
+  } catch (e) {
+    warning(e instanceof Error ? e.message : String(e))
     return
   }
 
-  const event = await withSpinner('Fetching error event...', async () => {
+  const { event, group } = await withSpinner('Fetching error event...', async () => {
+    if (lookup.kind === 'sdk') {
+      const { data, error } = await getErrorEventBySdkId({
+        client,
+        path: { project_id: projectId, event_id: lookup.sdkEventId },
+      })
+      if (error || !data) {
+        throw new Error(getErrorMessage(error) ?? `No event with SDK event ID ${lookup.sdkEventId}`)
+      }
+      return { event: data.event, group: data.group as ErrorGroupResponse | undefined }
+    }
     const { data, error } = await getErrorEvent({
       client,
-      path: { project_id: projectId, group_id: groupId, event_id: eventId },
+      path: { project_id: projectId, group_id: lookup.groupId, event_id: lookup.eventId },
     })
     if (error || !data) {
       throw new Error(getErrorMessage(error) ?? `Error event ${options.eventId} not found`)
     }
-    return data
+    return { event: data, group: undefined as ErrorGroupResponse | undefined }
   })
 
   if (options.json) {
-    json(event)
+    json(group ? { event, group } : event)
     return
   }
 
   newline()
   header(`${icons.info} Error Event #${event.id}`)
   keyValue('Group ID', event.error_group_id.toString())
+  if (group) {
+    keyValue('Group', `${groupLabel(group)} ${group.title}`)
+  }
   keyValue('Source', event.source ?? '-')
   keyValue('Timestamp', new Date(event.timestamp).toLocaleString())
   keyValue('Created', new Date(event.created_at).toLocaleString())

@@ -10,7 +10,9 @@ import {
   checkInNextRelease,
   releaseResolution,
   formatBytes,
+  groupLabel,
   matchesSourceFileFilter,
+  parseEventLookup,
   parseGroupIds,
   parseSourceFileExtensions,
 } from './index.js'
@@ -198,5 +200,37 @@ describe('releaseResolution', () => {
   test('refuses two release options, or one without a resolve', () => {
     expect(() => releaseResolution({ inNextRelease: true, inRelease: '1.0' }, true)).toThrow('only one')
     expect(() => releaseResolution({ inCurrentRelease: true }, false)).toThrow('go with resolving')
+  })
+})
+
+describe('parseEventLookup', () => {
+  test('an SDK event ID needs no group, with or without dashes, in any case', () => {
+    expect(parseEventLookup('9F2C4A1B8E7D4C3BA2F10E9D8C7B6A51')).toEqual({
+      kind: 'sdk',
+      sdkEventId: '9f2c4a1b8e7d4c3ba2f10e9d8c7b6a51',
+    })
+    expect(parseEventLookup('9f2c4a1b-8e7d-4c3b-a2f1-0e9d8c7b6a51', '4')).toEqual({
+      kind: 'sdk',
+      sdkEventId: '9f2c4a1b8e7d4c3ba2f10e9d8c7b6a51',
+    })
+  })
+
+  test('a stored event ID needs its group', () => {
+    expect(parseEventLookup('42', '7')).toEqual({ kind: 'stored', eventId: 42, groupId: 7 })
+    expect(() => parseEventLookup('42')).toThrow('--group-id is required')
+    expect(() => parseEventLookup('42', 'x')).toThrow('--group-id is required')
+  })
+
+  test('anything else is refused and says what is expected', () => {
+    expect(() => parseEventLookup('abc', '1')).toThrow('32-hex-digit')
+    expect(() => parseEventLookup('9f2c4a1b8e7d4c3b', '1')).toThrow('32-hex-digit')
+  })
+})
+
+describe('groupLabel', () => {
+  test('a group is shown by its short ID, or its numeric ID without one', () => {
+    expect(groupLabel({ id: 12, short_id: 'SHOP-WEB-3' })).toBe('SHOP-WEB-3')
+    expect(groupLabel({ id: 12, short_id: null })).toBe('#12')
+    expect(groupLabel({ id: 12 })).toBe('#12')
   })
 })
