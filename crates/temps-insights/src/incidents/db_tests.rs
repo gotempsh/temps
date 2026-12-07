@@ -286,5 +286,5 @@ async fn a_new_project_has_no_baseline_to_judge_against() {
         .unavailable
         .iter()
         .any(|u| u.metric == IncidentMetricKind::Conversions
-            && u.setup_path.as_deref() == Some("/projects/incident-new/analytics")));
+            && u.setup_path.as_deref() == Some("/projects/incident-new/analytics/conversions")));
 }

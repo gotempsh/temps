@@ -223,8 +223,11 @@ mod tests {
         assert_eq!(body["title"], "Not Configured");
         let detail = body["detail"].as_str().unwrap();
         // A console route, by slug, not an API path.
-        assert!(detail.contains("/projects/shop/analytics"), "{detail}");
-        assert_eq!(body["setup_path"], "/projects/shop/analytics");
+        assert!(
+            detail.contains("/projects/shop/analytics/conversions"),
+            "{detail}"
+        );
+        assert_eq!(body["setup_path"], "/projects/shop/analytics/conversions");
     }
 
     #[tokio::test]

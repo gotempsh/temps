@@ -19,6 +19,7 @@ import {
   fmtMetricChange,
   fmtMetricValue,
 } from '@/lib/insights-format'
+import { conversionsHref } from '@/lib/analytics-links'
 import { IMPACT_METRIC_LABEL } from './metric-labels'
 import { impactVerdict } from './verdict'
 
@@ -29,7 +30,7 @@ type Row =
 /** Where the console sets up a metric the server could not compare. */
 function setupLink(projectSlug: string, metric: ImpactMetric) {
   if (metric === 'conversion')
-    return { label: 'Add a goal', href: `/projects/${projectSlug}/analytics` }
+    return { label: 'Add a goal', href: conversionsHref(projectSlug) }
   if (metric === 'revenue')
     return {
       label: 'Connect provider',

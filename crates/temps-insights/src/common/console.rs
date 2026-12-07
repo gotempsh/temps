@@ -12,10 +12,10 @@ use tracing::warn;
 
 use super::{statement, Binds};
 
-/// Where conversion goals are defined: the analytics overview's
-/// conversions card.
+/// Where conversion goals are listed and added. Not the analytics
+/// overview: with no events yet it sends the user to the install guide.
 pub fn goals(slug: &str) -> String {
-    format!("/projects/{slug}/analytics")
+    format!("/projects/{slug}/analytics/conversions")
 }
 
 /// Where revenue integrations are connected.
@@ -25,7 +25,7 @@ pub fn revenue(slug: &str) -> String {
 
 /// Where the visitor identity mode (persistent or cookieless) is chosen.
 pub fn identity(slug: &str) -> String {
-    format!("/projects/{slug}/analytics/settings")
+    format!("/projects/{slug}/analytics/settings#visitor-identity")
 }
 
 /// Where AI gateway providers are configured.
@@ -59,9 +59,12 @@ mod tests {
 
     #[test]
     fn routes_address_the_project_by_slug() {
-        assert_eq!(goals("shop"), "/projects/shop/analytics");
+        assert_eq!(goals("shop"), "/projects/shop/analytics/conversions");
         assert_eq!(revenue("shop"), "/projects/shop/revenue");
-        assert_eq!(identity("shop"), "/projects/shop/analytics/settings");
+        assert_eq!(
+            identity("shop"),
+            "/projects/shop/analytics/settings#visitor-identity"
+        );
         assert_eq!(AI_PROVIDERS, "/settings/ai-providers");
     }
 }

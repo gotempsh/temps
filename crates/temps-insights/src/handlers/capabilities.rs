@@ -139,7 +139,10 @@ mod tests {
             .find(|f| f["feature"] == "person_conversions")
             .unwrap();
         assert_eq!(conversions["configured"], false);
-        assert_eq!(conversions["setup_path"], "/projects/shop/analytics");
+        assert_eq!(
+            conversions["setup_path"],
+            "/projects/shop/analytics/conversions"
+        );
     }
 
     #[tokio::test]

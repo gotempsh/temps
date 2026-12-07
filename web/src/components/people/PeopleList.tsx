@@ -37,6 +37,7 @@ import {
 import { useInsightsCapabilities } from '@/components/insights/useInsightsCapabilities'
 import { cookielessFactLine } from '@/lib/visitor-identity'
 import { personHref, personName } from './person-timeline'
+import { analyticsSettingsHref } from '@/lib/analytics-links'
 
 const FIELDS: { value: PersonSearchField; label: string }[] = [
   { value: 'any', label: 'Any field' },
@@ -156,7 +157,7 @@ export function PeopleList({ project }: { project: ProjectResponse }) {
         description="Search by email, user ID, name, plan or customer ID."
         action={
           <Button variant="outline" asChild>
-            <Link to={`/projects/${project.slug}/analytics/settings`}>
+            <Link to={analyticsSettingsHref(project.slug, 'identify-users')}>
               Identify users
             </Link>
           </Button>

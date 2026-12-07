@@ -78,7 +78,7 @@ test('an unavailable metric stays as a row that links to its setup', () => {
     </MemoryRouter>
   )
   expect(html).toContain('The project defines no conversion goals')
-  expect(html).toContain('href="/projects/shop/analytics"')
+  expect(html).toContain('href="/projects/shop/analytics/conversions"')
   expect(html).toContain('href="/projects/shop/revenue"')
   expect(html).toContain('Not available')
 })

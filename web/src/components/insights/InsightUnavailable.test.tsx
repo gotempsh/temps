@@ -22,7 +22,7 @@ test('a missing goal shows the example and links to add one', () => {
   )
   expect(html).toContain('No conversion goal is defined.')
   expect(html).toContain('/pricing: 4.1%')
-  expect(html).toContain('href="/projects/shop/analytics"')
+  expect(html).toContain('href="/projects/shop/analytics/conversions"')
   expect(html).toContain('Add a goal')
 })
 

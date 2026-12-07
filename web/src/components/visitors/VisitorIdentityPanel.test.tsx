@@ -45,7 +45,7 @@ describe('VisitorIdentityPanel', () => {
   test('an anonymous visitor explains how to identify users and links to setup', () => {
     const html = render({})
     expect(html).toContain('Anonymous')
-    expect(html).toContain('/projects/site/analytics/settings')
+    expect(html).toContain('/projects/site/analytics/settings#identify-users')
   })
 })
 

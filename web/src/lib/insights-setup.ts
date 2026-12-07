@@ -8,6 +8,7 @@
  */
 
 import type { InsightsFeature } from '@/api/client/types.gen'
+import { analyticsSettingsHref, conversionsHref } from './analytics-links'
 
 export type InsightRequirement =
   'goal' | 'revenue' | 'ai' | 'identity' | 'storage' | 'none'
@@ -69,7 +70,7 @@ export function insightSetup(
           feature === 'experiments'
             ? 'No goal or funnel to measure.'
             : 'No conversion goal is defined.',
-        action: { label: 'Add a goal', href: `${project}/analytics` },
+        action: { label: 'Add a goal', href: conversionsHref(projectSlug) },
       }
     case 'revenue':
       return {
@@ -93,7 +94,7 @@ export function insightSetup(
               'This project uses cookieless tracking, where a visitor lasts one day.'),
         action: {
           label: 'Identity settings',
-          href: `${project}/analytics/settings`,
+          href: analyticsSettingsHref(projectSlug, 'visitor-identity'),
         },
       }
     case 'storage':

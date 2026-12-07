@@ -16,11 +16,9 @@ import {
   OutboundLinksCard,
 } from '@/components/analytics/overview/AutoEventsCards'
 import { ConversionsCard } from '@/components/analytics/overview/ConversionsCard'
-import {
-  CookielessFactLine,
-  VisitorIdentityCard,
-} from '@/components/analytics/VisitorIdentityCard'
-import { IdentifyUsersCard } from '@/components/analytics/IdentifyUsersCard'
+import { CookielessFactLine } from '@/components/analytics/VisitorIdentityCard'
+import { AnalyticsSettingsPage } from '@/components/analytics/AnalyticsSettingsPage'
+import { AnalyticsConversionsPage } from '@/components/analytics/AnalyticsConversionsPage'
 import {
   fetchAllIngestKeys,
   INGEST_KEYS_PAGE_SIZE,
@@ -88,7 +86,6 @@ import { PageDetail } from '@/components/analytics/PageDetail'
 import { Pages } from '@/components/analytics/Pages'
 import { SessionReplays } from '@/components/analytics/SessionReplays'
 import { ApiTrafficTab } from '@/components/analytics/ApiTraffic'
-import { AnalyticsTrafficSettings } from '@/components/analytics/AnalyticsTrafficSettings'
 import { FunnelDetail } from '@/components/funnel/FunnelDetail'
 import { FunnelManagement } from '@/components/funnel/FunnelManagement'
 import { ProjectSurveys } from '@/components/project/surveys/ProjectSurveys'
@@ -1203,13 +1200,11 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
       <Route path="setup" element={<AnalyticsSetup project={project} />} />
       <Route
         path="settings"
-        element={
-          <div className="space-y-6">
-            <AnalyticsTrafficSettings project={project} />
-            <VisitorIdentityCard project={project} />
-            <IdentifyUsersCard project={project} />
-          </div>
-        }
+        element={<AnalyticsSettingsPage project={project} />}
+      />
+      <Route
+        path="conversions"
+        element={<AnalyticsConversionsPage project={project} />}
       />
       <Route
         path="live"

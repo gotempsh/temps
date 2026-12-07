@@ -9,7 +9,10 @@ describe('insightSetup', () => {
     expect(insightSetup('conversion_impact', 'shop', 'x')).toEqual({
       requirement: 'goal',
       line: 'No conversion goal is defined.',
-      action: { label: 'Add a goal', href: '/projects/shop/analytics' },
+      action: {
+        label: 'Add a goal',
+        href: '/projects/shop/analytics/conversions',
+      },
     })
   })
 
@@ -33,7 +36,9 @@ describe('insightSetup', () => {
   test('cookieless retention links to identity settings', () => {
     const setup = insightSetup('retention', 'shop', 'server words')
     expect(setup.line).toContain('cookieless tracking')
-    expect(setup.action?.href).toBe('/projects/shop/analytics/settings')
+    expect(setup.action?.href).toBe(
+      '/projects/shop/analytics/settings#visitor-identity'
+    )
   })
 
   test('a storage limit shows the server reason and no button', () => {

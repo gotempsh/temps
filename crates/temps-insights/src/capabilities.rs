@@ -439,7 +439,7 @@ mod tests {
         assert!(!conversions.configured);
         assert_eq!(
             conversions.setup_path.as_deref(),
-            Some("/projects/shop/analytics")
+            Some("/projects/shop/analytics/conversions")
         );
         let revenue = caps
             .features
@@ -470,13 +470,13 @@ mod tests {
             find(InsightsFeature::PageSpeedConversion)
                 .setup_path
                 .as_deref(),
-            Some("/projects/shop/analytics")
+            Some("/projects/shop/analytics/conversions")
         );
         assert_eq!(
             find(InsightsFeature::ConversionImpact)
                 .setup_path
                 .as_deref(),
-            Some("/projects/shop/analytics")
+            Some("/projects/shop/analytics/conversions")
         );
         assert_eq!(
             find(InsightsFeature::RevenueImpact).setup_path.as_deref(),
@@ -601,7 +601,7 @@ mod tests {
             );
             assert_eq!(
                 found.setup_path.as_deref(),
-                Some("/projects/shop/analytics/settings"),
+                Some("/projects/shop/analytics/settings#visitor-identity"),
                 "{feature:?}"
             );
         }

@@ -20,6 +20,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { identitySourceLabel, sameUserHref } from '@/lib/visitor-identity'
 import { format } from 'date-fns'
 import { Link } from 'react-router'
+import { analyticsSettingsHref } from '@/lib/analytics-links'
 
 export interface VisitorIdentityFields {
   user_id?: string | null
@@ -89,7 +90,7 @@ export function VisitorIdentityPanel({
             Call <code>identify(user.id)</code> at signup or sign-in to link
             visits to your users.{' '}
             <Link
-              to={`/projects/${project.slug}/analytics/settings`}
+              to={analyticsSettingsHref(project.slug, 'identify-users')}
               className="text-primary underline-offset-4 hover:underline"
             >
               How to identify users

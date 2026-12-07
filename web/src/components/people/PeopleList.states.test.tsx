@@ -66,7 +66,7 @@ test('without a query the page asks for one and links to identity setup', () => 
   const html = render(client())
   expect(html).toContain('Find a person')
   expect(html).toContain('Search by email, user ID, name, plan or customer ID.')
-  expect(html).toContain('/projects/shop/analytics/settings')
+  expect(html).toContain('/projects/shop/analytics/settings#identify-users')
   expect(html).toContain('Deletion requests')
 })
 
