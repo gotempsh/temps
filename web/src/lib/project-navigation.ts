@@ -76,6 +76,7 @@ import {
   Lightbulb,
   FlaskConical,
   ShieldAlert,
+  Target,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -239,6 +240,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
     width: 'full',
     tabs: [
       { title: 'Issues', icon: AlertOctagon, url: 'errors' },
+      { title: 'Impact', icon: Target, url: 'errors/impact' },
       { title: 'Feedback', icon: MessageSquare, url: 'errors/feedback' },
       { title: 'Releases', icon: Tag, url: 'releases' },
       // Set once, then left alone: behind one tab, not six.

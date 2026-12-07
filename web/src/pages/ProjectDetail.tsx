@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { ErrorImpact } from '@/components/errors/ErrorImpact'
 import { useServiceGroup } from '@/components/project-groups/ServiceGroupControl'
 import { groupHref, TERMS } from '@/lib/terminology'
 import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
@@ -569,6 +570,10 @@ export function ProjectDetail() {
                     element={<ErrorTracking project={project} />}
                   />
                   <Route
+                    path="errors/impact"
+                    element={<ErrorImpact project={project} />}
+                  />
+                  <Route
                     path="errors/setup"
                     element={<ErrorTrackingSetup project={project} />}
                   />
@@ -1084,6 +1089,10 @@ export function ProjectDetail() {
                 <Route
                   path="errors"
                   element={<ErrorTracking project={project} />}
+                />
+                <Route
+                  path="errors/impact"
+                  element={<ErrorImpact project={project} />}
                 />
                 <Route
                   path="errors/setup"

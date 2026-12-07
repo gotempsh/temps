@@ -119,3 +119,17 @@ export function fmtInterval(
   }
   return `${fmtSigned(lower, 1)} to ${fmtSigned(upper, 1)} (95%)`
 }
+
+/** An amount in major units (a goal's value) in its currency. */
+export function fmtMajorMoney(amount: number, currency: string): string {
+  const code = currency.toUpperCase()
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: 2,
+    }).format(amount)
+  } catch {
+    return `${amount.toFixed(2)} ${code}`
+  }
+}

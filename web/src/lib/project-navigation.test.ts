@@ -68,6 +68,7 @@ describe("a service's views", () => {
       )
     expect(tabsOf('errors')).toEqual([
       'Issues',
+      'Impact',
       'Feedback',
       'Releases',
       'Settings',
