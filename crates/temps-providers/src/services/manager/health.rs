@@ -1110,11 +1110,21 @@ impl ExternalServiceManager {
                 .then(a.nodename.cmp(&b.nodename))
         });
         let down_members = down_members_in(&members, &rows);
+        let data_members = members
+            .iter()
+            .filter(|m| is_role_data_member(&m.role))
+            .map(|m| crate::services::RecordedDataMember {
+                container_name: m.container_name.clone(),
+                ordinal: m.ordinal,
+                status: m.status.clone(),
+            })
+            .collect();
         let members = rows;
 
         ClusterHealthReport {
             configured_standbys,
             down_members,
+            data_members,
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members,

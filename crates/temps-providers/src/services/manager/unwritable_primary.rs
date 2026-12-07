@@ -119,20 +119,33 @@ impl UnwritablePrimaryVerdict {
 
 /// Decide from one monitor report whether to ask for a failover away from
 /// a primary that takes no writes. Fails closed: anything the report does
-/// not show plainly is a [`UnwritablePrimaryVerdict::Hold`]. A standby the
-/// report lists among the data members Temps records as down is not
-/// promoted; [`unwritable_primary_verdict_among`] takes Temps' own rule.
+/// not show plainly is a [`UnwritablePrimaryVerdict::Hold`]. Only a
+/// standby Temps may promote is chosen, by the same rule as the automatic
+/// request ([`RecordedDataMember::allows_promotion`] on the report's
+/// `data_members`), so the console never names one Temps would refuse; a
+/// report not built from Temps' records falls back to its `down_members`.
+/// [`unwritable_primary_verdict_among`] takes the rule explicitly.
 pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePrimaryVerdict {
-    unwritable_primary_verdict_among(report, &|nodename: &str| match report
-        .down_members
-        .iter()
-        .find(|d| d.is_listed_as(nodename))
-    {
-        Some(down) => Err(format!(
-            "Temps records standby member {} as not running",
-            down.container_name
-        )),
-        None => Ok(()),
+    unwritable_primary_verdict_among(report, &|nodename: &str| {
+        if !report.data_members.is_empty() {
+            return report
+                .data_members
+                .iter()
+                .find(|m| m.is_listed_as(nodename))
+                .ok_or_else(|| format!("standby {nodename} is not a data member Temps knows"))?
+                .allows_promotion();
+        }
+        match report
+            .down_members
+            .iter()
+            .find(|d| d.is_listed_as(nodename))
+        {
+            Some(down) => Err(format!(
+                "Temps records standby member {} as not running",
+                down.container_name
+            )),
+            None => Ok(()),
+        }
     })
 }
 
@@ -432,6 +445,34 @@ impl UnwritablePrimaryEpisodes {
         self.dispatch(service_id, generation, now);
         self.release(service_id, generation);
         true
+    }
+
+    /// Record that `service_id`'s cluster was seen at `now` with `primary`
+    /// taking no writes and its members in `formation`, without deciding
+    /// anything: another primary or any member changing state starts a
+    /// new episode, whose bound runs from `now`.
+    pub fn observe(
+        &self,
+        service_id: i32,
+        primary: &str,
+        formation: &FormationState,
+        now: Instant,
+    ) {
+        let mut episodes = self.lock();
+        let fresh = || Episode {
+            generation: self
+                .next_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            primary: primary.to_string(),
+            formation: formation.clone(),
+            since: now,
+            reserved: false,
+            asked_at: None,
+        };
+        let episode = episodes.entry(service_id).or_insert_with(fresh);
+        if episode.primary != primary || &episode.formation != formation {
+            *episode = fresh();
+        }
     }
 
     /// Whether to ask for a failover now, as [`Self::should_ask`] decides,
@@ -925,10 +966,19 @@ impl ExternalServiceManager {
             return None;
         }
         let report = self.cluster_health(service).await;
-        if unwritable_primary(&report).is_none() {
+        let Some(unwritable) = unwritable_primary(&report) else {
             episodes.clear(service.id);
             return None;
-        }
+        };
+        // Recorded before anything that can fail: a primary or formation
+        // change seen now restarts the bound even if this check stops here.
+        let now = Instant::now();
+        episodes.observe(
+            service.id,
+            &unwritable.nodename,
+            &FormationState::of(&report),
+            now,
+        );
         // Which standbys Temps may promote decides which one is chosen, so
         // the members are read before the verdict.
         let members = match service_members::Entity::find()
@@ -950,7 +1000,6 @@ impl ExternalServiceManager {
         let promotable = temps_allows_promoting(&members);
         let verdict = unwritable_primary_verdict_among(&report, &promotable);
         let formation = FormationState::of(&report);
-        let now = Instant::now();
         let Some(generation) = episodes.ask_in_episode(service.id, &verdict, &formation, now)
         else {
             if let UnwritablePrimaryVerdict::Hold { primary, reason } = &verdict {

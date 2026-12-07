@@ -1370,6 +1370,7 @@ async fn a_cluster_found_not_running_ends_its_unwritable_primary_episode() {
     let report = crate::services::ClusterHealthReport {
         configured_standbys: 1,
         down_members: Vec::new(),
+        data_members: Vec::new(),
         checked_at: Utc::now(),
         monitor_response_ms: 1,
         monitor_error: None,

@@ -892,6 +892,7 @@ mod tests {
         ClusterHealthReport {
             configured_standbys: 1,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: Utc::now(),
             monitor_response_ms: 5,
             members,

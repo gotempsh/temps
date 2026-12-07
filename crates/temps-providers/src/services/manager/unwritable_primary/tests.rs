@@ -1166,3 +1166,57 @@ fn the_next_eligible_standby_is_chosen_when_the_preferred_is_not_running() {
     };
     assert!(reason.contains("can be promoted: not running"), "{reason}");
 }
+
+/// CodeRabbit on #2323: the console's verdict applies the automatic
+/// request's rule from Temps' records, so it never names a standby Temps
+/// would refuse, such as one being removed while the monitor still
+/// reports it a healthy standby.
+#[test]
+fn the_console_never_names_a_standby_temps_would_refuse() {
+    let mut report = two_standby_report(100, 0x0300_0000);
+    let recorded = |name: &str, ordinal: i32, status: &str| RecordedDataMember {
+        container_name: name.to_string(),
+        ordinal,
+        status: status.to_string(),
+    };
+    report.data_members = vec![
+        recorded("app-ha-1", 1, "running"),
+        recorded("app-ha-2", 2, crate::services::MEMBER_REMOVING_STATUS),
+        recorded("app-ha-3", 3, "running"),
+    ];
+    assert_eq!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::FailOver {
+            primary: "app-ha-1".to_string(),
+            standby: "app-ha-3".to_string(),
+        }
+    );
+    report.data_members[2].status = "stopped".to_string();
+    let UnwritablePrimaryVerdict::Hold { reason, .. } = unwritable_primary_verdict(&report) else {
+        panic!("no standby Temps may promote");
+    };
+    assert!(
+        reason.contains("'removing'") && reason.contains("'stopped'"),
+        "{reason}"
+    );
+}
+
+/// CodeRabbit on #2323: a formation change seen by a check that stops
+/// before deciding (its roster read failed) still restarts the bound, so
+/// a formation that changes and comes back waits a full 60s.
+#[test]
+fn a_formation_change_is_recorded_before_anything_can_fail() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let mut moving = stuck_primary_report();
+    moving.members[1].goal_state = "catchingup".to_string();
+    // At 55s the check sees a member change state, then stops.
+    episodes.observe(7, "app-ha-1", &FormationState::of(&moving), at(55));
+    // At 65s the formation is back, a change again: the bound runs from
+    // 65s, not from the start.
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(65)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(124)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(125)));
+}
