@@ -3,6 +3,7 @@
 
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { IngestHealthBanner } from '@/components/error-tracking/IngestHealthBanner'
 import { ProjectResponse } from '@/api/client'
 import { getErrorEventBySdkId, listErrorGroups } from '@/api/client/sdk.gen'
 import {
@@ -833,6 +834,8 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
           )
         }
       />
+
+      <IngestHealthBanner projectId={project.id} />
 
       {hasErrors && (
         <AnalyticsFilters
