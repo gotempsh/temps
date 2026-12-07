@@ -373,8 +373,10 @@ async fn may_open(
 }
 
 /// Whether the caller may open a sandbox's preview: the sandbox API's read
-/// permission, being the sandbox's owner (every sandbox operation is
-/// owner-only), and access to its project when it has one.
+/// permission, and either being the sandbox's owner with access to its
+/// project when it has one, or being a member of the project a workspace is
+/// shared through, by an explicit team grant that includes `sandboxes:read`
+/// (the same rule the sandbox API applies to reading it).
 async fn may_open_sandbox(
     state: &IngressAppState,
     auth: &temps_auth::AuthContext,
@@ -396,8 +398,11 @@ async fn may_open_sandbox(
         )));
     }
     if target.owner_user_id != Some(auth.user_id()) {
+        if reads_shared_workspace(state, auth, target).await {
+            return Ok(());
+        }
         return Err(denied(format!(
-            "The preview of sandbox {public_id} is limited to its owner's Temps login, and you are signed in as another user. The owner can let others in with a preview password (PUT /v1/sandboxes/{public_id}/preview-password) or open it with PUT /v1/sandboxes/{public_id}/preview-access"
+            "The preview of sandbox {public_id} is limited to its owner's Temps login and to members of the project a workspace is shared through, and you are signed in as another user. The owner can let others in with a preview password (PUT /v1/sandboxes/{public_id}/preview-password) or open it with PUT /v1/sandboxes/{public_id}/preview-access"
         )));
     }
     if let Some(project_id) = target.project_id {
@@ -417,6 +422,49 @@ async fn may_open_sandbox(
         }
     }
     Ok(())
+}
+
+/// Whether a user other than the creator may read this sandbox because it is
+/// a workspace shared through its project: an explicit team grant on that
+/// project gives them `sandboxes:read`. A project with no grants shares
+/// nothing, instance administrators get no implicit access, and a credential
+/// scoped to another project or a deployment token never qualifies. A failed
+/// permission check refuses (fail closed).
+async fn reads_shared_workspace(
+    state: &IngressAppState,
+    auth: &temps_auth::AuthContext,
+    target: &SandboxLoginTarget,
+) -> bool {
+    let Some(project_id) = target.shared_through_project else {
+        return false;
+    };
+    let Some(user_id) = auth.user_id_opt() else {
+        return false;
+    };
+    if auth.is_deployment_token() || !auth.is_scoped_to_project(project_id) {
+        return false;
+    }
+    let Some(checker) = &state.project_access_checker else {
+        return false;
+    };
+    let read = temps_auth::Permission::SandboxesRead.to_string();
+    match checker
+        .effective_project_permissions(user_id, project_id)
+        .await
+    {
+        Ok(Some(permissions)) => permissions.contains(&read),
+        Ok(None) => false,
+        Err(error) => {
+            tracing::error!(
+                sandbox_id = %target.public_id,
+                project_id,
+                user_id,
+                error = %error,
+                "sandbox preview login: project permission check failed, refusing"
+            );
+            false
+        }
+    }
 }
 
 /// When a grant issued now stops buying sessions, and the same instant as a
@@ -1161,6 +1209,7 @@ mod tests {
             public_id: "sbx_0123456789abcdef".into(),
             owner_user_id: owner,
             project_id,
+            shared_through_project: None,
         }
     }
 
@@ -1224,6 +1273,98 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+
+    /// Project 3 has team grants: user 1 holds a viewer's `sandboxes:read`
+    /// there, user 2 holds nothing. Project 4 has no grants at all.
+    struct ViewerGrant;
+
+    #[temps_core::async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for ViewerGrant {
+        async fn user_can_access_project(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(project_id == 4 || (project_id == 3 && user_id == 1))
+        }
+
+        async fn effective_project_permissions(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(match (project_id, user_id) {
+                (3, 1) => Some(vec!["sandboxes:read".into(), "projects:read".into()]),
+                (3, _) => Some(Vec::new()),
+                _ => None,
+            })
+        }
+    }
+
+    fn shared_target(owner: i32, project_id: i32) -> SandboxLoginTarget {
+        SandboxLoginTarget {
+            shared_through_project: Some(project_id),
+            ..target(Some(owner), Some(project_id))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_member_with_a_grant_may_open_a_shared_workspace_preview() {
+        let teams = state(Some(Arc::new(ViewerGrant)));
+        // User 1 is not the creator (7) but reads project 3's workspaces.
+        assert!(
+            may_open_sandbox(&teams, &user(temps_auth::Role::User), &shared_target(7, 3))
+                .await
+                .is_ok()
+        );
+        // The same row, not a shared workspace (ephemeral, an agent run's):
+        // still only its owner.
+        assert_eq!(
+            status(
+                may_open_sandbox(
+                    &teams,
+                    &user(temps_auth::Role::User),
+                    &target(Some(7), Some(3))
+                )
+                .await
+                .unwrap_err()
+            ),
+            StatusCode::FORBIDDEN
+        );
+        // A project with no grants shares nothing, even though the teams
+        // checker calls it open to everyone.
+        assert_eq!(
+            status(
+                may_open_sandbox(&teams, &user(temps_auth::Role::User), &shared_target(7, 4))
+                    .await
+                    .unwrap_err()
+            ),
+            StatusCode::FORBIDDEN
+        );
+        // No checker registered: nothing is shared.
+        let open = state(None);
+        assert_eq!(
+            status(
+                may_open_sandbox(&open, &user(temps_auth::Role::User), &shared_target(7, 3))
+                    .await
+                    .unwrap_err()
+            ),
+            StatusCode::FORBIDDEN
+        );
+        // An instance administrator without a grant gets no implicit access.
+        let mut admin = user(temps_auth::Role::Admin);
+        if let Some(account) = admin.user.as_mut() {
+            account.id = 2;
+        }
+        assert_eq!(
+            status(
+                may_open_sandbox(&teams, &admin, &shared_target(7, 3))
+                    .await
+                    .unwrap_err()
+            ),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

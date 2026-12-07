@@ -16,6 +16,7 @@ temps-authz = { path = "../temps-authz" }
 temps-core = { path = "../temps-core" }
 temps-config = { path = "../temps-config" }
 temps-entities = { path = "../temps-entities" }
+temps-service-protocol = { path = "../temps-service-protocol" }
 # ADR-024: the control plane runs the same per-node Hickory resolver as workers,
 # fed directly from the local service_endpoints DB.
 temps-node-dns = { path = "../temps-node-dns" }
@@ -39,16 +40,15 @@ sea-orm = { workspace = true }
 reqwest = { workspace = true }
 
 # Cloudflare API client
-cloudflare = "0.14"
+cloudflare = { version = "0.14", default-features = false, features = ["rustls-tls"] }
 
 # AWS Signature V4 signing for Route53
 hmac = { workspace = true }
 sha2 = { workspace = true }
-sha2_010 = { workspace = true }
 hex = { workspace = true }
 
-# GCP service account authentication
-rsa = { workspace = true }
+# GCP service account authentication (RS256-signed JWT assertions)
+rsa = { workspace = true, features = ["pkcs1v15"] }
 base64 = { workspace = true }
 
 # XML parsing for Route53
@@ -72,6 +72,8 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# Test RSA keys for the GCP RS256 signing test.
+rand = { workspace = true }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true }

@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::error_builder::ErrorBuilder;
@@ -215,6 +216,19 @@ pub enum DeploymentTokenServiceError {
          could do nothing; list at least one permission, or leave permissions out for full access"
     )]
     EmptyPermissions { project_id: i32 },
+
+    /// A workspace's token is minted only while its sandbox exists and is
+    /// not destroyed: a destroyed sandbox's tokens are revoked, and one
+    /// minted afterwards would outlive it.
+    #[error(
+        "sandbox {sandbox_public_id} (id {sandbox_id}) is {}, so it gets no Temps API token",
+        status.as_deref().unwrap_or("gone")
+    )]
+    SandboxNotIssuable {
+        sandbox_id: i32,
+        sandbox_public_id: String,
+        status: Option<String>,
+    },
 }
 
 impl DeploymentTokenServiceError {
@@ -286,6 +300,14 @@ impl DeploymentTokenServiceError {
                     .title("Deployment Not Found")
                     .detail(self.to_string())
                     .value("error_code", "DEPLOYMENT_NOT_FOUND")
+                    .build()
+            }
+            DeploymentTokenServiceError::SandboxNotIssuable { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/conflict")
+                    .title("Sandbox Not Issuable")
+                    .detail(self.to_string())
+                    .value("error_code", "SANDBOX_NOT_ISSUABLE")
                     .build()
             }
             DeploymentTokenServiceError::DeploymentNotInEnvironment { .. }
@@ -874,6 +896,10 @@ impl DeploymentTokenService {
         // through to the create branch and we mint a fresh permanent row.
         query = query.filter(temps_entities::deployment_tokens::Column::ExpiresAt.is_null());
 
+        // Never a sandbox's own token: it is revoked when its workspace is
+        // destroyed, which would take the deployment's API access with it.
+        query = query.filter(temps_entities::deployment_tokens::Column::SandboxId.is_null());
+
         // Order by: prefer environment-specific tokens, then by creation date
         query = query
             .order_by_desc(temps_entities::deployment_tokens::Column::EnvironmentId)
@@ -973,6 +999,102 @@ impl DeploymentTokenService {
         Ok(token)
     }
 
+    /// Mint the `TEMPS_API_TOKEN` of the workspace sandbox in `scope`.
+    ///
+    /// A token of the sandbox's own, never one shared with a deployment, so
+    /// it can be revoked with the sandbox (a trigger does that when the
+    /// sandbox's row is marked destroyed) and its use, AI-gateway usage
+    /// included, is told apart by its id. It is labelled with the sandbox
+    /// in the project's token list and carries `scope.permissions`: those of
+    /// a deployed container's auto-generated token, full access, when the
+    /// sandbox's creator could grant them, else the part of them the creator
+    /// could. It does not expire on its own: a workspace lives for as long
+    /// as its owner keeps it.
+    ///
+    /// The sandbox's row is locked while the token is stored, and a
+    /// destroyed or missing sandbox gets none: a destroy either comes first
+    /// and refuses the token, or comes after it commits and its trigger
+    /// revokes it.
+    pub async fn create_sandbox_token(
+        &self,
+        scope: &temps_core::SandboxApiTokenScope,
+    ) -> Result<(i32, String), DeploymentTokenServiceError> {
+        self.validate_scope(scope.project_id, scope.environment_id, None)
+            .await?;
+        let permissions = scope
+            .permissions
+            .iter()
+            .map(|permission| {
+                DeploymentTokenPermission::from_str(permission)
+                    .map(|known| known.as_str())
+                    .ok_or_else(|| {
+                        DeploymentTokenServiceError::ValidationError(format!(
+                            "unknown deployment token permission '{permission}' requested for \
+                             the API token of sandbox {}",
+                            scope.sandbox_public_id
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if permissions.is_empty() {
+            return Err(DeploymentTokenServiceError::EmptyPermissions {
+                project_id: scope.project_id,
+            });
+        }
+
+        let token = self.generate_token();
+        let token_hash = self.hash_token(&token);
+        let token_prefix = token.chars().take(8).collect::<String>();
+        let encrypted_token = self
+            .encryption_service
+            .encrypt_string(&token)
+            .map_err(|e| {
+                DeploymentTokenServiceError::InternalServerError(format!(
+                    "Failed to encrypt the API token of sandbox {}: {}",
+                    scope.sandbox_public_id, e
+                ))
+            })?;
+
+        let now = Utc::now();
+        let model = DeploymentTokenActiveModel {
+            project_id: Set(scope.project_id),
+            environment_id: Set(scope.environment_id),
+            deployment_id: Set(None),
+            name: Set(sandbox_token_name(&scope.sandbox_public_id)),
+            token_hash: Set(token_hash),
+            token_prefix: Set(token_prefix),
+            encrypted_token: Set(Some(encrypted_token)),
+            permissions: Set(Some(serde_json::json!(permissions))),
+            is_active: Set(true),
+            expires_at: Set(None),
+            last_used_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            created_by: Set(scope.created_by),
+            sandbox_id: Set(Some(scope.sandbox_id)),
+            ..Default::default()
+        };
+
+        let txn = self.db.begin().await?;
+        let sandbox = temps_entities::sandboxes::Entity::find_by_id(scope.sandbox_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        match sandbox {
+            Some(sandbox) if sandbox.status != "destroyed" => {}
+            other => {
+                return Err(DeploymentTokenServiceError::SandboxNotIssuable {
+                    sandbox_id: scope.sandbox_id,
+                    sandbox_public_id: scope.sandbox_public_id.clone(),
+                    status: other.map(|sandbox| sandbox.status),
+                });
+            }
+        }
+        let model = model.insert(&txn).await?;
+        txn.commit().await?;
+        Ok((model.id, token))
+    }
+
     /// Generate a deployment token with prefix "dt_" (deployment token)
     fn generate_token(&self) -> String {
         const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
@@ -992,6 +1114,38 @@ impl DeploymentTokenService {
     /// Hash a token using SHA256
     pub(crate) fn hash_token(&self, token: &str) -> String {
         temps_core::crypto::sha256_hex(token)
+    }
+}
+
+/// The name a workspace sandbox's token is listed under in its project.
+pub fn sandbox_token_name(sandbox_public_id: &str) -> String {
+    format!("Workspace {sandbox_public_id}")
+}
+
+#[async_trait::async_trait]
+impl temps_core::SandboxApiTokenIssuer for DeploymentTokenService {
+    async fn issue_for_sandbox(
+        &self,
+        scope: &temps_core::SandboxApiTokenScope,
+    ) -> Result<temps_core::IssuedSandboxApiToken, temps_core::SandboxApiTokenError> {
+        match self.create_sandbox_token(scope).await {
+            Ok((token_id, token)) => Ok(temps_core::IssuedSandboxApiToken { token_id, token }),
+            Err(
+                error @ (DeploymentTokenServiceError::ProjectNotFound { .. }
+                | DeploymentTokenServiceError::EnvironmentNotInProject { .. }
+                | DeploymentTokenServiceError::EmptyPermissions { .. }
+                | DeploymentTokenServiceError::SandboxNotIssuable { .. }),
+            ) => Err(temps_core::SandboxApiTokenError::InvalidScope {
+                sandbox_public_id: scope.sandbox_public_id.clone(),
+                project_id: scope.project_id,
+                environment_id: scope.environment_id,
+                reason: error.to_string(),
+            }),
+            Err(error) => Err(temps_core::SandboxApiTokenError::Failed {
+                sandbox_public_id: scope.sandbox_public_id.clone(),
+                reason: error.to_string(),
+            }),
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 //! Runtime state is shared by every hostname for a replica and retained on reload.
 use crate::BackendEntry;
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -47,6 +47,21 @@ struct CountedFailure {
     was_probe: bool,
 }
 
+/// What a failed connection says about the replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectFailureKind {
+    /// The replica's host answered and refused: the process is not
+    /// listening (starting, restarting). Cheap to find out, and often
+    /// over in a moment, so it takes
+    /// [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a row.
+    Refused,
+    /// Nothing answered: the connect timed out, there is no route, or a
+    /// connection's data went unacknowledged until the kernel gave up. The
+    /// host is down or cut off, and every further request would wait the
+    /// whole timeout to learn it again, so the first one ejects.
+    Unreachable,
+}
+
 /// What a recorded connect failure did to the replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectFailureOutcome {
@@ -75,6 +90,10 @@ pub struct ReplicaState {
     /// [`now_ms`] until which the replica is out of rotation; 0 when it is
     /// in rotation.
     ejected_until_ms: AtomicU64,
+    /// The node the replica runs on has stopped sending heartbeats
+    /// ([`temps_core::node_liveness`]). Set by each route reload, which the
+    /// node liveness watch triggers when a node goes silent or comes back.
+    node_unreachable: AtomicBool,
 }
 
 impl ReplicaState {
@@ -87,6 +106,23 @@ impl ReplicaState {
     fn out_of_rotation_at(&self, now: impl FnOnce() -> u64) -> bool {
         let until = self.ejected_until_ms.load(Ordering::Relaxed);
         until != 0 && until > now()
+    }
+
+    /// Whether the node the replica runs on has gone silent. Requests skip
+    /// such a replica while any other is available, without paying a connect
+    /// timeout to find out.
+    pub fn node_unreachable(&self) -> bool {
+        self.node_unreachable.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_node_unreachable(&self, unreachable: bool) {
+        self.node_unreachable.store(unreachable, Ordering::Relaxed);
+    }
+
+    /// Whether selection passes the replica over while another is
+    /// available: its node is silent, or the request path ejected it.
+    fn passed_over_at(&self, now: impl FnOnce() -> u64) -> bool {
+        self.node_unreachable() || self.out_of_rotation_at(now)
     }
 
     /// Called for the replica a request was given: when its ejection has
@@ -131,17 +167,23 @@ impl ReplicaState {
         self.connect.fetch_or(PROBE_BIT, Ordering::SeqCst);
     }
 
-    /// A new connection to the replica could not be made (refused, timed
-    /// out or no route). After [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a
-    /// row, or when the probe after an ejection fails, the replica leaves
-    /// rotation for a backoff that doubles each time.
-    pub fn record_connect_failure(&self) -> ConnectFailureOutcome {
-        self.record_connect_failure_at(now_ms())
+    /// A connection to the replica could not be made, or died unanswered.
+    /// A refused connect takes [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a
+    /// row, an unreachable replica one; the failed probe after an ejection
+    /// always ejects again. The replica then leaves rotation for a backoff
+    /// that doubles each time.
+    pub fn record_connect_failure(&self, kind: ConnectFailureKind) -> ConnectFailureOutcome {
+        self.record_failure_at(now_ms(), kind)
     }
 
+    #[cfg(test)]
     fn record_connect_failure_at(&self, now: u64) -> ConnectFailureOutcome {
+        self.record_failure_at(now, ConnectFailureKind::Refused)
+    }
+
+    fn record_failure_at(&self, now: u64, kind: ConnectFailureKind) -> ConnectFailureOutcome {
         let counted = self.count_connect_failure();
-        self.decide_after_failure(counted, now)
+        self.decide_after_failure(counted, kind, now)
     }
 
     /// Count a failed connect and take the probe flag, in one step.
@@ -170,12 +212,19 @@ impl ReplicaState {
     /// re-read: either the success saw the ejection and cleared it, or this
     /// sees the generation it advanced and withdraws the ejection (both
     /// sides are `SeqCst`, so at least one of them sees the other).
-    fn decide_after_failure(&self, counted: CountedFailure, now: u64) -> ConnectFailureOutcome {
+    fn decide_after_failure(
+        &self,
+        counted: CountedFailure,
+        kind: ConnectFailureKind,
+        now: u64,
+    ) -> ConnectFailureOutcome {
         let until = self.ejected_until_ms.load(Ordering::SeqCst);
         let ejected_now = until != 0 && until > now;
-        if !counted.was_probe
-            && (counted.failures < u64::from(OUTLIER_CONSECUTIVE_CONNECT_FAILURES) || ejected_now)
-        {
+        let threshold = match kind {
+            ConnectFailureKind::Refused => u64::from(OUTLIER_CONSECUTIVE_CONNECT_FAILURES),
+            ConnectFailureKind::Unreachable => 1,
+        };
+        if !counted.was_probe && (counted.failures < threshold || ejected_now) {
             return ConnectFailureOutcome::Counted;
         }
         let previous = self.ejections.fetch_add(1, Ordering::Relaxed);
@@ -316,7 +365,7 @@ fn another_in_rotation(backends: &[BackendEntry], index: usize, avoid: &[String]
     backends
         .iter()
         .enumerate()
-        .any(|(i, b)| i != index && !avoid.contains(&b.address) && !b.state.out_of_rotation())
+        .any(|(i, b)| i != index && !avoid.contains(&b.address) && !b.state.passed_over_at(now_ms))
 }
 
 fn reserve_candidate(backend: &BackendEntry, had_capacity: bool) -> Option<InFlightGuard> {
@@ -365,11 +414,12 @@ fn select_candidate_after_snapshot(
     }
     let has_untried = backends.iter().any(|b| !avoid.contains(&b.address));
     let tried_or_untried = |b: &BackendEntry| !has_untried || !avoid.contains(&b.address);
-    // Replicas the request path took out of rotation are skipped while any
-    // other candidate is in it; a route whose every replica is out still
-    // tries them, so ejection can never make it unreachable on its own.
+    // Replicas the request path took out of rotation, and replicas on a
+    // node that stopped sending heartbeats, are skipped while any other
+    // candidate is in rotation; a route whose every replica is out still
+    // tries them, so neither can make it unreachable on its own.
     let now = std::cell::OnceCell::new();
-    let out = |b: &BackendEntry| b.state.out_of_rotation_at(|| *now.get_or_init(now_ms));
+    let out = |b: &BackendEntry| b.state.passed_over_at(|| *now.get_or_init(now_ms));
     let has_in_rotation = backends.iter().any(|b| tried_or_untried(b) && !out(b));
     let untried = |b: &BackendEntry| tried_or_untried(b) && (!has_in_rotation || !out(b));
     let has_healthy = backends
@@ -555,9 +605,11 @@ mod tests {
             || {
                 attempts += 1;
                 if attempts < 4 {
-                    reqwest::Client::builder().user_agent("\n").build()
+                    temps_core::http_client::client_builder()
+                        .user_agent("\n")
+                        .build()
                 } else {
-                    reqwest::Client::builder().build()
+                    temps_core::http_client::client_builder().build()
                 }
             },
             temps_core::retry::RetryConfig::new(2)
@@ -624,7 +676,12 @@ mod tests {
             config,
         };
         probe
-            .check(&reqwest::Client::builder().no_proxy().build().unwrap())
+            .check(
+                &temps_core::http_client::client_builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+            )
             .await;
         assert_eq!(probe.state.health.load(Ordering::Relaxed), 2);
         server.abort();
@@ -722,6 +779,83 @@ mod tests {
         for cursor in 0..6 {
             let (index, _guard) = reserve(&backends, cursor).unwrap();
             assert_eq!(index, 1, "cursor {cursor} chose the ejected replica");
+        }
+    }
+
+    /// The reported failure: a node died, and every request rotated onto
+    /// its replica waited out the connect timeout. A replica that does not
+    /// answer at all leaves rotation on the first such request.
+    #[test]
+    fn an_unreachable_replica_leaves_rotation_on_the_first_failure() {
+        let backends = vec![entry(0), entry(0)];
+        let now = now_ms();
+        assert_eq!(
+            backends[0]
+                .state
+                .record_failure_at(now, ConnectFailureKind::Unreachable),
+            ConnectFailureOutcome::Ejected(OUTLIER_BASE_EJECTION)
+        );
+        for cursor in 0..6 {
+            let (index, _guard) = reserve(&backends, cursor).unwrap();
+            assert_eq!(index, 1, "cursor {cursor} chose the unreachable replica");
+        }
+        // Its ejection runs out: one probe, which fails again and doubles it.
+        let later = now + u64::try_from(OUTLIER_BASE_EJECTION.as_millis()).unwrap() + 1;
+        assert!(backends[0].state.claim_probe_if_due(|| later));
+        assert_eq!(
+            backends[0]
+                .state
+                .record_failure_at(later, ConnectFailureKind::Unreachable),
+            ConnectFailureOutcome::Ejected(OUTLIER_BASE_EJECTION * 2)
+        );
+        // A connection made again puts it straight back.
+        backends[0].state.record_connect_success();
+        assert!(!backends[0].state.out_of_rotation());
+    }
+
+    /// A replica at its own address, with no capacity limit or probe.
+    fn replica(port: u16) -> BackendEntry {
+        BackendEntry {
+            address: format!("10.0.0.1:{port}"),
+            capacity: None,
+            check_health: false,
+            ..entry(0)
+        }
+    }
+
+    #[test]
+    fn a_replica_on_a_silent_node_gets_no_requests_while_another_can_serve() {
+        let backends = vec![replica(8001), replica(8002), replica(8003)];
+        backends[1].state.set_node_unreachable(true);
+        for cursor in 0..12 {
+            let (index, _guard) = reserve(&backends, cursor).unwrap();
+            assert_ne!(
+                index, 1,
+                "cursor {cursor} chose the replica on the silent node"
+            );
+        }
+        // Its node is back: it is in rotation again on the next request.
+        backends[1].state.set_node_unreachable(false);
+        assert!((0..6).any(|cursor| reserve(&backends, cursor).unwrap().0 == 1));
+    }
+
+    #[test]
+    fn a_route_whose_every_replica_is_on_silent_nodes_still_tries_them() {
+        let backends = vec![replica(8001), replica(8002)];
+        backends[0].state.set_node_unreachable(true);
+        backends[1].state.set_node_unreachable(true);
+        let (index, _guard) = reserve(&backends, 0).expect("fails open");
+        assert!(index < 2);
+    }
+
+    #[test]
+    fn a_retry_avoids_the_replica_it_tried_and_the_silent_node() {
+        let backends = vec![replica(8001), replica(8002), replica(8003)];
+        backends[2].state.set_node_unreachable(true);
+        let tried = [backends[0].address.clone()];
+        for cursor in 0..6 {
+            let (index, _guard) = reserve_avoiding(&backends, cursor, &tried).unwrap();
+            assert_eq!(index, 1, "cursor {cursor}");
         }
     }
 
@@ -827,7 +961,7 @@ mod tests {
         let third = state.count_connect_failure();
         state.record_connect_success();
         assert_eq!(
-            state.decide_after_failure(third, now),
+            state.decide_after_failure(third, ConnectFailureKind::Refused, now),
             ConnectFailureOutcome::Counted
         );
         assert!(!state.out_of_rotation());
@@ -859,7 +993,7 @@ mod tests {
         // Another request (every replica ejected) connected meanwhile.
         state.record_connect_success();
         assert_eq!(
-            state.decide_after_failure(probe, now),
+            state.decide_after_failure(probe, ConnectFailureKind::Refused, now),
             ConnectFailureOutcome::Counted
         );
         assert!(!state.out_of_rotation());

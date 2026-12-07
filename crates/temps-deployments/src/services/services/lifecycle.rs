@@ -10,7 +10,7 @@ use crate::jobs::mark_deployment_complete::{
 use futures::StreamExt;
 
 /// Deployment states a pause applies to: the deployment is live and serving.
-const PAUSABLE_DEPLOYMENT_STATES: &[&str] = &["deployed", "completed"];
+pub(super) const PAUSABLE_DEPLOYMENT_STATES: &[&str] = &["deployed", "completed"];
 
 /// Deployment states a resume applies to: only one paused by `pause_deployment`.
 const RESUMABLE_DEPLOYMENT_STATES: &[&str] = &["paused"];
@@ -611,6 +611,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await
@@ -704,6 +705,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await

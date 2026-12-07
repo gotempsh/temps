@@ -13,13 +13,19 @@ import type {
 } from '@/api/client'
 import { getSandboxPlacementQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
-import { SandboxNodesCard } from './SandboxNodesCard'
+import {
+  SandboxNodesCard,
+  UnrequestedSandboxesFailWarning,
+} from './SandboxNodesCard'
 import { SandboxNodeBadge, SandboxNodeValue } from './SandboxNode'
 import {
   allowedNodeIdsFromForm,
+  automaticPlacementPreview,
   placementExcludesControlPlane,
   placementFormDirty,
   placementFormValues,
+  sandboxCountLabel,
+  sandboxRunningLabel,
 } from './sandbox-placement'
 
 const controlPlane: PlacementNode = {
@@ -30,7 +36,11 @@ const controlPlane: PlacementNode = {
   allowed: true,
   eligible: true,
   reason: null,
+  running_sandboxes: 1,
+  stopped_sandboxes: 0,
+  hosted_sandboxes: 1,
   live_sandboxes: 1,
+  takes_unrequested_sandboxes: true,
 }
 const worker: PlacementNode = {
   id: 3,
@@ -40,8 +50,13 @@ const worker: PlacementNode = {
   allowed: true,
   eligible: true,
   reason: null,
+  running_sandboxes: 0,
+  stopped_sandboxes: 0,
+  hosted_sandboxes: 0,
   live_sandboxes: 0,
+  takes_unrequested_sandboxes: true,
 }
+const AVAILABLE = { available: true, reason: null }
 
 function renderCard(
   placement: SandboxPlacementResponse | undefined,
@@ -73,7 +88,11 @@ function renderCard(
 describe('SandboxNodesCard', () => {
   test('is read-only for non-admins and says why', () => {
     const html = renderCard(
-      { allowed_node_ids: null, nodes: [controlPlane, worker] },
+      {
+        allowed_node_ids: null,
+        nodes: [controlPlane, worker],
+        automatic_placement: AVAILABLE,
+      },
       'user'
     )
     expect(html).toContain(
@@ -85,14 +104,22 @@ describe('SandboxNodesCard', () => {
   })
 
   test('onboards a single-node install towards adding a worker', () => {
-    const html = renderCard({ allowed_node_ids: null, nodes: [controlPlane] })
+    const html = renderCard({
+      allowed_node_ids: null,
+      nodes: [controlPlane],
+      automatic_placement: AVAILABLE,
+    })
     expect(html).toContain('Only the control plane is available.')
     expect(html).toContain('temps join')
     expect(html).toContain('href="/settings/nodes"')
   })
 
   test('warns what changes when the control plane is left out', () => {
-    const html = renderCard({ allowed_node_ids: [3], nodes: [controlPlane, worker] })
+    const html = renderCard({
+      allowed_node_ids: [3],
+      nodes: [controlPlane, worker],
+      automatic_placement: AVAILABLE,
+    })
     expect(html).toContain('The control plane will not take new sandboxes')
     expect(html).toContain('Fleet')
     expect(html).toContain('snapshots')
@@ -100,7 +127,11 @@ describe('SandboxNodesCard', () => {
   })
 
   test('no control-plane warning while every node is allowed', () => {
-    const html = renderCard({ allowed_node_ids: null, nodes: [controlPlane, worker] })
+    const html = renderCard({
+      allowed_node_ids: null,
+      nodes: [controlPlane, worker],
+      automatic_placement: AVAILABLE,
+    })
     expect(html).not.toContain('The control plane will not take new sandboxes')
   })
 
@@ -108,6 +139,7 @@ describe('SandboxNodesCard', () => {
     const html = renderCard({
       allowed_node_ids: null,
       nodes: [controlPlane, { ...worker, dedicated: true }],
+      automatic_placement: AVAILABLE,
     })
     expect(html).toContain('Dedicated')
     expect(html).toContain('Only takes sandboxes that request it')
@@ -118,6 +150,7 @@ describe('SandboxNodesCard', () => {
     const html = renderCard({
       allowed_node_ids: null,
       nodes: [controlPlane, worker],
+      automatic_placement: AVAILABLE,
     })
     expect(html).not.toContain('Only takes sandboxes that request it')
     expect(html).not.toContain('>Dedicated<')
@@ -130,8 +163,90 @@ describe('SandboxNodesCard', () => {
         controlPlane,
         { ...worker, eligible: false, reason: 'node address is plain http' },
       ],
+      automatic_placement: AVAILABLE,
     })
-    expect(html).toContain('Not taking new sandboxes: node address is plain http')
+    expect(html).toContain(
+      'Not taking new sandboxes: node address is plain http'
+    )
+  })
+
+  test('counts running and stopped sandboxes apart', () => {
+    const html = renderCard({
+      allowed_node_ids: null,
+      nodes: [
+        controlPlane,
+        {
+          ...worker,
+          running_sandboxes: 2,
+          stopped_sandboxes: 13,
+          hosted_sandboxes: 15,
+          live_sandboxes: 15,
+        },
+      ],
+      automatic_placement: AVAILABLE,
+    })
+    expect(html).toContain('2 running · 13 stopped')
+    expect(html).not.toContain('15 sandboxes')
+  })
+
+  test('puts a long count under the node name on narrow screens', () => {
+    const html = renderCard({
+      allowed_node_ids: null,
+      nodes: [
+        {
+          ...worker,
+          running_sandboxes: 2,
+          stopped_sandboxes: 13,
+          hosted_sandboxes: 16,
+          live_sandboxes: 16,
+        },
+      ],
+      automatic_placement: AVAILABLE,
+    })
+    expect(html).toContain('2 running · 13 stopped · 1 starting')
+    const row = html.match(/data-testid="sandbox-node-row" class="([^"]*)"/)
+    expect(row?.[1].split(' ')).toEqual(
+      expect.arrayContaining(['flex-col', 'sm:flex-row'])
+    )
+    const count = html.match(/data-testid="sandbox-node-count" class="([^"]*)"/)
+    // Never refuses to shrink at phone width.
+    expect(count?.[1].split(' ')).not.toContain('shrink-0')
+    expect(count?.[1].split(' ')).toContain('sm:shrink-0')
+  })
+
+  test('warns that creates without a node fail when only a dedicated worker is allowed', () => {
+    const dedicated = {
+      ...worker,
+      dedicated: true,
+      takes_unrequested_sandboxes: false,
+    }
+    const html = renderCard({
+      allowed_node_ids: [3],
+      nodes: [controlPlane, dedicated],
+      automatic_placement: {
+        available: false,
+        reason: 'new sandboxes created without a node will fail: dedicated',
+      },
+    })
+    expect(html).toContain('New sandboxes created without a node will fail')
+    expect(html).toContain('The allowed workers are dedicated')
+    // The misleading "will go to the allowed worker" text is not shown.
+    expect(html).not.toContain('will go to the allowed worker')
+  })
+
+  test('shows the server reason for the saved list when the preview fails too', () => {
+    const reason =
+      'worker-1 is offline, and the control plane runs no workloads'
+    const html = renderCard({
+      allowed_node_ids: [3],
+      nodes: [
+        controlPlane,
+        { ...worker, status: 'offline', takes_unrequested_sandboxes: false },
+      ],
+      automatic_placement: { available: false, reason },
+    })
+    expect(html).toContain('New sandboxes created without a node will fail')
+    expect(html).toContain(reason)
   })
 
   test('loads with skeleton rows, not text', () => {
@@ -145,40 +260,216 @@ describe('sandbox placement form', () => {
   const data: SandboxPlacementResponse = {
     allowed_node_ids: [3, 0, 42],
     nodes: [controlPlane, worker],
+    automatic_placement: AVAILABLE,
   }
 
   test('drops ids of removed nodes and sorts the selection', () => {
-    expect(placementFormValues(data)).toEqual({ allowAll: false, selected: [0, 3] })
+    expect(placementFormValues(data)).toEqual({
+      allowAll: false,
+      selected: [0, 3],
+    })
     expect(
-      placementFormValues({ allowed_node_ids: null, nodes: [controlPlane, worker] })
+      placementFormValues({
+        allowed_node_ids: null,
+        nodes: [controlPlane, worker],
+        automatic_placement: AVAILABLE,
+      })
     ).toEqual({ allowAll: true, selected: [0, 3] })
   })
 
   test('always sends allowed_node_ids explicitly', () => {
     expect(allowedNodeIdsFromForm({ allowAll: true, selected: [3] })).toBeNull()
-    expect(allowedNodeIdsFromForm({ allowAll: false, selected: [3, 0] })).toEqual([0, 3])
-    expect(allowedNodeIdsFromForm({ allowAll: false, selected: [] })).toEqual([])
+    expect(
+      allowedNodeIdsFromForm({ allowAll: false, selected: [3, 0] })
+    ).toEqual([0, 3])
+    expect(allowedNodeIdsFromForm({ allowAll: false, selected: [] })).toEqual(
+      []
+    )
   })
 
   test('dirty compares sets, not order', () => {
-    const saved = { allowed_node_ids: [3, 0], nodes: [controlPlane, worker] }
-    expect(placementFormDirty(saved, { allowAll: false, selected: [0, 3] })).toBe(false)
-    expect(placementFormDirty(saved, { allowAll: false, selected: [3] })).toBe(true)
-    expect(placementFormDirty(saved, { allowAll: true, selected: [0, 3] })).toBe(true)
+    const saved = {
+      allowed_node_ids: [3, 0],
+      nodes: [controlPlane, worker],
+      automatic_placement: AVAILABLE,
+    }
+    expect(
+      placementFormDirty(saved, { allowAll: false, selected: [0, 3] })
+    ).toBe(false)
+    expect(placementFormDirty(saved, { allowAll: false, selected: [3] })).toBe(
+      true
+    )
+    expect(
+      placementFormDirty(saved, { allowAll: true, selected: [0, 3] })
+    ).toBe(true)
     expect(
       placementFormDirty(
-        { allowed_node_ids: null, nodes: [controlPlane] },
+        {
+          allowed_node_ids: null,
+          nodes: [controlPlane],
+          automatic_placement: AVAILABLE,
+        },
         { allowAll: true, selected: [] }
       )
     ).toBe(false)
   })
 
   test('flags a selection without the control plane', () => {
-    expect(placementExcludesControlPlane({ allowAll: false, selected: [3] })).toBe(true)
-    expect(placementExcludesControlPlane({ allowAll: false, selected: [0, 3] })).toBe(false)
-    expect(placementExcludesControlPlane({ allowAll: true, selected: [3] })).toBe(false)
+    expect(
+      placementExcludesControlPlane({ allowAll: false, selected: [3] })
+    ).toBe(true)
+    expect(
+      placementExcludesControlPlane({ allowAll: false, selected: [0, 3] })
+    ).toBe(false)
+    expect(
+      placementExcludesControlPlane({ allowAll: true, selected: [3] })
+    ).toBe(false)
     // Nothing selected has its own "nobody can create sandboxes" message.
-    expect(placementExcludesControlPlane({ allowAll: false, selected: [] })).toBe(false)
+    expect(
+      placementExcludesControlPlane({ allowAll: false, selected: [] })
+    ).toBe(false)
+  })
+})
+
+describe('automatic placement preview', () => {
+  const dedicated = {
+    ...worker,
+    dedicated: true,
+    takes_unrequested_sandboxes: false,
+  }
+
+  test('only a dedicated worker allowed leaves creates without a node nowhere', () => {
+    expect(
+      automaticPlacementPreview([controlPlane, dedicated], {
+        allowAll: false,
+        selected: [3],
+      })
+    ).toEqual({ available: false, cause: 'dedicated' })
+  })
+
+  test('a server that does not report the capability gets no warning', () => {
+    // An older server's response has no takes_unrequested_sandboxes.
+    const { takes_unrequested_sandboxes: _, ...olderControlPlane } =
+      controlPlane
+    const { takes_unrequested_sandboxes: __, ...olderWorker } = worker
+    expect(
+      automaticPlacementPreview([olderControlPlane, olderWorker], {
+        allowAll: true,
+        selected: [],
+      })
+    ).toEqual({ available: true })
+    expect(
+      automaticPlacementPreview([olderControlPlane, olderWorker], {
+        allowAll: false,
+        selected: [3],
+      })
+    ).toEqual({ available: true })
+  })
+
+  test('the control plane or an ordinary worker takes them', () => {
+    const nodes = [controlPlane, dedicated, { ...worker, id: 4 }]
+    expect(
+      automaticPlacementPreview(nodes, { allowAll: false, selected: [0, 3] })
+    ).toEqual({ available: true })
+    expect(
+      automaticPlacementPreview(nodes, { allowAll: false, selected: [3, 4] })
+    ).toEqual({ available: true })
+    expect(
+      automaticPlacementPreview(nodes, { allowAll: true, selected: [] })
+    ).toEqual({
+      available: true,
+    })
+  })
+
+  test('an empty selection has its own message', () => {
+    expect(
+      automaticPlacementPreview([controlPlane], {
+        allowAll: false,
+        selected: [],
+      })
+    ).toEqual({ available: true })
+  })
+
+  test('an allowed worker that is offline is not dedicated, but still takes nothing', () => {
+    expect(
+      automaticPlacementPreview(
+        [controlPlane, { ...worker, takes_unrequested_sandboxes: false }],
+        { allowAll: false, selected: [3] }
+      )
+    ).toEqual({ available: false, cause: 'unavailable' })
+  })
+
+  test('a dedicated worker with an offline ordinary worker is not "all dedicated"', () => {
+    const offline = { ...worker, id: 4, takes_unrequested_sandboxes: false }
+    expect(
+      automaticPlacementPreview([controlPlane, dedicated, offline], {
+        allowAll: false,
+        selected: [3, 4],
+      })
+    ).toEqual({ available: false, cause: 'mixed' })
+  })
+})
+
+describe('unrequested sandboxes warning', () => {
+  const render = (node: ReactElement) => renderToStaticMarkup(node)
+
+  test('mixed selections say naming the offline node fails too', () => {
+    const html = render(<UnrequestedSandboxesFailWarning cause="mixed" />)
+    expect(html).toContain('Name a dedicated worker')
+    expect(html).not.toContain('The allowed workers are dedicated')
+  })
+
+  test('the saved reason is shown even when the preview also fails', () => {
+    const reason = 'worker-2 is offline and the control plane runs no workloads'
+    const html = render(
+      <UnrequestedSandboxesFailWarning
+        cause="unavailable"
+        savedReason={reason}
+      />
+    )
+    expect(html).toContain(reason)
+    // The server's reason replaces the generic one, not the other way round.
+    expect(html).not.toContain('None of the allowed nodes can take')
+  })
+
+  test('the saved reason stands alone when the preview would succeed', () => {
+    const html = render(
+      <UnrequestedSandboxesFailWarning
+        cause={null}
+        savedReason="worker-2 is offline"
+      />
+    )
+    expect(html).toContain('worker-2 is offline')
+  })
+})
+
+describe('sandbox count label', () => {
+  test('names running and stopped sandboxes', () => {
+    const count = (running: number, stopped: number, hosted: number) =>
+      sandboxCountLabel({
+        running_sandboxes: running,
+        stopped_sandboxes: stopped,
+        hosted_sandboxes: hosted,
+      })
+    expect(count(2, 13, 15)).toBe('2 running · 13 stopped')
+    expect(count(0, 3, 3)).toBe('0 running · 3 stopped')
+    expect(count(1, 0, 1)).toBe('1 running')
+    expect(count(1, 0, 2)).toBe('1 running · 1 starting')
+    expect(count(0, 0, 0)).toBe('No sandboxes')
+  })
+
+  test('a total from an older server is shown as a total, never as running', () => {
+    // Such a response has only live_sandboxes, which counts stopped ones too.
+    const older = (live: number) =>
+      ({ live_sandboxes: live }) as unknown as PlacementNode
+    expect(sandboxCountLabel(older(15))).toBe('15 sandboxes')
+    expect(sandboxCountLabel(older(1))).toBe('1 sandbox')
+    expect(sandboxCountLabel(older(0))).toBe('No sandboxes')
+    expect(sandboxRunningLabel(older(15))).toBe('15 sandboxes')
+    expect(sandboxRunningLabel(older(15))).not.toContain('running')
+    expect(sandboxRunningLabel({ ...worker, running_sandboxes: 2 })).toBe(
+      '2 running'
+    )
   })
 })
 
@@ -199,7 +490,10 @@ describe('sandbox node display', () => {
 
   test('the list badge links to the node for admins only', () => {
     const admin = render(
-      <SandboxNodeBadge sandbox={{ node_id: 3, node_name: 'worker-1' }} canOpenNode />
+      <SandboxNodeBadge
+        sandbox={{ node_id: 3, node_name: 'worker-1' }}
+        canOpenNode
+      />
     )
     expect(admin).toContain('href="/settings/nodes/3"')
     expect(admin).toContain('worker-1')
@@ -224,7 +518,10 @@ describe('sandbox node display', () => {
     ).toBe('Control plane')
     expect(
       render(
-        <SandboxNodeValue sandbox={{ node_id: 3, node_name: 'worker-1' }} canOpenNode />
+        <SandboxNodeValue
+          sandbox={{ node_id: 3, node_name: 'worker-1' }}
+          canOpenNode
+        />
       )
     ).toContain('href="/settings/nodes/3"')
     expect(

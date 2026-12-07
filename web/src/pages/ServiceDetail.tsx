@@ -6,20 +6,32 @@ import {
   type MemberProgressInput,
 } from '@/lib/cluster-member-progress'
 import { linkedResourceCopy } from '@/lib/service-link-copy'
-import { describeClusterMember } from '@/lib/cluster-member-status'
+import {
+  clusterDownMembers,
+  canOfferPromote,
+  clusterHasNoWritablePrimary,
+  describeClusterMember,
+  memberRemovalBreaksQuorum,
+} from '@/lib/cluster-member-status'
+import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import type { ProblemDetails } from '@/api/client'
+import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
+import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
+  adminListNodesOptions,
   deleteServiceMutation,
   getClusterHealthOptions,
   getClusterHealthQueryKey,
   getProjectsOptions,
   getRestoredDatabasesQueryKey,
   getServiceOptions,
-  getServiceQueryKey,
+  getServiceClusterDnsQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
+  promoteClusterMemberMutation,
   listServiceProjectsOptions,
-  listServiceProjectsQueryKey,
   startServiceMutation,
   stopServiceMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -101,8 +113,10 @@ import { ServiceLogo } from '@/components/ui/service-logo'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
+import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
+import { clusterDnsNeedsRecheck } from '@/components/storage/cluster-dns-warning'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
-import { isServiceSettling } from '@/lib/service-readiness'
+import { serviceRefetchInterval } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
@@ -268,7 +282,7 @@ export function ServiceDetail() {
     }),
     enabled: !!id,
     refetchInterval: (query) =>
-      isServiceSettling(query.state.data?.service?.status) ? 2000 : false,
+      serviceRefetchInterval(query.state.data?.service),
   })
   const parameterRevealScope = `${id}:${location.key}:${service?.service.updated_at ?? 'loading'}`
 
@@ -288,6 +302,17 @@ export function ServiceDetail() {
   // health panel below, so it is fetched once.
   const isPostgresCluster =
     isPostgres && service?.service?.topology === 'cluster'
+  // Whether a member's node is lost decides how many data members its
+  // removal must leave, as on the server. Without access to the node list
+  // (it needs SettingsRead) the member's own `unreachable` mark stands in,
+  // so a refusal is expected and not reported as a page failure.
+  const { data: nodeList } = useQuery({
+    ...adminListNodesOptions(),
+    enabled: !!id && isPostgresCluster,
+    retry: false,
+    refetchInterval: 15000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE_REFUSAL },
+  })
   const clusterHealthQuery = useQuery({
     ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
     enabled: !!id && isPostgresCluster,
@@ -488,8 +513,17 @@ export function ServiceDetail() {
     } else if (prevStatus === 'starting' && currentStatus === 'failed') {
       toast.error(`${name} failed to initialize`)
     }
+    // Running again may mean a new container (Stop then Start recreates one
+    // without the cluster resolver), so its DNS warning is read again.
+    if (clusterDnsNeedsRecheck(prevStatus, currentStatus) && id) {
+      void queryClient.invalidateQueries({
+        queryKey: getServiceClusterDnsQueryKey({
+          path: { id: parseInt(id) },
+        }),
+      })
+    }
     prevStatusRef.current = currentStatus
-  }, [service?.service?.status, service?.service?.name])
+  }, [service?.service?.status, service?.service?.name, id, queryClient])
 
   const startService = useMutation({
     ...startServiceMutation(),
@@ -576,37 +610,21 @@ export function ServiceDetail() {
     },
   })
 
-  // Promote a replica to primary by triggering a pg_auto_failover
-  // failover. The backend runs `pg_autoctl perform promotion` inside
-  // the chosen container; the monitor demotes the current primary and
-  // the role reconciler refreshes role-aliased VIPs on its next tick.
+  // Switch the primary over to a replica. The server refuses unless the
+  // primary replicates synchronously and the replica has caught up, makes
+  // the old primary read-only, waits for the replica to flush its last
+  // write, then asks the failover monitor to promote; it answers with the
+  // switchover's status, which the cluster panel keeps showing.
   const promoteMember = useMutation({
-    mutationFn: async (options: { serviceId: number; memberId: number }) => {
-      const response = await fetch(
-        `/api/external-services/${options.serviceId}/members/${options.memberId}/promote`,
-        {
-          method: 'POST',
-          credentials: 'include',
-        }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to promote member')
-      }
-    },
-    onSuccess: () => {
-      toast.success('Promotion initiated', {
-        description:
-          'pg_auto_failover is demoting the current primary; the table will update as roles flip.',
-      })
+    ...promoteClusterMemberMutation(),
+    meta: { errorTitle: 'Failed to promote cluster member' },
+    onSuccess: (status) => {
+      toast.success('Switchover started', { description: status.detail })
       setMemberToPromote(null)
 
-      // Refetch immediately so the dialog closes onto fresh data,
-      // then poll a few more times because pg_auto_failover's FSM
-      // takes a beat to transition (wait_primary → primary) and the
-      // reconciler runs every 5s. After ~10s either the table reflects
-      // reality or the promotion failed silently and the existing 5s
-      // poll will catch the next steady state.
+      // Refetch immediately so the dialog closes onto fresh data, then a
+      // few more times while the monitor finishes the promotion and the
+      // role reconciler (5s tick) moves the role-aliased addresses.
       const ping = () => {
         refetch()
         queryClient.invalidateQueries({
@@ -617,9 +635,14 @@ export function ServiceDetail() {
       const delays = [1500, 3500, 6500, 10000]
       delays.forEach((ms) => setTimeout(ping, ms))
     },
-    onError: (error: Error) => {
-      toast.error('Failed to promote cluster member', {
-        description: error.message,
+    // A per-mutation onError replaces the app-wide default one, so announce
+    // the refusal here (a permission or network error records no switchover
+    // status). The cluster panel shows a recorded one too, with what state
+    // the primary was left in.
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
+      queryClient.invalidateQueries({
+        queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
     },
   })
@@ -668,8 +691,12 @@ export function ServiceDetail() {
     )
   }
 
+  const deletionPlan = serviceDeletionPlan(service?.service.status ?? '')
   const handleDelete = () => {
-    deleteService.mutate({ path: { id: parseInt(id!) } })
+    deleteService.mutate({
+      path: { id: parseInt(id!) },
+      ...(deletionPlan.unlink ? { query: { unlink: true } } : {}),
+    })
   }
 
   if (isLoading) {
@@ -734,12 +761,34 @@ export function ServiceDetail() {
     pending: { tone: 'running', label: 'Pending' },
     creating: { tone: 'running', label: 'Creating' },
     starting: { tone: 'running', label: 'Starting' },
+    restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
+    // Its node stopped sending heartbeats and was failed over.
+    unavailable: { tone: 'error', label: 'Node lost' },
   }
-  const verdict = SERVICE_STATUS_VERDICT[service.service.status] ?? {
-    tone: 'idle' as StatusTone,
-    label: service.service.status,
-  }
+  // A running cluster with a member whose container is not running is not
+  // "Running": that is how a cluster without its monitor looked healthy.
+  const downMembers =
+    service.service.topology === 'cluster'
+      ? clusterDownMembers(
+          service.service.status,
+          service.service.members ?? []
+        )
+      : undefined
+  // A running cluster with no member that can take a write is an outage
+  // for every linked app, whatever its own status says (F-ui-4).
+  const noWritablePrimary =
+    service.service.topology === 'cluster' &&
+    service.service.status === 'running' &&
+    clusterHasNoWritablePrimary(clusterHealth, service.service.members ?? [])
+  const verdict = noWritablePrimary
+    ? { tone: 'error' as StatusTone, label: 'No writable primary' }
+    : downMembers
+      ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+      : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+          tone: 'idle' as StatusTone,
+          label: service.service.status,
+        })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -799,16 +848,11 @@ export function ServiceDetail() {
         actions={
           <>
             <RefreshButton
-              queryKeys={[
-                getServiceQueryKey({ path: { id: service.service.id } }),
-                listServiceProjectsQueryKey({
-                  path: { id: service.service.id },
-                }),
-                ['pg-upgrades', id],
-                externalServiceBackupsQueryKey(service.service.id),
-                // The header badge and the health strip.
-                ['service-health', service.service.id],
-              ]}
+              queryKeys={serviceRefreshQueryKeys(
+                service.service.id,
+                id,
+                externalServiceBackupsQueryKey(service.service.id)
+              )}
             />
             {/*
               Linked projects: collapsed into a header chip so the body of the
@@ -1097,6 +1141,13 @@ export function ServiceDetail() {
             />
 
             {/*
+              A container that cannot resolve overlay addresses, so its
+              backups cannot reach an object store on another node.
+              Renders nothing otherwise.
+            */}
+            <ServiceClusterDnsWarning serviceId={service.service.id} />
+
+            {/*
               Health is the highest-signal block on this page, so it sits
               directly under the header.
             */}
@@ -1137,6 +1188,29 @@ export function ServiceDetail() {
                 onMonitoringChange={() => refetch()}
                 cluster={service.service.topology === 'cluster'}
               />
+            )}
+
+            {service.service.status === 'unavailable' && (
+              <Callout
+                tone="error"
+                title="The node this service runs on is lost"
+              >
+                {service.service.error_message ??
+                  `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
+                Deploys of linked projects fail until it is back. If it is gone
+                for good, restore a backup onto another node, delete this
+                service (deleting it also unlinks it from its projects), then
+                link the projects to the restored service.
+              </Callout>
+            )}
+
+            {downMembers && (
+              <Callout tone="warning" title="Cluster member not running">
+                {downMembers.join(', ')}{' '}
+                {downMembers.length === 1 ? 'is' : 'are'} down. Temps is
+                starting {downMembers.length === 1 ? 'it' : 'them'} again; the
+                health history shows each attempt.
+              </Callout>
             )}
 
             {/* Cluster Creation Progress */}
@@ -1237,13 +1311,15 @@ export function ServiceDetail() {
                         // The backend rejects removal of monitor + current
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
-                        // 400. Quorum check uses the wire-side member list:
-                        // 2 data members minimum to keep HA.
-                        const dataMembers = (
-                          service.service.members ?? []
-                        ).filter((m) => m.role !== 'monitor')
-                        const wouldBreakQuorum =
-                          member.role !== 'monitor' && dataMembers.length <= 2
+                        // 400. A member whose node is lost protects nothing,
+                        // so once the monitor confirms another member as
+                        // the primary, it only needs one data member left.
+                        const wouldBreakQuorum = memberRemovalBreaksQuorum(
+                          member,
+                          service.service.members ?? [],
+                          nodeList?.nodes,
+                          clusterHealth
+                        )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
@@ -1251,7 +1327,6 @@ export function ServiceDetail() {
                           member,
                           clusterHealth
                         )
-                        const isLivePrimary = presentation.isPrimary
                         // Remove: only a member a current answer says is
                         // not the primary; an unknown role keeps it.
                         const removable =
@@ -1260,14 +1335,13 @@ export function ServiceDetail() {
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
                         // Promote: a running data member the monitor
-                        // confirms is registered, and not already the
-                        // primary. Backend re-validates.
-                        const promotable =
-                          member.role !== 'monitor' &&
-                          !isLivePrimary &&
-                          presentation.registered === true &&
-                          member.status === 'running' &&
-                          service.service.status === 'running'
+                        // confirms is registered and not the primary.
+                        // Backend re-validates.
+                        const promotable = canOfferPromote(
+                          member,
+                          presentation,
+                          service.service.status
+                        )
                         return (
                           <div
                             key={member.id}
@@ -2012,7 +2086,7 @@ export function ServiceDetail() {
         resourceType="service"
         resourceName={service.service.name}
         requireTypedName
-        consequences="All data associated with this service will be permanently removed."
+        consequences={deletionPlan.consequences}
         isPending={deleteService.isPending}
         onConfirm={handleDelete}
       />
@@ -2054,15 +2128,15 @@ export function ServiceDetail() {
           <DialogHeader>
             <DialogTitle>Promote to primary</DialogTitle>
             <DialogDescription>
-              Trigger a pg_auto_failover failover so{' '}
+              Make{' '}
               <span className="font-mono text-foreground">
                 {memberToPromote?.container_name}
               </span>{' '}
-              becomes the new primary. The current primary will be demoted to a
-              replica. Brief write unavailability is expected during the
-              transition (typically a few seconds). The role reconciler
-              refreshes the role-aliased VIP DNS records on its next tick (≤30s)
-              so app connections that use the FQDN follow without restart.
+              the primary without losing a committed write. The current primary
+              becomes read-only and its sessions end, so writes fail for a few
+              seconds until this member takes over; applications should
+              reconnect and retry. Refused while the primary does not replicate
+              synchronously or this member has not caught up.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2077,8 +2151,10 @@ export function ServiceDetail() {
               onClick={() =>
                 memberToPromote &&
                 promoteMember.mutate({
-                  serviceId: parseInt(id!),
-                  memberId: memberToPromote.id,
+                  path: {
+                    id: parseInt(id!),
+                    member_id: memberToPromote.id,
+                  },
                 })
               }
               busy={promoteMember.isPending}

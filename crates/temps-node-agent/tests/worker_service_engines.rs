@@ -60,6 +60,7 @@ fn agent_state(docker: Docker) -> Arc<AgentState> {
         .expect("build an unused remote deployer"),
     );
     Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer: remote.clone(),
         service_runtime: Arc::new(temps_providers::node_runtime::ProvidersNodeRuntime),
         plugin_builder: Arc::new(NoPluginBuilds),
@@ -442,6 +443,7 @@ async fn every_engine_on_a_worker_is_created_probed_provisioned_and_controlled_b
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -551,17 +553,25 @@ async fn every_engine_on_a_worker_is_created_probed_provisioned_and_controlled_b
 
         // 7. Stop, start and remove through the agent.
         let (status, body) = envelope(
-            stop_service(State(agent.clone()), Path(container.clone()))
-                .await
-                .into_response(),
+            stop_service(
+                State(agent.clone()),
+                Path(container.clone()),
+                Query(Default::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200, "{}: stop: {body}", engine.label);
         assert!(!is_running(&docker, &container).await, "{}", engine.label);
         let (status, body) = envelope(
-            start_service(State(agent.clone()), Path(container.clone()))
-                .await
-                .into_response(),
+            start_service(
+                State(agent.clone()),
+                Path(container.clone()),
+                Query(Default::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200, "{}: start: {body}", engine.label);
@@ -904,6 +914,7 @@ impl WalgFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -2239,6 +2250,7 @@ async fn a_worker_s3_restore_in_place_leaves_exactly_the_backed_up_objects() {
                 network: params.network.clone(),
                 command: params.command.clone(),
                 resource_limits: None,
+                overlay: None,
             }),
         )
         .await
@@ -2623,6 +2635,7 @@ impl MongoFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await
@@ -3109,6 +3122,8 @@ async fn mongo_restore(
                 healthcheck_start_period_secs: None,
                 healthcheck_timeout_secs: None,
                 healthcheck_retries: None,
+                claim_token: None,
+                claim_heartbeat_at: None,
             };
             // The MongoDB restore reads no rows: a disconnected pool.
             let pool = Default::default();
@@ -3125,6 +3140,7 @@ async fn mongo_restore(
                     pool: &pool,
                     gate: &NoopRestoreGate,
                     restored_login: temps_providers::externalsvc::RestoredLogin::AsConfigured,
+                    container_network: None,
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -3588,6 +3604,7 @@ async fn a_worker_redis_is_backed_up_and_restored_by_the_control_plane_engine_th
                 network: params.network.clone(),
                 command: params.command.clone(),
                 resource_limits: None,
+                overlay: None,
             }),
         )
         .await
@@ -4702,6 +4719,7 @@ impl MariadbFixture {
                     network: params.network.clone(),
                     command: params.command.clone(),
                     resource_limits: None,
+                    overlay: None,
                 }),
             )
             .await

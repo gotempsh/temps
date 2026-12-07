@@ -212,6 +212,21 @@ impl TempsPlugin for SandboxPlugin {
             ) {
                 service.set_project_access(checker);
             }
+            if let Some(service) = context.get_service::<SandboxService>() {
+                match context.get_service::<dyn temps_core::SandboxApiTokenIssuer>() {
+                    Some(issuer) => service.set_api_tokens(issuer),
+                    None => warn!(
+                        "Sandbox plugin: no deployment token issuer registered; workspaces \
+                         attached to a project are created without TEMPS_API_TOKEN"
+                    ),
+                }
+            }
+            if let (Some(service), Some(audit)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::AuditLogger>(),
+            ) {
+                service.set_audit_logger(audit);
+            }
 
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose
@@ -411,6 +426,14 @@ impl TempsPlugin for SandboxPlugin {
             tokio::spawn(async move {
                 sweeper.run().await;
             });
+
+            // Destroy ephemeral sandboxes left stopped past the retention
+            // period; the sweeper above only stops them.
+            if let Some(service) = sandbox_service.clone() {
+                tokio::spawn(async move {
+                    service.run_stopped_sandbox_retention().await;
+                });
+            }
 
             // Keep the hosts an operator asked to keep prepared on the
             // current default image: re-pull after an upgrade changes it and

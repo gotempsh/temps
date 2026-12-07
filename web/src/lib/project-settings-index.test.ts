@@ -58,6 +58,17 @@ describe('settings indexes', () => {
     )
   })
 
+  test('stopped sandbox retention can be found by cleanup words and deep-linked', () => {
+    const entry = PLATFORM_SETTINGS_INDEX.find((entry) =>
+      entry.keywords.includes('retention')
+    )
+    expect(entry).toBeDefined()
+    expect(entry?.keywords).toContain('cleanup')
+    expect(entry && projectSettingUrl(entry)).toBe(
+      '/sandboxes/settings#setting-stopped-sandbox-retention'
+    )
+  })
+
   test('every anchor is rendered by some component', async () => {
     const sources = await componentSources()
     const missing = ALL_SETTINGS.filter(({ anchor, page }) => {

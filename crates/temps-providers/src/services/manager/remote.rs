@@ -37,6 +37,32 @@ fn select_remote_container_name(
     }
 }
 
+/// The container a standalone service on a worker runs as, without asking
+/// the worker: the name persisted at creation; else the canonical one, with
+/// the legacy name it may run as instead when the two differ. For naming
+/// what is left on a node that cannot be asked, where
+/// [`ExternalServiceManager::resolve_remote_container_name`] would need its
+/// agent to tell them apart.
+pub(super) fn expected_remote_container_name(
+    service_id: i32,
+    service_name: &str,
+    service_type: ServiceType,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> Result<(String, Option<String>), ExternalServiceError> {
+    if let Some(name) = parameters
+        .get("container_name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        return Ok((name.to_string(), None));
+    }
+    let selection =
+        EngineSelection::for_parameter_map(service_id, service_name, service_type, parameters)?;
+    let canonical = selection.container_name();
+    let legacy = (selection.instance_name != canonical).then_some(selection.instance_name);
+    Ok((canonical, legacy))
+}
+
 impl ExternalServiceManager {
     /// Look up a node by ID and return a `RemoteServiceClient` ready to call
     /// the agent's service endpoints.
@@ -553,6 +579,7 @@ impl ExternalServiceManager {
             network: Some(temps_core::NETWORK_NAME.to_string()),
             command,
             resource_limits,
+            overlay: None,
         })
     }
 
@@ -883,6 +910,19 @@ impl ExternalServiceManager {
         if let Some(warning) = scoped.warning(&s3_source.name, node_id) {
             warn!(service_id, node_id, "{warning}");
         }
+        // Rewrites `walg.env`, which `archive_command` reads in the
+        // database's container. A managed store on another host is written
+        // as its overlay name, which that container reaches; otherwise (no
+        // cluster DNS, no published DNS record, or an endpoint that is not
+        // the store's own listener) the configured endpoint is written, as
+        // before, and `container_s3_endpoint` has logged why.
+        let mut destination = scoped.destination;
+        let reach = self
+            .container_s3_endpoint(&s3_source, Some(node_id))
+            .await?;
+        if reach.is_overlay() {
+            destination.endpoint = reach.endpoint(s3_source.endpoint.as_deref());
+        }
         let service_config = self.get_service_config(service_id).await?;
         let result = self
             .get_remote_client(node_id)
@@ -891,7 +931,7 @@ impl ExternalServiceManager {
                 &crate::remote_service_client::PostgresWalgCredentialsRequest {
                     service_id,
                     service_config,
-                    destination: scoped.destination,
+                    destination,
                     bucket_path: s3_source.bucket_path.clone(),
                 },
             )

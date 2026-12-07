@@ -1160,9 +1160,204 @@ impl TempsConfig {
     }
 }
 
+/// A top-level key in `.temps.yaml` that no setting reads, so whatever it
+/// holds is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownConfigKey {
+    pub key: String,
+    /// The known key it most likely meant (`crons` → `cron`).
+    pub suggestion: Option<&'static str>,
+}
+
+impl std::fmt::Display for UnknownConfigKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.suggestion {
+            Some(suggestion) => write!(
+                f,
+                "unknown top-level key `{}` was ignored (did you mean `{suggestion}`?)",
+                self.key
+            ),
+            None => write!(f, "unknown top-level key `{}` was ignored", self.key),
+        }
+    }
+}
+
+/// Most unknown keys reported for one file: a pasted document of another
+/// format should not flood the deployment log.
+pub const MAX_UNKNOWN_CONFIG_KEYS: usize = 20;
+
+/// Keys longer than this are reported without a suggestion: no known key is
+/// close to them, and edit distance is quadratic in the length.
+const MAX_SUGGESTED_KEY_LEN: usize = 64;
+
+impl TempsConfig {
+    /// The top-level keys `.temps.yaml` accepts, as serde reads them.
+    pub fn known_top_level_keys() -> &'static [&'static str] {
+        let mut fields: &'static [&'static str] = &[];
+        // Deserialising from `FieldNames` fails by design once the struct
+        // has named its fields; only the names are wanted.
+        let _ = TempsConfig::deserialize(FieldNames(&mut fields));
+        fields
+    }
+
+    /// Top-level keys of `yaml` that no setting reads, in file order, at
+    /// most [`MAX_UNKNOWN_CONFIG_KEYS`]. A document that is not a mapping
+    /// has none (parsing it reports the problem).
+    pub fn unknown_top_level_keys(yaml: &str) -> Vec<UnknownConfigKey> {
+        let Ok(yaml_serde::Value::Mapping(mapping)) = yaml_serde::from_str(yaml) else {
+            return Vec::new();
+        };
+        let known = Self::known_top_level_keys();
+        mapping
+            .keys()
+            .filter_map(|key| match key {
+                yaml_serde::Value::String(key) => Some(key.as_str()),
+                _ => None,
+            })
+            .filter(|key| !known.contains(key))
+            .take(MAX_UNKNOWN_CONFIG_KEYS)
+            .map(|key| UnknownConfigKey {
+                key: key.to_string(),
+                suggestion: closest_key(key, known),
+            })
+            .collect()
+    }
+}
+
+/// The known key `key` was most likely meant to be: the same once case,
+/// `_` and `-` are ignored (`deployment_workflows`), or within a small edit
+/// distance (`crons`, `helth`).
+fn closest_key(key: &str, known: &[&'static str]) -> Option<&'static str> {
+    if key.len() > MAX_SUGGESTED_KEY_LEN {
+        return None;
+    }
+    let normalise = |name: &str| -> Vec<char> {
+        name.chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let wanted = normalise(key);
+    let allowed = if wanted.len() <= 4 { 1 } else { 2 };
+    known
+        .iter()
+        .map(|candidate| (edit_distance(&wanted, &normalise(candidate)), *candidate))
+        .filter(|(distance, _)| *distance <= allowed)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance between two short names.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+/// A deserializer that only records the field names a struct asks for.
+struct FieldNames<'a>(&'a mut &'static [&'static str]);
+
+impl<'de> serde::Deserializer<'de> for FieldNames<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("only struct field names are read"))
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        *self.0 = fields;
+        Err(serde::de::Error::custom("only struct field names are read"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+        enum identifier ignored_any
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_top_level_key_is_known_by_its_yaml_name() {
+        let known = TempsConfig::known_top_level_keys();
+        for key in [
+            "deploymentWorkflows",
+            "cron",
+            "build",
+            "env",
+            "health",
+            "agents",
+            "workflows",
+            "sourceContext",
+            "alerts",
+        ] {
+            assert!(known.contains(&key), "{key} missing from {known:?}");
+        }
+    }
+
+    /// The reported failure: `crons:` instead of `cron:` deployed without a
+    /// word, and no cron ever ran.
+    #[test]
+    fn a_misspelt_top_level_key_is_reported_with_the_key_it_meant() {
+        let yaml = "crons:\n  - path: /api/cron/report\n    schedule: \"*/5 * * * *\"\n\
+                    deployment_workflows: [nightly]\nhelth: {}\ncron: []\nsomething_else: 1\n";
+        let unknown = TempsConfig::unknown_top_level_keys(yaml);
+        assert_eq!(
+            unknown,
+            vec![
+                UnknownConfigKey {
+                    key: "crons".into(),
+                    suggestion: Some("cron"),
+                },
+                UnknownConfigKey {
+                    key: "deployment_workflows".into(),
+                    suggestion: Some("deploymentWorkflows"),
+                },
+                UnknownConfigKey {
+                    key: "helth".into(),
+                    suggestion: Some("health"),
+                },
+                UnknownConfigKey {
+                    key: "something_else".into(),
+                    suggestion: None,
+                },
+            ]
+        );
+        assert_eq!(
+            unknown[0].to_string(),
+            "unknown top-level key `crons` was ignored (did you mean `cron`?)"
+        );
+        // The file still parses: an unknown key never fails a deploy.
+        assert!(TempsConfig::from_yaml(yaml).is_ok());
+    }
+
+    #[test]
+    fn a_valid_or_non_mapping_document_has_no_unknown_keys() {
+        assert!(TempsConfig::unknown_top_level_keys("cron: []\nbuild: {}\n").is_empty());
+        assert!(TempsConfig::unknown_top_level_keys("").is_empty());
+        assert!(TempsConfig::unknown_top_level_keys("- a\n- b\n").is_empty());
+        let many: String = (0..100).map(|i| format!("key{i}: 1\n")).collect();
+        assert_eq!(
+            TempsConfig::unknown_top_level_keys(&many).len(),
+            MAX_UNKNOWN_CONFIG_KEYS
+        );
+    }
 
     #[test]
     fn test_parse_secret_build_args_opt_in() {

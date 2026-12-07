@@ -56,6 +56,19 @@ interface Props {
    */
   hint: string | undefined
   /**
+   * The caller reaches this workspace through a project grant. The server
+   * never sends them the hint, so the card says only whether the preview is
+   * behind a password (`hasPassword`), and only the creator can change it.
+   */
+  shared?: boolean
+  /**
+   * The preview is behind a password now (access mode `password`). Only
+   * read when `shared`: a collaborator cannot tell whether a password is
+   * stored while another access mode is on, so the card never claims
+   * there is none.
+   */
+  hasPassword?: boolean
+  /**
    * True for destroyed sandboxes — disables every control so a dead
    * sandbox can't accidentally mutate password state.
    */
@@ -71,6 +84,8 @@ interface Props {
 export function SandboxPreviewPasswordCard({
   sandboxId,
   hint,
+  shared = false,
+  hasPassword = false,
   disabled = false,
 }: Props) {
   const queryClient = useQueryClient()
@@ -169,7 +184,15 @@ export function SandboxPreviewPasswordCard({
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="text-xs text-muted-foreground">
-          {hint ? (
+          {shared ? (
+            <>
+              {hasPassword
+                ? 'This preview is behind a password. '
+                : 'This preview is not behind a password right now. '}
+              Only this workspace&rsquo;s creator can see the password&rsquo;s
+              hint or change it.
+            </>
+          ) : hint ? (
             <>
               Active password ends in <span className="font-mono">…{hint}</span>
               . Enter a new one below to rotate — existing login cookies are

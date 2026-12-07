@@ -1107,7 +1107,7 @@ fn immutable_digest_rebuild_is_rejected_before_any_docker_action() {
 #[test]
 fn test_dockerfile_for_runtime_node() {
     let df = dockerfile_for_runtime("node");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
     assert!(
         df.contains("claude.ai/install.sh"),
         "must use native Claude installer"
@@ -1115,8 +1115,8 @@ fn test_dockerfile_for_runtime_node() {
     assert!(df.contains("git"));
     assert!(df.contains("jq"), "jq must be installed for memory script");
     assert!(
-        df.contains("nodesource"),
-        "node runtime must install Node.js via NodeSource"
+        df.contains("https://deb.nodesource.com/setup_26.x"),
+        "node runtime must install the Node.js LTS line via NodeSource"
     );
 }
 
@@ -1136,7 +1136,7 @@ fn test_all_runtimes_install_jq() {
 #[test]
 fn test_dockerfile_for_runtime_python() {
     let df = dockerfile_for_runtime("python");
-    assert!(df.contains("FROM python:3.12-slim"));
+    assert!(df.contains("FROM python:3.15-slim-trixie"));
     assert!(df.contains("claude.ai/install.sh"));
     assert!(df.contains("uv"));
 }
@@ -1144,39 +1144,161 @@ fn test_dockerfile_for_runtime_python() {
 #[test]
 fn test_dockerfile_for_runtime_rust() {
     let df = dockerfile_for_runtime("rust");
-    assert!(df.contains("FROM rust:1-slim"));
+    assert!(df.contains("FROM rust:1-slim-trixie\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_bun() {
     let df = dockerfile_for_runtime("bun");
-    assert!(df.contains("FROM oven/bun:latest"));
+    assert!(df.contains("FROM oven/bun:1.4.5\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_go() {
     let df = dockerfile_for_runtime("go");
-    assert!(df.contains("FROM golang:1.23-bookworm"));
+    assert!(df.contains("FROM golang:1.27-trixie\n"));
     assert!(df.contains("claude.ai/install.sh"));
 }
 
 #[test]
 fn test_dockerfile_for_runtime_full() {
     let df = dockerfile_for_runtime("full");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
     assert!(df.contains("claude.ai/install.sh"));
     assert!(df.contains("python3"));
-    assert!(df.contains("golang-go"));
-    assert!(df.contains("nodejs"));
+    // Go comes from the go preset's image, not Ubuntu's older golang-go.
+    assert!(!df.contains("golang-go"));
+    assert!(df.contains("COPY --from=golang:1.27-trixie /usr/local/go /usr/local/go\n"));
+    assert!(df.contains("ln -s /usr/local/go/bin/go /usr/local/bin/go"));
+    // Node.js is the same LTS line as the node preset, not Ubuntu's package.
+    assert!(df.contains("https://deb.nodesource.com/setup_26.x"));
     assert!(df.contains("uv"));
+}
+
+/// The sandbox image extends its base image's PATH. The golang and rust
+/// images keep their toolchains in /usr/local/go/bin and
+/// /usr/local/cargo/bin, and a PATH that replaced the base's left `go` and
+/// `cargo` missing from their own presets.
+#[test]
+fn every_runtime_keeps_its_base_image_path() {
+    for runtime in ["node", "bun", "python", "rust", "go", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        let path_lines: Vec<&str> = df
+            .lines()
+            .filter(|line| line.starts_with("ENV PATH="))
+            .collect();
+        assert!(!path_lines.is_empty(), "{runtime}");
+        for line in path_lines {
+            assert!(line.ends_with(":$PATH"), "{runtime} replaces PATH: {line}");
+        }
+    }
+}
+
+/// A caller that sets PATH replaces the image's, so the shared toolchain
+/// PATH must name every directory a preset's base image puts its toolchain
+/// in (the golang image: GOPATH bin and /usr/local/go/bin; the rust image:
+/// /usr/local/cargo/bin) and the Bun install every preset shares.
+#[test]
+fn the_toolchain_path_covers_every_preset_toolchain() {
+    let dirs: Vec<&str> = SANDBOX_TOOLCHAIN_PATH.split(':').collect();
+    for dir in [
+        "/go/bin",
+        "/usr/local/go/bin",
+        "/usr/local/cargo/bin",
+        "/usr/local/bun/bin",
+    ] {
+        assert!(
+            dirs.contains(&dir),
+            "{dir} missing from {SANDBOX_TOOLCHAIN_PATH}"
+        );
+    }
+    // The full preset copies Go to the directory the go preset has it in.
+    assert!(dockerfile_for_runtime("full").contains("/usr/local/go /usr/local/go\n"));
+    // Every non-bun preset installs Bun where the PATH expects it.
+    assert!(dockerfile_for_runtime("node").contains("BUN_INSTALL=/usr/local/bun "));
+}
+
+/// Workspace terminal tabs get the PTY agent's pinned PATH, not the image's,
+/// so it must carry every preset toolchain directory too. The agent is built
+/// from the bundled sources inside the image, so check the bundled copy.
+#[test]
+fn terminal_shells_keep_every_preset_toolchain() {
+    let server = crate::pty_agent_bundle::BUNDLE
+        .iter()
+        .find(|file| file.path == "pty-agent/src/server.rs")
+        .expect("the bundle carries the agent's server");
+    let source = std::str::from_utf8(server.contents).expect("utf-8 source");
+    let shell_path = source
+        .lines()
+        .find_map(|line| line.strip_prefix("const SHELL_PATH: &str = \""))
+        .and_then(|rest| rest.strip_suffix("\";"))
+        .expect("the agent pins SHELL_PATH");
+    let dirs: Vec<&str> = shell_path.split(':').collect();
+    for dir in SANDBOX_TOOLCHAIN_PATH.split(':') {
+        assert!(dirs.contains(&dir), "{dir} missing from {shell_path}");
+    }
+}
+
+/// uv lands where the sandbox user can run it (and where its sudoers entry
+/// points), not in root's home, which that user cannot read.
+#[test]
+fn uv_is_installed_for_the_sandbox_user() {
+    for runtime in ["python", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        assert!(
+            df.contains("astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin "),
+            "{runtime}"
+        );
+        assert!(df.contains("/usr/local/bin/uv"), "{runtime}");
+    }
+}
+
+/// Every preset carries the same Bun release, the one the bun preset's base
+/// image ships, instead of whatever is newest when the image is rebuilt.
+#[test]
+fn every_runtime_pins_the_same_bun_release() {
+    for runtime in ["node", "python", "rust", "go", "full"] {
+        let df = dockerfile_for_runtime(runtime);
+        assert!(
+            df.contains(r#"bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s "bun-v1.4.5""#),
+            "{runtime}"
+        );
+    }
+    let bun = dockerfile_for_runtime("bun");
+    assert!(bun.contains("FROM oven/bun:1.4.5\n"));
+    assert!(!bun.contains("bun.sh/install"));
+}
+
+/// The helper binaries are compiled on the same Debian release as the
+/// Debian-based presets, so they never need a newer glibc than the image
+/// they are copied into.
+#[test]
+fn the_helper_builders_use_the_presets_debian_release() {
+    for runtime in ["node", "bun", "python", "rust", "go", "full"] {
+        for df in [
+            dockerfile_for_runtime(runtime),
+            published_dockerfile_for_runtime(runtime),
+        ] {
+            let builders: Vec<&str> = df
+                .lines()
+                .filter(|line| {
+                    line.starts_with("FROM ") && line.contains("rust:") && line.contains(" AS ")
+                })
+                .collect();
+            assert!(!builders.is_empty(), "{runtime}");
+            for line in builders {
+                assert!(line.contains("rust:1-slim-trixie AS "), "{runtime}: {line}");
+            }
+        }
+    }
 }
 
 #[test]
 fn test_dockerfile_for_unknown_runtime_defaults_to_node() {
     let df = dockerfile_for_runtime("unknown");
-    assert!(df.contains("FROM ubuntu:24.04"));
+    assert!(df.contains("FROM ubuntu:26.04"));
 }
 
 #[test]
@@ -2948,6 +3070,77 @@ fn sandbox_proxy_exposes_only_capability_scoped_mcp_posts() {
 }
 
 #[test]
+fn sandbox_proxy_relays_the_temps_api_only_for_deployment_tokens() {
+    assert_eq!(
+        SANDBOX_TEMPS_API_BASE_URL,
+        "http://temps-sandbox-egress-proxy:3128/.temps/api"
+    );
+    // Dialled directly, never through the proxy's CONNECT path.
+    assert!(SANDBOX_NO_PROXY
+        .split(',')
+        .any(|host| host == SANDBOX_EGRESS_PROXY_ALIAS));
+    let function_start = SANDBOX_EGRESS_PROXY_SCRIPT
+        .find("function tempsApiTarget(request) {")
+        .expect("Temps API relay policy function");
+    let function_end = SANDBOX_EGRESS_PROXY_SCRIPT[function_start..]
+        .find("\n\nfunction gitRelayTarget(request) {")
+        .map(|offset| function_start + offset)
+        .expect("end of Temps API relay policy function");
+    let function = &SANDBOX_EGRESS_PROXY_SCRIPT[function_start..function_end];
+    let script = format!(
+        r#"
+const proxyAuthority = "temps-sandbox-egress-proxy:3128";
+const controlPlane = new URL("http://host.docker.internal:8080/base");
+{function}
+const token = "dt_" + "a1B2c3D4e5".repeat(4);
+const target = (method, url, authorization = `Bearer ${{token}}`, host = proxyAuthority) =>
+  tempsApiTarget({{ method, url, headers: {{ host, authorization }} }});
+const models = target("GET", "/.temps/api/ai/v1/models");
+if (!models || models.href !== "http://host.docker.internal:8080/base/api/ai/v1/models") process.exit(1);
+const chat = target("POST", "/.temps/api/ai/v1/chat/completions?stream=true");
+if (!chat || chat.pathname !== "/base/api/ai/v1/chat/completions" || chat.search !== "?stream=true") process.exit(2);
+const kv = target("DELETE", "/.temps/api/kv/keys/a");
+if (!kv || kv.pathname !== "/base/api/kv/keys/a") process.exit(3);
+const denied = [
+  tempsApiTarget({{ method: "GET", url: "/.temps/api/ai/v1/models", headers: {{ host: proxyAuthority }} }}),
+  target("GET", "/.temps/api/ai/v1/models", ""),
+  target("GET", "/.temps/api/ai/v1/models", "Bearer tk_" + "a".repeat(40)),
+  target("GET", "/.temps/api/ai/v1/models", "Basic " + token),
+  target("GET", "/.temps/api/ai/v1/models", `bearer ${{token}}`),
+  target("GET", "/.temps/api/ai/v1/models", `Bearer ${{token}} extra`),
+  target("GET", "/.temps/api/ai/v1/models", "Bearer dt_short"),
+  target("GET", "/.temps/api/ai/v1/models", `Bearer ${{token}}`, "control-plane.test:8080"),
+  target("GET", "/.temps/api"),
+  target("GET", "/.temps/api/"),
+  target("GET", "/.temps/apix/ai/v1/models"),
+  target("GET", "/.temps/api/../model-relay/x"),
+  target("GET", "/.temps/api/%2e%2e/admin"),
+  target("GET", "/api/ai/v1/models"),
+];
+const allowed = denied.findIndex(Boolean);
+if (allowed !== -1) {{ console.error(`denied case ${{allowed}} was relayed`); process.exit(4); }}
+"#
+    );
+    let output = match std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping executable Temps API relay regression: Node.js is unavailable");
+            return;
+        }
+        Err(error) => panic!("failed to execute Node.js Temps API relay regression: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "Temps API relay policy regression failed (status {:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn sandbox_mcp_relay_rejects_urls_outside_the_registered_capability_route() {
     let bridge_id = "0123456789abcdef0123456789abcdef";
     assert_eq!(
@@ -3275,6 +3468,24 @@ fn run_proxy_process_with(
     internal_proxy: &str,
     replacements: &[(&str, &str)],
 ) -> Option<ProxyRun> {
+    run_proxy_process_against(
+        policy,
+        requests,
+        internal_proxy,
+        replacements,
+        "http://127.0.0.1:9",
+    )
+}
+
+/// [`run_proxy_process_with`] with the sidecar's control plane at
+/// `control_plane`.
+fn run_proxy_process_against(
+    policy: &SandboxEgressPolicy,
+    requests: &[&str],
+    internal_proxy: &str,
+    replacements: &[(&str, &str)],
+    control_plane: &str,
+) -> Option<ProxyRun> {
     let listen = "server.listen(3128, \"0.0.0.0\");";
     assert_eq!(SANDBOX_EGRESS_PROXY_SCRIPT.matches(listen).count(), 1);
     let requests_json = serde_json::to_string(requests).expect("requests json");
@@ -3303,7 +3514,7 @@ fn run_proxy_process_with(
     }
     let output = match std::process::Command::new("node")
         .args(["-e", &script])
-        .env("TEMPS_CONTROL_PLANE_URL", "http://127.0.0.1:9")
+        .env("TEMPS_CONTROL_PLANE_URL", control_plane)
         .env("TEMPS_SANDBOX_NAME", "sbx-egress-test")
         .env(
             "TEMPS_SANDBOX_EGRESS_POLICY",
@@ -3382,6 +3593,79 @@ fn fake_internal_proxy() -> (
 
 fn plain_get(url: &str, host: &str) -> String {
     format!("GET {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+/// The sidecar process relays `$TEMPS_API_URL` to the control plane's
+/// `/api` in every egress mode, with the deployment token and without the
+/// caller's cookies, and refuses a request without a deployment token with
+/// a 403 that says what to send.
+#[test]
+fn the_proxy_process_relays_the_temps_api_in_every_mode() {
+    let restricted = SandboxEgressPolicy::restricted(vec![temps_workload::EgressRule::host(
+        "api.example.com",
+        &[443],
+    )])
+    .normalized()
+    .expect("valid policy");
+    let token = format!("dt_{}", "Z9y8X7w6V5".repeat(4));
+    let proxy = format!("{SANDBOX_EGRESS_PROXY_ALIAS}:{SANDBOX_EGRESS_PROXY_PORT}");
+    for (label, policy) in [
+        ("internet", SandboxEgressPolicy::internet()),
+        ("restricted", restricted),
+    ] {
+        let (control_plane, seen) = fake_internal_proxy();
+        let authorized = format!(
+            "GET /.temps/api/ai/v1/models?limit=5 HTTP/1.1\r\nHost: {proxy}\r\n\
+             Authorization: Bearer {token}\r\nCookie: temps_session=stolen\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let anonymous = format!(
+            "GET /.temps/api/ai/v1/models HTTP/1.1\r\nHost: {proxy}\r\n\
+             Cookie: temps_session=stolen\r\nConnection: close\r\n\r\n"
+        );
+        let Some(run) = run_proxy_process_against(
+            &policy,
+            &[authorized.as_str(), anonymous.as_str()],
+            "",
+            &[],
+            &format!("http://{control_plane}/base"),
+        ) else {
+            return;
+        };
+        let relayed = &run.responses[0].1;
+        assert!(relayed.starts_with("HTTP/1.1 200"), "{label}: {relayed}");
+        assert!(relayed.ends_with("ok"), "{label}: {relayed}");
+        let refused = &run.responses[1].1;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{label}: {refused}");
+        assert!(
+            refused.contains("Authorization: Bearer $TEMPS_API_TOKEN"),
+            "{label}: {refused}"
+        );
+
+        let seen = seen.lock().expect("requests").clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "{label}: only the authorized request: {seen:?}"
+        );
+        let head = seen[0].to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /base/api/ai/v1/models?limit=5 http/1.1\r\n"),
+            "{label}: {head}"
+        );
+        assert!(
+            head.contains(&format!(
+                "authorization: bearer {}",
+                token.to_ascii_lowercase()
+            )),
+            "{label}: {head}"
+        );
+        assert!(!head.contains("cookie"), "{label}: {head}");
+        assert!(
+            head.contains(&format!("host: {control_plane}")),
+            "{label}: {head}"
+        );
+    }
 }
 
 /// ADR 105: in every egress mode, a plain-http request for
@@ -3492,12 +3776,19 @@ fn the_proxy_process_sends_internal_names_to_the_internal_proxy_in_every_mode() 
     }
 }
 
-/// Every refusal answers at once (well under 100 ms), the second identical
-/// request included, for both forms of internal name and for any other
-/// `.local` name. A `.local` name used to be looked up: the lookup went to
-/// multicast DNS and waited out its timeout on one of the four threads every
-/// lookup shares, so a few such calls stalled every later request, refusals
-/// included. Here the resolver never answers at all, and is never asked.
+/// Every refusal answers at once, the second identical request included, for
+/// both forms of internal name and for any other `.local` name. A `.local`
+/// name used to be looked up: the lookup went to multicast DNS and waited out
+/// its timeout on one of the four threads every lookup shares, so a few such
+/// calls stalled every later request, refusals included. Here the resolver
+/// never answers at all, and is never asked.
+///
+/// "At once" is measured against the one request that does wait for the
+/// resolver: it is refused at the lookup deadline, so a refusal that waited
+/// for the resolver would take at least as long. Each refusal must take less
+/// than half of that, measured in the same run. A fixed bound (it was 100 ms)
+/// failed on a loaded machine where the proxy process itself was slow to be
+/// scheduled, without anything waiting for the resolver.
 #[test]
 fn refusals_answer_at_once_even_when_the_resolver_never_answers() {
     let never = r#"const dns = { lookup: (host) => {
@@ -3533,21 +3824,26 @@ fn refusals_answer_at_once_even_when_the_resolver_never_answers() {
     ) else {
         return;
     };
+    // The one name that is looked up is refused at the deadline.
+    let (deadline_millis, response) = &run.responses[5];
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(
+        response.contains("did not resolve within 3 seconds"),
+        "{response}"
+    );
+    assert!(
+        (2_900..6_000).contains(deadline_millis),
+        "lookup deadline took {deadline_millis}ms"
+    );
     for (index, (millis, response)) in run.responses.iter().enumerate() {
         if index == 5 {
-            // The one name that is looked up is refused at the deadline.
-            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-            assert!(
-                response.contains("did not resolve within 3 seconds"),
-                "{response}"
-            );
-            assert!(
-                (2_900..6_000).contains(millis),
-                "lookup deadline took {millis}ms"
-            );
             continue;
         }
-        assert!(*millis < 100, "request {index} took {millis}ms: {response}");
+        assert!(
+            millis * 2 < *deadline_millis,
+            "request {index} took {millis}ms, not well under the {deadline_millis}ms \
+             the looked-up name waited for the resolver: {response}"
+        );
     }
     for index in [0, 1, 6, 7, 8] {
         let response = &run.responses[index].1;

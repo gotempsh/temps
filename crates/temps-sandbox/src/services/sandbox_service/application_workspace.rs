@@ -136,7 +136,8 @@ pub struct ApplicationWorkspaceUsage {
     pub open_ports: Vec<u16>,
 }
 
-pub(super) const APPLICATION_WORKSPACE_NAME_PREFIX: &str = "ai-application:";
+pub(super) const APPLICATION_WORKSPACE_NAME_PREFIX: &str =
+    sandboxes::APPLICATION_WORKSPACE_NAME_PREFIX;
 
 pub(super) fn managed_application_id_from_name(name: &str) -> Option<&str> {
     name.strip_prefix(APPLICATION_WORKSPACE_NAME_PREFIX)

@@ -53,7 +53,7 @@ Self-contained libraries, leaf types and wire protocols with few or no internal 
 | [`temps-memory`](../../crates/temps-memory) | Workflow memory contract for AI runs: the WorkflowMemoryProvider trait, fact types and the in-sandbox memory shell script | **1**: ai-agents |  |
 | [`temps-netpol-ebpf-common`](../../crates/temps-netpol-ebpf-common) | Map key and value layouts shared by the network policy eBPF programs and their loader | **1**: workload-netpol |  |
 | [`temps-plugin-protocol`](../../crates/temps-plugin-protocol) | External plugin wire protocol: manifest, handshake, channel messages and proxy headers shared by the platform and the plugin SDK | **3**: deployments, external-plugins, plugin-sdk |  |
-| [`temps-service-protocol`](../../crates/temps-service-protocol) | Managed-service types the control plane and node agents exchange, and the engine interface a worker calls without building the engines | **3**: node-agent, providers, providers-core |  |
+| [`temps-service-protocol`](../../crates/temps-service-protocol) | Managed-service types the control plane and node agents exchange, and the engine interface a worker calls without building the engines | **5**: dns, node-agent, nodes, providers, providers-core |  |
 | [`temps-signatures`](../../crates/temps-signatures) | Known exploit request signatures, shared by Shield and netwatch (ADR 066, D8) | **1**: shield |  |
 | [`temps-workflows-sdk`](../../crates/temps-workflows-sdk) | Rust durable workflow client and authenticated executor for Temps | none |  |
 | [`temps-workload`](../../crates/temps-workload) | Workload plane leaf types: identity, spec, conditions, events and the runtime driver trait (ADR-052, ADR-055) | **22**: ai-agents, backup, cli, deployer, deployments, entities, netpol-probe, network-policy, node-agent, nodes, otel, projects, providers-core, sandbox, sandbox-providers, workload-docker, workload-egress, workload-env, workload-netpol, workload-node, workload-plane, workload-volumes |  |
@@ -134,7 +134,7 @@ Control-plane features: a service layer plus HTTP handlers for one product area.
 
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
-| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **5**: backup, git, monitoring, otel, providers |  |
+| [`temps-alarms`](../../crates/temps-alarms) | Alarm lifecycle and built-in alert rule seeding, without the container runtime | **6**: backup, git, ingress, monitoring, otel, providers |  |
 | [`temps-audit`](../../crates/temps-audit) | Audit log service and HTTP handlers for recording and querying audited write operations | **1**: cli |  |
 | [`temps-backup`](../../crates/temps-backup) | Backups and restores: per-engine backup engines (Postgres, MariaDB, MongoDB, Redis, S3), schedules, S3 storage and HTTP handlers | **1**: cli |  |
 | [`temps-blob`](../../crates/temps-blob) | Project-isolated S3-compatible blob storage service and HTTP API backed by RustFS | **2**: cli, deployments |  |

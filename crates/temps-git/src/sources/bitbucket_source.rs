@@ -332,7 +332,7 @@ mod tests {
 
     fn make_source(reference: &str) -> BitbucketSource {
         BitbucketSource::new(
-            Arc::new(reqwest::Client::new()),
+            Arc::new(temps_core::http_client::client()),
             AuthMethod::PersonalAccessToken {
                 token: "test-token".to_string(),
             },

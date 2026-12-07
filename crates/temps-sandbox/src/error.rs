@@ -143,6 +143,32 @@ pub enum SandboxError {
     #[error("Sandbox {sandbox_id} not found")]
     NotFound { sandbox_id: String },
 
+    /// The caller reaches this workspace through a team grant on its project
+    /// and may read it, but their project permissions do not include this
+    /// action. Mapped to HTTP 403. A caller who cannot even read it gets
+    /// [`SandboxError::NotFound`] instead, so its existence is not disclosed.
+    #[error(
+        "Your access to workspace {sandbox_id} through project {project_id} does not allow '{action}': it needs the project permissions {required}. A project admin can raise your team's role on the project."
+    )]
+    ActionNotGranted {
+        sandbox_id: String,
+        project_id: i32,
+        action: &'static str,
+        required: String,
+    },
+
+    /// The project access checker could not answer whether the caller may
+    /// reach a workspace through its project. Access is refused (fail
+    /// closed). Mapped to HTTP 500.
+    #[error(
+        "Could not check access to sandbox {sandbox_id} through project {project_id}: {reason}"
+    )]
+    AccessCheckFailed {
+        sandbox_id: String,
+        project_id: i32,
+        reason: String,
+    },
+
     /// The sandbox row exists (it is listed, and owned by the caller) but its
     /// VM or container is not running and the provider cannot serve the
     /// request: the VMM exited, was killed together with the Temps service,
@@ -445,6 +471,15 @@ pub enum SandboxError {
     #[error("Could not {operation} the sandbox placement settings: {source}")]
     PlacementSettings {
         operation: &'static str,
+        #[source]
+        source: temps_config::ConfigServiceError,
+    },
+
+    /// The stopped-sandbox retention setting could not be read, so a
+    /// retention pass destroys nothing rather than acting on a policy it
+    /// invented. Mapped to 500.
+    #[error("Could not read agent_sandbox.stopped_sandbox_retention_days from the platform settings; no stopped sandbox was destroyed: {source}")]
+    RetentionSettings {
         #[source]
         source: temps_config::ConfigServiceError,
     },

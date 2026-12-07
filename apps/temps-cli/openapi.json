@@ -2954,6 +2954,18 @@
               "string",
               "null"
             ]
+          },
+          "stopped_sandbox_retention_days": {
+            "default": null,
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry, or a pause through\n`POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`\ndestroys a sandbox at once). A sandbox paused before its idle deadline\nis also kept until that deadline is this many days old, so it can stay\nstopped longer than the period. An ephemeral sandbox cannot be used\nwhile stopped, only resumed, so one left stopped keeps its container,\nvolumes and work directory for nothing. Workspace sandboxes, AI\napplication workspaces and agent-run sandboxes are never destroyed by\nthis. Omitted from a settings save, the stored value is kept; `null`\nmeans the default of 7 days; `0` keeps stopped sandboxes forever.",
+            "example": 7,
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -3038,6 +3050,16 @@
           },
           "sandbox_backend": {
             "type": "string"
+          },
+          "stopped_sandbox_retention_days": {
+            "description": "Days a stopped ephemeral sandbox is kept before it is destroyed;\n`null` = the default (7), `0` = keep stopped sandboxes forever.\nWorkspace sandboxes are never destroyed by this.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5614,7 +5636,8 @@
               "network_mode": "full",
               "providers": {},
               "runtime": "node",
-              "sandbox_backend": null
+              "sandbox_backend": null,
+              "stopped_sandbox_retention_days": null
             }
           },
           "ai_chat_limits": {
@@ -8893,6 +8916,26 @@
         "required": [
           "run",
           "logs"
+        ],
+        "type": "object"
+      },
+      "AutomaticPlacement": {
+        "description": "Whether a sandbox created without a node could be placed right now, and\nwhy not. Shown on the placement settings so an allow-list that leaves\nautomatic placement nowhere to go (only dedicated workers, say) is caught\nwhen it is saved rather than on the next create.",
+        "properties": {
+          "available": {
+            "description": "A create that names no node would find a node.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why it would not, phrased as the create would fail; `null` when\n`available`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
         ],
         "type": "object"
       },
@@ -13647,6 +13690,25 @@
         ],
         "type": "object"
       },
+      "ClusterDnsAction": {
+        "description": "What the operator can do about a container that cannot resolve overlay\nnames. Nothing is done on their behalf.",
+        "enum": [
+          "recreate_container",
+          "stop_and_start_service"
+        ],
+        "type": "string"
+      },
+      "ClusterDnsReadiness": {
+        "description": "Whether a service's container resolves overlay names.",
+        "enum": [
+          "disabled",
+          "not_needed",
+          "ready",
+          "created_before_cluster_dns",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ClusterDnsResolversResponse": {
         "description": "`GET /cluster/dns/resolvers`.",
         "properties": {
@@ -13762,6 +13824,13 @@
             "example": "2025-10-12T12:15:47.609192Z",
             "type": "string"
           },
+          "fenced_members": {
+            "description": "Members Temps made read-only because the failover monitor is demoting\nthem while they still reported a writable state, so they could take\nno write the new primary would lose.",
+            "items": {
+              "$ref": "#/components/schemas/FencedMemberStatus"
+            },
+            "type": "array"
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/ClusterMemberHealthResponse"
@@ -13783,6 +13852,17 @@
           "protection": {
             "$ref": "#/components/schemas/ClusterProtectionResponse",
             "description": "Whether a standby could take over if the primary failed now. A new\ncluster accepts SQL before its first standby is `secondary`; until\nthen this is `not_protected`."
+          },
+          "switchover": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SwitchoverStatus",
+                "description": "The cluster's last planned switchover (Promote), while this process\nremembers it: its phase and what it left the old primary as."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -21394,10 +21474,10 @@
         "properties": {
           "access_key_id": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS."
+            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS.\nRequired, except with `backing_service_id`: left out together with\n`secret_key`, the managed service's own keys are used."
           },
           "backing_service_id": {
-            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself.",
+            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself,\nand a missing endpoint, region and key pair are taken from it.",
             "format": "int32",
             "type": [
               "integer",
@@ -21411,7 +21491,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer reach it by its internal name instead, unless both run on the control plane.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -21438,11 +21518,12 @@
             "type": "string"
           },
           "region": {
+            "description": "Region of the bucket. Required, except with `backing_service_id`,\nwhere it defaults to `us-east-1` (what Temps-managed stores answer to).",
             "type": "string"
           },
           "secret_key": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned."
+            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned. Left out with\n`access_key_id` when `backing_service_id` supplies them."
           },
           "use_tls": {
             "description": "Whether the endpoint is reached over TLS. Only needed for an endpoint\nentered without a scheme; one that conflicts with the endpoint's\nscheme is rejected.",
@@ -21467,10 +21548,7 @@
         "required": [
           "name",
           "bucket_name",
-          "bucket_path",
-          "access_key_id",
-          "secret_key",
-          "region"
+          "bucket_path"
         ],
         "type": "object"
       },
@@ -29671,6 +29749,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "warnings": {
+            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because the configured\nreplicas cannot all run on separate eligible nodes (anti-affinity is a\npreference), or a redeploy whose image platforms could not be verified.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -29686,12 +29771,19 @@
         "description": "Progress of a node drain operation.",
         "properties": {
           "can_remove": {
-            "description": "Can the node be safely removed?",
+            "description": "Can the node be safely removed? Never while it hosts sandboxes or\nmanaged services (`hosted_services`).",
             "type": "boolean"
           },
           "drain_complete": {
             "description": "Whether the source node is empty and safe to remove. Replacement\ndeployments may still be converging asynchronously on other nodes.",
             "type": "boolean"
+          },
+          "hosted_services": {
+            "description": "Managed services and cluster members still on the node. Draining does\nnot move them; each has to be moved or deleted before the node can be\nremoved.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": "array"
           },
           "message": {
             "type": "string"
@@ -36659,6 +36751,27 @@
         ],
         "type": "object"
       },
+      "FencedMemberStatus": {
+        "description": "A member Temps made read-only because the monitor is demoting it while\nit still reports a writable state.",
+        "properties": {
+          "member": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "reason",
+          "since"
+        ],
+        "type": "object"
+      },
       "FieldChoice": {
         "description": "One answer a [`FieldKind::Choice`] field offers.",
         "properties": {
@@ -37048,7 +37161,8 @@
         "enum": [
           "plain_http_served",
           "plain_http_not_chosen",
-          "plain_http_allowed"
+          "plain_http_allowed",
+          "certificate_expiring"
         ],
         "type": "string"
       },
@@ -42425,6 +42539,17 @@
               "null"
             ]
           },
+          "overlay_addresses_observed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ObservationStamp",
+                "description": "When the agent listed `overlay_addresses`, in its own order of\nobservations. A retry of a heartbeat carries the stamp it was first\nsent with. Absent from older agents, whose reports are followed in\narrival order."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "overlay_vxlan_vni": {
             "description": "The VXLAN network ID this node's overlay follows (ADR 062): that of\nthe last peer list it acted on. Absent from older agents, which run\nevery overlay on 42.",
             "format": "int32",
@@ -42768,6 +42893,47 @@
           "eligible",
           "keep_prepared",
           "stale_images"
+        ],
+        "type": "object"
+      },
+      "HostedServiceResponse": {
+        "description": "A managed service on a node, or a member of one, that draining does not\nmove: the node cannot be removed while any remain (F-node-2).",
+        "properties": {
+          "description": {
+            "description": "One line naming it, e.g. `postgres 'orders' (id 4) member\n'orders-node-2' (replica)`.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The cluster member's container on the node; absent for a service that\nruns on the node as a whole.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member_role": {
+            "description": "The member's role in its cluster (`primary`, `replica`, `monitor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres`, `redis`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "description"
         ],
         "type": "object"
       },
@@ -54271,6 +54437,16 @@
           "created_at": {
             "type": "string"
           },
+          "hosted_services": {
+            "description": "Managed services and cluster members on this node (F-node-2).\nDraining does not move them: a node with any cannot be removed. `None`\nfor the control plane, or when they could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -55755,6 +55931,26 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "ObservationStamp": {
+        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed: two stamps of one agent process (`boot`) are ordered by\n`seq`, and a stamp from another process counts as the newer one.",
+        "properties": {
+          "boot": {
+            "description": "The agent process that observed it, chosen at random when it starts.",
+            "type": "string"
+          },
+          "seq": {
+            "description": "The observation's place among that process's observations.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "boot",
+          "seq"
+        ],
         "type": "object"
       },
       "OccupiedRangeReport": {
@@ -60683,6 +60879,12 @@
             "description": "Can take a new sandbox right now (allowed and active).",
             "type": "boolean"
           },
+          "hosted_sandboxes": {
+            "description": "Every sandbox the node holds that is not destroyed: running, stopped\nand starting.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "id": {
             "description": "Node id; `0` for the control plane.",
             "format": "int32",
@@ -60692,7 +60894,8 @@
             "type": "boolean"
           },
           "live_sandboxes": {
-            "description": "Sandboxes currently hosted on the node (not destroyed).",
+            "deprecated": true,
+            "description": "Deprecated: the same number as `hosted_sandboxes`. It counts stopped\nsandboxes too, which the name did not say; read `running_sandboxes`\nand `stopped_sandboxes` instead.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -60707,9 +60910,31 @@
               "null"
             ]
           },
+          "running_sandboxes": {
+            "description": "Sandboxes on the node whose compute is running.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "starting_sandboxes": {
+            "description": "Sandboxes on the node still being created: the image is being pulled\nor the container started. Their rows already say `running`, so they\nare counted here instead of in `running_sandboxes`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "status": {
             "description": "Node status (`active`, `offline`, `draining`, …). Always `active`\nfor the control plane.",
             "type": "string"
+          },
+          "stopped_sandboxes": {
+            "description": "Sandboxes on the node that are stopped: they keep their files and\nplacement and can be resumed, but use no CPU or memory.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "takes_unrequested_sandboxes": {
+            "description": "Whether the node would take a sandbox created without a node, were it\nallowed: `false` for a dedicated worker, a control plane that runs no\nworkloads, and a node that cannot take sandboxes right now (offline,\nbuild-only, being evicted). Lets a client tell, before saving an\nallow-list, whether sandboxes created without a node would fail.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -60719,6 +60944,9 @@
           "status",
           "allowed",
           "eligible",
+          "running_sandboxes",
+          "stopped_sandboxes",
+          "hosted_sandboxes",
           "live_sandboxes"
         ],
         "type": "object"
@@ -61961,6 +62189,90 @@
         "required": [
           "address",
           "kind"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointResponse": {
+        "description": "One cluster's stable primary endpoint as a worker serves it.",
+        "properties": {
+          "listen_port": {
+            "description": "The fixed port the endpoint listens on, on every node.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "upstream": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PrimaryUpstreamResponse",
+                "description": "`null` while the cluster has no writable primary."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "listen_port"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointsResponse": {
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/PrimaryEndpointResponse"
+            },
+            "type": "array"
+          },
+          "loaded": {
+            "description": "`false` until the control plane has started every cluster's\nreconciler since it started: the worker changes nothing meanwhile.",
+            "type": "boolean"
+          },
+          "pending": {
+            "description": "Clusters whose primary is not known yet: the worker keeps the\nendpoint it has for each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "loaded",
+          "endpoints",
+          "pending"
+        ],
+        "type": "object"
+      },
+      "PrimaryUpstreamResponse": {
+        "description": "Where one cluster's connections go from a worker.",
+        "properties": {
+          "host": {
+            "description": "The address a worker dials: the member's node address.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The primary member's container name.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The member's published port.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "member",
+          "host",
+          "port"
         ],
         "type": "object"
       },
@@ -63254,6 +63566,17 @@
           "project_id": {
             "format": "int32",
             "type": "integer"
+          },
+          "reachable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachSummary",
+                "description": "Whether visitors can get to the environment, which `status` does not\nsay. `status` rolls up the project's uptime monitors: a monitor Temps\nmanages asks this server's own proxy whether the app answers (an app\non a worker is asked at its address instead, when that address is\npublic or not settled yet), and a monitor created by hand asks the\naddress it was given. An app can be up and not reachable (DNS, a\ntunnel, a certificate). For an address whose TLS ends at this\nserver, a missing or expired certificate is not reachable, and one\nthat is being issued is still being checked (`unknown` when it is\nthe only address). `None` when there is nothing to say: reachability\nhas not judged the environment recently, the environment has no\naddress to judge, or the project has no active monitor."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "runtime_reason": {
             "description": "Short, credential-free explanation of the worker observation.",
@@ -67250,6 +67573,53 @@
         ],
         "type": "string"
       },
+      "ReachSummary": {
+        "description": "\"Can a visitor get to it?\", beside \"does the app answer?\" (the uptime\nmonitor). Counted over the addresses visitors could use: an address that\nonly opens on this computer is left out once the environment has another.",
+        "properties": {
+          "reachable": {
+            "description": "How many of `total` are reachable.",
+            "example": 1,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What reachability said about one address: the first that is not\nreachable when there is one, otherwise the first Temps is still\nchecking or cannot tell about, and for `local_only` the first address\nof the environment. `None` when every address is reachable. A\ncertificate is part of it: for an address this server serves over\nHTTPS itself, one that is missing or expired is the reason.",
+            "example": "No DNS record for myapp.example.com exists yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReachSummaryState"
+          },
+          "total": {
+            "description": "How many addresses were counted.",
+            "example": 2,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "reachable",
+          "total"
+        ],
+        "type": "object"
+      },
+      "ReachSummaryState": {
+        "description": "Whether visitors can get to an environment, over all its addresses.",
+        "enum": [
+          "reachable",
+          "partly_reachable",
+          "not_reachable",
+          "local_only",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ReachWay": {
         "description": "How traffic gets in.",
         "enum": [
@@ -68906,6 +69276,13 @@
             "description": "Environments (and project defaults) whose target nodes listed the\nremoved node. Its ID was taken out of each; `target_nodes` holds the\nnodes they still target.",
             "items": {
               "$ref": "#/components/schemas/NodePlacementReference"
+            },
+            "type": "array"
+          },
+          "retired_members": {
+            "description": "Cluster members of managed services that ran on the node, retired with\nit when it was removed as gone (`force=true` on an unreachable node,\nF-node-8): dropped from their cluster's monitor and deleted. Add a\nmember on another node to restore each cluster's redundancy.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -72581,21 +72958,41 @@
         ],
         "type": "object"
       },
+      "S3ConnectionCheckOrigin": {
+        "description": "Where an S3 connection test ran.",
+        "enum": [
+          "control_plane",
+          "service_container"
+        ],
+        "type": "string"
+      },
       "S3ConnectionTestResponse": {
         "description": "Response body for an S3 connection test.",
         "properties": {
+          "checked_from": {
+            "$ref": "#/components/schemas/S3ConnectionCheckOrigin",
+            "description": "Where the connection was checked from."
+          },
           "message": {
-            "description": "Human-readable message (success confirmation or error detail).",
+            "description": "Human-readable message (success confirmation or error detail),\nsaying where the connection was checked from.",
             "type": "string"
           },
           "ok": {
-            "description": "Whether the connection and credentials worked.",
+            "description": "Whether the connection and credentials worked, from everywhere that\nwas checked.",
             "type": "boolean"
+          },
+          "service_endpoint": {
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name unless both run on the control plane.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "ok",
-          "message"
+          "message",
+          "checked_from"
         ],
         "type": "object"
       },
@@ -72788,6 +73185,37 @@
           "methods"
         ],
         "type": "object"
+      },
+      "SandboxAccessResponse": {
+        "description": "How the caller reaches a sandbox.",
+        "properties": {
+          "actions": {
+            "description": "What the caller may do with this credential: `read` (see it, read\nfiles and logs, open its preview), `write` (write files, pause,\nresume, restart, extend, snapshot, mint an expiring preview link),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nBoth what the sandbox allows the caller (the creator: all four; a\nproject member: what their project role allows) and what the\ncredential's scopes allow, so a read-only API key reports `read` only.\nTaking a snapshot needs the `sandboxes:write` scope itself: a key\nthat reports `write` through the older `projects:write` scope alone\ncan do everything else `write` lists, but not snapshot.",
+            "items": {
+              "$ref": "#/components/schemas/SandboxAction"
+            },
+            "type": "array"
+          },
+          "shared": {
+            "description": "`false` for the sandbox's creator. `true` when the caller is someone\nelse who reaches this workspace through a team grant on its project.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shared",
+          "actions"
+        ],
+        "type": "object"
+      },
+      "SandboxAction": {
+        "description": "What a caller wants to do with a sandbox. Ordered from least to most\nprivileged only for display; each action has its own permission set.",
+        "enum": [
+          "read",
+          "write",
+          "exec",
+          "manage"
+        ],
+        "type": "string"
       },
       "SandboxBackend": {
         "description": "Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker\ncontainers, Firecracker microVMs and microsandbox (libkrun) microVMs\ncoexist on the same host behind the same `SandboxProvider` seam;\n`routing::RoutingSandboxProvider` dispatches between them. `Local` is the\ndev-only fork-exec fallback.",
@@ -73034,7 +73462,7 @@
             "description": "Optional structured context (shape depends on `event_type`)."
           },
           "event_type": {
-            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`).",
+            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the\nstopped-sandbox retention pass, not a user; its detail carries\n`stopped_at` and `idle_deadline`.",
             "type": "string"
           }
         },
@@ -73159,6 +73587,17 @@
       "SandboxInner": {
         "description": "Inner `sandbox` object in `@vercel/sandbox` responses. Strict shape —\nthe SDK's zod validator rejects missing required fields.",
         "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxAccessResponse",
+                "description": "How the caller reaches the sandbox (temps-native). Present on\n`GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "agent_run_id": {
             "description": "Agent run this sandbox executes (autofixer / workflow agent).\n`None` for sandboxes created via this API.",
             "format": "int32",
@@ -73235,6 +73674,14 @@
             "description": "Name of the hosting node; `\"control-plane\"` for control-plane\nsandboxes.",
             "type": "string"
           },
+          "owner_user_id": {
+            "description": "The Temps user who created the sandbox (temps-native). A workspace\nshared through its project shows its creator here, not the caller.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "preview_access": {
             "$ref": "#/components/schemas/SandboxPreviewAccess",
             "description": "Who may open the preview URLs: `temps_login` (a signed-in Temps user\nwho may read this sandbox; the default), `password` (whoever knows the\npreview password) or `public` (anyone)."
@@ -73270,6 +73717,14 @@
             "description": "Creation time as Unix epoch milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "retention_destroys_at": {
+            "description": "When this sandbox becomes eligible to be destroyed, with its files,\nbecause it has stayed stopped for the stopped-sandbox retention\nperiod (`agent_sandbox.stopped_sandbox_retention_days`) and was not\nresumed (temps-native, ISO 8601). It is destroyed on a retention pass\nafter that time: passes run every 15 minutes and take at most 25\nsandboxes each, and a worker that does not answer delays it further.\n`null` when the retention will not destroy it (it is running, a\nworkspace, an agent run's or an AI application workspace, or the\nretention is set to 0), and also when the date could not be worked\nout because the retention setting or its start could not be read; in\nthat case `null` does not mean the sandbox is kept.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "runtime": {
             "type": "string"
@@ -73459,6 +73914,10 @@
               "null"
             ]
           },
+          "automatic_placement": {
+            "$ref": "#/components/schemas/AutomaticPlacement",
+            "description": "Whether a sandbox created without a node can be placed under this\nallow-list. `available: false` with a reason when, for example, every\nallowed node is a dedicated worker that only takes sandboxes that\nrequest it: such a save is kept, since creates that name a node still\nwork, but every create without one fails."
+          },
           "nodes": {
             "description": "Every node (control plane first) with its placement state.",
             "items": {
@@ -73468,7 +73927,8 @@
           }
         },
         "required": [
-          "nodes"
+          "nodes",
+          "automatic_placement"
         ],
         "type": "object"
       },
@@ -76351,6 +76811,80 @@
           "supported",
           "credential_labels",
           "credential_help"
+        ],
+        "type": "object"
+      },
+      "ServiceClusterDnsStatus": {
+        "description": "Whether service `service_id`'s container can use cluster DNS, and if not,\nwhy and what to do.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClusterDnsAction",
+                "description": "What fixes it, when something the operator can do does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cluster_dns_enabled": {
+            "description": "`AppSettings.cluster_dns.enabled`.",
+            "type": "boolean"
+          },
+          "cluster_dns_ready": {
+            "description": "Whether the container resolves `*.temps.local`.",
+            "type": "boolean"
+          },
+          "container_name": {
+            "description": "The container that was inspected; `None` when none was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "The worker the service runs on; `None` for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "node_name": {
+            "description": "The node's name, or \"the control plane\".",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the container cannot use cluster DNS, naming the service and the\nnode. `None` when it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ClusterDnsReadiness"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "node_name",
+          "cluster_dns_enabled",
+          "cluster_dns_ready",
+          "state",
+          "checked_at"
         ],
         "type": "object"
       },
@@ -82744,6 +83278,13 @@
       "StatusPageMonitorInput": {
         "description": "A monitor to show on a status page, with the name the public sees. The\nmonitor may belong to any project the caller can manage status pages of.",
         "properties": {
+          "counts_unreachable": {
+            "description": "Show an outage while visitors cannot reach the monitor's environment,\neven though the app answers. Only a managed monitor of an environment\nhas it; it is ignored for any other. Omit to keep what the page has\nfor this monitor; a monitor new to the page starts with it on.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "Public name shown instead of the monitor's internal name, e.g. \"API\".",
             "type": "string"
@@ -82768,6 +83309,13 @@
       },
       "StatusPageMonitorResponse": {
         "properties": {
+          "counts_unreachable": {
+            "description": "Whether the page shows an outage while visitors cannot reach the\nmonitor's environment, even though the app answers. `None` for a\nmonitor it does not apply to: one created by hand probes the address\nvisitors use itself.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "The name shown on the public page.",
             "type": "string"
@@ -84179,6 +84727,69 @@
         },
         "required": [
           "commits"
+        ],
+        "type": "object"
+      },
+      "SwitchoverPhase": {
+        "description": "Where a switchover stands, as the console and the API show it.",
+        "enum": [
+          "preflight",
+          "fence",
+          "catch_up",
+          "promote",
+          "waiting_for_promotion",
+          "completed",
+          "refused",
+          "failed",
+          "abandoned",
+          "abandoned_read_only",
+          "stalled"
+        ],
+        "type": "string"
+      },
+      "SwitchoverStatus": {
+        "description": "The last switchover of a cluster.",
+        "properties": {
+          "detail": {
+            "description": "What happened, in a sentence the operator can act on.",
+            "type": "string"
+          },
+          "fence_lsn": {
+            "description": "The WAL position (`pg_lsn`) every write the old primary acknowledged\nends at or below; the target had flushed it before the promotion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/SwitchoverPhase"
+          },
+          "previous_primary": {
+            "description": "The primary it replaces, once the preflight found it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "The member being promoted.",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "phase",
+          "detail",
+          "started_at",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -117408,12 +118019,26 @@
         "operationId": "test_s3_source_connection",
         "parameters": [
           {
+            "description": "S3 source ID",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
               "format": "int32",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Also check the connection from inside this PostgreSQL service's\ncontainer, on its node: where its WAL-G backups connect from. Other\nengines upload from the control plane and are refused with 400.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           }
         ],
@@ -117427,6 +118052,16 @@
               }
             },
             "description": "Connection test result"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)"
           },
           "401": {
             "content": {
@@ -117456,7 +118091,7 @@
                 }
               }
             },
-            "description": "S3 source not found"
+            "description": "S3 source or service not found"
           },
           "500": {
             "content": {
@@ -126541,6 +127176,85 @@
         ]
       }
     },
+    "/external-services/{id}/cluster-dns": {
+      "get": {
+        "description": "Reports whether the service's container resolves overlay addresses\n(`*.temps.local`), which its backups use to reach an object store on\nanother node. A container created before cluster DNS was enabled on its\nnode keeps Docker's embedded DNS until it is recreated; a restart does\nnot change it. Read from `docker inspect`; nothing is changed.",
+        "operationId": "get_service_cluster_dns",
+        "parameters": [
+          {
+            "description": "External service ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceClusterDnsStatus"
+                }
+              }
+            },
+            "description": "Whether the container resolves overlay addresses, and if not why and what to do"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service or the settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether a service's container can use cluster DNS",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
     "/external-services/{id}/cluster-health": {
       "get": {
         "description": "Reads pg_auto_failover's `pgautofailover.node` table from the cluster's\nmonitor (TLS, autoctl_node) and joins each member with its\n`pg_stat_replication` row from the current primary. Returns one row per\ndata member with role/state, sync state, and replay lag.\n\nReturns `200` with `monitor_error` set when the monitor is briefly\nunreachable (UI surfaces it as a banner above the table); the table\nitself is empty in that case. Returns `400` for non-cluster services.",
@@ -127880,7 +128594,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Promotion initiated"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchoverStatus"
+                }
+              }
+            },
+            "description": "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`"
           },
           "400": {
             "description": "Validation failed (monitor, already primary, not running, etc.)"
@@ -127892,10 +128613,10 @@
             "description": "Service or member not found"
           },
           "409": {
-            "description": "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
           },
           "500": {
-            "description": "pg_autoctl perform promotion failed"
+            "description": "Internal error"
           }
         },
         "security": [
@@ -127903,7 +128624,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Promote a replica to primary by triggering a pg_auto_failover\nfailover. The monitor demotes the current primary and the chosen\nreplica transitions to primary; the role reconciler then refreshes\nthe role-aliased VIPs (≤30s).",
+        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the promotion was requested (within seconds, never a minute): if the\nmonitor's answer was lost, `detail` says so. The switchover runs on if\nthe client disconnects; its outcome shows in the cluster health report's\n`switchover`.",
         "tags": [
           "External Services"
         ]
@@ -139000,6 +139721,65 @@
           }
         },
         "summary": "`PUT /internal/nodes/{node_id}/network/wireguard/handshakes`",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/postgres/primary-endpoints": {
+      "get": {
+        "operationId": "list_primary_endpoints",
+        "parameters": [
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The endpoint ports the worker listens on now, comma-separated. A\ncluster whose port is not listed is not served by this worker.",
+            "in": "query",
+            "name": "listening",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrimaryEndpointsResponse"
+                }
+              }
+            },
+            "description": "Every cluster's endpoint port and current primary"
+          },
+          "400": {
+            "description": "A listening port is not a port number"
+          },
+          "401": {
+            "description": "Missing or invalid node token"
+          },
+          "404": {
+            "description": "Node not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Where this worker's PostgreSQL HA primary endpoints forward to",
         "tags": [
           "Nodes"
         ]
@@ -204568,7 +205348,7 @@
     },
     "/v1/sandboxes/{id}/cmd": {
       "post": {
-        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.",
+        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.\nWhen the command's state can no longer be read before it finishes (the\ncaller's access to a shared workspace ended, the command is gone), the\nsecond line is `{\"error\": {\"code\", \"message\"}}` instead; the command may\nstill be running.",
         "operationId": "cmd",
         "parameters": [
           {
@@ -204698,7 +205478,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`.",
+        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`. A project member's stream on a\nworkspace shared with them ends with an `access_ended` error line once\ntheir access ends.",
         "tags": [
           "Sandboxes"
         ],
@@ -205318,7 +206098,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first.",
+        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first. Still readable by its owner after the\nsandbox is destroyed, so the last event (`destroyed` or\n`destroyed_by_retention`) says why it is gone.",
         "tags": [
           "Sandboxes"
         ],
@@ -205932,7 +206712,7 @@
     },
     "/v1/sandboxes/{id}/jobs/{job_id}/logs": {
       "get": {
-        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading.",
+        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading. A project member's stream on a workspace\nshared with them ends instead with an `error` event (`{code, message}`)\nonce their access ends; the job may still be running.",
         "operationId": "job_logs",
         "parameters": [
           {

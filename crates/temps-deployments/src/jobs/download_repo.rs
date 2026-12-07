@@ -19,6 +19,51 @@ use temps_database::DbConnection;
 use temps_deployment_logs::{LogLevel, LogService};
 use temps_git::GitProviderManagerTrait;
 
+/// Unpack a provider's source archive into `repo_dir`, dropping the archive's
+/// top-level `<repo>-<sha>/` folder.
+///
+/// Files get the extraction time, not the time stored in the archive (`-m`).
+/// GitHub and GitLab stamp every entry with the commit's date, and a Dockerfile
+/// that keeps build output in a `RUN --mount=type=cache` (cargo, go, make,
+/// incremental tsc) decides what to rebuild by comparing modification times. A
+/// commit dated before the last build in that cache would look older than its
+/// cached output, so changed sources were skipped and the image shipped the
+/// previous code. A `git clone` checkout already gets fresh times, and this
+/// makes the archive path behave the same.
+async fn extract_source_archive(
+    archive_path: &std::path::Path,
+    repo_dir: &std::path::Path,
+) -> Result<(), WorkflowError> {
+    let output = tokio::process::Command::new("tar")
+        .arg("--strip-components=1")
+        .arg("-m")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(repo_dir)
+        .output()
+        .await
+        .map_err(|e| {
+            WorkflowError::JobExecutionFailed(format!(
+                "Failed to run tar to extract {} into {}: {}",
+                archive_path.display(),
+                repo_dir.display(),
+                e
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(WorkflowError::JobExecutionFailed(format!(
+            "Failed to extract archive {} into {}: {}",
+            archive_path.display(),
+            repo_dir.display(),
+            stderr
+        )));
+    }
+    Ok(())
+}
+
 /// Job for downloading repository source code
 pub struct DownloadRepoJob {
     job_id: String,
@@ -687,29 +732,7 @@ impl DownloadRepoJob {
                 )
                 .await?;
 
-                // Extract the archive
-                let output = tokio::process::Command::new("tar")
-                    .arg("--strip-components=1")
-                    .arg("-xzf")
-                    .arg(&archive_path)
-                    .arg("-C")
-                    .arg(&repo_dir)
-                    .output()
-                    .await
-                    .map_err(|e| {
-                        WorkflowError::JobExecutionFailed(format!(
-                            "Failed to run tar command: {}",
-                            e
-                        ))
-                    })?;
-
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(WorkflowError::JobExecutionFailed(format!(
-                        "Failed to extract archive: {}",
-                        stderr
-                    )));
-                }
+                extract_source_archive(&archive_path, &repo_dir).await?;
 
                 self.log(
                     context,
@@ -1354,6 +1377,73 @@ impl Default for DownloadRepoBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A provider archive stamps every entry with the commit's date. Kept, it
+    /// lets a cached incremental build treat changed sources as older than
+    /// its output and skip them, so the extracted files must be new.
+    #[tokio::test]
+    async fn extracted_source_files_get_the_extraction_time_not_the_commit_date() {
+        let scratch = tempfile::tempdir().unwrap();
+        let archive_path = scratch.path().join("source.tar.gz");
+        let repo_dir = scratch.path().join("repository");
+        std::fs::create_dir(&repo_dir).unwrap();
+
+        // 2001-09-09: far older than any build output a cache could hold.
+        let commit_date: u64 = 1_000_000_000;
+        {
+            let file = std::fs::File::create(&archive_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut dir = tar::Header::new_gnu();
+            dir.set_entry_type(tar::EntryType::Directory);
+            dir.set_mode(0o755);
+            dir.set_size(0);
+            dir.set_mtime(commit_date);
+            builder
+                .append_data(&mut dir, "owner-repo-abc1234/", std::io::empty())
+                .unwrap();
+            let body = b"fn main() {}\n";
+            let mut src = tar::Header::new_gnu();
+            src.set_mode(0o644);
+            src.set_size(body.len() as u64);
+            src.set_mtime(commit_date);
+            builder
+                .append_data(&mut src, "owner-repo-abc1234/src/main.rs", &body[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        extract_source_archive(&archive_path, &repo_dir)
+            .await
+            .unwrap();
+
+        let extracted = repo_dir.join("src/main.rs");
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"fn main() {}\n");
+        let modified = std::fs::metadata(&extracted).unwrap().modified().unwrap();
+        assert!(
+            modified >= before,
+            "{} kept the archive's commit date {:?}",
+            extracted.display(),
+            modified
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_source_archive_names_the_archive_and_destination() {
+        let scratch = tempfile::tempdir().unwrap();
+        let archive_path = scratch.path().join("source.tar.gz");
+        std::fs::write(&archive_path, b"not a gzip archive").unwrap();
+        let repo_dir = scratch.path().join("repository");
+        std::fs::create_dir(&repo_dir).unwrap();
+
+        let error = extract_source_archive(&archive_path, &repo_dir)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("source.tar.gz"), "{error}");
+        assert!(error.contains("repository"), "{error}");
+    }
     use std::path::Path;
 
     use temps_git::GitProviderManagerError;

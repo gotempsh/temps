@@ -34,6 +34,18 @@ const MAX_TRACKING_BATCH_SIZE: usize = 512;
 /// cannot grow the tracking batch without bound between timer ticks.
 const MAX_TRACKING_BUFFERED: usize = 8 * MAX_TRACKING_BATCH_SIZE;
 
+/// Batch writes that may run at once. The writer used to await each insert
+/// before receiving again, so its throughput was one batch per insert round
+/// trip (about 4,000-6,000 rows/s against TimescaleDB) and everything above
+/// that was shed at the channel. Writing up to this many batches in parallel
+/// keeps the channel draining while earlier inserts run.
+///
+/// Memory: each write in flight holds one batch (at most [`MAX_BATCH_SIZE`]
+/// rows, ~2.5 MB), so at most ~10 MB beyond the channel. When all slots are
+/// busy the writer waits for one, the channel fills and entries are shed and
+/// counted exactly as before. Each write uses one pooled database connection.
+const MAX_CONCURRENT_WRITES: usize = 4;
+
 /// How long to wait before flushing a partial batch.
 ///
 /// Each flush is one insert per storage backend. At 500 ms a quiet instance
@@ -284,8 +296,11 @@ impl ProxyLogBatchWriter {
             FLUSH_INTERVAL.as_millis()
         );
 
-        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::with_capacity(MAX_BATCH_SIZE);
-        let mut tracking_batch: Vec<TrackingEvent> = Vec::with_capacity(MAX_TRACKING_BATCH_SIZE);
+        // Grown to what the traffic needs: full-size batches are 2.5 MB that a
+        // quiet instance never fills.
+        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::new();
+        let mut tracking_batch: Vec<TrackingEvent> = Vec::new();
+        let mut writes = BatchWrites::new(MAX_CONCURRENT_WRITES);
         let mut interval = tokio::time::interval(FLUSH_INTERVAL);
         // Skip the first (immediate) tick so we don't flush an empty batch on startup.
         interval.reset();
@@ -305,12 +320,13 @@ impl ProxyLogBatchWriter {
                                 }
                             }
                             if proxy_log_batch.len() >= MAX_BATCH_SIZE {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
+                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes).await;
                             }
                         }
                         None => {
                             // Channel closed — flush and exit
-                            self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
+                            self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes).await;
+                            writes.finish().await;
                             info!("Proxy log batch writer shutting down (log channel closed)");
                             return;
                         }
@@ -330,7 +346,7 @@ impl ProxyLogBatchWriter {
                                 }
                             }
                             if tracking_batch.len() >= MAX_TRACKING_BUFFERED {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
+                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes).await;
                             }
                         }
                         None => {
@@ -342,7 +358,7 @@ impl ProxyLogBatchWriter {
                 // Periodic flush timer
                 _ = interval.tick() => {
                     if !tracking_batch.is_empty() || !proxy_log_batch.is_empty() {
-                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
+                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes).await;
                     }
                 }
             }
@@ -351,16 +367,28 @@ impl ProxyLogBatchWriter {
 
     /// Flush tracking events first (to populate the cache), then proxy log entries
     /// (so FK ids are available from the cache).
+    ///
+    /// The tracking upserts and the proxy-log enrichment run here, in order;
+    /// only the proxy-log insert is handed to `writes` to run in parallel, so
+    /// a batch's visitor/session ids are always resolved after the tracking
+    /// rows they refer to were written.
     async fn flush_all(
         &self,
         tracking_batch: &mut Vec<TrackingEvent>,
         proxy_log_batch: &mut Vec<CreateProxyLogRequest>,
+        writes: &mut BatchWrites,
     ) {
         if !tracking_batch.is_empty() {
             self.flush_tracking_batch(tracking_batch).await;
         }
         if !proxy_log_batch.is_empty() {
-            self.flush_batch(proxy_log_batch).await;
+            self.prepare_batch(proxy_log_batch).await;
+            let entries = std::mem::take(proxy_log_batch);
+            let storage = Arc::clone(&self.storage);
+            let metrics = Arc::clone(&self.metrics);
+            writes
+                .start(async move { persist_batch(storage.as_ref(), &metrics, &entries).await })
+                .await;
         }
     }
 
@@ -545,50 +573,25 @@ impl ProxyLogBatchWriter {
             .map_err(|e| sea_orm::DbErr::Type(format!("session.id: {e:?}")))
     }
 
+    #[cfg(test)]
     async fn flush_batch(&self, batch: &mut Vec<CreateProxyLogRequest>) {
         if batch.is_empty() {
             return;
         }
 
-        let count = batch.len();
-        debug!("Flushing batch of {} proxy log entries", count);
+        self.prepare_batch(batch).await;
+        persist_batch(self.storage.as_ref(), &self.metrics, batch).await;
+        batch.clear();
+    }
 
-        // Enrich entries (UA parsing, bot detection, geo lookup) off the hot path.
-        // Also resolve UUID → i32 FKs from the moka cache.
+    /// Enrich entries (UA parsing, bot detection, geo lookup) off the hot
+    /// path, and resolve UUID → i32 FKs from the moka cache.
+    async fn prepare_batch(&self, batch: &mut [CreateProxyLogRequest]) {
+        debug!("Flushing batch of {} proxy log entries", batch.len());
         for entry in batch.iter_mut() {
             self.enrich_entry(entry).await;
             self.resolve_tracking_ids(entry).await;
         }
-
-        // Persist via the configured storage backend. A deadlock or
-        // serialization failure is retried (bounded, with backoff) because the
-        // statement was rolled back and re-running it is the documented
-        // remedy; anything else, or an exhausted budget, FAILS OPEN: we log,
-        // count the loss and drop the batch -- we never block live traffic and
-        // never panic (this task is off the Pingora hot path, but the backend
-        // could be down, e.g. ClickHouse unreachable).
-        let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
-            .with_base_delay(WRITE_RETRY_BASE_DELAY)
-            .with_max_delay(WRITE_RETRY_MAX_DELAY);
-        let entries: &[CreateProxyLogRequest] = batch.as_slice();
-        if let Err(e) = write_batch_with_retry(
-            || self.storage.write_batch(entries),
-            &retry,
-            &self.metrics,
-            count,
-        )
-        .await
-        {
-            self.metrics.record_log_batch_dropped(count as u64);
-            error!(
-                entries = count,
-                error = ?e,
-                "Failed to persist {} proxy log entries (dropping batch)",
-                count
-            );
-        }
-
-        batch.clear();
     }
 
     /// Resolve visitor_uuid / session_uuid → i32 ids from the moka cache,
@@ -657,6 +660,85 @@ impl ProxyLogBatchWriter {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Persist one prepared batch via the configured storage backend. A deadlock
+/// or serialization failure is retried (bounded, with backoff) because the
+/// statement was rolled back and re-running it is the documented remedy;
+/// anything else, or an exhausted budget, FAILS OPEN: we log, count the loss
+/// and drop the batch -- we never block live traffic and never panic (this
+/// runs off the Pingora hot path, but the backend could be down, e.g.
+/// ClickHouse unreachable).
+async fn persist_batch(
+    storage: &dyn ProxyLogStorage,
+    metrics: &ProxyMetrics,
+    entries: &[CreateProxyLogRequest],
+) {
+    let count = entries.len();
+    let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
+        .with_base_delay(WRITE_RETRY_BASE_DELAY)
+        .with_max_delay(WRITE_RETRY_MAX_DELAY);
+    if let Err(e) =
+        write_batch_with_retry(|| storage.write_batch(entries), &retry, metrics, count).await
+    {
+        metrics.record_log_batch_dropped(count as u64);
+        error!(
+            entries = count,
+            error = ?e,
+            "Failed to persist {} proxy log entries (dropping batch)",
+            count
+        );
+    }
+}
+
+/// Batch writes running in parallel, at most `limit` at a time.
+struct BatchWrites {
+    running: tokio::task::JoinSet<()>,
+    limit: usize,
+}
+
+impl BatchWrites {
+    fn new(limit: usize) -> Self {
+        Self {
+            running: tokio::task::JoinSet::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Start `write`, first waiting for a slot when `limit` writes are
+    /// already running. While it waits the writer receives nothing, so the
+    /// bounded channel fills and sheds: the backpressure the writer always
+    /// had, now reached at `limit` inserts in flight instead of one.
+    async fn start<F>(&mut self, write: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        while let Some(finished) = self.running.try_join_next() {
+            Self::report(finished);
+        }
+        while self.running.len() >= self.limit {
+            match self.running.join_next().await {
+                Some(finished) => Self::report(finished),
+                None => break,
+            }
+        }
+        self.running.spawn(write);
+    }
+
+    /// Wait for every running write, so a shutdown persists what it accepted.
+    async fn finish(&mut self) {
+        while let Some(finished) = self.running.join_next().await {
+            Self::report(finished);
+        }
+    }
+
+    fn report(finished: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = finished {
+            // persist_batch never panics by design; a panic or cancellation
+            // here lost one batch, which its error makes visible.
+            error!(%error, "A proxy log batch write task did not complete; its entries were lost");
         }
     }
 }
@@ -774,6 +856,116 @@ mod tests {
             value(crate::metrics::METRIC_LOG_BATCHES_DROPPED),
             value(crate::metrics::METRIC_LOG_ENTRIES_DROPPED),
         )
+    }
+
+    /// A write that records how many writes run at once and finishes only
+    /// when the test releases it.
+    async fn gated_write(
+        gate: Arc<tokio::sync::Semaphore>,
+        running: Arc<AtomicU64>,
+        peak: Arc<AtomicU64>,
+        done: Arc<AtomicU64>,
+    ) {
+        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        let _permit = gate.acquire().await.expect("gate stays open");
+        running.fetch_sub(1, Ordering::SeqCst);
+        done.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // The writer must keep receiving while inserts run: several batches are
+    // written at once, never more than the limit.
+    #[tokio::test]
+    async fn batch_writes_run_in_parallel_up_to_the_limit() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+
+        for _ in 0..4 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            4,
+            "four batches must be written at once, not one after another"
+        );
+
+        // A fifth write waits for a slot instead of exceeding the limit.
+        {
+            let fifth = writes.start(gated_write(
+                gate.clone(),
+                running.clone(),
+                peak.clone(),
+                done.clone(),
+            ));
+            tokio::pin!(fifth);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut fifth)
+                    .await
+                    .is_err(),
+                "with every slot busy the next write must wait"
+            );
+
+            gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), &mut fifth)
+                .await
+                .expect("a finished write frees a slot");
+        }
+        gate.add_permits(4);
+        writes.finish().await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 4, "never more than the limit");
+        assert_eq!(done.load(Ordering::SeqCst), 5);
+    }
+
+    // Shutdown must not return while accepted batches are still being written.
+    #[tokio::test]
+    async fn finishing_waits_for_every_running_write() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+        for _ in 0..3 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+
+        let finish = writes.finish();
+        tokio::pin!(finish);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut finish)
+                .await
+                .is_err(),
+            "finish must wait for writes still running"
+        );
+        gate.add_permits(3);
+        tokio::time::timeout(Duration::from_secs(5), &mut finish)
+            .await
+            .expect("finish returns once every write completed");
+        assert_eq!(done.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

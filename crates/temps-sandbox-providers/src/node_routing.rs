@@ -398,6 +398,15 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
         self.local.release_orphaned_resources(container_name).await
     }
 
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        self.local
+            .release_orphaned_resources_keeping_data(container_name)
+            .await
+    }
+
     async fn release_orphaned_resources_on(
         &self,
         node_id: Option<i32>,
@@ -491,6 +500,17 @@ impl SandboxProvider for NodeRoutingSandboxProvider {
 
     fn default_resource_limits(&self, backend: Option<SandboxBackend>) -> DefaultResourceLimits {
         self.local.default_resource_limits(backend)
+    }
+
+    /// Only this host's sandboxes: the relays that reach the control plane
+    /// from inside a sandbox are not verified from worker nodes yet
+    /// (ADR-048 §6), so a worker's sandbox reaches the API as a deployed
+    /// container on that worker does.
+    fn temps_api_url(&self, config: &SandboxCreateConfig) -> Option<String> {
+        match config.node_id {
+            None => self.local.temps_api_url(config),
+            Some(_) => None,
+        }
     }
 
     async fn attach_pty(&self, handle: &SandboxHandle) -> Result<PtyAttachment, AgentError> {

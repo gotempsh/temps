@@ -614,9 +614,160 @@ down together.
 - The service page lists every member with the role and health the monitor
   reports. A member the monitor has never heard of shows **Not registered**
   instead of a role.
-- The connection URL names every data node, or a single `*.temps.local` name
-  when all members use cluster DNS, with `target_session_attrs=read-write`, so
-  clients connect to whichever member is primary.
+- A project linked to a cluster gets these variables:
+
+  | Variable | Value | For |
+  |---|---|---|
+  | `POSTGRES_URL` | `postgresql://user:pass@temps-node.internal:6040,host1:port1,host2:port2/db?target_session_attrs=read-write&tcp_user_timeout=30000` | Drivers that understand multi-host URLs: psycopg, asyncpg, pgx, postgres.js, tokio-postgres. The cluster's stable primary endpoint comes first and the members follow, so the app reaches the primary even where the endpoint is not served. |
+  | `POSTGRES_PRIMARY_URL` | `postgresql://user:pass@temps-node.internal:6040/db`, the cluster's stable primary endpoint | Drivers that cannot parse a multi-host URL, such as node-postgres (`pg`), which throws `TypeError: Invalid URL` on `POSTGRES_URL`. Read it in the app, or alias `DATABASE_URL` to it on the service link. |
+  | `PGCONNECT_TIMEOUT` | `3` | libpq and pgx: how many seconds to wait for one host before trying the next. |
+  | `POSTGRES_HOST`, `POSTGRES_PORT` | Always the same hosts: `temps-node.internal` and the endpoint's port while apps get the endpoint; otherwise the member hosts and one port per host (`host1,host2` and `6041,6042`), or one port when every member uses the same one | Building a connection yourself, read together as libpq reads `PGHOST` and `PGPORT`. Prefer `POSTGRES_URL` or `POSTGRES_PRIMARY_URL`: only they carry `target_session_attrs=read-write` or name the primary, so a connection built from the member list alone can land on a read-only standby. |
+  | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The credentials and the database | Building a connection yourself. |
+
+  `DATABASE_URL` is a variable alias on the service link, not a variable the
+  cluster injects. Temps adds `{"DATABASE_URL": "POSTGRES_URL"}` when the
+  repository reads `DATABASE_URL`; without that alias the app gets no
+  `DATABASE_URL`.
+
+  `tcp_user_timeout=30000` makes libpq drop a connection whose member stopped
+  answering after 30 seconds, instead of the kernel's 15 minutes, so writes
+  resume about when the failover completes. TCP keepalive parameters are not in
+  the URL because asyncpg, pgx and postgres.js pass them to the server, which
+  refuses the connection; a libpq app that wants them can add
+  `keepalives_idle`, `keepalives_interval` and `keepalives_count` itself.
+
+### The stable primary endpoint {{ anchor: true, id: 'stable-primary-endpoint' }}
+
+Every member listens on a port of its own, so no single address follows the
+primary. Each node (the control plane and every worker) therefore runs a small
+forwarder per cluster: it listens on one fixed port for that cluster (the
+cluster's monitor port, `6040` above) on the node's app-network gateway, and
+passes every connection, TLS included, to the member the monitor reports as the
+writable primary. App containers, Compose services included, reach it as
+`temps-node.internal`, which Temps maps in their `/etc/hosts`; it does not need
+cluster DNS.
+
+Apps get the endpoint in their variables only while every node that runs apps
+serves it. Every app gets the members' addresses instead, as before, while any
+of these holds, until it no longer does and the app is redeployed:
+
+- a node cannot serve it (see below), or a worker runs an agent older than the
+  endpoint;
+- a node enforces network policy (its mode is `enforce`): a
+  connection the endpoint forwards from the host would not be checked against
+  the app's policy, so such a node serves no endpoints;
+- another process holds a cluster's endpoint port on a node (only that
+  cluster's apps are affected; each node reports the ports it listens on);
+- the node's host firewall drops containers' connections to a cluster's
+  endpoint port (see [the host firewall](#endpoint-host-firewall) below);
+- the cluster has members on the control plane that workers cannot reach,
+  because its members address each other by overlay name.
+
+- **Promote (a planned switchover) loses no committed write.** Temps first
+  checks the monitor: the primary must replicate synchronously, the replica must
+  be a healthy standby that has caught up, and no member may be changing state;
+  otherwise it refuses and says why. It then makes the old primary read-only
+  (`default_transaction_read_only`) and ends its client sessions, waits until the
+  replica has flushed the primary's last write, and only then asks the monitor
+  to promote. Writes fail for those few seconds, so no address, the endpoint or a
+  member in `POSTGRES_URL`, can reach a primary that is being replaced. If a step
+  fails, the old primary is made writable again unless the promotion went ahead,
+  and the cluster panel and its health API show where the switchover stopped.
+  The Promote request answers in a few seconds with that status (`202`, or
+  `409` with the reason); each step has its own time limit, so a member that
+  stops answering cannot hold it longer than about a minute and a half. The
+  promotion itself finishes in the background.
+- **A member the monitor is demoting is made read-only if it keeps taking
+  writes.** Whatever started the failover, when the monitor has told the old
+  primary to step down and it still reports itself writable, Temps makes it
+  read-only within one monitor read (about 5 seconds) and shows it under
+  read-only members until the member is a standby again.
+- **The old primary rejoins as a standby on its own, and keeps its data until
+  it has.** pg_auto_failover rewinds it with `pg_rewind`, or else copies the
+  new primary into a separate directory and then replaces the data directory
+  with that copy. Temps runs WAL-G as the `postgres` user and, before each
+  backup, gives back to `postgres` any file in the data directory another user
+  owns, so nothing in it blocks that replacement. As a further guard, the
+  rewind runs only on a stopped, complete data directory, and neither step
+  starts while the data directory holds a file `postgres` cannot remove:
+  removal would otherwise stop half way and leave the member with no data. A
+  member waiting to rejoin has such files given back to `postgres` within about
+  30 seconds, and the next attempt succeeds without a restart. Its container
+  log shows `temps: refusing to let pg_autoctl replace ...` with the files
+  until then.
+- **A switchover or failover reaches a running app without a redeploy.** The
+  control plane reads the monitor every 5 seconds and workers pick the change up
+  within about 2 more.
+- **Connections to a demoted member are closed once the change is seen.** When
+  the control plane sees the primary move, or no member writable, the endpoint
+  closes the connections it holds to the old primary, so a pool reconnects to
+  the new one. Until then (up to one monitor read, about 5 seconds, or longer
+  while the control plane is unreachable) the endpoint still forwards to the old
+  primary, and a write there can fail with SQLSTATE `25006` (read-only
+  transaction) once it is a standby. A new connection made mid-switchover waits
+  up to 5 seconds for the new primary.
+- **Members added, removed or moved** are followed the same way. An app that
+  was given the members' addresses instead keeps the ones it was deployed with:
+  after a member is added or removed, Temps logs which linked projects still
+  hold the old list, and they reach the new members only once redeployed.
+- **When the control plane is unreachable or restarting**, every endpoint keeps
+  forwarding to the last primary it was told about, until the control plane has
+  heard from that cluster's monitor again.
+
+What your app should do:
+
+- Use a connection pool that reconnects. A switchover can fail a statement in
+  two ways: its connection closes, or a write fails with SQLSTATE `25006` on
+  the old primary before the endpoint has seen the change. Retry the
+  transaction on a new connection after either, and make retried writes
+  idempotent: a closed connection does not tell you whether the statement
+  committed.
+- Keep using `POSTGRES_PRIMARY_URL` or `POSTGRES_URL` as they are; do not cache
+  a member's address.
+- Leave `synchronous_commit` at its default for data you cannot lose: with it
+  set to `local` or `off`, a commit is acknowledged without waiting for a
+  standby, so any failover, pg_auto_failover's own or one Temps asks the
+  monitor for, can lose it. The default waits for a standby only while one is
+  attached: in `wait_primary` (no standby available) pg_auto_failover clears
+  `synchronous_standby_names` so writes continue, and a commit made then is on
+  the primary alone.
+- Connect to the database at run time, not while the image builds: a build step
+  cannot resolve `temps-node.internal`. A build that must query the database
+  should use `POSTGRES_URL`, whose members follow the endpoint.
+- Apps deployed before this release keep the members' addresses they were
+  deployed with: redeploy them once to use the endpoint.
+
+#### The host firewall {{ anchor: true, id: 'endpoint-host-firewall' }}
+
+The endpoint listens on an address of the host, so an app's connection to it
+passes the host's inbound firewall. Each node adds one accept rule per endpoint
+port, from its app network's bridge to the gateway, with the iptables backends
+it finds (ufw's included). The rule is tagged and removed when the cluster goes
+away. firewalld already accepts traffic from Docker's bridges.
+
+Each node also connects to its endpoint ports from inside a running app
+container every minute. A port the firewall still drops (a pure-nftables rule
+set, or a rule ahead of Temps') is no longer reported as served, so apps
+deployed afterwards get the members' addresses instead of waiting out
+`PGCONNECT_TIMEOUT` on every new connection, and the node logs a warning with
+the rule to add, for example:
+
+```bash
+sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp port 6040
+```
+
+<Warning>
+  The endpoint is not served where Docker runs in a VM (Docker Desktop, Colima),
+  whose network gateway is not an address of the host. The node logs it once at
+  startup, and apps get the members' addresses, which follow a switchover only
+  when the app is redeployed.
+
+  On a host whose firewall drops inbound traffic from containers, allow TCP to
+  the cluster's endpoint port from the `temps-app-network` subnet on its
+  gateway, for example `iptables -I INPUT -i <bridge> -p tcp --dport 6040 -j ACCEPT`,
+  where `<bridge>` is the network's bridge interface.
+</Warning>
+
 - Environment overrides are not available for clusters yet: the console shows
   the field read-only, and the API rejects `env` for a cluster.
 

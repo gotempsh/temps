@@ -685,12 +685,17 @@ impl RemoteNodeDeployer {
                     node_name, e
                 ))
             })?;
-        let ca = reqwest::Certificate::from_pem(ca_cert_pem.as_bytes()).map_err(|e| {
-            DeployerError::NetworkError(format!(
-                "Invalid cluster CA certificate for node {}: {}",
-                node_name, e
-            ))
-        })?;
+        let ca = temps_core::tls::check_root_certificates_pem(ca_cert_pem.as_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                reqwest::Certificate::from_pem(ca_cert_pem.as_bytes()).map_err(|e| e.to_string())
+            })
+            .map_err(|e| {
+                DeployerError::NetworkError(format!(
+                    "Invalid cluster CA certificate for node {}: {}",
+                    node_name, e
+                ))
+            })?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
             .use_rustls_tls()
@@ -2563,6 +2568,42 @@ impl RemoteNodeDeployer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cluster CA that holds no certificate is reported when the client is
+    /// built, not left to fail every connection to the node later.
+    #[test]
+    fn an_mtls_deployer_refuses_a_malformed_cluster_ca() {
+        let ca = temps_core::node_pki::generate_cluster_ca().expect("generate test CA");
+        let csr = temps_core::node_pki::generate_node_keypair_csr(
+            "temps-control-plane",
+            &["temps-control-plane".to_string()],
+        )
+        .expect("generate control-plane identity");
+        let signed = temps_core::node_pki::sign_node_csr(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &csr.csr_pem,
+            &["temps-control-plane".to_string()],
+        )
+        .expect("sign control-plane identity");
+        let identity_pem = format!("{}{}", signed.cert_pem, csr.key_pem);
+
+        let error = RemoteNodeDeployer::new_mtls(
+            "https://worker.internal:3100".to_string(),
+            "node-token".to_string(),
+            "worker-1".to_string(),
+            &identity_pem,
+            "not-a-pem-certificate",
+        )
+        .err()
+        .expect("a malformed cluster CA must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid cluster CA certificate for node worker-1: no PEM certificate"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn worker_error_body_stops_reading_at_limit_without_waiting_for_eof() {

@@ -1373,6 +1373,8 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
         healthcheck_start_period_secs: None,
         healthcheck_timeout_secs: None,
         healthcheck_retries: None,
+        claim_token: None,
+        claim_heartbeat_at: None,
     };
     // Build a MockDatabase for the `pool` slot — restore_pitr for
     // Postgres doesn't touch it in the legacy-reject path.
@@ -1427,6 +1429,7 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
         pool: &mock_db,
         gate: &crate::externalsvc::NoopRestoreGate,
         restored_login: crate::externalsvc::RestoredLogin::AsConfigured,
+        container_network: None,
     };
 
     let err = pg

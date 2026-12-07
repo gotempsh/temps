@@ -1529,21 +1529,18 @@ pub async fn remove_set_aside_originals(docker: &Docker, container_name: &str, s
 }
 
 /// Whether `name` is exactly what [`set_aside_name`] produces for
-/// `container_name`: `<container>-pre-recreate-` followed by the 23-digit
-/// timestamp and nothing else.
-pub fn is_set_aside_name(container_name: &str, name: &str) -> bool {
-    name.strip_prefix(container_name)
-        .and_then(|rest| rest.strip_prefix("-pre-recreate-"))
-        .is_some_and(|stamp| stamp.len() == 23 && stamp.bytes().all(|b| b.is_ascii_digit()))
-}
+/// `container_name`. Shared with the node agent, which gives the set-aside
+/// original's overlay address to its replacement.
+pub use temps_service_protocol::overlay_address::is_set_aside_name;
 
 /// Unique even for two recreates of one container within the same second
 /// (a recreate whose create step itself reconciles drift).
 fn set_aside_name(container_name: &str) -> String {
     let now = chrono::Utc::now();
     format!(
-        "{}-pre-recreate-{}{:09}",
+        "{}{}{}{:09}",
         container_name,
+        temps_service_protocol::overlay_address::SET_ASIDE_INFIX,
         now.format("%Y%m%d%H%M%S"),
         now.timestamp_subsec_nanos()
     )

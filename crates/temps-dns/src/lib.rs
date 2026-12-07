@@ -69,9 +69,11 @@ pub use providers::{
 pub use proxy_sync::{proxy_dns_sync_router, start_proxy_dns_sync_service, ProxyDnsSyncError};
 pub use services::observability::{DnsObservabilityError, DnsObservabilityService};
 pub use services::{
-    ChangeSet, DeploymentDnsPublisher, DnsOperationResult, DnsProviderService, DnsRecordService,
-    DnsRegistry, DnsRegistryError, EndpointDraft, ManagedDnsRecordService, ManualDnsInstructions,
-    OwnerKind as InternalOwnerKind, OwnershipScope, RecordOwnership, RecordSnapshot,
-    RecordType as InternalRecordType, ResolverHealth, StaleResolver, ZoneSnapshot,
+    cluster_member_fqdn, ChangeSet, DeploymentDnsPublisher, DnsOperationResult, DnsProviderService,
+    DnsRecordService, DnsRegistry, DnsRegistryError, EndpointDraft, ManagedDnsRecordService,
+    ManualDnsInstructions, MemberFollow, OwnerKind as InternalOwnerKind, OwnershipScope,
+    RecordOwnership, RecordSnapshot, RecordType as InternalRecordType, ResolverHealth,
+    ServiceAddressDrift, ServiceAddressFollowError, ServiceAddressFollower, StaleResolver,
+    ZoneSnapshot, CLUSTER_MEMBER_RECORD_TTL,
 };
 pub use temps_node_dns::{open_dns_policy_slot, DnsPolicySlot};

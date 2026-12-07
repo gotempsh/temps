@@ -25,6 +25,7 @@ pub mod microsandbox;
 pub mod no_local;
 pub mod node_routing;
 pub mod preview_gateway;
+mod process_fence;
 pub mod pty_agent_bundle;
 pub mod remote;
 pub mod routing;
@@ -1316,124 +1317,50 @@ pub trait SandboxProvider: Send + Sync {
     /// previous control-plane generation.
     ///
     /// Unlike [`SandboxProvider::kill_processes`], this operation is not
-    /// best-effort. It freezes matching roots, discovers and freezes their
-    /// descendants, sends SIGTERM, escalates survivors to SIGKILL, and only
-    /// succeeds after every recorded PID is absent. Provider exec failures,
-    /// timeouts, and surviving processes are errors so callers can fail
-    /// closed instead of running a second harness in the same workspace.
+    /// best-effort. It freezes matching roots, their descendants and the
+    /// members of process groups they lead, sends SIGTERM, records what the
+    /// trees start during the grace, freezes the survivors again, escalates
+    /// them to SIGKILL, and only succeeds after every recorded PID is gone.
+    /// Provider exec failures, timeouts, a process table that cannot be
+    /// read, and surviving processes are errors so callers can fail closed
+    /// instead of running a second harness in the same workspace.
+    ///
+    /// Every pattern must be anchored (contain `^` or end with `$`) and must
+    /// not match an empty or a generic command line: `pgrep -f` matches
+    /// anywhere in a command line, so an empty, unanchored or catch-all
+    /// pattern would stop and kill unrelated processes. Such patterns, or no
+    /// pattern at all, are refused with [`AgentError::Validation`] before
+    /// anything runs.
     async fn fence_process_trees(
         &self,
         handle: &SandboxHandle,
         patterns: &[&str],
     ) -> Result<(), AgentError> {
-        const FENCE_SCRIPT: &str = r#"
-set -eu
-
-roots=""
-self_pid=$$
-for pattern in "$@"; do
-  set +e
-  matches=$(pgrep -f "$pattern" 2>/dev/null)
-  match_status=$?
-  set -e
-  [ "$match_status" -le 1 ] || exit 71
-  for pid in $matches; do
-    [ "$pid" = "$self_pid" ] && continue
-    case " $roots " in
-      *" $pid "*) ;;
-      *) roots="$roots $pid" ;;
-    esac
-  done
-done
-
-[ -n "$roots" ] || exit 0
-
-# Freeze roots before walking the tree so a stale harness cannot keep
-# spawning children while the fence is being established.
-kill -STOP $roots 2>/dev/null || true
-targets="$roots"
-frontier="$roots"
-while [ -n "$frontier" ]; do
-  next=""
-  process_table=$(ps -eo pid=,ppid=)
-  for parent in $frontier; do
-    for child in $(printf '%s\n' "$process_table" | awk -v parent="$parent" '$2 == parent { print $1 }'); do
-      case " $targets " in
-        *" $child "*) ;;
-        *)
-          kill -STOP "$child" 2>/dev/null || true
-          targets="$targets $child"
-          next="$next $child"
-          ;;
-      esac
-    done
-  done
-  frontier="$next"
-done
-
-# SIGTERM is queued while the processes are stopped. SIGCONT lets graceful
-# handlers run; processes that ignore TERM are killed after the deadline.
-kill -TERM $targets 2>/dev/null || true
-kill -CONT $targets 2>/dev/null || true
-
-is_running() {
-  state=$(ps -o stat= -p "$1" 2>/dev/null || true)
-  case "$state" in
-    ""|Z*) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
-attempt=0
-remaining="$targets"
-while [ "$attempt" -lt 30 ]; do
-  remaining=""
-  for pid in $targets; do
-    if is_running "$pid"; then
-      remaining="$remaining $pid"
-    fi
-  done
-  [ -n "$remaining" ] || exit 0
-  attempt=$((attempt + 1))
-  sleep 0.1
-done
-
-kill -KILL $remaining 2>/dev/null || true
-sleep 0.1
-for pid in $remaining; do
-  if is_running "$pid"; then
-    exit 70
-  fi
-done
-"#;
-
-        let mut command = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            FENCE_SCRIPT.to_string(),
-            "temps-process-fence".to_string(),
-        ];
-        command.extend(patterns.iter().map(|pattern| (*pattern).to_string()));
-
+        process_fence::validate_fence_patterns(handle, patterns)?;
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.exec(handle, command, HashMap::new(), None),
+            process_fence::PROCESS_FENCE_TIMEOUT,
+            self.exec(
+                handle,
+                process_fence::process_fence_command(patterns),
+                HashMap::new(),
+                None,
+            ),
         )
         .await
         .map_err(|_| AgentError::SandboxExecFailed {
             run_id: 0,
             sandbox_id: handle.sandbox_id.clone(),
-            reason: "verified process fencing timed out".to_string(),
+            reason: format!(
+                "verified process fencing did not finish within {}s",
+                process_fence::PROCESS_FENCE_TIMEOUT.as_secs()
+            ),
         })??;
 
         if result.exit_code != 0 {
             return Err(AgentError::SandboxExecFailed {
                 run_id: 0,
                 sandbox_id: handle.sandbox_id.clone(),
-                reason: format!(
-                    "verified process fencing failed with exit code {}",
-                    result.exit_code
-                ),
+                reason: process_fence::process_fence_failure(result.exit_code, &result.stdout),
             });
         }
 
@@ -1582,6 +1509,20 @@ done
         Ok(())
     }
 
+    /// Like [`release_orphaned_resources`](Self::release_orphaned_resources),
+    /// for a destroy that keeps the sandbox (`purge_volumes == false`: a
+    /// rebuild, restore or runtime replacement) and finds its container
+    /// already gone. What the sandbox comes back to is kept (for Docker: its
+    /// data network and the services on it). Default: the same as
+    /// `release_orphaned_resources`, for providers that keep nothing across
+    /// one; a provider wrapping others forwards it.
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        self.release_orphaned_resources(container_name).await
+    }
+
     /// [`release_orphaned_resources`](Self::release_orphaned_resources) on a
     /// specific node (ADR-048). `None` = the local host.
     async fn release_orphaned_resources_on(
@@ -1629,6 +1570,16 @@ done
     fn default_resource_limits(&self, backend: Option<SandboxBackend>) -> DefaultResourceLimits {
         let _ = backend;
         DefaultResourceLimits::default()
+    }
+
+    /// The `TEMPS_API_URL` of a sandbox created with `config` (its
+    /// `node_id`, `None` = this host, and the backend it is placed on), when
+    /// that backend gives its sandboxes a route of their own to the Temps
+    /// API. `None` when it does not: the sandbox then reaches the API as a
+    /// deployed container does, at the workload API URL.
+    fn temps_api_url(&self, config: &SandboxCreateConfig) -> Option<String> {
+        let _ = config;
+        None
     }
 
     /// Open a bidirectional channel to the sandbox's PTY agent (ADR-008).
@@ -2370,6 +2321,14 @@ mod tests {
             .await
             .expect("inspect child state");
         let state = String::from_utf8_lossy(&child_state.stdout);
+        let child_survived = !(state.trim().is_empty() || state.trim_start().starts_with('Z'));
+        if child_survived {
+            // A surviving child is TERM-resistant and holds this test's
+            // output open: kill it before failing, or it outlives the run.
+            unsafe {
+                libc::kill(child_pid as i32, libc::SIGKILL);
+            }
+        }
         assert!(
             state.trim().is_empty() || state.trim_start().starts_with('Z'),
             "child process remained active with state {state:?}"

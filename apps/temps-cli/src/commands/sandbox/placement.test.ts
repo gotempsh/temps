@@ -22,7 +22,11 @@ const nodes = [
     allowed: true,
     eligible: true,
     reason: null,
+    running_sandboxes: 1,
+    stopped_sandboxes: 0,
+    hosted_sandboxes: 1,
     live_sandboxes: 1,
+    takes_unrequested_sandboxes: true,
   },
   {
     id: 3,
@@ -32,7 +36,11 @@ const nodes = [
     allowed: true,
     eligible: true,
     reason: null,
+    running_sandboxes: 0,
+    stopped_sandboxes: 0,
+    hosted_sandboxes: 0,
     live_sandboxes: 0,
+    takes_unrequested_sandboxes: true,
   },
 ]
 
@@ -52,7 +60,11 @@ describe('resolveNodeIds', () => {
         allowed: true,
         eligible: true,
         reason: null,
+        running_sandboxes: 0,
+        stopped_sandboxes: 0,
+        hosted_sandboxes: 0,
         live_sandboxes: 0,
+        takes_unrequested_sandboxes: true,
       },
     ]
     expect(resolveNodeIds(['3'], numeric)).toEqual([3])

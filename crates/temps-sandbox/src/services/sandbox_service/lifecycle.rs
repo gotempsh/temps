@@ -15,9 +15,12 @@ impl SandboxService {
     pub async fn pause_sandbox(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
     ) -> Result<sandboxes::Model, SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        let row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
+            .await?
+            .row;
         ensure_not_agent_run(&row)?;
         if row.status == "stopped" {
             return Ok(row);
@@ -64,9 +67,12 @@ impl SandboxService {
     pub async fn resume_sandbox(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
     ) -> Result<sandboxes::Model, SandboxError> {
-        let mut row = self.find_by_public_id(public_id_value, user_id).await?;
+        let mut row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
+            .await?
+            .row;
         ensure_not_agent_run(&row)?;
         if row.status == "running" {
             // A row can say `running` for a VM that died with the Temps service
@@ -287,9 +293,12 @@ impl SandboxService {
     pub async fn restart_sandbox(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
     ) -> Result<sandboxes::Model, SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        let row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
+            .await?
+            .row;
         ensure_not_agent_run(&row)?;
         if row.status != "running" {
             return Err(SandboxError::InvalidState {
@@ -338,6 +347,12 @@ impl SandboxService {
                 ),
             });
         }
+        // A stopped sandbox can be resized, and the stopped-sandbox retention
+        // destroys stopped sandboxes while holding this lock: holding it for
+        // the whole resize keeps the retention from deleting the VM's files
+        // mid-resize, and the activity the resize records afterwards takes
+        // the sandbox out of the retention's reach.
+        let _start = self.lock_start(public_id_value).await;
         let row = self.find_by_public_id(public_id_value, user_id).await?;
         ensure_not_agent_run(&row)?;
         if row.backend.as_deref() != Some("firecracker") {
@@ -391,7 +406,7 @@ impl SandboxService {
     pub async fn extend_timeout(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         extra_secs: u64,
     ) -> Result<sandboxes::Model, SandboxError> {
         if extra_secs == 0 {
@@ -407,7 +422,18 @@ impl SandboxService {
                 ),
             });
         }
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        // The stopped-sandbox retention destroys a sandbox while holding its
+        // start lock. Taking it here makes an extension that lands during
+        // that destroy wait for its outcome: the sandbox is gone, or the
+        // removal failed and the sandbox stays. A worker that does not
+        // answer within the retention's deadline releases the lock with
+        // its removal still possibly in flight, the same window a user's
+        // own destroy of a sandbox on an unresponsive worker has.
+        let _start = self.lock_start(public_id_value).await;
+        let row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
+            .await?
+            .row;
         let sandbox_id = row.id;
         let new_expires = row.expires_at + chrono::Duration::seconds(extra_secs as i64);
         let changes = sandboxes::ActiveModel {
@@ -498,13 +524,32 @@ impl SandboxService {
     /// when the container stopped, so waking it cannot change the answer.
     ///
     /// Use [`Self::resolve_id`] on paths that genuinely need the container
-    /// running (exec, filesystem, terminal).
+    /// running (exec, filesystem, terminal). Creator-only; see
+    /// [`Self::resolve_for_no_wake`] for a caller who may be a project member.
     pub async fn resolve_id_no_wake(
         &self,
         public_id_value: &str,
         user_id: i32,
     ) -> Result<(sandboxes::Model, i32), SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        self.resolve_for_no_wake(
+            public_id_value,
+            SandboxCaller::Creator(user_id),
+            SandboxAction::Read,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_id_no_wake`] for `caller`, authorized for `action`.
+    pub async fn resolve_for_no_wake(
+        &self,
+        public_id_value: &str,
+        caller: impl Into<SandboxCaller>,
+        action: SandboxAction,
+    ) -> Result<(sandboxes::Model, i32), SandboxError> {
+        let row = self
+            .find_accessible(public_id_value, caller, action)
+            .await?
+            .row;
         let id = row.id;
         Ok((row, id))
     }
@@ -516,13 +561,33 @@ impl SandboxService {
     /// provider reports that the runtime is stopped.
     ///
     /// **Wakes a suspended workspace as a side effect** (ADR-036), so only
-    /// call it where the container must actually be running.
+    /// call it where the container must actually be running. Creator-only;
+    /// see [`Self::resolve_for`] for a caller who may be a project member.
     pub async fn resolve_id(
         &self,
         public_id_value: &str,
         user_id: i32,
     ) -> Result<(sandboxes::Model, i32), SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        self.resolve_for(
+            public_id_value,
+            SandboxCaller::Creator(user_id),
+            SandboxAction::Exec,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_id`] for `caller`, authorized for `action`. Wakes a
+    /// suspended workspace the same way.
+    pub async fn resolve_for(
+        &self,
+        public_id_value: &str,
+        caller: impl Into<SandboxCaller>,
+        action: SandboxAction,
+    ) -> Result<(sandboxes::Model, i32), SandboxError> {
+        let row = self
+            .find_accessible(public_id_value, caller, action)
+            .await?
+            .row;
         if self.creates_in_progress.contains(public_id_value) {
             return Err(SandboxError::InvalidState {
                 sandbox_id: public_id_value.to_string(),

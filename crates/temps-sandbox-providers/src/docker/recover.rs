@@ -93,6 +93,9 @@ impl DockerSandboxProvider {
                 "Released isolated networks of sandboxes that no longer exist"
             );
         }
+        // Data networks of sandboxes that no longer exist are released by
+        // `release_orphaned_data_networks`, which callers run in the
+        // background: it is best effort and must not hold up start-up.
         Ok(())
     }
 

@@ -5476,7 +5476,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{id}/last-deployment
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/last-deployment",
@@ -5560,7 +5560,7 @@ pub(crate) mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         // Exists but empty -> 200 with an explicit null.
         let response = client
@@ -5980,7 +5980,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{id}/deployments
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments",
@@ -6085,7 +6085,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{project_id}/deployments/{deployment_id}
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments/{}",
@@ -6294,7 +6294,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{project_id}/deployments/{deployment_id}/jobs
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments/{}/jobs",
@@ -6483,7 +6483,7 @@ pub(crate) mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         // Test POST /projects/{project_id}/deployments/{deployment_id}/pause
         let response = client
@@ -6611,7 +6611,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test POST /projects/{project_id}/deployments/{deployment_id}/cancel
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .post(format!(
                 "http://{}/projects/{}/deployments/{}/cancel",
@@ -6741,7 +6741,7 @@ pub(crate) mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         let cancel_response = client
             .post(format!(
@@ -6863,7 +6863,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test DELETE /projects/{project_id}/deployments/{deployment_id}/teardown
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .delete(format!(
                 "http://{}/projects/{}/deployments/{}/teardown",
@@ -6957,7 +6957,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test DELETE /projects/{project_id}/environments/{env_id}/teardown
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .delete(format!(
                 "http://{}/projects/{}/environments/{}/teardown",

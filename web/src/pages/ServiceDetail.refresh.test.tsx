@@ -121,3 +121,55 @@ test('Refresh also reads the service health shown in the header again', async ()
     expect(screen.getAllByText('Down').length).toBeGreaterThan(0)
   )
 })
+
+// Regression: the cluster's verdict came from a member list that was read
+// once, so a page opened while a member was down kept saying "Degraded"
+// after Temps had started it again.
+test('a running cluster page follows a member back up', async () => {
+  let reads = 0
+  const member = (status: string) => ({
+    id: 11,
+    role: 'monitor',
+    container_name: 'postgres-orders-db-monitor',
+    status,
+    ordinal: 0,
+  })
+  mockApi({
+    'GET /external-services/3': () =>
+      jsonResponse({
+        sensitive_parameters: [],
+        current_parameters: {},
+        service: {
+          id: 3,
+          name: 'orders-db',
+          service_type: 'postgres',
+          status: 'running',
+          topology: 'cluster',
+          members: [member(++reads === 1 ? 'exited' : 'running')],
+          created_at: '2026-01-01T00:00:00Z',
+          updated_at: '2026-01-01T00:00:00Z',
+        },
+      }),
+  })
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={['/storage/3']}>
+        <BreadcrumbProvider>
+          <Routes>
+            <Route path="/storage/:id" element={<ServiceDetail />} />
+          </Routes>
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await screen.findByRole('heading', { name: 'orders-db' })
+  expect(screen.getAllByText('Degraded').length).toBeGreaterThan(0)
+
+  await waitFor(() => expect(reads).toBeGreaterThan(1), { timeout: 8000 })
+  await waitFor(() => expect(screen.queryByText('Degraded')).toBeNull())
+  expect(screen.queryByText('Cluster member not running')).toBeNull()
+}, 15000)

@@ -1849,58 +1849,7 @@ impl GitProviderService for GitLabProvider {
             )));
         }
 
-        // Cap total bytes written so an unexpectedly huge (or hostile) archive
-        // can't fill the control-plane volume; the client timeout bounds stall
-        // time, not stream size.
-        const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
-        if let Some(len) = response.content_length() {
-            if len > MAX_ARCHIVE_BYTES {
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive too large: Content-Length {} exceeds limit {} bytes",
-                    len, MAX_ARCHIVE_BYTES
-                )));
-            }
-        }
-
-        let total_bytes = response.content_length();
-
-        // Stream the response body to a file
-        let mut file = tokio::fs::File::create(target_path)
-            .await
-            .map_err(|e| GitProviderError::Other(format!("Failed to create file: {}", e)))?;
-
-        const PROGRESS_STEP: u64 = 512 * 1024;
-        let mut next_progress_at: u64 = PROGRESS_STEP;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| GitProviderError::ApiError(format!("Failed to read chunk: {}", e)))?;
-            written = written.saturating_add(chunk.len() as u64);
-            // Enforce the size ceiling BEFORE writing this chunk so an oversized
-            // stream can't put even one over-limit chunk on disk.
-            if written > MAX_ARCHIVE_BYTES {
-                drop(file);
-                let _ = tokio::fs::remove_file(target_path).await;
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive exceeded maximum size of {} bytes mid-stream",
-                    MAX_ARCHIVE_BYTES
-                )));
-            }
-            if let Some(tx) = progress {
-                if written >= next_progress_at {
-                    let _ = tx.try_send(crate::services::git_provider::ArchiveProgress {
-                        downloaded_bytes: written,
-                        total_bytes,
-                    });
-                    next_progress_at = written.saturating_add(PROGRESS_STEP);
-                }
-            }
-            use tokio::io::AsyncWriteExt;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| GitProviderError::Other(format!("Failed to write chunk: {}", e)))?;
-        }
+        crate::services::archive_download::save_archive(response, target_path, progress).await?;
 
         info!(
             "Successfully downloaded GitLab archive to {:?}",
@@ -2598,7 +2547,7 @@ mod repository_file_tree_tests {
         let url = format!("{}/transient-failure", server.url());
 
         let error = provider
-            .send_with_retry(|| reqwest::Client::new().get(&url))
+            .send_with_retry(|| temps_core::http_client::client().get(&url))
             .await
             .expect_err("the transient response should exhaust retries");
 

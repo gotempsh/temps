@@ -672,6 +672,55 @@ async fn client_supplied_trust_headers_never_reach_the_app_or_the_log() {
     }
 }
 
+/// The uptime monitor asks whether the app answers, so the HTTPS redirect a
+/// visitor gets must not stand between its signed probe and the app: with no
+/// certificate for the host, the redirect leads nowhere and a running app
+/// would be recorded as down.
+#[tokio::test]
+async fn a_signed_probe_reaches_the_app_where_a_visitor_is_redirected_to_https() {
+    // The install is served over HTTPS, so plain HTTP for a project host is
+    // redirected, whether or not the host has a certificate.
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some("https://console.example.com:8443".to_string()),
+            ..Default::default()
+        },
+    );
+    // The environment has no override of its own: it inherits the install's.
+    f.route_host(|_, env| env.force_https = None);
+
+    let visitor = send(&f.lb, &get("/health"), CLEAN_IP).await;
+    visitor.assert_answered("http_to_https_redirect", "301");
+
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let signed = |host: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {HOST}\r\n{}: {}\r\n\r\n",
+            temps_core::probe_auth::HEADER,
+            temps_core::probe_auth::sign(&key, host, temps_core::probe_auth::now()),
+        )
+    };
+    let probe = send(&f.lb, &signed(HOST), CLEAN_IP).await;
+    probe.assert_forwarded("routed");
+    // Letting it through keeps the credential out of the request log, as
+    // for any probe; `upstream_request_filter` drops it before the app.
+    let logged = probe
+        .ctx
+        .request_headers
+        .as_ref()
+        .expect("headers captured");
+    assert!(!logged.contains_key(temps_core::probe_auth::HEADER));
+
+    // A signature for another host is no probe of this one.
+    let forged = send(&f.lb, &signed("other.example.test"), CLEAN_IP).await;
+    forged.assert_answered("http_to_https_redirect", "301");
+}
+
 /// The header the status-host branch tags a request with cannot be supplied
 /// by a client to reach a status route on an ordinary host.
 #[tokio::test]
@@ -1467,6 +1516,50 @@ async fn on_demand_tls_answers_after_the_challenge_and_before_the_https_redirect
     send(&lb, &get(ACME_PATH), CLEAN_IP)
         .await
         .assert_answered("acme_challenge", "200");
+}
+
+/// The uptime probe asks whether the app answers. A certificate that is
+/// still being issued (or failed) is the visitor's answer, not the app's: a
+/// signed probe goes past it, a visitor and a forged probe do not.
+#[tokio::test]
+async fn a_signed_probe_reaches_the_app_while_its_certificate_is_being_issued() {
+    let f = fixture();
+    f.route_host(|_, env| env.force_https = Some(true));
+    let manager = OnDemandCertManager::new(
+        OnDemandCertConfig {
+            zone: "example.test".to_string(),
+            email: "ops@example.test".to_string(),
+            max_concurrent: 1,
+            hourly_cap: 1,
+            console_host: None,
+        },
+        f.routes.clone(),
+        Arc::new(NeverIssues),
+    );
+    manager.seed_state(vec![(HOST.to_string(), OnDemandCertState::Pending)]);
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let lb = f.lb.with_on_demand_cert_manager(manager, f.routes.clone());
+    let signed = |host: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {HOST}\r\n{}: {}\r\n\r\n",
+            temps_core::probe_auth::HEADER,
+            temps_core::probe_auth::sign(&key, host, temps_core::probe_auth::now()),
+        )
+    };
+
+    send(&lb, &get("/health"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
+    send(&lb, &signed(HOST), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    send(&lb, &signed("other.example.test"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
 }
 
 #[tokio::test]
@@ -3090,4 +3183,57 @@ async fn an_application_cannot_name_the_source_of_its_response() {
             );
         }
     }
+}
+
+/// Records the level of every event emitted while it is the current
+/// subscriber, so a test can see what a call would have logged.
+#[derive(Default)]
+struct LevelRecorder {
+    levels: std::sync::Mutex<Vec<tracing::Level>>,
+    next_span: std::sync::atomic::AtomicU64,
+}
+
+impl tracing::Subscriber for LevelRecorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.levels
+            .lock()
+            .expect("level recorder lock")
+            .push(*event.metadata().level());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The per-request access line is DEBUG: at INFO every proxy thread wrote it
+/// to stdout under the stdout lock, which serialised the data plane. It still
+/// exists for an operator who turns on debug logging.
+#[tokio::test]
+async fn the_per_request_access_line_is_logged_at_debug_not_info() {
+    let fixture = fixture();
+    let mut ctx = fixture.lb.new_ctx();
+    ctx.method = "GET".to_string();
+    ctx.host = "app.example.test".to_string();
+    ctx.path = "/".to_string();
+    ctx.ip_address = Some("192.0.2.10".to_string());
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+
+    let recorder = Arc::new(LevelRecorder::default());
+    tracing::subscriber::with_default(recorder.clone(), || {
+        fixture.lb.add_response_timing(&mut response, &ctx).unwrap();
+    });
+
+    let levels = recorder.levels.lock().unwrap().clone();
+    assert!(
+        levels.iter().all(|level| *level > tracing::Level::INFO),
+        "a proxied response must log nothing at INFO or above, got {levels:?}"
+    );
+    assert!(levels.contains(&tracing::Level::DEBUG), "got {levels:?}");
 }

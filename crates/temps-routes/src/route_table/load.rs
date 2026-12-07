@@ -90,6 +90,9 @@ struct RouteLoadState {
     /// environment's subdomain alias yields to them and is not routed
     /// (ADR-105 D7).
     taken_aliases: HashSet<String>,
+    /// Worker nodes that stopped sending heartbeats, sorted: their replicas
+    /// are passed over while another can serve (`mark_silent_nodes`).
+    silent_nodes: Vec<i32>,
 }
 
 /// What `assemble_snapshot` hands back for publication.
@@ -192,6 +195,10 @@ impl CachedPeerTable {
     pub async fn load_routes(&self) -> Result<Vec<SleepingEnvironmentEntry>, RouteLoadError> {
         let _reload_guard = self.route_reload_lock.lock().await;
 
+        // Read under the reload lock: the liveness watch compares what it
+        // reads against what the last reload used.
+        let silent_nodes = self.silent_node_ids().await?;
+
         let routes = HashMap::new();
         // Hostnames whose backend is the environment's PRIMARY service: the
         // route built from the first public Compose port (or the only
@@ -281,6 +288,7 @@ impl CachedPeerTable {
             custom_route_candidates: Vec::new(),
             status_page_hosts: HashMap::new(),
             taken_aliases: self.taken_alias_names().await?,
+            silent_nodes: silent_nodes.clone(),
         };
 
         self.load_environment_domain_routes(&mut state).await?;
@@ -311,6 +319,7 @@ impl CachedPeerTable {
             sleeping_environments,
             environments_cache,
         } = self.assemble_snapshot(state).await?;
+        self.record_silent_nodes(silent_nodes);
 
         // Atomically replace all route tables
         let route_count = new_snapshot.legacy.exact.len();
@@ -2473,6 +2482,7 @@ impl CachedPeerTable {
             environments_cache,
             generated_hosts,
             project_custom_domain_hosts,
+            silent_nodes,
             ..
         } = state;
 
@@ -2516,7 +2526,6 @@ impl CachedPeerTable {
         let active_probes = self
             .prepare_replica_policies(&mut routes, &mut http_routes_map, &mut tls_routes_map)
             .await;
-
         // ADR 064 D5: a private address is served only by the private
         // listener of the worker recorded for it. Take it out of every map
         // this proxy serves from, and out of the wake path, so neither this
@@ -2661,6 +2670,28 @@ impl CachedPeerTable {
                 .iter()
                 .filter(|entry| !entry.domain.starts_with("*."))
                 .map(|entry| entry.domain.trim_end_matches('.').to_ascii_lowercase()),
+        );
+
+        // Every fallible read is done: flag the replicas on silent nodes.
+        // Their state was carried over from the snapshot being served, and
+        // requests read the flag from it, so a reload that fails must not
+        // have changed it: the watch would then see nothing to reload for.
+        // Path-route targets are flagged too: kept from the previous snapshot
+        // when their read fails, they do not share every replica's state with
+        // the routes read now.
+        super::node_liveness::mark_silent_nodes(
+            routes
+                .values()
+                .chain(http_routes_map.values())
+                .chain(tls_routes_map.values())
+                .chain(private_routes.values().map(|private| &private.route))
+                .chain(
+                    path_routes
+                        .values()
+                        .flat_map(|rules| rules.iter())
+                        .filter_map(|rule| rule.target.as_ref()),
+                ),
+            &silent_nodes,
         );
 
         let sleeping_public_hosts = sleeping_public_hosts(&sleeping_environments, &private_hosts);
@@ -2873,6 +2904,68 @@ mod tests {
             &retained.active_probes
         ));
         assert_eq!(retained.active_probes.len(), 1);
+    }
+
+    /// A reload that fails after the replica state was carried over leaves
+    /// the silent-node flags as the served snapshot has them: the watch
+    /// compares against the last reload that succeeded, so a flag set by a
+    /// failed one would never be cleared by it.
+    #[tokio::test]
+    async fn a_failed_reload_leaves_the_silent_node_flags_alone() {
+        use super::{BackendEntry, BackendType, RouteInfo};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("gate read failed".into())])
+            .into_connection();
+        let table = CachedPeerTable::new(Arc::new(db));
+        let route = RouteInfo {
+            backend: BackendType::Upstream {
+                backends: vec![BackendEntry {
+                    address: "192.0.2.8:32000".into(),
+                    container_id: Some("replica-8".into()),
+                    container_name: Some("replica-8".into()),
+                    pinned: None,
+                    compose_service: None,
+                    node_id: Some(8),
+                    state: Default::default(),
+                    tier: 0,
+                    capacity: None,
+                    check_health: false,
+                }],
+                round_robin_counter: Arc::new(AtomicUsize::new(0)),
+            },
+            redirect_to: None,
+            status_code: None,
+            project: None,
+            environment: None,
+            deployment: None,
+            cert_eligible: false,
+        };
+        let BackendType::Upstream { backends, .. } = &route.backend else {
+            unreachable!("built as an upstream");
+        };
+        let served = backends[0].state.clone();
+        let mut original = super::RouteTableSnapshot::default();
+        original
+            .legacy
+            .exact
+            .insert("shop.example.com".into(), route.clone());
+        table.route_snapshot.store(Arc::new(original));
+        let state = super::RouteLoadState {
+            routes: std::collections::HashMap::from([("shop.example.com".into(), route)]),
+            gated_meta: std::collections::HashMap::from([(
+                "signed.example.com".into(),
+                super::GatedMeta::from_row("custom:7".into(), None, None, None, None),
+            )]),
+            silent_nodes: vec![8],
+            ..Default::default()
+        };
+        assert!(table.assemble_snapshot(state).await.is_err());
+        assert!(
+            !served.node_unreachable(),
+            "the served replica is not flagged by a reload that was not published"
+        );
     }
 
     const PREVIEW_DOMAIN: &str = "preview.example.com";
@@ -3140,6 +3233,188 @@ mod tests {
         table.load_routes().await?;
         assert!(table.get_route("shop-production.temps.local").is_none());
         assert!(table.get_route(&internal_host).is_some());
+
+        test_db.cleanup().await?;
+        Ok(())
+    }
+
+    /// A replica on a worker whose heartbeat went stale is flagged on the
+    /// state requests share, so the proxy passes it over, and is unflagged by
+    /// the reload that sees the node back. A node with no heartbeat yet counts
+    /// as silent; the control plane's own replica never does.
+    #[tokio::test]
+    async fn replicas_on_a_silent_node_are_flagged_until_it_is_back(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::ConnectionTrait;
+        use sea_orm::QueryFilter;
+        use std::sync::Arc;
+        use temps_entities::{deployment_containers, nodes};
+        let Some(database) = database_or_skip().await else {
+            return Ok(());
+        };
+        let test_db = TestDBMockOperations::new(database.db.clone()).await?;
+        set_preview_domain(test_db.db.as_ref()).await?;
+        let (project, environment, deployment) = seed_environment(&test_db).await?;
+        let now = chrono::Utc::now();
+        for (id, heartbeat) in [
+            (7, Some(now)),
+            (8, Some(now - chrono::Duration::minutes(10))),
+            (9, None),
+        ] {
+            let mut node = crate::route_sync::tests::test_node(false);
+            node.id = id;
+            node.name = format!("worker-{id}");
+            node.token_hash = format!("token-hash-{id}");
+            node.private_address = format!("192.0.2.{id}");
+            node.last_heartbeat = heartbeat;
+            nodes::ActiveModel::from(node)
+                .insert(test_db.db.as_ref())
+                .await?;
+            deployment_containers::ActiveModel {
+                deployment_id: Set(deployment.id),
+                node_id: Set(Some(id)),
+                container_id: Set(format!("replica-on-node-{id}")),
+                container_name: Set(format!("replica-on-node-{id}")),
+                container_port: Set(Some(3000)),
+                host_port: Set(Some(32000 + id)),
+                image_name: Set(Some("test-image:latest".to_string())),
+                status: Set(Some("running".to_string())),
+                deployed_at: Set(now),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+        }
+
+        let mut table = CachedPeerTable::new(test_db.db.clone());
+        // Watching for longer than the stale threshold.
+        table.watching_since = now - chrono::Duration::hours(1);
+        table.load_routes().await?;
+
+        let internal_host = format!("{}.{}.temps.local", environment.slug, project.slug);
+        let flags = |table: &CachedPeerTable| -> Vec<(Option<i32>, bool)> {
+            let route = table
+                .get_route(&internal_host)
+                .expect("environment is routed");
+            let super::BackendType::Upstream { backends, .. } = &route.backend else {
+                panic!("an environment routes to its replicas");
+            };
+            let mut flags: Vec<_> = backends
+                .iter()
+                .map(|b| (b.node_id, b.state.node_unreachable()))
+                .collect();
+            flags.sort();
+            flags
+        };
+        assert_eq!(
+            flags(&table),
+            vec![
+                (None, false),
+                (Some(7), false),
+                (Some(8), true),
+                (Some(9), true)
+            ]
+        );
+        assert_eq!(table.silent_node_ids().await?, vec![8, 9]);
+        assert_eq!(*table.silent_nodes.lock(), vec![8, 9]);
+
+        // Node 8 sends a heartbeat again.
+        nodes::Entity::update_many()
+            .col_expr(
+                nodes::Column::LastHeartbeat,
+                sea_orm::sea_query::Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(sea_orm::ColumnTrait::eq(&nodes::Column::Id, 8))
+            .exec(test_db.db.as_ref())
+            .await?;
+        assert_eq!(table.silent_node_ids().await?, vec![9]);
+        table.load_routes().await?;
+        assert_eq!(
+            flags(&table),
+            vec![
+                (None, false),
+                (Some(7), false),
+                (Some(8), false),
+                (Some(9), true)
+            ]
+        );
+
+        // A path route kept from the previous snapshot, because its read
+        // failed, is flagged like the routes read now. Its target has replica
+        // state of its own, so only the marking pass can flag it.
+        let mut target = table
+            .get_route(&internal_host)
+            .expect("environment is routed");
+        if let super::BackendType::Upstream { backends, .. } = &mut target.backend {
+            for backend in backends.iter_mut() {
+                backend.state = Arc::new(crate::replica_policy::ReplicaState::default());
+            }
+        }
+        table.insert_path_routes_for_test(
+            environment.id,
+            vec![super::PathRoute {
+                prefix: "/api".to_string(),
+                strip_prefix: false,
+                target_service: "api".to_string(),
+                target: Some(target),
+                sleeping_environment_id: None,
+            }],
+        );
+        let rename = |from: &str, to: &str| {
+            sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("ALTER TABLE {from} RENAME TO {to}"),
+            )
+        };
+        test_db
+            .db
+            .execute(rename(
+                "project_group_routes",
+                "project_group_routes_unreadable",
+            ))
+            .await?;
+        table.load_routes().await?;
+        test_db
+            .db
+            .execute(rename(
+                "project_group_routes_unreadable",
+                "project_group_routes",
+            ))
+            .await?;
+        let carried = table
+            .route_snapshot
+            .load()
+            .path_routes
+            .get(&environment.id)
+            .cloned()
+            .expect("the path route is kept when its read fails");
+        let Some(super::BackendType::Upstream { backends, .. }) =
+            carried[0].target.as_ref().map(|target| &target.backend)
+        else {
+            panic!("the kept path route targets the environment's replicas");
+        };
+        let mut carried_flags: Vec<_> = backends
+            .iter()
+            .map(|b| (b.node_id, b.state.node_unreachable()))
+            .collect();
+        carried_flags.sort();
+        assert_eq!(
+            carried_flags,
+            vec![
+                (None, false),
+                (Some(7), false),
+                (Some(8), false),
+                (Some(9), true)
+            ]
+        );
+
+        // Right after a restart no node is silent yet: heartbeats were not
+        // being recorded while the process was down. The process-wide epoch
+        // may have been set long ago by another test: the restart is
+        // simulated with an explicit one.
+        let mut restarted = CachedPeerTable::new(test_db.db.clone());
+        restarted.watching_since = chrono::Utc::now();
+        assert!(restarted.silent_node_ids().await?.is_empty());
 
         test_db.cleanup().await?;
         Ok(())

@@ -263,6 +263,7 @@ mod tests {
                 force_path_style: true,
                 path_style_reason: "forced: the endpoint is an IP address".to_string(),
                 message: "connection refused".to_string(),
+                unreachable: true,
             })),
             None,
             at,

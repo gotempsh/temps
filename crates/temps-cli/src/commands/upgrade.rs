@@ -13,6 +13,7 @@ use tracing::{debug, info};
 
 mod release_order;
 mod release_signature;
+mod restart;
 
 pub(crate) use release_order::OrderingEvidence;
 use release_order::ReleaseLine;
@@ -256,6 +257,17 @@ pub struct UpgradeCommand {
     /// you. Default output (without `--split`) is unchanged.
     #[arg(long)]
     pub split: bool,
+
+    /// Restart the systemd units that run this binary (`temps.service`,
+    /// `temps-agent.service`) once it is replaced, without asking. Without
+    /// it, a terminal is asked; otherwise the restart command is printed.
+    #[arg(long, conflicts_with = "no_restart")]
+    pub restart: bool,
+
+    /// Never restart anything after the upgrade; only say what still runs
+    /// the previous version.
+    #[arg(long)]
+    pub no_restart: bool,
 
     /// DEPRECATED: alias for `--channel stable`. Kept for backward compat
     /// with existing scripts; will be removed in a future release. New
@@ -743,6 +755,25 @@ impl UpgradeCommand {
         let guidance = restart_guidance(self.split);
         if !guidance.is_empty() {
             print!("{guidance}");
+        } else {
+            // The units that run this binary keep the old one until they
+            // restart: restart them, offer to, or say how.
+            use std::io::IsTerminal as _;
+            let action = restart::restart_action(
+                restart::units_running(&binary_path),
+                self.restart,
+                self.no_restart,
+                std::io::stdin().is_terminal(),
+            );
+            restart::apply(
+                action,
+                || {
+                    let mut input = String::new();
+                    std::io::stdin().read_line(&mut input)?;
+                    Ok(input)
+                },
+                restart::systemctl_restart,
+            )?;
         }
 
         Ok(())
@@ -1593,7 +1624,7 @@ fn pick_latest_installable(
 
 /// Every release in the repository, all pages.
 async fn fetch_all_releases(releases_api: &str) -> anyhow::Result<Vec<GitHubRelease>> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let mut releases = Vec::new();
     let mut page = 1_u32;
     loop {
@@ -1795,7 +1826,7 @@ async fn fetch_specific_release_from(
         .push(&tag);
     let url = url.to_string();
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1826,7 +1857,7 @@ async fn fetch_specific_release_from(
 
 /// Download a release asset as bytes.
 pub(crate) async fn download_asset(url: &str) -> anyhow::Result<Vec<u8>> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1850,7 +1881,7 @@ pub(crate) async fn download_asset(url: &str) -> anyhow::Result<Vec<u8>> {
 
 /// Download a release asset as text (for checksums).
 pub(crate) async fn download_asset_text(url: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -1883,7 +1914,7 @@ pub(crate) async fn download_asset_to_file(
     dest: &mut fs::File,
     dest_path: &Path,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3063,7 +3094,7 @@ async fn fetch_latest_ee_version(api: &str) -> anyhow::Result<String> {
     }
 
     let url = format!("{}/api/ee/releases", api);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3096,7 +3127,7 @@ async fn fetch_ee_checksum(
     license_jwt: &str,
 ) -> anyhow::Result<String> {
     let url = format!("{}/api/ee/download/{}/{}/sha256", api, version, asset);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -3129,7 +3160,7 @@ async fn download_ee_asset_to_file(
     dest_path: &Path,
 ) -> anyhow::Result<String> {
     let url = format!("{}/api/ee/download/{}/{}", api, version, asset);
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let resp = client
         .get(&url)
         .header("User-Agent", "temps-self-upgrade")
@@ -6101,6 +6132,8 @@ mod tests {
             allow_unsigned: false,
             check: false,
             split: false,
+            restart: false,
+            no_restart: false,
             stable: false,
             tier: None,
             license_path: None,
@@ -6130,6 +6163,8 @@ mod tests {
             allow_unsigned: false,
             check: false,
             split: false,
+            restart: false,
+            no_restart: false,
             stable: true,
             tier: None,
             license_path: None,
@@ -6156,6 +6191,8 @@ mod tests {
             allow_unsigned: false,
             check: false,
             split: false,
+            restart: false,
+            no_restart: false,
             stable: true,
             tier: None,
             license_path: None,
@@ -6177,6 +6214,8 @@ mod tests {
             allow_unsigned: false,
             check: false,
             split: false,
+            restart: false,
+            no_restart: false,
             stable: false,
             tier: None,
             license_path: None,
@@ -6218,6 +6257,8 @@ mod tests {
             allow_unsigned: false,
             check: false,
             split: false,
+            restart: false,
+            no_restart: false,
             stable: false,
             tier,
             license_path: None,

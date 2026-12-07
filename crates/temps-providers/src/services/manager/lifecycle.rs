@@ -220,12 +220,20 @@ impl ExternalServiceManager {
         for (key, value) in &generated {
             string_params.insert((*key).to_string(), value.clone());
         }
-        let create_params = self.build_remote_create_params(
+        let mut create_params = self.build_remote_create_params(
             service_id,
             &service.name,
             service_type,
             &string_params,
         )?;
+        // Keep the address the service's records name, and never take one
+        // another record on the node still names.
+        // Read before anything is stopped or created: a create refused here
+        // leaves the current container as it is.
+        create_params.overlay = Some(
+            self.overlay_hint_for(service_id, node_id, parameters)
+                .await?,
+        );
 
         // Try to stop existing container first (ignore errors — may not exist)
         let container_name = create_params.name.clone();
@@ -269,6 +277,12 @@ impl ExternalServiceManager {
         // attached one. That IP is the ONLY address another node can use to
         // reach this service — the published host port binds to 127.0.0.1
         // on the worker — so persist it and publish it as DNS below.
+        // With it, when the agent read it (its stamp, or when its answer was
+        // received from an agent that does not stamp): a heartbeat report it
+        // made before this (re)create, still waiting to be followed, is
+        // older and does not move it back. No usable address, no order: the
+        // stored address and its order are kept as they are.
+        let mut observed = None;
         if let Some(compute_ip) = response
             .compute_ip
             .as_deref()
@@ -276,6 +290,10 @@ impl ExternalServiceManager {
             .filter(|ip| !ip.is_empty())
         {
             inferred.insert("compute_ip".to_string(), compute_ip.to_string());
+            observed = Some(temps_service_protocol::ObservationOrder::of(
+                response.observed.clone(),
+                Utc::now(),
+            ));
         }
         inferred.insert(
             "container_name".to_string(),
@@ -289,11 +307,7 @@ impl ExternalServiceManager {
 
         // Persist inferred parameters
         let mut current_params = self.get_service_parameters(service_id).await?;
-        for (key, value) in inferred {
-            if Self::is_inferred_parameter(&key) || !current_params.contains_key(&key) {
-                current_params.insert(key, serde_json::Value::String(value));
-            }
-        }
+        Self::merge_created_parameters(&mut current_params, inferred, observed.as_ref());
         let config_json = serde_json::to_string(&current_params).map_err(|e| {
             ExternalServiceError::InternalError {
                 reason: format!("Failed to serialize updated params: {}", e),
@@ -326,6 +340,29 @@ impl ExternalServiceManager {
         }
 
         Ok(())
+    }
+
+    /// Merge what a remote (re)create inferred into the service's stored
+    /// parameters `current`: the inferred keys replace what is stored, the
+    /// others are only added. `observed` is where the agent's answer stands,
+    /// recorded with the address it answered: an answer without one leaves
+    /// the stored address and its order as they are, so a heartbeat report
+    /// made before the stored address cannot replace it afterwards.
+    /// (Persisting keeps the newer address and order under the row lock, in
+    /// case one was stored after `current` was read.)
+    fn merge_created_parameters(
+        current: &mut HashMap<String, serde_json::Value>,
+        inferred: HashMap<String, String>,
+        observed: Option<&temps_service_protocol::ObservationOrder>,
+    ) {
+        if inferred.contains_key("compute_ip") {
+            super::service_addresses::record_observation(current, observed);
+        }
+        for (key, value) in inferred {
+            if Self::is_inferred_parameter(&key) || !current.contains_key(&key) {
+                current.insert(key, serde_json::Value::String(value));
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -896,6 +933,63 @@ mod tests {
     use serde_json::Value as JsonValue;
     #[cfg(feature = "docker-tests")]
     use std::collections::HashMap;
+
+    /// A create answered without a usable address (the agent's last inspect
+    /// failed, or it reported an empty one) keeps the stored address and
+    /// where it stands: a heartbeat report made before it cannot replace
+    /// it afterwards. One answered with an address stores both together.
+    #[test]
+    fn a_create_without_an_address_keeps_the_stored_address_and_its_order() {
+        use temps_service_protocol::{ObservationOrder, ObservationStamp};
+        let stamp = |seq| {
+            ObservationOrder::Stamped(ObservationStamp {
+                boot: "test-agent-boot".to_string(),
+                seq,
+            })
+        };
+        let stored = || {
+            HashMap::from([
+                ("compute_ip".to_string(), serde_json::json!("10.0.4.254")),
+                (
+                    "compute_ip_observed".to_string(),
+                    serde_json::json!("test-agent-boot/3"),
+                ),
+                ("port".to_string(), serde_json::json!("5432")),
+            ])
+        };
+        let without_address = || {
+            HashMap::from([
+                ("port".to_string(), "5433".to_string()),
+                ("container_id".to_string(), "recreated".to_string()),
+            ])
+        };
+
+        for observed in [None, Some(stamp(4))] {
+            let mut parameters = stored();
+            ExternalServiceManager::merge_created_parameters(
+                &mut parameters,
+                without_address(),
+                observed.as_ref(),
+            );
+            assert_eq!(parameters["compute_ip"], "10.0.4.254", "{observed:?}");
+            assert_eq!(
+                parameters["compute_ip_observed"], "test-agent-boot/3",
+                "{observed:?}"
+            );
+            assert_eq!(parameters["port"], "5433", "{observed:?}");
+        }
+
+        let mut parameters = stored();
+        let mut with_address = without_address();
+        with_address.insert("compute_ip".to_string(), "10.0.4.251".to_string());
+        ExternalServiceManager::merge_created_parameters(
+            &mut parameters,
+            with_address,
+            Some(&stamp(4)),
+        );
+        assert_eq!(parameters["compute_ip"], "10.0.4.251");
+        assert_eq!(parameters["compute_ip_observed"], "test-agent-boot/4");
+    }
 
     fn guard_error(restored: bool) -> EngineError {
         crate::externalsvc::recreate_guard::RecreateGuardError::DataNotPreserved {

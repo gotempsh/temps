@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { act, cleanup, render, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
@@ -16,7 +23,7 @@ const address = (host: string, state: string, wayIn: string | null) => ({
   address: host,
   audience: 'public',
   source: 'custom_domain',
-  custom_domain_id: 1,
+  custom_domain_id: 1 as number | null,
   way_in: wayIn,
   state,
   reason:
@@ -40,6 +47,12 @@ const domain = (id: number, host: string, environmentId: number | null) => ({
     environmentId === null ? null : { id: environmentId, slug: 'production' },
   redirect_to: id === 1 ? 'https://www.example.test' : null,
   status_code: id === 1 ? 301 : null,
+})
+
+/** What is asked of the page from an environment's onboarding line. */
+const added: number[] = []
+afterEach(() => {
+  added.length = 0
 })
 
 function renderList(
@@ -79,6 +92,7 @@ function renderList(
           domainMenu={(d) => (
             <button type="button">Actions for {d.domain}</button>
           )}
+          onAddDomain={(environmentId) => added.push(environmentId)}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -131,6 +145,66 @@ test('an address that needs attention shows its reason', async () => {
   // Nothing on record is not the same as no way in.
   expect(view.queryByText(/No way in yet/)).toBeNull()
   expect(view.getByText('Anyone · This server')).toBeTruthy()
+})
+
+test('a certificate that broke an address shows why, and where to fix it', async () => {
+  const view = renderList([
+    {
+      ...address('app.example.test', 'not_reachable', 'direct:control-plane'),
+      reason:
+        'The certificate for app.example.test expired on 30 November 2026.',
+      action: {
+        kind: 'open_ingress',
+        label: 'Open certificates',
+        href: '/domains',
+        command: null,
+      } as never,
+    },
+  ])
+
+  await view.findByText(
+    'The certificate for app.example.test expired on 30 November 2026.'
+  )
+  expect(
+    view.getByRole('link', { name: 'Open certificates' }).getAttribute('href')
+  ).toBe('/domains')
+})
+
+test('a reachable address whose certificate is about to expire says so', async () => {
+  const message =
+    'The certificate for app.example.test expires on 9 December 2026 and its last renewal failed.'
+  const view = renderList([
+    {
+      ...address('app.example.test', 'reachable', 'direct:control-plane'),
+      findings: [
+        {
+          kind: 'certificate_expiring',
+          level: 'warning',
+          message,
+          action: {
+            kind: 'open_ingress',
+            label: 'Open certificates',
+            href: '/domains',
+            command: null,
+          },
+        },
+        // A note is not a problem and is not shown here.
+        {
+          kind: 'plain_http_allowed',
+          level: 'info',
+          message: 'Plain HTTP is served, as you chose.',
+          action: null,
+        },
+      ] as never,
+    },
+  ])
+
+  await view.findByText(message)
+  expect(view.getByText('Reachable')).toBeTruthy()
+  expect(
+    view.getByRole('link', { name: 'Open certificates' }).getAttribute('href')
+  ).toBe('/domains')
+  expect(view.queryByText('Plain HTTP is served, as you chose.')).toBeNull()
 })
 
 test('only a setup that did not end well is mentioned', async () => {
@@ -317,4 +391,63 @@ test('domains that failed to load never make an environment read as empty', asyn
   // Known to have none: now it is empty.
   view.rerender(list([]))
   await view.findByText(/No address yet/)
+})
+
+/** The address a local install gives an app: it opens on this computer only. */
+const localAddress = (host: string) => ({
+  ...address(host, 'not_reachable', null),
+  source: 'generated',
+  custom_domain_id: null,
+  reason: `${host} only resolves to this computer.`,
+})
+
+test('an app with only a local address and no domain shows what it has, what is missing, and Add domain', async () => {
+  const view = renderList([localAddress('shop-production.localho.st')], [], [])
+
+  // The address it has, not as a failure.
+  await view.findByText('This computer only')
+  expect(
+    view.getByRole('link', { name: 'shop-production.localho.st' })
+  ).toBeTruthy()
+  expect(view.queryByText('Not reachable')).toBeNull()
+  // What is missing, in words.
+  const onboarding = view.container.querySelector('[data-onboarding="domains"]')
+  expect(onboarding?.textContent).toContain(
+    'shop-production.localho.st opens on this computer only. No domain is set up for anyone else to get in.'
+  )
+  // The next step, where the gap is said.
+  fireEvent.click(
+    within(onboarding as HTMLElement).getByRole('button', {
+      name: 'Add domain',
+    })
+  )
+  // For the environment whose button it is.
+  expect(added).toEqual([3])
+})
+
+test('with a custom domain the page is past onboarding, and a local address is still not a failure', async () => {
+  const view = renderList(
+    [
+      address('app.example.test', 'reachable', 'direct:control-plane'),
+      localAddress('shop-production.localho.st'),
+    ],
+    [],
+    [domain(1, 'app.example.test', 3)]
+  )
+
+  await view.findByText('This computer only')
+  expect(view.container.querySelector('[data-onboarding="domains"]')).toBeNull()
+  expect(view.queryByText('Not reachable')).toBeNull()
+})
+
+test('an address that broke is still a failure, local or not', async () => {
+  const view = renderList(
+    [address('app.example.test', 'not_reachable', null)],
+    [],
+    [domain(1, 'app.example.test', 3)]
+  )
+
+  await view.findByText('Not reachable')
+  expect(view.queryByText('This computer only')).toBeNull()
+  expect(view.container.querySelector('[data-onboarding="domains"]')).toBeNull()
 })

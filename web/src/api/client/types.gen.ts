@@ -1255,6 +1255,20 @@ export type AgentSandboxSettings = {
      * available — otherwise Docker is used.
      */
     sandbox_backend?: string | null;
+    /**
+     * Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+     * counted from when it stopped (idle expiry, or a pause through
+     * `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+     * destroys a sandbox at once). A sandbox paused before its idle deadline
+     * is also kept until that deadline is this many days old, so it can stay
+     * stopped longer than the period. An ephemeral sandbox cannot be used
+     * while stopped, only resumed, so one left stopped keeps its container,
+     * volumes and work directory for nothing. Workspace sandboxes, AI
+     * application workspaces and agent-run sandboxes are never destroyed by
+     * this. Omitted from a settings save, the stored value is kept; `null`
+     * means the default of 7 days; `0` keeps stopped sandboxes forever.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 /**
@@ -1293,6 +1307,12 @@ export type AgentSandboxSettingsMasked = {
     };
     runtime: string;
     sandbox_backend: string;
+    /**
+     * Days a stopped ephemeral sandbox is kept before it is destroyed;
+     * `null` = the default (7), `0` = keep stopped sandboxes forever.
+     * Workspace sandboxes are never destroyed by this.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 export type AggregateResponse = {
@@ -4211,6 +4231,24 @@ export type AutofixerRunWithLogsResponse = {
     run: AutofixerRunResponse;
 };
 
+/**
+ * Whether a sandbox created without a node could be placed right now, and
+ * why not. Shown on the placement settings so an allow-list that leaves
+ * automatic placement nowhere to go (only dedicated workers, say) is caught
+ * when it is saved rather than on the next create.
+ */
+export type AutomaticPlacement = {
+    /**
+     * A create that names no node would find a node.
+     */
+    available: boolean;
+    /**
+     * Why it would not, phrased as the create would fail; `null` when
+     * `available`.
+     */
+    reason?: string | null;
+};
+
 export type AvailableAiProviderDto = {
     /**
      * `configured_key` for an encrypted gateway key.
@@ -6588,6 +6626,17 @@ export type ClusterCapacity = {
 };
 
 /**
+ * What the operator can do about a container that cannot resolve overlay
+ * names. Nothing is done on their behalf.
+ */
+export type ClusterDnsAction = 'recreate_container' | 'stop_and_start_service';
+
+/**
+ * Whether a service's container resolves overlay names.
+ */
+export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'unknown';
+
+/**
  * `GET /cluster/dns/resolvers`.
  */
 export type ClusterDnsResolversResponse = {
@@ -6695,6 +6744,12 @@ export type ClusterHealthReportResponse = {
      * ISO-8601 wall-clock when the report was generated.
      */
     checked_at: string;
+    /**
+     * Members Temps made read-only because the failover monitor is demoting
+     * them while they still reported a writable state, so they could take
+     * no write the new primary would lose.
+     */
+    fenced_members?: Array<FencedMemberStatus>;
     members: Array<ClusterMemberHealthResponse>;
     /**
      * Set when the monitor itself was unreachable. UI shows a banner.
@@ -6710,6 +6765,7 @@ export type ClusterHealthReportResponse = {
      * then this is `not_protected`.
      */
     protection: ClusterProtectionResponse;
+    switchover?: SwitchoverStatus | null;
 };
 
 /**
@@ -10588,11 +10644,14 @@ export type CreateRouteRequest = {
 export type CreateS3SourceRequest = {
     /**
      * Access key ID of the bucket's credentials, for example `AKIA...` on AWS.
+     * Required, except with `backing_service_id`: left out together with
+     * `secret_key`, the managed service's own keys are used.
      */
-    access_key_id: SecretString;
+    access_key_id?: SecretString;
     /**
      * Managed RustFS/S3 service that supplies this destination. When set,
-     * schedules using this source can never target that service itself.
+     * schedules using this source can never target that service itself,
+     * and a missing endpoint, region and key pair are taken from it.
      */
     backing_service_id?: number | null;
     bucket_name: string;
@@ -10601,6 +10660,9 @@ export type CreateS3SourceRequest = {
      * Optional endpoint for S3-compatible services like MinIO or RustFS,
      * with or without a scheme. Stored with an explicit scheme: without
      * one, `use_tls` decides it (plain `http://` when that is unset too).
+     * With `backing_service_id` and no endpoint, the address the control
+     * plane reaches the managed service at is used; backups that run in a
+     * container reach it by its internal name instead, unless both run on the control plane.
      */
     endpoint?: string | null;
     /**
@@ -10614,12 +10676,17 @@ export type CreateS3SourceRequest = {
      */
     is_default?: boolean | null;
     name: string;
-    region: string;
+    /**
+     * Region of the bucket. Required, except with `backing_service_id`,
+     * where it defaults to `us-east-1` (what Temps-managed stores answer to).
+     */
+    region?: string;
     /**
      * Secret access key that goes with the access key ID. Shown once by the
-     * provider; stored encrypted and never returned.
+     * provider; stored encrypted and never returned. Left out with
+     * `access_key_id` when `backing_service_id` supplies them.
      */
-    secret_key: SecretString;
+    secret_key?: SecretString;
     /**
      * Whether the endpoint is reached over TLS. Only needed for an endpoint
      * entered without a scheme; one that conflicts with the endpoint's
@@ -14391,6 +14458,13 @@ export type DrainNodeResponse = {
      */
     replica_shortfall?: number;
     status: string;
+    /**
+     * What the operator should know about how workloads moved: a replacement
+     * that shares a node with another replica because the configured
+     * replicas cannot all run on separate eligible nodes (anti-affinity is a
+     * preference), or a redeploy whose image platforms could not be verified.
+     */
+    warnings?: Array<string>;
 };
 
 /**
@@ -14398,7 +14472,8 @@ export type DrainNodeResponse = {
  */
 export type DrainStatusResponse = {
     /**
-     * Can the node be safely removed?
+     * Can the node be safely removed? Never while it hosts sandboxes or
+     * managed services (`hosted_services`).
      */
     can_remove: boolean;
     /**
@@ -14406,6 +14481,12 @@ export type DrainStatusResponse = {
      * deployments may still be converging asynchronously on other nodes.
      */
     drain_complete: boolean;
+    /**
+     * Managed services and cluster members still on the node. Draining does
+     * not move them; each has to be moved or deleted before the node can be
+     * removed.
+     */
+    hosted_services?: Array<HostedServiceResponse>;
     message: string;
     node_id: number;
     node_name: string;
@@ -17506,6 +17587,16 @@ export type FeedbackView = {
 };
 
 /**
+ * A member Temps made read-only because the monitor is demoting it while
+ * it still reports a writable state.
+ */
+export type FencedMemberStatus = {
+    member: string;
+    reason: string;
+    since: string;
+};
+
+/**
  * One answer a [`FieldKind::Choice`] field offers.
  */
 export type FieldChoice = {
@@ -17649,7 +17740,7 @@ export type Finding = {
 /**
  * What a finding on an address is about (ADR 070 D4).
  */
-export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed';
+export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed' | 'certificate_expiring';
 
 /**
  * How much a finding matters.
@@ -20152,6 +20243,7 @@ export type HeartbeatApiRequest = {
      * when the set changes. Absent from older agents.
      */
     overlay_addresses?: Array<OverlayAddressReport> | null;
+    overlay_addresses_observed?: ObservationStamp | null;
     /**
      * The VXLAN network ID this node's overlay follows (ADR 062): that of
      * the last peer list it acted on. Absent from older agents, which run
@@ -20326,6 +20418,33 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * A managed service on a node, or a member of one, that draining does not
+ * move: the node cannot be removed while any remain (F-node-2).
+ */
+export type HostedServiceResponse = {
+    /**
+     * One line naming it, e.g. `postgres 'orders' (id 4) member
+     * 'orders-node-2' (replica)`.
+     */
+    description: string;
+    /**
+     * The cluster member's container on the node; absent for a service that
+     * runs on the node as a whole.
+     */
+    member?: string | null;
+    /**
+     * The member's role in its cluster (`primary`, `replica`, `monitor`).
+     */
+    member_role?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres`, `redis`, ...
+     */
+    service_type: string;
 };
 
 /**
@@ -25697,6 +25816,12 @@ export type NodeInfoResponse = {
      */
     compute_cidr?: string | null;
     created_at: string;
+    /**
+     * Managed services and cluster members on this node (F-node-2).
+     * Draining does not move them: a node with any cannot be removed. `None`
+     * for the control plane, or when they could not be read.
+     */
+    hosted_services?: Array<HostedServiceResponse> | null;
     id: number;
     labels: unknown;
     last_heartbeat?: string | null;
@@ -26360,6 +26485,22 @@ export type ObservabilityRetentionSettings = {
      * Retain proxy request logs for this many days.
      */
     proxy_logs_days?: number;
+};
+
+/**
+ * When, in the reporting agent process's own order, an overlay address
+ * was observed: two stamps of one agent process (`boot`) are ordered by
+ * `seq`, and a stamp from another process counts as the newer one.
+ */
+export type ObservationStamp = {
+    /**
+     * The agent process that observed it, chosen at random when it starts.
+     */
+    boot: string;
+    /**
+     * The observation's place among that process's observations.
+     */
+    seq: number;
 };
 
 /**
@@ -28644,12 +28785,21 @@ export type PlacementNode = {
      */
     eligible: boolean;
     /**
+     * Every sandbox the node holds that is not destroyed: running, stopped
+     * and starting.
+     */
+    hosted_sandboxes: number;
+    /**
      * Node id; `0` for the control plane.
      */
     id: number;
     is_control_plane: boolean;
     /**
-     * Sandboxes currently hosted on the node (not destroyed).
+     * Deprecated: the same number as `hosted_sandboxes`. It counts stopped
+     * sandboxes too, which the name did not say; read `running_sandboxes`
+     * and `stopped_sandboxes` instead.
+     *
+     * @deprecated
      */
     live_sandboxes: number;
     name: string;
@@ -28658,10 +28808,33 @@ export type PlacementNode = {
      */
     reason?: string | null;
     /**
+     * Sandboxes on the node whose compute is running.
+     */
+    running_sandboxes: number;
+    /**
+     * Sandboxes on the node still being created: the image is being pulled
+     * or the container started. Their rows already say `running`, so they
+     * are counted here instead of in `running_sandboxes`.
+     */
+    starting_sandboxes?: number;
+    /**
      * Node status (`active`, `offline`, `draining`, …). Always `active`
      * for the control plane.
      */
     status: string;
+    /**
+     * Sandboxes on the node that are stopped: they keep their files and
+     * placement and can be resumed, but use no CPU or memory.
+     */
+    stopped_sandboxes: number;
+    /**
+     * Whether the node would take a sandbox created without a node, were it
+     * allowed: `false` for a dedicated worker, a control plane that runs no
+     * workloads, and a node that cannot take sandboxes right now (offline,
+     * build-only, being evicted). Lets a client tell, before saving an
+     * allow-list, whether sandboxes created without a node would fail.
+     */
+    takes_unrequested_sandboxes?: boolean;
 };
 
 /**
@@ -29809,6 +29982,50 @@ export type PrimaryAddress = {
 };
 
 /**
+ * One cluster's stable primary endpoint as a worker serves it.
+ */
+export type PrimaryEndpointResponse = {
+    /**
+     * The fixed port the endpoint listens on, on every node.
+     */
+    listen_port: number;
+    service_id: number;
+    upstream?: PrimaryUpstreamResponse | null;
+};
+
+export type PrimaryEndpointsResponse = {
+    endpoints: Array<PrimaryEndpointResponse>;
+    /**
+     * `false` until the control plane has started every cluster's
+     * reconciler since it started: the worker changes nothing meanwhile.
+     */
+    loaded: boolean;
+    /**
+     * Clusters whose primary is not known yet: the worker keeps the
+     * endpoint it has for each.
+     */
+    pending: Array<number>;
+};
+
+/**
+ * Where one cluster's connections go from a worker.
+ */
+export type PrimaryUpstreamResponse = {
+    /**
+     * The address a worker dials: the member's node address.
+     */
+    host: string;
+    /**
+     * The primary member's container name.
+     */
+    member: string;
+    /**
+     * The member's published port.
+     */
+    port: number;
+};
+
+/**
  * What a `tailnet_users` entry names (ADR 065 D6).
  */
 export type PrincipalKind = 'login' | 'tag';
@@ -30482,6 +30699,7 @@ export type ProjectLimitsResponse = {
  */
 export type ProjectMonitorHealth = {
     project_id: number;
+    reachable?: ReachSummary | null;
     /**
      * Short, credential-free explanation of the worker observation.
      */
@@ -32375,6 +32593,37 @@ export type ReachNaming = 'wildcard' | 'per_app';
 export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
 
 /**
+ * "Can a visitor get to it?", beside "does the app answer?" (the uptime
+ * monitor). Counted over the addresses visitors could use: an address that
+ * only opens on this computer is left out once the environment has another.
+ */
+export type ReachSummary = {
+    /**
+     * How many of `total` are reachable.
+     */
+    reachable: number;
+    /**
+     * What reachability said about one address: the first that is not
+     * reachable when there is one, otherwise the first Temps is still
+     * checking or cannot tell about, and for `local_only` the first address
+     * of the environment. `None` when every address is reachable. A
+     * certificate is part of it: for an address this server serves over
+     * HTTPS itself, one that is missing or expired is the reason.
+     */
+    reason?: string | null;
+    state: ReachSummaryState;
+    /**
+     * How many addresses were counted.
+     */
+    total: number;
+};
+
+/**
+ * Whether visitors can get to an environment, over all its addresses.
+ */
+export type ReachSummaryState = 'reachable' | 'partly_reachable' | 'not_reachable' | 'local_only' | 'unknown';
+
+/**
  * How traffic gets in.
  */
 export type ReachWay = 'tunnel' | 'direct' | 'tailnet_domain' | 'tailnet_name';
@@ -33190,6 +33439,13 @@ export type RemoveNodeResponse = {
      * nodes they still target.
      */
     placements_updated?: Array<NodePlacementReference>;
+    /**
+     * Cluster members of managed services that ran on the node, retired with
+     * it when it was removed as gone (`force=true` on an unreachable node,
+     * F-node-8): dropped from their cluster's monitor and deleted. Add a
+     * member on another node to restore each cluster's redundancy.
+     */
+    retired_members?: Array<string>;
 };
 
 export type RenameApplicationRequest = {
@@ -34784,17 +35040,33 @@ export type RuntimeWorkloadMetadata = {
 };
 
 /**
+ * Where an S3 connection test ran.
+ */
+export type S3ConnectionCheckOrigin = 'control_plane' | 'service_container';
+
+/**
  * Response body for an S3 connection test.
  */
 export type S3ConnectionTestResponse = {
     /**
-     * Human-readable message (success confirmation or error detail).
+     * Where the connection was checked from.
+     */
+    checked_from: S3ConnectionCheckOrigin;
+    /**
+     * Human-readable message (success confirmation or error detail),
+     * saying where the connection was checked from.
      */
     message: string;
     /**
-     * Whether the connection and credentials worked.
+     * Whether the connection and credentials worked, from everywhere that
+     * was checked.
      */
     ok: boolean;
+    /**
+     * With `service_id`: the endpoint that service's backups use, which is
+     * the managed store's internal name unless both run on the control plane.
+     */
+    service_endpoint?: string | null;
 };
 
 /**
@@ -34871,6 +35143,36 @@ export type SandboxAccessPolicy = {
     path_prefixes: Array<string>;
     provider?: AccessServiceProvider | null;
 };
+
+/**
+ * How the caller reaches a sandbox.
+ */
+export type SandboxAccessResponse = {
+    /**
+     * What the caller may do with this credential: `read` (see it, read
+     * files and logs, open its preview), `write` (write files, pause,
+     * resume, restart, extend, snapshot, mint an expiring preview link),
+     * `exec` (run commands, open a terminal) and `manage` (destroy it).
+     * Both what the sandbox allows the caller (the creator: all four; a
+     * project member: what their project role allows) and what the
+     * credential's scopes allow, so a read-only API key reports `read` only.
+     * Taking a snapshot needs the `sandboxes:write` scope itself: a key
+     * that reports `write` through the older `projects:write` scope alone
+     * can do everything else `write` lists, but not snapshot.
+     */
+    actions: Array<SandboxAction>;
+    /**
+     * `false` for the sandbox's creator. `true` when the caller is someone
+     * else who reaches this workspace through a team grant on its project.
+     */
+    shared: boolean;
+};
+
+/**
+ * What a caller wants to do with a sandbox. Ordered from least to most
+ * privileged only for display; each action has its own permission set.
+ */
+export type SandboxAction = 'read' | 'write' | 'exec' | 'manage';
 
 /**
  * Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker
@@ -35022,7 +35324,9 @@ export type SandboxEvent = {
      * Machine-readable operation (`created`, `stopped`, `resumed`,
      * `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
      * `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-     * `destroyed`).
+     * `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+     * stopped-sandbox retention pass, not a user; its detail carries
+     * `stopped_at` and `idle_deadline`.
      */
     event_type: string;
 };
@@ -35102,6 +35406,7 @@ export type SandboxImagePreparationResponse = {
  * the SDK's zod validator rejects missing required fields.
  */
 export type SandboxInner = {
+    access?: SandboxAccessResponse | null;
     /**
      * Agent run this sandbox executes (autofixer / workflow agent).
      * `None` for sandboxes created via this API.
@@ -35153,6 +35458,11 @@ export type SandboxInner = {
      */
     node_name: string;
     /**
+     * The Temps user who created the sandbox (temps-native). A workspace
+     * shared through its project shows its creator here, not the caller.
+     */
+    owner_user_id?: number | null;
+    /**
      * Who may open the preview URLs: `temps_login` (a signed-in Temps user
      * who may read this sandbox; the default), `password` (whoever knows the
      * preview password) or `public` (anyone).
@@ -35174,6 +35484,20 @@ export type SandboxInner = {
      * Creation time as Unix epoch milliseconds.
      */
     requestedAt: number;
+    /**
+     * When this sandbox becomes eligible to be destroyed, with its files,
+     * because it has stayed stopped for the stopped-sandbox retention
+     * period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+     * resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+     * after that time: passes run every 15 minutes and take at most 25
+     * sandboxes each, and a worker that does not answer delays it further.
+     * `null` when the retention will not destroy it (it is running, a
+     * workspace, an agent run's or an AI application workspace, or the
+     * retention is set to 0), and also when the date could not be worked
+     * out because the retention setting or its start could not be read; in
+     * that case `null` does not mean the sandbox is kept.
+     */
+    retention_destroys_at?: string | null;
     runtime: string;
     /**
      * Repo the work dir was seeded from. Never carries credentials.
@@ -35248,6 +35572,14 @@ export type SandboxPlacementResponse = {
      * `0` is the control plane.
      */
     allowed_node_ids?: Array<number> | null;
+    /**
+     * Whether a sandbox created without a node can be placed under this
+     * allow-list. `available: false` with a reason when, for example, every
+     * allowed node is a dedicated worker that only takes sandboxes that
+     * request it: such a save is kept, since creates that name a node still
+     * work, but every create without one fails.
+     */
+    automatic_placement: AutomaticPlacement;
     /**
      * Every node (control plane first) with its placement state.
      */
@@ -36651,6 +36983,43 @@ export type ServiceCatalogEntry = {
     provider?: AccessServiceProvider | null;
     reason?: string | null;
     supported: boolean;
+};
+
+/**
+ * Whether service `service_id`'s container can use cluster DNS, and if not,
+ * why and what to do.
+ */
+export type ServiceClusterDnsStatus = {
+    action?: ClusterDnsAction | null;
+    checked_at: string;
+    /**
+     * `AppSettings.cluster_dns.enabled`.
+     */
+    cluster_dns_enabled: boolean;
+    /**
+     * Whether the container resolves `*.temps.local`.
+     */
+    cluster_dns_ready: boolean;
+    /**
+     * The container that was inspected; `None` when none was.
+     */
+    container_name?: string | null;
+    /**
+     * The worker the service runs on; `None` for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * The node's name, or "the control plane".
+     */
+    node_name: string;
+    /**
+     * Why the container cannot use cluster DNS, naming the service and the
+     * node. `None` when it can.
+     */
+    reason?: string | null;
+    service_id: number;
+    service_name: string;
+    state: ClusterDnsReadiness;
 };
 
 /**
@@ -39645,6 +40014,13 @@ export type StatusPageListResponse = {
  */
 export type StatusPageMonitorInput = {
     /**
+     * Show an outage while visitors cannot reach the monitor's environment,
+     * even though the app answers. Only a managed monitor of an environment
+     * has it; it is ignored for any other. Omit to keep what the page has
+     * for this monitor; a monitor new to the page starts with it on.
+     */
+    counts_unreachable?: boolean | null;
+    /**
      * Public name shown instead of the monitor's internal name, e.g. "API".
      */
     display_name: string;
@@ -39659,6 +40035,13 @@ export type StatusPageMonitorInput = {
 };
 
 export type StatusPageMonitorResponse = {
+    /**
+     * Whether the page shows an outage while visitors cannot reach the
+     * monitor's environment, even though the app answers. `None` for a
+     * monitor it does not apply to: one created by hand probes the address
+     * visitors use itself.
+     */
+    counts_unreachable?: boolean | null;
     /**
      * The name shown on the public page.
      */
@@ -40345,6 +40728,37 @@ export type SuspectCommitsView = {
      * Why there are no commits, when there are none.
      */
     reason?: string | null;
+};
+
+/**
+ * Where a switchover stands, as the console and the API show it.
+ */
+export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'abandoned_read_only' | 'stalled';
+
+/**
+ * The last switchover of a cluster.
+ */
+export type SwitchoverStatus = {
+    /**
+     * What happened, in a sentence the operator can act on.
+     */
+    detail: string;
+    /**
+     * The WAL position (`pg_lsn`) every write the old primary acknowledged
+     * ends at or below; the target had flushed it before the promotion.
+     */
+    fence_lsn?: string | null;
+    phase: SwitchoverPhase;
+    /**
+     * The primary it replaces, once the preflight found it.
+     */
+    previous_primary?: string | null;
+    started_at: string;
+    /**
+     * The member being promoted.
+     */
+    target: string;
+    updated_at: string;
 };
 
 export type SyncedRepositoryListQuery = {
@@ -57758,13 +58172,27 @@ export type SetDefaultS3SourceResponse = SetDefaultS3SourceResponses[keyof SetDe
 export type TestS3SourceConnectionData = {
     body?: never;
     path: {
+        /**
+         * S3 source ID
+         */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also check the connection from inside this PostgreSQL service's
+         * container, on its node: where its WAL-G backups connect from. Other
+         * engines upload from the control plane and are refused with 400.
+         */
+        service_id?: number | null;
+    };
     url: '/backups/s3-sources/{id}/test';
 };
 
 export type TestS3SourceConnectionErrors = {
+    /**
+     * The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */
@@ -57774,7 +58202,7 @@ export type TestS3SourceConnectionErrors = {
      */
     403: ProblemDetails;
     /**
-     * S3 source not found
+     * S3 source or service not found
      */
     404: ProblemDetails;
     /**
@@ -63614,6 +64042,48 @@ export type UpdateServiceResponses = {
 
 export type UpdateServiceResponse = UpdateServiceResponses[keyof UpdateServiceResponses];
 
+export type GetServiceClusterDnsData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/cluster-dns';
+};
+
+export type GetServiceClusterDnsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * The service or the settings could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetServiceClusterDnsError = GetServiceClusterDnsErrors[keyof GetServiceClusterDnsErrors];
+
+export type GetServiceClusterDnsResponses = {
+    /**
+     * Whether the container resolves overlay addresses, and if not why and what to do
+     */
+    200: ServiceClusterDnsStatus;
+};
+
+export type GetServiceClusterDnsResponse = GetServiceClusterDnsResponses[keyof GetServiceClusterDnsResponses];
+
 export type GetClusterHealthData = {
     body?: never;
     path: {
@@ -64436,21 +64906,23 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
      */
     409: unknown;
     /**
-     * pg_autoctl perform promotion failed
+     * Internal error
      */
     500: unknown;
 };
 
 export type PromoteClusterMemberResponses = {
     /**
-     * Promotion initiated
+     * The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`
      */
-    202: unknown;
+    202: SwitchoverStatus;
 };
+
+export type PromoteClusterMemberResponse = PromoteClusterMemberResponses[keyof PromoteClusterMemberResponses];
 
 export type ExternalServiceMetricsGetRangeData = {
     body?: never;
@@ -71712,6 +72184,48 @@ export type WireguardMeshHandshakesReportResponses = {
 };
 
 export type WireguardMeshHandshakesReportResponse = WireguardMeshHandshakesReportResponses[keyof WireguardMeshHandshakesReportResponses];
+
+export type ListPrimaryEndpointsData = {
+    body?: never;
+    path: {
+        /**
+         * Node ID
+         */
+        node_id: number;
+    };
+    query?: {
+        /**
+         * The endpoint ports the worker listens on now, comma-separated. A
+         * cluster whose port is not listed is not served by this worker.
+         */
+        listening?: string | null;
+    };
+    url: '/internal/nodes/{node_id}/postgres/primary-endpoints';
+};
+
+export type ListPrimaryEndpointsErrors = {
+    /**
+     * A listening port is not a port number
+     */
+    400: unknown;
+    /**
+     * Missing or invalid node token
+     */
+    401: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+};
+
+export type ListPrimaryEndpointsResponses = {
+    /**
+     * Every cluster's endpoint port and current primary
+     */
+    200: PrimaryEndpointsResponse;
+};
+
+export type ListPrimaryEndpointsResponse = ListPrimaryEndpointsResponses[keyof ListPrimaryEndpointsResponses];
 
 export type AdminSetNodePublicIngressData = {
     body: SetNodePublicIngressRequest;

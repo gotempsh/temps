@@ -34,6 +34,7 @@ pub mod executor_endpoints;
 pub mod feature_maturity;
 pub mod gate;
 pub mod gate_access;
+pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
 pub mod jobs;
@@ -86,12 +87,14 @@ pub mod docker_handle;
 /// Host-level grant of `/var/run/docker.sock` to named projects (ADR 045).
 pub mod docker_socket_grant;
 pub mod node_labels;
+pub mod node_liveness;
 pub mod retention;
 pub mod retry;
 pub mod revision;
 pub mod runtime;
 pub mod s3_endpoint;
 pub mod same_origin;
+pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
 pub mod secret_string;
@@ -222,6 +225,9 @@ pub use runtime::{
     initialize_process_runtime_context, ExecutionEnvironment, ExecutionEnvironmentSource,
     RuntimeConfigurationError, RuntimeContext, ServiceEndpoint, ServiceEndpointResolver,
     ServiceEndpointScheme, EXECUTION_ENVIRONMENT_VARIABLE, LEGACY_DEPLOYMENT_MODE_VARIABLE,
+};
+pub use sandbox_api_token::{
+    IssuedSandboxApiToken, SandboxApiTokenError, SandboxApiTokenIssuer, SandboxApiTokenScope,
 };
 pub use sandbox_runtime::{
     sandbox_host_name, SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider,

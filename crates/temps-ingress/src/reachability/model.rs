@@ -161,6 +161,9 @@ pub enum FindingKind {
     /// The user chose to serve plain HTTP on the address: a note, not a
     /// problem.
     PlainHttpAllowed,
+    /// The certificate Temps serves for the address expires within days and
+    /// its last renewal failed.
+    CertificateExpiring,
 }
 
 /// How much a finding matters.

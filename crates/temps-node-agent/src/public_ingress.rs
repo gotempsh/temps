@@ -311,7 +311,7 @@ pub async fn spawn(
         None
     } else {
         let (cache, refreshes) = EdgeCache::new(crate::edge_cache::DEFAULT_MEMORY_BYTES);
-        let fill_client = reqwest::Client::builder()
+        let fill_client = temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -320,7 +320,7 @@ pub async fn spawn(
                 reason: format!("edge cache client: {error}"),
             })?;
         let manifest_client = crate::with_control_plane_trust(
-            reqwest::Client::builder()
+            temps_core::http_client::client_builder()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none()),
             config.control_plane_ca.clone(),
@@ -375,7 +375,7 @@ pub async fn spawn(
         )
     } else {
         let acme_client = crate::with_control_plane_trust(
-            reqwest::Client::builder()
+            temps_core::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none()),
             config.control_plane_ca.clone(),

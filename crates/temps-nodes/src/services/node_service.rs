@@ -20,6 +20,7 @@ use temps_entities::{
 
 mod lookups;
 mod overlay_join;
+mod policy_mode;
 mod service_access;
 
 pub use lookups::NodeContainerRecord;
@@ -175,6 +176,58 @@ pub async fn remove_owned_container(
     container_id: &str,
     project_id: i32,
 ) -> Result<(), ContainerRemovalError> {
+    if !owned_container_exists(deployer, container_id, project_id).await? {
+        return Ok(());
+    }
+    remove_checked_container(deployer, container_id).await
+}
+
+/// [`remove_owned_container`], stopping the container first with `grace`
+/// between SIGTERM and SIGKILL so the requests it is serving can finish. Call
+/// it once the container is out of routing. A stop that fails or overruns is
+/// logged and the removal still runs: removing kills what is left.
+pub async fn stop_and_remove_owned_container(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+    project_id: i32,
+    grace: std::time::Duration,
+) -> Result<(), ContainerRemovalError> {
+    if !owned_container_exists(deployer, container_id, project_id).await? {
+        return Ok(());
+    }
+    let stop_budget = grace.saturating_add(std::time::Duration::from_secs(
+        CONTAINER_REMOVAL_TIMEOUT_SECS,
+    ));
+    match tokio::time::timeout(
+        stop_budget,
+        deployer.stop_container_with_grace(container_id, grace),
+    )
+    .await
+    {
+        Ok(Ok(())) | Ok(Err(temps_deployer::DeployerError::ContainerNotFound(_))) => {}
+        Ok(Err(error)) => tracing::warn!(
+            container_id,
+            project_id,
+            %error,
+            "Could not stop the container gracefully; removing it anyway"
+        ),
+        Err(_) => tracing::warn!(
+            container_id,
+            project_id,
+            stop_budget_secs = stop_budget.as_secs(),
+            "Stopping the container gracefully overran its budget; removing it anyway"
+        ),
+    }
+    remove_checked_container(deployer, container_id).await
+}
+
+/// Whether `container_id` still exists on the node, refusing one whose labels
+/// do not show it belongs to `project_id`.
+async fn owned_container_exists(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+    project_id: i32,
+) -> Result<bool, ContainerRemovalError> {
     match deployer.get_container_info(container_id).await {
         Ok(info) => {
             let expected_project = project_id.to_string();
@@ -186,15 +239,21 @@ pub async fn remove_owned_container(
                     project_id,
                 });
             }
+            Ok(true)
         }
-        Err(temps_deployer::DeployerError::ContainerNotFound(_)) => return Ok(()),
-        Err(source) => {
-            return Err(ContainerRemovalError::Inspect {
-                container_id: container_id.to_string(),
-                source,
-            })
-        }
+        Err(temps_deployer::DeployerError::ContainerNotFound(_)) => Ok(false),
+        Err(source) => Err(ContainerRemovalError::Inspect {
+            container_id: container_id.to_string(),
+            source,
+        }),
     }
+}
+
+/// Remove a container whose ownership was just checked.
+async fn remove_checked_container(
+    deployer: &dyn temps_deployer::ContainerDeployer,
+    container_id: &str,
+) -> Result<(), ContainerRemovalError> {
     match tokio::time::timeout(
         std::time::Duration::from_secs(CONTAINER_REMOVAL_TIMEOUT_SECS),
         deployer.remove_container(container_id),
@@ -376,6 +435,15 @@ pub enum NodeError {
         services: Vec<NodeServiceReference>,
     },
 
+    /// A removal of a node as gone ([`ServingContainers::RecordLost`]) found
+    /// it heartbeating again under its row lock.
+    #[error(
+        "Node '{node_name}' (id {node_id}) is sending heartbeats again, so it was not removed as \
+         a gone host. Remove it again: a reachable node is removed the normal way, once it runs \
+         nothing"
+    )]
+    ReachableAgain { node_id: i32, node_name: String },
+
     #[error(
         "Node '{node_name}' (id {node_id}) still has {count} container(s) of current or \
          in-progress deployments, or of the deployment a rollout in progress would fall back \
@@ -405,8 +473,27 @@ pub enum NodeError {
     #[error("Invalid node configuration: {message}")]
     Validation { message: String },
 
-    #[error("Node '{name}' is currently active; re-registering a different identity (token/address/WireGuard key) requires proof of the current token, or the node must be drained/removed first")]
-    IdentityConflict { name: String },
+    /// F-node-9: a registration named an existing node but brought another
+    /// identity (token, address or WireGuard key) without proof that it is
+    /// that node. A node is never taken over by its name, whatever its status.
+    #[error(
+        "Node '{name}' (id {node_id}, {status}) already exists, and this machine did not prove it \
+         is that node: it sent no agent token of that node, or one that does not match. A node \
+         is never taken over by its name. Join this machine as a new node under another name{}, \
+         or, if node '{name}' is gone for good, remove it first \
+         (DELETE /internal/nodes/{node_id}?force=true) and join again",
+        suggested_name
+            .as_deref()
+            .map(|name| format!(" (for example '{name}')"))
+            .unwrap_or_default()
+    )]
+    IdentityConflict {
+        name: String,
+        node_id: i32,
+        status: String,
+        /// A name no node holds yet, for joining this machine as a new node.
+        suggested_name: Option<String>,
+    },
 
     #[error("Identity '{claimed}' is already held by node '{owner}'; a node cannot register under another node's name or address")]
     IdentityClaimed { claimed: String, owner: String },
@@ -579,6 +666,64 @@ pub enum NodeError {
     DnsRegistry(#[from] temps_dns::DnsRegistryError),
 }
 
+/// The `(container name, address)` pairs of a heartbeat's overlay report
+/// that are addresses, at most [`MAX_REPORTED_OVERLAY_ADDRESSES`] of them.
+pub fn parse_observed_addresses(observed: &[(String, String)]) -> Vec<(String, std::net::IpAddr)> {
+    observed
+        .iter()
+        .take(MAX_REPORTED_OVERLAY_ADDRESSES)
+        .filter_map(|(name, ip)| {
+            let ip = ip.trim().parse().ok()?;
+            (!name.is_empty()).then(|| (name.clone(), ip))
+        })
+        .collect()
+}
+
+/// The pairs of `observed` whose address is inside `compute_cidr`, the
+/// overlay subnet the control plane allocated node `node_id`. A worker's
+/// report is its own word: an address outside its subnet (or any, when it
+/// has none allocated) is dropped and logged, so a report can never move a
+/// service's stored address or DNS record somewhere its containers cannot
+/// be.
+pub fn addresses_within_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> Vec<(String, std::net::IpAddr)> {
+    partition_by_compute_cidr(node_id, compute_cidr, observed).0
+}
+
+/// [`addresses_within_compute_cidr`], with the names of the containers
+/// whose address was dropped: they were reported running, so a caller that
+/// withdraws the records of absent containers must not take them for
+/// stopped ones.
+pub fn partition_by_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> (Vec<(String, std::net::IpAddr)>, Vec<String>) {
+    if observed.is_empty() {
+        return (observed, Vec::new());
+    }
+    let (inside, outside): (Vec<_>, Vec<_>) = observed
+        .into_iter()
+        .partition(|(_, ip)| temps_core::node_address::in_node_overlay_subnet(compute_cidr, *ip));
+    if let Some((container, address)) = outside.first() {
+        tracing::warn!(
+            node_id,
+            compute_cidr = ?compute_cidr,
+            rejected = outside.len(),
+            container = %container,
+            address = %address,
+            "ignoring reported container overlay addresses outside the node's overlay subnet \
+             (or all of them, when it has none allocated); their services' stored addresses and \
+             DNS records are left as they are"
+        );
+    }
+    let rejected = outside.into_iter().map(|(name, _)| name).collect();
+    (inside, rejected)
+}
+
 /// A managed service that blocks a node's removal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeServiceReference {
@@ -682,8 +827,8 @@ pub enum ServingContainers {
 
 /// How long a node may go without a heartbeat before the control plane
 /// treats it as unreachable. The health check marks an `active` node
-/// `offline` after this long.
-pub const NODE_HEARTBEAT_STALE_SECS: i64 = 90;
+/// `offline` after this long. Shared with the proxy and the DNS publisher.
+pub use temps_core::node_liveness::NODE_HEARTBEAT_STALE_SECS;
 
 /// Environments listed by name when a removal reports the ones serving from
 /// a node; the rest are counted.
@@ -735,6 +880,9 @@ pub struct RegisterNodeRequest {
     /// `None` for first-time registration or when no proof is offered.
     /// (ADR-020 WS-1.2 / enroll-1.)
     pub prior_token_hash: Option<String>,
+    /// The enrollment token is bound to this name: an identity conflict
+    /// suggests no other name, which that token could not register.
+    pub name_bound: bool,
 }
 
 /// A node's container platform changed (or was reported for the first time).
@@ -760,6 +908,11 @@ pub struct HeartbeatChanges {
     pub labels_pending: bool,
     /// Why the labels the node reports are not kept for approval.
     pub labels_refused: Option<String>,
+    /// The overlay subnet the control plane allocated the node, as this
+    /// heartbeat read it: the only addresses its containers can hold, so
+    /// the only ones a report of them may move a record to
+    /// ([`addresses_within_compute_cidr`]).
+    pub compute_cidr: Option<String>,
 }
 
 /// A node whose label request was approved, and what that changed.
@@ -957,11 +1110,6 @@ pub struct DnsResolverHeartbeatUpdate {
     pub record_count: i32,
 }
 
-/// A node whose last heartbeat is within this window (and still marked
-/// "active") is considered live, and its identity may not be silently rebound
-/// by a re-registration. Mirrors the health-check stale threshold.
-const NODE_LIVE_THRESHOLD_SECS: i64 = 90;
-
 /// Merge the ADR-045 advertised Docker socket grant into the capacity JSON a
 /// heartbeat will persist.
 ///
@@ -1080,6 +1228,26 @@ pub async fn proven_rejoin<C: ConnectionTrait>(
         });
     }
     Ok(Some(node))
+}
+
+/// How many numbered names [`NodeService::free_node_name`] tries.
+const MAX_SUGGESTED_NAME_SUFFIX: u32 = 99;
+
+/// `base-N` for the smallest `N >= 2` not in `taken` (lowercased names), if
+/// it is a valid node name. Pure, so the choice is testable.
+fn first_free_name(base: &str, taken: &HashSet<String>) -> Option<String> {
+    (2..=MAX_SUGGESTED_NAME_SUFFIX)
+        .map(|n| format!("{base}-{n}"))
+        .find(|name| !taken.contains(&name.to_lowercase()))
+        .filter(|name| is_valid_node_name(name))
+}
+
+/// `value` with the SQL `LIKE` wildcards and the escape character escaped.
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Which of the identities a registration claims collides with `owner`'s.
@@ -1790,35 +1958,58 @@ impl NodeService {
                 || existing_node.wg_public_key != request.wg_public_key;
 
             if identity_change {
-                let proven = match &request.prior_token_hash {
-                    Some(h) => constant_time_eq(h.as_bytes(), existing_node.token_hash.as_bytes()),
-                    None => false,
+                // F-node-9: only the node's current agent token proves the
+                // caller is that node. Its name is the machine's hostname by
+                // default, so a new machine with a dead node's hostname would
+                // otherwise inherit that node's ID, placements and records.
+                // Liveness does not matter: a dead node stays dead until it is
+                // removed, and the machine joins as a new node.
+                //
+                // The current token proves it whether it comes as the prior
+                // token or as the token itself: a join whose answer was lost
+                // after this control plane stored its new token retries with
+                // that same token (`temps join` stages it on disk first),
+                // while `agent.json` still holds the one it replaced. Both
+                // hashes are of raw tokens the handler received.
+                let holds = |hash: &str| {
+                    constant_time_eq(hash.as_bytes(), existing_node.token_hash.as_bytes())
                 };
-                let is_live = existing_node.status == "active"
-                    && existing_node
-                        .last_heartbeat
-                        .map(|h| (chrono::Utc::now() - h).num_seconds() < NODE_LIVE_THRESHOLD_SECS)
-                        .unwrap_or(false);
-
-                if is_live && !proven {
+                let proven = request.prior_token_hash.as_deref().is_some_and(holds)
+                    || holds(&request.token_hash);
+                if !proven {
+                    // A token bound to this name cannot register another, so
+                    // a suggestion would only send the join into a 403.
+                    let suggested_name = if request.name_bound {
+                        None
+                    } else {
+                        self.free_node_name(&existing_node.name).await?
+                    };
                     tracing::warn!(
                         node_id = existing_node.id,
                         node_name = %existing_node.name,
+                        status = %existing_node.status,
+                        prior_token_sent = request.prior_token_hash.is_some(),
                         old_address = %existing_node.address,
                         new_address = %request.address,
-                        "Rejected node re-registration: identity change on a live node with no proof of the current token (possible takeover via shared join token)"
+                        "Refused a registration under an existing node's name without proof of \
+                         its current token; the machine must join as a new node"
                     );
-                    return Err(NodeError::IdentityConflict { name: request.name });
+                    return Err(NodeError::IdentityConflict {
+                        name: request.name,
+                        node_id: existing_node.id,
+                        status: existing_node.status,
+                        suggested_name,
+                    });
                 }
 
                 tracing::warn!(
                     node_id = existing_node.id,
                     node_name = %existing_node.name,
-                    proven,
-                    is_live,
+                    status = %existing_node.status,
                     old_address = %existing_node.address,
                     new_address = %request.address,
-                    "Node identity re-bound (token/address/WireGuard key changed)"
+                    "Node identity re-bound with proof of its current token \
+                     (token/address/WireGuard key changed)"
                 );
             }
 
@@ -1887,6 +2078,30 @@ impl NodeService {
         Ok(node)
     }
 
+    /// The first of `base-2`, `base-3`, ... that no node holds as its name,
+    /// for a machine that must join as a new node because `base` is taken
+    /// (F-node-9). One query; `None` past the [`MAX_SUGGESTED_NAME_SUFFIX`]th,
+    /// or when the result would not be a valid node name.
+    async fn free_node_name(&self, base: &str) -> Result<Option<String>, NodeError> {
+        let prefix = format!("{}-", base.to_lowercase());
+        let taken: HashSet<String> = nodes::Entity::find()
+            .select_only()
+            .column(nodes::Column::Name)
+            .filter(
+                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                    sea_orm::sea_query::Expr::col(nodes::Column::Name),
+                ))
+                .like(format!("{}%", escape_like(&prefix))),
+            )
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        Ok(first_free_name(base, &taken))
+    }
+
     /// Update a node's heartbeat timestamp and capacity metrics.
     /// Record a heartbeat.
     ///
@@ -1907,6 +2122,7 @@ impl NodeService {
             .one(self.db.as_ref())
             .await?
             .ok_or(NodeError::NotFoundById { node_id })?;
+        let compute_cidr = node.compute_cidr.clone();
 
         let mut active: nodes::ActiveModel = node.clone().into();
         active.last_heartbeat = Set(Some(chrono::Utc::now()));
@@ -2160,6 +2376,7 @@ impl NodeService {
             label_request,
             labels_pending,
             labels_refused,
+            compute_cidr,
         })
     }
 
@@ -2496,26 +2713,30 @@ impl NodeService {
         Ok(count)
     }
 
-    /// Move service members on `node_id` whose container now holds a
-    /// different overlay address than the one recorded, together with their
-    /// DNS records. `observed` comes from the node's heartbeat; entries that
-    /// are not addresses are dropped. Returns how many members moved.
+    /// Keep the DNS records of the cluster members on `node_id` true to the
+    /// overlay addresses its containers hold now: move the members whose
+    /// address changed, withdraw the records of members not running, and
+    /// republish them once they run again (see
+    /// `temps_dns::DnsRegistry::follow_member_addresses`). `observed` comes
+    /// from the node's heartbeat; entries that are not addresses are dropped.
+    ///
+    /// Only addresses inside `compute_cidr`, the node's allocated overlay
+    /// subnet, are followed ([`partition_by_compute_cidr`]), as for
+    /// standalone services. A container reported with an address outside
+    /// it is still running: its member keeps its record, neither moved nor
+    /// withdrawn. A report with no address inside the subnet changes
+    /// nothing.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
+        compute_cidr: Option<&str>,
         observed: Vec<(String, String)>,
-    ) -> Result<u64, NodeError> {
-        let observed: Vec<(String, std::net::IpAddr)> = observed
-            .into_iter()
-            .take(MAX_REPORTED_OVERLAY_ADDRESSES)
-            .filter_map(|(name, ip)| {
-                let ip = ip.trim().parse().ok()?;
-                (!name.is_empty()).then_some((name, ip))
-            })
-            .collect();
+    ) -> Result<temps_dns::MemberFollow, NodeError> {
+        let (observed, unverified) =
+            partition_by_compute_cidr(node_id, compute_cidr, parse_observed_addresses(&observed));
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
-            .follow_member_addresses(node_id, &observed)
+            .follow_member_addresses_with_unverified(Some(node_id), &observed, &unverified)
             .await?)
     }
 
@@ -2987,6 +3208,19 @@ impl NodeService {
                 });
             }
         }
+        // A removal as gone stops once the node is back, even with nothing
+        // serving from it and no stack data on it (those are refused above):
+        // the row read under this lock is the one that counts (F-node-8: a
+        // heartbeat may have arrived after its last cluster member was
+        // retired).
+        if serving_containers == ServingContainers::RecordLost
+            && !node_is_unreachable(&locked, chrono::Utc::now())
+        {
+            return Err(NodeError::ReachableAgain {
+                node_id,
+                node_name: locked.name,
+            });
+        }
         crate::services::compose_placement::release_placements_on_node(&txn, node_id, &released)
             .await?;
 
@@ -3030,6 +3264,7 @@ impl NodeService {
             .await?;
 
         Self::remove_service_access_on(&txn, node_id).await?;
+        Self::reanchor_clusters_off(&txn, node_id).await?;
         nodes::Entity::delete_by_id(node_id).exec(&txn).await?;
         txn.commit().await?;
 
@@ -3604,6 +3839,40 @@ impl NodeService {
 
     /// Managed services placed on `node_id`, or with a cluster member there,
     /// in id order. One query.
+    /// Move the anchor (`external_services.node_id`) of every cluster
+    /// service created on `node_id` to the node of one of its members, so
+    /// the node's deletion does not set it to NULL, which means the control
+    /// plane. The guard above admitted the removal, so no member is on the
+    /// node: the cluster lives on its members' nodes, and with every member
+    /// on the control plane the anchor is NULL, rightly.
+    async fn reanchor_clusters_off<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        node_id: i32,
+    ) -> Result<u64, NodeError> {
+        let moved = db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "UPDATE external_services s \
+                 SET node_id = (SELECT m.node_id FROM service_members m \
+                                WHERE m.service_id = s.id AND m.node_id IS NOT NULL \
+                                  AND m.node_id <> $1 \
+                                ORDER BY m.id LIMIT 1), \
+                     updated_at = NOW() \
+                 WHERE s.node_id = $1 AND s.topology = 'cluster'",
+                [node_id.into()],
+            ))
+            .await?
+            .rows_affected();
+        if moved > 0 {
+            tracing::info!(
+                node_id,
+                services = moved,
+                "Re-anchored cluster services created on a removed node onto their members' nodes"
+            );
+        }
+        Ok(moved)
+    }
+
     async fn managed_services_on<C: sea_orm::ConnectionTrait>(
         db: &C,
         node_id: i32,
@@ -3613,10 +3882,24 @@ impl NodeService {
             .from(service_members::Entity)
             .and_where(service_members::Column::NodeId.eq(node_id))
             .to_owned();
+        // A cluster with members anywhere is held by its members only, not
+        // by the node it was created on (see `hosted_services`); the node's
+        // removal re-anchors it.
+        let any_member = sea_orm::sea_query::Query::select()
+            .column(service_members::Column::ServiceId)
+            .from(service_members::Entity)
+            .to_owned();
+        let anchored_here = Condition::all()
+            .add(external_services::Column::NodeId.eq(node_id))
+            .add(
+                Condition::any()
+                    .add(external_services::Column::Topology.ne("cluster"))
+                    .add(external_services::Column::Id.not_in_subquery(any_member)),
+            );
         let services = external_services::Entity::find()
             .filter(
                 Condition::any()
-                    .add(external_services::Column::NodeId.eq(node_id))
+                    .add(anchored_here)
                     .add(external_services::Column::Id.in_subquery(members_here)),
             )
             .order_by_asc(external_services::Column::Id)
@@ -3630,6 +3913,26 @@ impl NodeService {
                 service_type: s.service_type,
             })
             .collect())
+    }
+
+    /// The managed services and cluster members on `node_id` (F-node-2):
+    /// draining does not move them, and the node cannot be removed while any
+    /// remain.
+    pub async fn hosted_services(
+        &self,
+        node_id: i32,
+    ) -> Result<Vec<crate::services::hosted_services::NodeHostedService>, NodeError> {
+        Ok(crate::services::hosted_services::hosted_services_on(self.db.as_ref(), node_id).await?)
+    }
+
+    /// [`Self::hosted_services`] of every node, by node ID. One query.
+    pub async fn hosted_services_by_node(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<i32, Vec<crate::services::hosted_services::NodeHostedService>>,
+        NodeError,
+    > {
+        Ok(crate::services::hosted_services::hosted_services_by_node(self.db.as_ref()).await?)
     }
 
     async fn live_sandbox_count_on<C: sea_orm::ConnectionTrait>(
@@ -3801,6 +4104,7 @@ impl NodeService {
                 containers_on_node: on_node,
                 total_active_containers: total,
                 drain_decision: None,
+                image_platforms_unknown: None,
             });
         }
 
@@ -3923,13 +4227,48 @@ impl NodeService {
         Ok(count)
     }
 
+    /// Record as `removed` the containers of `deployment_id` on `node_id` that
+    /// [`Self::retire_containers_on_node`] retired and whose removal was then
+    /// confirmed. Only `retired` rows change: a drain-shortfall replica stays
+    /// `failed_over` so it is restored on undrain, and a row a concurrent
+    /// cleanup already settled keeps its outcome. Returns the rows updated.
+    pub async fn record_retired_containers_removed(
+        &self,
+        node_id: i32,
+        deployment_id: i32,
+        confirmed_removed: &HashSet<String>,
+    ) -> Result<u64, NodeError> {
+        if confirmed_removed.is_empty() {
+            return Ok(0);
+        }
+        let result = deployment_containers::Entity::update_many()
+            .col_expr(
+                deployment_containers::Column::Status,
+                Expr::value(CONTAINER_STATUS_REMOVED),
+            )
+            .filter(deployment_containers::Column::NodeId.eq(node_id))
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+            .filter(
+                deployment_containers::Column::ContainerId.is_in(confirmed_removed.iter().cloned()),
+            )
+            .filter(deployment_containers::Column::Status.eq(CONTAINER_STATUS_RETIRED))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(result.rows_affected)
+    }
+
     /// Replicas a failover took out of routing whose node is active again,
     /// with their deployment's project and environment and whether that
     /// deployment is still the one the environment serves: those never
     /// restored, and those whose restoring redeploy was queued before
     /// `retry_queued_before` without replacing their deployment yet. At most
     /// `limit` rows, least recently handled first, so a pass is bounded
-    /// however many accumulated.
+    /// however many accumulated. A node that still has a managed service
+    /// marked `unavailable` or a cluster member marked `unreachable` (by the
+    /// lost-node handling, whose restore has not run or failed) waits: a
+    /// redeploy reads the running cluster members, so queued now it would
+    /// leave the returning member out of its connection settings. Its
+    /// replicas stay pending and are selected once the restore commits.
     pub async fn failed_over_replicas_on_recovered_nodes(
         &self,
         limit: u64,
@@ -3963,6 +4302,14 @@ impl NodeService {
                     ),
             )
             .filter(nodes::Column::Status.eq("active"))
+            .filter(Expr::cust(
+                "NOT EXISTS (SELECT 1 FROM external_services \
+                 WHERE external_services.node_id = nodes.id \
+                 AND external_services.status = 'unavailable') \
+                 AND NOT EXISTS (SELECT 1 FROM service_members \
+                 WHERE service_members.node_id = nodes.id \
+                 AND service_members.status = 'unreachable')",
+            ))
             .order_by_asc(deployment_containers::Column::DeletedAt)
             .order_by_asc(deployment_containers::Column::Id)
             .limit(limit)
@@ -3999,6 +4346,34 @@ impl NodeService {
                 deployment_containers::Column::Status,
                 Expr::value(CONTAINER_STATUS_FAILED_OVER_RECOVERING),
             )
+            .col_expr(
+                deployment_containers::Column::DeletedAt,
+                Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(deployment_containers::Column::Id.is_in(container_row_ids.to_vec()))
+            .filter(deployment_containers::Column::Status.is_in([
+                CONTAINER_STATUS_FAILED_OVER,
+                CONTAINER_STATUS_FAILED_OVER_RECOVERING,
+            ]))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(result.rows_affected)
+    }
+
+    /// Move the failed-over replicas `container_row_ids` behind the others
+    /// in [`Self::failed_over_replicas_on_recovered_nodes`]: their node could
+    /// not be asked about them this pass, and they must not keep the rows of
+    /// other recovered nodes out of every bounded pass. Their status is
+    /// unchanged; their `deleted_at` (when they were last handled while out
+    /// of routing) is stamped now.
+    pub async fn defer_failed_over_replicas(
+        &self,
+        container_row_ids: &[i32],
+    ) -> Result<u64, NodeError> {
+        if container_row_ids.is_empty() {
+            return Ok(0);
+        }
+        let result = deployment_containers::Entity::update_many()
             .col_expr(
                 deployment_containers::Column::DeletedAt,
                 Expr::value(Some(chrono::Utc::now())),
@@ -4158,6 +4533,11 @@ pub struct AffectedDeployment {
     pub total_active_containers: usize,
     /// Set by `DeploymentService::plan_node_drain` for a current deployment.
     pub drain_decision: Option<DrainDecision>,
+    /// Set by `DeploymentService::plan_node_drain` when it decided to redeploy
+    /// this deployment without knowing the platforms (os/arch) of its image,
+    /// so it could not check that another node runs them: the
+    /// `<project>/<environment>` the warning names.
+    pub image_platforms_unknown: Option<String>,
 }
 
 /// What draining a node does with a deployment the environment still serves.
@@ -4165,7 +4545,13 @@ pub struct AffectedDeployment {
 pub enum DrainDecision {
     /// Start a replacement on another node. This node's containers go when it's
     /// live, so nothing is retired on the hope something else is serving.
-    Redeploy,
+    Redeploy {
+        /// The configured replicas cannot all run on separate eligible nodes,
+        /// so the replacement shares a node with another replica (two moving
+        /// replicas onto one empty node count too). Anti-affinity is a preference:
+        /// the deployment keeps its replica count, and the drain says so.
+        shares_node: bool,
+    },
     /// Another replica was confirmed running: retire this one.
     Retire {
         /// No other node can take it, so the deployment runs short until undrain.
@@ -4180,10 +4566,42 @@ impl AffectedDeployment {
     /// made, replaces the row count `needs_redeploy` goes by.
     pub fn moves_on_drain(&self) -> bool {
         match &self.drain_decision {
-            Some(DrainDecision::Redeploy) => true,
+            Some(DrainDecision::Redeploy { .. }) => true,
             Some(DrainDecision::Retire { .. } | DrainDecision::Refuse { .. }) => false,
             None => self.needs_redeploy(),
         }
+    }
+
+    /// What the operator should know about how this deployment moves: the
+    /// drain cannot keep its replicas on separate nodes, or could not check
+    /// that the redeploy has a node of its image's platform.
+    pub fn drain_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if matches!(
+            self.drain_decision,
+            Some(DrainDecision::Redeploy { shares_node: true })
+        ) {
+            warnings.push(format!(
+                "deployment {} of project {} (environment {}): its configured replicas cannot \
+                 all run on separate eligible nodes, so the replacement shares a node with \
+                 another replica (anti-affinity is a preference). Add an eligible node, or \
+                 undrain this one, and redeploy to spread them again",
+                self.deployment_id, self.project_id, self.environment_id
+            ));
+        }
+        if let (Some(DrainDecision::Redeploy { .. }), Some(name)) =
+            (&self.drain_decision, &self.image_platforms_unknown)
+        {
+            warnings.push(format!(
+                "Could not verify image platforms for {name} (deployment {}); the redeploy may \
+                 be refused. The drain checked placement without the image's os/arch, which no \
+                 build recorded and the control plane could not inspect. If no other node runs \
+                 its platform, the redeploy fails before anything moves: its replica on this \
+                 node keeps serving and the node stays draining",
+                self.deployment_id
+            ));
+        }
+        warnings
     }
 
     pub fn retire_reason(&self) -> RetireReason {
@@ -4204,6 +4622,62 @@ impl AffectedDeployment {
 
 #[cfg(test)]
 mod tests {
+    /// A worker can only move its services' records to addresses inside the
+    /// overlay subnet allocated to it: anything else it reports is dropped
+    /// before it reaches a stored address or a DNS record.
+    #[test]
+    fn reported_addresses_outside_the_nodes_overlay_subnet_are_dropped() {
+        let report = || {
+            super::parse_observed_addresses(&[
+                ("postgres-appdb".to_string(), "10.0.4.12".to_string()),
+                ("postgres-otherdb".to_string(), "10.0.5.7".to_string()),
+                ("postgres-public".to_string(), "203.0.113.10".to_string()),
+                ("postgres-v6".to_string(), "fd00::4".to_string()),
+            ])
+        };
+        let kept = super::addresses_within_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            kept,
+            vec![(
+                "postgres-appdb".to_string(),
+                "10.0.4.12".parse::<std::net::IpAddr>().unwrap()
+            )]
+        );
+        // The dropped containers are still named: they were running.
+        let (_, rejected) = super::partition_by_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            rejected,
+            ["postgres-otherdb", "postgres-public", "postgres-v6"]
+        );
+        // No subnet allocated (or an unreadable one): nothing is trusted.
+        assert!(super::addresses_within_compute_cidr(4, None, report()).is_empty());
+        assert!(super::addresses_within_compute_cidr(4, Some("not a cidr"), report()).is_empty());
+    }
+
+    /// A cluster member's report goes through the same subnet check: an
+    /// address outside the node's subnet never reaches the member's
+    /// stored address or records (nothing is even read).
+    #[tokio::test]
+    async fn member_addresses_outside_the_nodes_overlay_subnet_are_not_followed() {
+        let db =
+            std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = NodeService::new(db.clone());
+        let followed = service
+            .follow_member_addresses(
+                4,
+                Some("10.0.4.0/24"),
+                vec![("pgcluster-0".to_string(), "10.0.9.5".to_string())],
+            )
+            .await
+            .expect("an empty report changes nothing");
+        assert_eq!(followed, temps_dns::MemberFollow::default());
+        drop(service);
+        let log = std::sync::Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:#?}");
+    }
+
     #[tokio::test]
     async fn removing_node_placements_locks_project_configs_before_reading() {
         for lock_projects in [false, true] {
@@ -4232,18 +4706,72 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::Drain);
 
-        dep.drain_decision = Some(DrainDecision::Redeploy);
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: false });
         assert!(dep.moves_on_drain());
+        assert!(dep.drain_warnings().is_empty());
+
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
+        assert!(dep.moves_on_drain());
+        let [warning] = dep
+            .drain_warnings()
+            .try_into()
+            .expect("a shared node is reported");
+        assert!(warning.contains("deployment 3 of project 1"), "{warning}");
+        assert!(
+            warning.contains("anti-affinity is a preference"),
+            "{warning}"
+        );
+        // Sharing can come from the whole placement (two replicas onto one
+        // empty node), so the warning must not claim every node runs one.
+        assert!(
+            warning.contains("cannot all run on separate eligible nodes"),
+            "{warning}"
+        );
+        assert!(!warning.contains("already runs"), "{warning}");
 
         dep.drain_decision = Some(DrainDecision::Retire {
             restore_after_undrain: true,
         });
         assert!(!dep.moves_on_drain());
         assert_eq!(dep.retire_reason(), RetireReason::DrainShortfall);
+    }
+
+    /// A redeploy planned without the image's platforms says so, naming the
+    /// project and environment; a retire doesn't, since no redeploy runs.
+    #[test]
+    fn a_redeploy_with_unknown_image_platforms_is_reported() {
+        use super::{AffectedDeployment, DrainDecision};
+        let mut dep = AffectedDeployment {
+            project_id: 1,
+            environment_id: 2,
+            deployment_id: 3,
+            is_current: true,
+            containers_on_node: 1,
+            total_active_containers: 1,
+            drain_decision: Some(DrainDecision::Redeploy { shares_node: false }),
+            image_platforms_unknown: Some("shop/production".to_string()),
+        };
+        let [warning] = dep.drain_warnings().try_into().expect("one warning");
+        assert!(
+            warning.starts_with(
+                "Could not verify image platforms for shop/production (deployment 3); the \
+                 redeploy may be refused"
+            ),
+            "{warning}"
+        );
+
+        dep.drain_decision = Some(DrainDecision::Redeploy { shares_node: true });
+        assert_eq!(dep.drain_warnings().len(), 2);
+
+        dep.drain_decision = Some(DrainDecision::Retire {
+            restore_after_undrain: true,
+        });
+        assert!(dep.drain_warnings().is_empty());
     }
 
     #[test]
@@ -4638,6 +5166,7 @@ mod tests {
             labels: serde_json::json!({}),
             edge_public_key: None,
             prior_token_hash: None,
+            name_bound: false,
         }
     }
 
@@ -4745,6 +5274,11 @@ mod tests {
                 };
                 4
             ])
+            // re-anchor clusters created on the node (none here)
+            .append_exec_results(vec![sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -6194,14 +6728,13 @@ mod tests {
                 .into_connection(),
         );
         let service = NodeService::new(db.clone());
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        // The worker proves it is the node: it sends its current agent token.
+        request.prior_token_hash = Some("hash123".to_string());
         service
-            .register(register_req(
-                "worker-1",
-                "new-hash",
-                "https://10.100.0.3:3100",
-            ))
+            .register(request)
             .await
-            .expect("an offline node may re-register");
+            .expect("an offline node may re-register with proof of its token");
         drop(service);
 
         let log = Arc::try_unwrap(db)
@@ -6214,9 +6747,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_register_reconnect_offline_node_rebinds() {
-        // An OFFLINE node being re-provisioned with new credentials is the
-        // legitimate re-registration case — it must succeed. (ADR-020 WS-1.2.)
+    async fn test_register_reconnect_offline_node_rebinds_with_proof() {
+        // An offline node re-provisioned with new credentials is rebound when
+        // the worker proves it is that node with its current agent token.
         let mut offline = sample_node();
         offline.status = "offline".to_string();
 
@@ -6227,16 +6760,270 @@ mod tests {
             .into_connection();
         let service = NodeService::new(Arc::new(db));
 
-        let result = service
-            .register(register_req(
-                "worker-1",
-                "new-hash",
-                "https://10.100.0.3:3100",
-            ))
-            .await;
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        request.prior_token_hash = Some("hash123".to_string());
+        let result = service.register(request).await;
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().name, "worker-1");
+        assert_eq!(result.expect("rebound with proof").name, "worker-1");
+    }
+
+    /// Against the real schema: a cluster created on node A whose members
+    /// all run elsewhere does not hold A (inventory and removal guard), while
+    /// a standalone service and a member-less cluster still do; removing A
+    /// re-anchors the cluster onto a member's node instead of letting the
+    /// foreign key set it to NULL (the control plane).
+    #[tokio::test]
+    async fn a_cluster_created_on_a_node_its_members_left_does_not_hold_it() {
+        use sea_orm::{FromQueryResult, Statement};
+        use temps_test_utils::TestDatabase;
+
+        #[derive(FromQueryResult)]
+        struct Id {
+            id: i32,
+        }
+        #[derive(FromQueryResult)]
+        struct Anchor {
+            node_id: Option<i32>,
+        }
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) => {
+                eprintln!("test database unavailable, skipping: {error}");
+                return;
+            }
+        };
+        let conn = database.connection_arc();
+        let c = conn.as_ref();
+        let insert = |sql: String| async move {
+            Id::find_by_statement(Statement::from_string(DatabaseBackend::Postgres, sql))
+                .one(c)
+                .await
+                .expect("insert")
+                .expect("returned id")
+                .id
+        };
+        let node = |name: &'static str, address: &'static str| {
+            insert(format!(
+                "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+                     labels, capacity, created_at, updated_at) \
+                 VALUES ('{name}', 'hash-{name}', 'https://{address}:3100', '{address}', \
+                     'worker', 'offline', '{{}}'::jsonb, '{{}}'::jsonb, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let gone = node("gone-1", "10.100.0.11").await;
+        let other = node("other-1", "10.100.0.12").await;
+        let service = |name: &'static str, topology: &'static str, node_id: i32| {
+            insert(format!(
+                "INSERT INTO external_services (name, service_type, status, topology, node_id, \
+                     created_at, updated_at) \
+                 VALUES ('{name}', 'postgres', 'running', '{topology}', {node_id}, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let moved = service("orders", "cluster", gone).await;
+        let empty_cluster = service("ledger", "cluster", gone).await;
+        let standalone = service("cache", "standalone", gone).await;
+        insert(format!(
+            "INSERT INTO service_members (service_id, role, container_name, status, ordinal, \
+                 node_id, created_at, updated_at) \
+             VALUES ({moved}, 'replica', 'orders-node-2', 'running', 2, {other}, NOW(), NOW()) \
+             RETURNING id"
+        ))
+        .await;
+
+        let hosted: Vec<i32> = crate::services::hosted_services::hosted_services_on(c, gone)
+            .await
+            .expect("inventory")
+            .into_iter()
+            .map(|h| h.service_id)
+            .collect();
+        assert_eq!(hosted, vec![empty_cluster, standalone]);
+        let on_other = crate::services::hosted_services::hosted_services_on(c, other)
+            .await
+            .expect("inventory");
+        assert_eq!(on_other.len(), 1);
+        assert_eq!(on_other[0].member.as_deref(), Some("orders-node-2"));
+
+        let guarded: Vec<i32> = NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .into_iter()
+            .map(|s| s.service_id)
+            .collect();
+        assert_eq!(guarded, vec![empty_cluster, standalone]);
+
+        // Once the blocking ones are gone, the removal re-anchors the cluster.
+        c.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DELETE FROM external_services WHERE id IN ({empty_cluster}, {standalone})"),
+        ))
+        .await
+        .expect("delete");
+        assert!(NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .is_empty());
+        assert_eq!(
+            NodeService::reanchor_clusters_off(c, gone)
+                .await
+                .expect("re-anchor"),
+            1
+        );
+        let anchor = Anchor::find_by_statement(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT node_id FROM external_services WHERE id = {moved}"),
+        ))
+        .one(c)
+        .await
+        .expect("read")
+        .expect("row");
+        assert_eq!(anchor.node_id, Some(other));
+    }
+
+    /// F-node-9: a join whose answer was lost after the control plane
+    /// stored its new token retries with that token, from a changed address
+    /// and with the replaced token as its prior one: holding the stored
+    /// token proves it is the node.
+    #[tokio::test]
+    async fn a_retry_with_the_token_already_stored_is_proven() {
+        let mut node = sample_node();
+        node.token_hash = "token-b-hash".to_string();
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![node]]) // find by name
+            .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+            .append_query_results(vec![vec![sample_node()]]) // update
+            .into_connection();
+        let service = NodeService::new(Arc::new(db));
+
+        let mut request = register_req("worker-1", "token-b-hash", "https://10.100.0.9:3100");
+        request.prior_token_hash = Some("token-a-hash".to_string());
+        let result = service.register(request).await;
+
+        assert_eq!(result.expect("proven by the stored token").name, "worker-1");
+    }
+
+    /// F-node-9: a new machine with a dead node's hostname never takes over
+    /// that node's ID and records, whatever the dead node's status. It is
+    /// told to join as a new node, with a free name to use.
+    #[tokio::test]
+    async fn a_same_name_machine_without_proof_never_takes_over_a_dead_node() {
+        for status in ["offline", "draining", "drained", "pending"] {
+            let mut dead = sample_node();
+            dead.status = status.to_string();
+            dead.last_heartbeat = Some(chrono::Utc::now() - chrono::Duration::hours(6));
+
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![dead]]) // find by name
+                    .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+                    // Names already taken after "worker-1-".
+                    .append_query_results(vec![vec![
+                        name_row("worker-1-2"),
+                        name_row("Worker-1-3"),
+                    ]])
+                    .into_connection(),
+            );
+            let service = NodeService::new(db.clone());
+
+            let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+            // A wrong proof counts as none.
+            request.prior_token_hash = Some("not-the-token".to_string());
+            let error = service.register(request).await.unwrap_err();
+            drop(service);
+
+            let NodeError::IdentityConflict {
+                ref name,
+                node_id,
+                status: ref reported,
+                ref suggested_name,
+            } = error
+            else {
+                panic!("{status}: {error:?}");
+            };
+            assert_eq!((name.as_str(), node_id), ("worker-1", 1));
+            assert_eq!(reported, status);
+            assert_eq!(suggested_name.as_deref(), Some("worker-1-4"));
+            let message = error.to_string();
+            assert!(message.contains("worker-1-4"), "{message}");
+            assert!(
+                message.contains("DELETE /internal/nodes/1?force=true"),
+                "{message}"
+            );
+
+            // Nothing was written: no UPDATE after the refusal.
+            let log = Arc::try_unwrap(db)
+                .expect("service dropped its connection clone")
+                .into_transaction_log();
+            assert_eq!(log.len(), 3, "{status}: {log:?}");
+            assert!(
+                log.iter()
+                    .flat_map(|t| t.statements())
+                    .all(|s| !s.sql.starts_with("UPDATE")),
+                "{log:?}"
+            );
+        }
+    }
+
+    /// Lp1: a join with an enrollment token bound to the name another node
+    /// holds is told of the conflict without a suggested name, which that
+    /// token could not register; nothing is looked up for one.
+    #[tokio::test]
+    async fn a_name_bound_token_gets_no_suggested_name() {
+        let mut held = sample_node();
+        held.name = "worker-1".to_string();
+        held.token_hash = "other-node-token".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![held]]) // find by name
+                .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        request.name_bound = true;
+        let error = service.register(request).await.unwrap_err();
+        drop(service);
+
+        let NodeError::IdentityConflict {
+            ref suggested_name, ..
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(suggested_name, &None);
+        assert!(!error.to_string().contains("for example"), "{error}");
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "no free-name lookup: {log:?}");
+    }
+
+    fn name_row(name: &str) -> std::collections::BTreeMap<String, sea_orm::Value> {
+        std::collections::BTreeMap::from([(
+            "name".to_string(),
+            sea_orm::Value::String(Some(Box::new(name.to_string()))),
+        )])
+    }
+
+    #[test]
+    fn the_suggested_name_is_the_first_numbered_one_free() {
+        let taken: HashSet<String> = ["web-2", "web-3", "web-5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(first_free_name("web", &taken).as_deref(), Some("web-4"));
+        assert_eq!(
+            first_free_name("web", &HashSet::new()).as_deref(),
+            Some("web-2")
+        );
+        let all: HashSet<String> = (2..=MAX_SUGGESTED_NAME_SUFFIX)
+            .map(|n| format!("web-{n}"))
+            .collect();
+        assert_eq!(first_free_name("web", &all), None);
+        assert_eq!(escape_like("a_b%c\\"), "a\\_b\\%c\\\\");
     }
 
     #[tokio::test]
@@ -6285,6 +7072,9 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![sample_node()]]) // find by name (live)
             .append_query_results(vec![Vec::<nodes::Model>::new()]) // identity guard: unclaimed
+            .append_query_results(vec![Vec::<
+                std::collections::BTreeMap<String, sea_orm::Value>,
+            >::new()]) // free names
             .into_connection();
         let service = NodeService::new(Arc::new(db));
 
@@ -7125,6 +7915,7 @@ mod tests {
             containers_on_node: 3,
             total_active_containers: 3,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7139,6 +7930,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 4,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(!dep.needs_redeploy());
     }
@@ -7153,6 +7945,7 @@ mod tests {
             containers_on_node: 1,
             total_active_containers: 1,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
         assert!(dep.needs_redeploy());
     }
@@ -7169,6 +7962,7 @@ mod tests {
             containers_on_node: 2,
             total_active_containers: 2,
             drain_decision: None,
+            image_platforms_unknown: None,
         };
 
         // Act + Assert
@@ -7880,6 +8674,57 @@ mod tests {
                 report.last().map(String::as_str),
                 Some("and 10 more container(s) not listed here")
             );
+        }
+
+        /// Against Postgres (F-node-8): a removal as gone of a node that runs
+        /// nothing stops once the node heartbeats again under its row lock,
+        /// and goes ahead while it stays silent.
+        #[tokio::test]
+        async fn a_removal_as_gone_stops_for_a_node_that_came_back() {
+            let Some(test_db) = migrated_test_db().await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let service = NodeService::new(db.clone());
+            let node = service
+                .register(register_req(
+                    "worker-back",
+                    "hash",
+                    "https://10.100.0.5:3100",
+                ))
+                .await
+                .unwrap();
+            let heartbeat = |seconds_ago: i64| {
+                let mut row: nodes::ActiveModel = node.clone().into();
+                row.last_heartbeat = Set(Some(
+                    chrono::Utc::now() - chrono::Duration::seconds(seconds_ago),
+                ));
+                row
+            };
+
+            let back = heartbeat(5).update(db.as_ref()).await.unwrap();
+            let err = service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NodeError::ReachableAgain { node_id, .. } if node_id == back.id),
+                "{err:?}"
+            );
+            assert!(nodes::Entity::find_by_id(back.id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some());
+
+            heartbeat(NODE_HEARTBEAT_STALE_SECS + 30)
+                .update(db.as_ref())
+                .await
+                .unwrap();
+            service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .expect("a silent node is removed as gone");
         }
 
         /// Against Postgres (ADR 057): a node still serving a deployment is
@@ -8831,6 +9676,7 @@ mod tests {
             edge_public_key: None,
             architecture: None,
             prior_token_hash: None,
+            name_bound: false,
         };
         let joined = serde_json::json!({ "region": "eu" });
         let wanted = serde_json::json!({ "region": "eu", "temps.sh/role": "dedicated" });
@@ -8975,6 +9821,44 @@ mod tests {
         );
     }
 
+    /// A replica whose node could not be asked is moved behind the others
+    /// (its `deleted_at` stamped) without leaving the pending statuses.
+    #[tokio::test]
+    async fn test_deferred_replicas_keep_their_status_and_move_behind() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 2,
+                }])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        assert_eq!(service.defer_failed_over_replicas(&[]).await.unwrap(), 0);
+        assert_eq!(
+            service.defer_failed_over_replicas(&[3, 4]).await.unwrap(),
+            2
+        );
+        drop(service);
+
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("db still has owners"));
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "an empty defer issues no statement");
+        let update = &log[0].statements()[0];
+        assert!(
+            update.sql.contains(r#"SET "deleted_at" ="#),
+            "{}",
+            update.sql
+        );
+        assert!(!update.sql.contains(r#""status" ="#), "{}", update.sql);
+        let values = format!("{:?}", update.values);
+        assert!(values.contains(CONTAINER_STATUS_FAILED_OVER), "{values}");
+        assert!(
+            values.contains(CONTAINER_STATUS_FAILED_OVER_RECOVERING),
+            "{values}"
+        );
+    }
+
     #[tokio::test]
     async fn test_failed_over_replicas_are_found_only_on_active_nodes_and_settled_once() {
         let db = Arc::new(
@@ -9009,6 +9893,19 @@ mod tests {
         let select_values = format!("{:?}", select.values);
         assert!(select_values.contains("failed_over"), "{select_values}");
         assert!(select_values.contains("active"), "{select_values}");
+        // CodeRabbit on #2287: a node whose lost managed services or cluster
+        // members are not restored yet waits, so the redeploy sees them.
+        assert!(
+            select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM external_services WHERE external_services.node_id = \
+                 nodes.id AND external_services.status = 'unavailable')"
+            ) && select.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM service_members WHERE service_members.node_id = \
+                 nodes.id AND service_members.status = 'unreachable')"
+            ),
+            "{}",
+            select.sql
+        );
         let update = &log[1].statements()[0];
         let update_values = format!("{:?}", update.values);
         // Only rows still `failed_over` become `retired`.

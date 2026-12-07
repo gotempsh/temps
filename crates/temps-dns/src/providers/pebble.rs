@@ -80,7 +80,7 @@ impl PebbleDnsProvider {
             },
         )?;
 
-        let client = Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()

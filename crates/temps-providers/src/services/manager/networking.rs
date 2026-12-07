@@ -84,6 +84,41 @@ impl ExternalServiceManager {
         Ok(Some(node.data_address().to_string()))
     }
 
+    /// `(container_name, internal_port, host_port)` of a service on a
+    /// worker, from its decrypted `parameters`.
+    ///
+    /// A worker's container is out of this process's reach, and a server
+    /// started with `--profile control-plane` has no Docker handle to build
+    /// an engine with. The address needs only names and ports: the container
+    /// name the agent reported at create time (or the engine's own), and the
+    /// host port it bound, both persisted in the parameters.
+    pub(super) fn worker_service_address(
+        service: &external_services::Model,
+        service_type: ServiceType,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<(String, String, String), ExternalServiceError> {
+        let selection = EngineSelection::for_parameter_map(
+            service.id,
+            &service.name,
+            service_type,
+            parameters,
+        )?;
+        let stored = |key: &str| {
+            parameters
+                .get(key)
+                .and_then(|value| match value {
+                    serde_json::Value::String(text) => Some(text.trim().to_string()),
+                    serde_json::Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+        };
+        let internal_port = selection.internal_port();
+        let container_name = stored("container_name").unwrap_or_else(|| selection.container_name());
+        let host_port = stored("port").unwrap_or_else(|| internal_port.clone());
+        Ok((container_name, internal_port, host_port))
+    }
+
     /// Get the effective address components for a service.
     ///
     /// Returns `(container_name, internal_port, host_port)` where:
@@ -100,6 +135,16 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<(String, String, String), ExternalServiceError> {
         let service = self.get_service(service_id).await?;
+        self.effective_address_of(service)
+    }
+
+    /// [`Self::get_service_effective_address`] of a service row already
+    /// read: no database access.
+    pub(crate) fn effective_address_of(
+        &self,
+        service: external_services::Model,
+    ) -> Result<(String, String, String), ExternalServiceError> {
+        let service_id = service.id;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service_id,
@@ -107,35 +152,10 @@ impl ExternalServiceManager {
             }
         })?;
 
-        let parameters = self.get_service_parameters(service_id).await?;
+        let parameters = self.parameters_of(&service)?;
 
-        // A worker's container is out of this process's reach, and a server
-        // started with `--profile control-plane` has no Docker handle to
-        // build an engine with. The address needs only names and ports: the
-        // container name the agent reported at create time (or the engine's
-        // own), and the host port it bound, both persisted in the parameters.
         if service.node_id.is_some() {
-            let selection = EngineSelection::for_parameter_map(
-                service_id,
-                &service.name,
-                service_type,
-                &parameters,
-            )?;
-            let stored = |key: &str| {
-                parameters
-                    .get(key)
-                    .and_then(|value| match value {
-                        serde_json::Value::String(text) => Some(text.trim().to_string()),
-                        serde_json::Value::Number(number) => Some(number.to_string()),
-                        _ => None,
-                    })
-                    .filter(|text| !text.is_empty())
-            };
-            let internal_port = selection.internal_port();
-            let container_name =
-                stored("container_name").unwrap_or_else(|| selection.container_name());
-            let host_port = stored("port").unwrap_or_else(|| internal_port.clone());
-            return Ok((container_name, internal_port, host_port));
+            return Self::worker_service_address(&service, service_type, &parameters);
         }
 
         let service_instance = self.create_service_instance_for_parameters(
@@ -229,26 +249,23 @@ impl ExternalServiceManager {
             return None;
         }
 
-        let req = bollard::models::NetworkConnectRequest {
-            container: container_ref.to_string(),
-            ..Default::default()
-        };
-        match docker.connect_network(&overlay, req).await {
-            Ok(()) => {
-                info!(
-                    container = container_ref,
-                    overlay = %overlay,
-                    "Attached managed service container to overlay"
-                );
-            }
-            // 403 from /networks/<id>/connect means "already connected".
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 403, ..
-            }) => {
+        // A fixed address, so a restart or a reboot cannot hand it to
+        // another container while the service's record still names it. A
+        // container already on the overlay is left as it is.
+        match temps_network::static_address::connect_with_stable_address(
+            docker,
+            &overlay,
+            container_ref,
+            None,
+        )
+        .await
+        {
+            Ok(address) => {
                 debug!(
                     container = container_ref,
                     overlay = %overlay,
-                    "Managed service container already attached to overlay"
+                    address = ?address,
+                    "Managed service container is on the overlay"
                 );
             }
             Err(e) => {
@@ -288,6 +305,38 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<Option<String>, ExternalServiceError> {
+        Ok(self
+            .publish_standalone_service_record(service_id)
+            .await?
+            .map(|(fqdn, _)| fqdn))
+    }
+
+    /// [`Self::register_standalone_service_dns`], returning the record's
+    /// name and the address it was published on.
+    pub(super) async fn publish_standalone_service_record(
+        &self,
+        service_id: i32,
+    ) -> Result<Option<(String, String)>, ExternalServiceError> {
+        self.publish_standalone_service_record_at(service_id, None)
+            .await
+    }
+
+    /// [`Self::publish_standalone_service_record`]. For a worker service,
+    /// `held` is the address its node's agent already reported the container
+    /// holds (a heartbeat), stored by the caller: the agent is not asked
+    /// again, so a node whose agent API does not answer cannot hold the
+    /// publish up. `None` asks the agent (storing a moved address), and falls
+    /// back to the stored address.
+    ///
+    /// A worker's record is written under its record lock
+    /// ([`Self::lock_worker_record`]) with the address stored at that
+    /// moment: a publish that raced a newer store writes that one, never
+    /// the older address it set out with.
+    pub(super) async fn publish_standalone_service_record_at(
+        &self,
+        service_id: i32,
+        held: Option<&str>,
+    ) -> Result<Option<(String, String)>, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         if service.topology == "cluster" {
             debug!(
@@ -311,20 +360,28 @@ impl ExternalServiceManager {
         let (container_name, internal_port, _host_port) =
             self.get_service_effective_address(service_id).await?;
 
+        let mut record_lock = None;
         let overlay_ip = match service.node_id {
             // Control plane: we own this Docker daemon, so attach + inspect.
             None => self.attach_container_to_overlay(&container_name).await,
             // Worker node: the agent attached the container when it created
             // it and reported the overlay IP back; we persisted it as an
-            // inferred parameter. We cannot inspect a remote daemon here.
-            Some(_) => self
-                .get_service_parameters(service_id)
-                .await?
-                .get("compute_ip")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|ip| !ip.is_empty())
-                .map(str::to_string),
+            // inferred parameter. A recreate on the node (WAL archiving, a
+            // restore) can move it, so the agent is asked which address the
+            // container holds now (unless the caller was just told); the
+            // record is then written with the address stored, under the
+            // service's record lock.
+            Some(node_id) => {
+                // Asked first, outside the lock: a held address was stored
+                // by the caller, and the lookup stores a moved one.
+                if held.is_none() {
+                    self.live_compute_ip_of(&service, node_id, &container_name)
+                        .await?;
+                }
+                let (lock, stored) = self.lock_worker_record(service_id).await?;
+                record_lock = Some(lock);
+                stored
+            }
         };
 
         let Some(ip) = overlay_ip else {
@@ -356,19 +413,42 @@ impl ExternalServiceManager {
                 })
                 .collect();
 
-        self.dns_registry
-            .replace_endpoints_for_owner(
-                temps_dns::InternalOwnerKind::ServiceRole,
-                service_id as i64,
-                &drafts,
-            )
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "Failed to publish internal DNS record {} for service {} ({}): {}",
-                    fqdn, service_id, service.name, e
-                ),
-            })?;
+        let owner = (
+            temps_dns::InternalOwnerKind::ServiceRole,
+            i64::from(service_id),
+        );
+        let published = match record_lock {
+            // Written in the lock's own transaction: holding it while the
+            // registry took a second pool connection would wait forever on
+            // a one-connection pool. A refused name records its conflict in
+            // it, so that is committed too.
+            Some(lock) => {
+                let published = temps_dns::DnsRegistry::replace_endpoints_for_owner_in(
+                    &lock, owner.0, owner.1, &drafts,
+                )
+                .await;
+                if published.is_ok()
+                    || matches!(
+                        published,
+                        Err(temps_dns::DnsRegistryError::NameClaimed { .. })
+                    )
+                {
+                    lock.commit().await?;
+                }
+                published
+            }
+            None => {
+                self.dns_registry
+                    .replace_endpoints_for_owner(owner.0, owner.1, &drafts)
+                    .await
+            }
+        };
+        published.map_err(|e| ExternalServiceError::InternalError {
+            reason: format!(
+                "Failed to publish internal DNS record {} for service {} ({}): {}",
+                fqdn, service_id, service.name, e
+            ),
+        })?;
 
         info!(
             service_id,
@@ -377,7 +457,28 @@ impl ExternalServiceManager {
             port = ?target_port,
             "Published internal DNS A record for standalone managed service"
         );
-        Ok(Some(fqdn))
+        Ok(Some((fqdn, ip)))
+    }
+
+    /// The address the container of worker service `service` on `node_id`
+    /// holds, asked of the agent ([`Self::live_remote_compute_ip`]), else the
+    /// stored one.
+    async fn live_compute_ip_of(
+        &self,
+        service: &external_services::Model,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        let stored = self
+            .get_service_parameters(service.id)
+            .await?
+            .get("compute_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string);
+        self.live_remote_compute_ip(service.id, node_id, container_name, stored)
+            .await
     }
 
     /// How a container running on a **different node** should address this
@@ -394,7 +495,7 @@ impl ExternalServiceManager {
         service_id: i32,
     ) -> Result<crate::service_dns::ServiceCrossNodeLink, ExternalServiceError> {
         let service = self.get_service(service_id).await?;
-        let (container_name, _internal_port, _host_port) =
+        let (container_name, internal_port, _host_port) =
             self.get_service_effective_address(service_id).await?;
 
         let fqdn =
@@ -423,6 +524,7 @@ impl ExternalServiceManager {
             service_id,
             service_name: service.name,
             container_name,
+            internal_port,
             node_id: service.node_id,
             fqdn,
             dns_record_published: published,

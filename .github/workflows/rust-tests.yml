@@ -1010,14 +1010,14 @@ jobs:
           bun-version: 1.4.2
           no-cache: ${{ github.ref != 'refs/heads/main' }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - uses: actions/setup-go@v7.1.0
@@ -1773,7 +1773,7 @@ jobs:
         and not binary(oidc_discovery_live)
         and not binary(cloud_query_proxy_live_test)
         and not binary(dns_registry_test))
-        or (kind(=bin) and (package(temps-example-plugin) or
+        or (kind(=bin) and (package(temps-cli) or package(temps-example-plugin) or
         package(temps-git-credential) or package(temps-google-indexing-plugin) or
         package(temps-indexnow-plugin) or package(temps-lighthouse-plugin) or
         package(temps-preview-gateway) or package(temps-pty-agent) or package(temps-vm-agent)))
@@ -2272,7 +2272,7 @@ jobs:
         uses: taiki-e/install-action@nextest
 
       - name: Install Node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 

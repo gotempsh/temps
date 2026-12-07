@@ -133,6 +133,15 @@ impl BackupEngine for PostgresWalgEngine {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
+        // A container created before cluster DNS was enabled cannot resolve
+        // the overlay address of a managed store on another node: refuse now
+        // with what to do, instead of failing the connection check later
+        // with only the endpoint named.
+        deps.manager
+            .require_cluster_dns_for_backup(&s3_source, &service)
+            .await
+            .map_err(cluster_dns_refusal)?;
+
         let outcome = match super::workload_job::worker_node(&service) {
             Some(node_id) => {
                 backup_on_worker(
@@ -231,6 +240,27 @@ impl BackupEngine for PostgresWalgEngine {
     }
 }
 
+/// What the cluster DNS check before a backup failed with. A container
+/// without the cluster resolver keeps it until it is recreated, so that
+/// refusal is final: a retry would refuse again. Anything else is a failure
+/// to run the check itself (a database read, a node that did not answer),
+/// which can pass, so the backup is retried.
+fn cluster_dns_refusal(error: temps_providers::ExternalServiceError) -> BackupError {
+    match error {
+        refusal @ temps_providers::ExternalServiceError::ClusterDnsUnavailable { .. } => {
+            BackupError::PermanentFailure {
+                reason: refusal.to_string(),
+            }
+        }
+        other => BackupError::Failed {
+            reason: format!(
+                "Could not check whether the service's container resolves the S3 source's \
+                 overlay address before the backup: {other}"
+            ),
+        },
+    }
+}
+
 /// The node half, here, against this host's Docker.
 async fn backup_on_this_host(
     deps: &PostgresWalgDeps,
@@ -256,12 +286,25 @@ async fn backup_on_this_host(
                 reason: format!("decrypt {field} of S3 source {}: {e}", s3_source.id),
             })
     };
+    // WAL-G runs in the database's container: a managed object store on a
+    // worker is reached by its overlay name, not the worker's address.
+    let endpoint = deps
+        .manager
+        .container_s3_endpoint(s3_source, None)
+        .await
+        .map_err(|error| BackupError::Failed {
+            reason: format!(
+                "could not work out how service {} ('{}') reaches S3 source {}: {error}",
+                service.id, service.name, s3_source.id
+            ),
+        })?
+        .endpoint(s3_source.endpoint.as_deref());
     let s3 = temps_providers::externalsvc::S3Credentials {
         access_key_id: decrypt("access key", &s3_source.access_key_id)?,
         secret_key: decrypt("secret key", &s3_source.secret_key)?,
         session_token: v2_common::decrypt_session_token(s3_source, &deps.encryption_service)?,
         region: s3_source.region.clone(),
-        endpoint: s3_source.endpoint.clone(),
+        endpoint,
         bucket_name: s3_source.bucket_name.clone(),
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
@@ -313,7 +356,8 @@ async fn backup_on_worker(
     // limited to the service's own WAL-G repository and refreshed by the
     // control plane (ADR-102).
     let mint = || {
-        super::worker_agent::scoped_destination(
+        super::worker_agent::scoped_container_destination(
+            deps.manager.as_ref(),
             &deps.worker_credentials,
             deps.db.as_ref(),
             s3_source_id,
@@ -380,7 +424,12 @@ async fn backup_on_worker(
                         .walg_backup_outcome_worker_postgres(service.id, backup_uuid)
                 },
             )
-            .await?
+            .await
+            .inspect_err(|error| {
+                if matches!(error, BackupError::Cancelled) {
+                    node_backup_runs_on(service, node_id, backup_uuid);
+                }
+            })?
         }
         Err(e) => {
             return Err(BackupError::Failed {
@@ -438,6 +487,9 @@ pub(crate) fn node_backup_runs_on(
 ///   executor may retry; nothing of it runs on the node.
 /// - Unanswered for `wait.unreachable_for`: failed. A retry then waits for
 ///   the node, which refuses another backup of the service while one runs.
+///
+/// Cancelled: `Err(Cancelled)` at once; the caller says what becomes of the
+/// run on the node.
 pub(crate) async fn await_worker_backup<Ask, Fut>(
     wait: &BackupOutcomeWait,
     cancel: &tokio_util::sync::CancellationToken,
@@ -466,7 +518,6 @@ where
     loop {
         let asked = tokio::select! {
             _ = cancel.cancelled() => {
-                node_backup_runs_on(service, node_id, backup_uuid);
                 return Err(BackupError::Cancelled);
             }
             asked = ask() => asked,
@@ -499,7 +550,6 @@ where
         }
         tokio::select! {
             _ = cancel.cancelled() => {
-                node_backup_runs_on(service, node_id, backup_uuid);
                 return Err(BackupError::Cancelled);
             }
             _ = tokio::time::sleep(wait.interval) => {}
@@ -590,6 +640,43 @@ pub(crate) async fn run_walg_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_without_the_cluster_resolver_fails_the_backup_for_good() {
+        let refusal = cluster_dns_refusal(
+            temps_providers::ExternalServiceError::ClusterDnsUnavailable {
+                service_id: 12,
+                name: "orders-db".to_string(),
+                endpoint: "http://archive.temps.local:9000".to_string(),
+                reason: "Service orders-db on node worker-b was created before cluster DNS was \
+                         enabled there. Recreating the container fixes it"
+                    .to_string(),
+            },
+        );
+        assert!(refusal.is_permanent(), "a retry would refuse again");
+        let message = refusal.to_string();
+        assert!(message.contains("Service 12 ('orders-db')"), "{message}");
+        assert!(message.contains("on node worker-b"), "{message}");
+        assert!(
+            message.contains("Recreating the container fixes it"),
+            "{message}"
+        );
+    }
+
+    /// Only the refusal is final. A check that could not run, such as a
+    /// database read that failed while resolving the S3 source's endpoint,
+    /// is retried like any transient failure, so a brief outage does not
+    /// lose a scheduled backup.
+    #[test]
+    fn a_check_that_could_not_run_is_retried() {
+        let failed = cluster_dns_refusal(temps_providers::ExternalServiceError::DatabaseError {
+            reason: "connection reset".to_string(),
+        });
+        assert!(!failed.is_permanent(), "{failed}");
+        let message = failed.to_string();
+        assert!(message.contains("Could not check"), "{message}");
+        assert!(message.contains("connection reset"), "{message}");
+    }
 
     /// A running container to exec in, or `None` if no Docker daemon answers.
     /// The caller removes it with [`remove_exec_container`].
@@ -746,6 +833,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 

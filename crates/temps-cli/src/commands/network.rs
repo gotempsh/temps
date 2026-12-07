@@ -758,7 +758,7 @@ async fn fetch_peers(auth: &ResolvedAuth) -> anyhow::Result<WirePeerListResponse
         &auth.control_plane_url,
         &format!("/internal/nodes/{}/network/peers", auth.node_id),
     );
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
     let resp = client.get(&url).bearer_auth(&auth.token).send().await?;

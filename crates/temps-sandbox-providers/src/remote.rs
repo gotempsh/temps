@@ -2706,7 +2706,7 @@ mod tests {
             "worker-2".into(),
             url.into(),
             "tok".into(),
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
         )
         .with_sealing(temps_core::sealed_request::NodeSealing::Key(
             test_node_key().1.clone(),

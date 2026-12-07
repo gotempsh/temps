@@ -368,8 +368,11 @@ pub(super) async fn run(
             service_id: target.id,
         });
     };
+    // `wal-g backup-fetch` and recovery's `wal-fetch` run in the database's
+    // container on the node.
     let mint = || async {
-        worker_agent::scoped_destination(
+        worker_agent::scoped_container_destination(
+            mgr.as_ref(),
             scoper,
             db.as_ref(),
             backup.s3_source_id,
@@ -478,6 +481,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 

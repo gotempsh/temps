@@ -297,6 +297,9 @@ pub struct MonitorService {
     /// Tells whether the project's own IP access policy refuses the managed
     /// monitor. Attached by the plugin; filled by the proxy plugin.
     monitor_ip_access: OnceLock<Arc<UptimeMonitorIpAccessSlot>>,
+    /// Whether visitors can get to an environment, as reachability last
+    /// judged it. Attached by the plugin; filled by the ingress plugin.
+    environment_addresses: OnceLock<Arc<temps_core::environment_address::EnvironmentAddressSlot>>,
 }
 
 /// Cut newest-first rows down to `limit`, saying whether any were left out.
@@ -339,6 +342,7 @@ impl MonitorService {
             config_service,
             job_queue: None,
             monitor_ip_access: OnceLock::new(),
+            environment_addresses: OnceLock::new(),
         }
     }
 
@@ -353,6 +357,7 @@ impl MonitorService {
             config_service,
             job_queue: Some(job_queue),
             monitor_ip_access: OnceLock::new(),
+            environment_addresses: OnceLock::new(),
         }
     }
 
@@ -360,6 +365,28 @@ impl MonitorService {
     /// managed monitor. Later calls are ignored.
     pub fn attach_monitor_ip_access(&self, slot: Arc<UptimeMonitorIpAccessSlot>) {
         let _ = self.monitor_ip_access.set(slot);
+    }
+
+    /// Say beside each project's uptime whether visitors can get to it.
+    pub fn attach_environment_addresses(
+        &self,
+        slot: Arc<temps_core::environment_address::EnvironmentAddressSlot>,
+    ) {
+        let _ = self.environment_addresses.set(slot);
+    }
+
+    /// Whether visitors can get to the environment, from the last judgment
+    /// reachability kept: never a DNS lookup per row. `None` when nothing
+    /// judged it recently, or in a binary without the ingress plugin.
+    fn reach_of(
+        &self,
+        environment_id: i32,
+    ) -> Option<temps_core::environment_address::ReachSummary> {
+        self.environment_addresses
+            .get()?
+            .get()?
+            .cached(environment_id)?
+            .reach
     }
 
     /// The IP access block behind `monitor`'s latest check, when that check
@@ -785,20 +812,20 @@ impl MonitorService {
         if let Some(name) = name {
             update = update.col_expr(status_monitors::Column::Name, Expr::value(name));
         }
+        // Several fields make the monitor due on the next sweep. Each one only
+        // raises this flag: the column is assigned once below, because
+        // PostgreSQL rejects an UPDATE that assigns the same column twice.
+        let mut check_on_next_sweep = false;
         if let Some(interval) = request.check_interval_seconds {
             // The pending due time was computed from the old interval: moving
             // from 1 hour to 30 seconds would otherwise wait out the hour.
             // NULL makes the monitor due on the next sweep, which then
             // schedules it from the new interval.
-            update = update
-                .col_expr(
-                    status_monitors::Column::CheckIntervalSeconds,
-                    Expr::value(normalize_check_interval_seconds(interval)),
-                )
-                .col_expr(
-                    status_monitors::Column::NextCheckAt,
-                    Expr::value(Option::<temps_core::UtcDateTime>::None),
-                );
+            update = update.col_expr(
+                status_monitors::Column::CheckIntervalSeconds,
+                Expr::value(normalize_check_interval_seconds(interval)),
+            );
+            check_on_next_sweep = true;
         }
         if let Some(path) = request.check_path {
             // Only a path change invalidates in-flight probe results; a rename
@@ -814,15 +841,17 @@ impl MonitorService {
         if let Some(accepted) = accepted_statuses {
             // Checked again on the next sweep, so the new list shows at once.
             // `updated_at` already discards a result judged by the old one.
-            update = update
-                .col_expr(
-                    status_monitors::Column::AcceptedStatuses,
-                    Expr::value(accepted.map(|patterns| serde_json::json!(patterns))),
-                )
-                .col_expr(
-                    status_monitors::Column::NextCheckAt,
-                    Expr::value(Option::<temps_core::UtcDateTime>::None),
-                );
+            update = update.col_expr(
+                status_monitors::Column::AcceptedStatuses,
+                Expr::value(accepted.map(|patterns| serde_json::json!(patterns))),
+            );
+            check_on_next_sweep = true;
+        }
+        if check_on_next_sweep {
+            update = update.col_expr(
+                status_monitors::Column::NextCheckAt,
+                Expr::value(Option::<temps_core::UtcDateTime>::None),
+            );
         }
 
         let update = update.filter(status_monitors::Column::Id.eq(monitor_id));
@@ -946,6 +975,7 @@ impl MonitorService {
         #[derive(FromQueryResult)]
         struct ProjectHealth {
             project_id: i32,
+            environment_id: i32,
             monitor_count: i64,
             undeployed_count: i64,
             operational_count: i64,
@@ -996,6 +1026,7 @@ impl MonitorService {
             r#"
             SELECT
                 sm.project_id,
+                MIN(e.id) as environment_id,
                 COUNT(sm.id) as monitor_count,
                 COUNT(sm.id) FILTER (WHERE e.current_deployment_id IS NULL) as undeployed_count,
                 COUNT(lc.status) FILTER (
@@ -1135,6 +1166,7 @@ impl MonitorService {
                         .as_deref()
                         .map(worker_failure_detail)
                         .map(str::to_string),
+                    reachable: self.reach_of(r.environment_id),
                 },
             );
         }
@@ -1150,6 +1182,7 @@ impl MonitorService {
                         status: "no_monitors".to_string(),
                         runtime_status: None,
                         runtime_reason: None,
+                        reachable: None,
                     })
             })
             .collect();
@@ -4415,6 +4448,141 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.accepted_statuses, ["200"]);
+    }
+
+    /// Due an hour from now, so an update that reschedules has something to
+    /// bring forward.
+    async fn push_next_check_out(db: &DatabaseConnection, monitor_id: i32) {
+        status_monitors::Entity::update_many()
+            .col_expr(
+                status_monitors::Column::NextCheckAt,
+                Expr::value(Utc::now() + chrono::Duration::hours(1)),
+            )
+            .filter(status_monitors::Column::Id.eq(monitor_id))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    /// A new interval and a new list of accepted statuses both make the
+    /// monitor due on the next sweep; sent together they still clear the due
+    /// time once, instead of PostgreSQL refusing the UPDATE for assigning
+    /// `next_check_at` twice.
+    #[tokio::test]
+    async fn update_monitor_changes_interval_and_accepted_statuses_together() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_test_environment(&db, project.id).await;
+        let monitor = service
+            .ensure_monitor_for_environment(project.id, environment.id, &environment.name)
+            .await
+            .unwrap();
+        push_next_check_out(&db, monitor.id).await;
+
+        let updated = service
+            .update_monitor(
+                monitor.id,
+                UpdateMonitorRequest {
+                    check_interval_seconds: Some(120),
+                    accepted_statuses: Some(vec!["2xx".to_string(), "401".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("an interval and accepted statuses in one request");
+
+        assert_eq!(updated.check_interval_seconds, 120);
+        assert_eq!(updated.accepted_statuses, ["2xx", "401"]);
+        assert_eq!(updated.next_check_at, None, "checked on the next sweep");
+        let stored = service.find_monitor_model(monitor.id).await.unwrap();
+        assert_eq!(stored.check_interval_seconds, 120);
+        assert_eq!(
+            stored.accepted_statuses,
+            Some(serde_json::json!(["2xx", "401"]))
+        );
+        assert_eq!(stored.next_check_at, None);
+    }
+
+    /// Every combination of the fields a PATCH can carry is one valid UPDATE,
+    /// stores what was sent, and leaves the rest alone.
+    #[tokio::test]
+    async fn update_monitor_accepts_every_combination_of_fields() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let project = create_test_project(&db).await;
+        let environment = create_test_environment(&db, project.id).await;
+        let monitor = service
+            .ensure_monitor_for_environment(project.id, environment.id, &environment.name)
+            .await
+            .unwrap();
+
+        // Bits: name, check_interval_seconds, check_path, accepted_statuses.
+        for fields in 1_u8..16 {
+            let before = service.find_monitor_model(monitor.id).await.unwrap();
+            push_next_check_out(&db, monitor.id).await;
+            let name = format!("Monitor {fields}");
+            let interval = 30 + i32::from(fields);
+            let path = format!("/health/{fields}");
+            let accepted = vec![(200 + u16::from(fields)).to_string()];
+            let request = UpdateMonitorRequest {
+                name: (fields & 1 != 0).then(|| name.clone()),
+                check_interval_seconds: (fields & 2 != 0).then_some(interval),
+                check_path: (fields & 4 != 0).then(|| path.clone()),
+                accepted_statuses: (fields & 8 != 0).then(|| accepted.clone()),
+            };
+
+            service
+                .update_monitor(monitor.id, request)
+                .await
+                .unwrap_or_else(|error| panic!("fields {fields:04b}: {error}"));
+
+            let stored = service.find_monitor_model(monitor.id).await.unwrap();
+            let expected_name = if fields & 1 != 0 { name } else { before.name };
+            assert_eq!(stored.name, expected_name, "fields {fields:04b}");
+            let expected_interval = if fields & 2 != 0 {
+                interval
+            } else {
+                before.check_interval_seconds
+            };
+            assert_eq!(
+                stored.check_interval_seconds, expected_interval,
+                "fields {fields:04b}"
+            );
+            let (expected_path, expected_revision) = if fields & 4 != 0 {
+                (Some(path), before.check_path_revision + 1)
+            } else {
+                (before.check_path, before.check_path_revision)
+            };
+            assert_eq!(stored.check_path, expected_path, "fields {fields:04b}");
+            assert_eq!(
+                stored.check_path_revision, expected_revision,
+                "fields {fields:04b}"
+            );
+            let expected_accepted = if fields & 8 != 0 {
+                Some(serde_json::json!(accepted))
+            } else {
+                before.accepted_statuses
+            };
+            assert_eq!(
+                stored.accepted_statuses, expected_accepted,
+                "fields {fields:04b}"
+            );
+            // Only a new interval or a new list brings the next check forward.
+            assert_eq!(
+                stored.next_check_at.is_none(),
+                fields & (2 | 8) != 0,
+                "fields {fields:04b}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1038,6 +1038,7 @@ pub fn database_instance(
                 required: Vec::new(),
                 optional: Vec::new(),
                 dns: node.dns.clone(),
+                hosts: Vec::new(),
             },
             volumes: spec
                 .volumes
@@ -1118,6 +1119,7 @@ mod tests {
                 "seeded-secret-1".into(),
             ]),
             resource_limits: None,
+            overlay: None,
         }
     }
 

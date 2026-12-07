@@ -1,0 +1,679 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! An alarm for every failover recovery redeploy that fails.
+//!
+//! Node failover (and the replica restore after a node comes back) queues a
+//! recovery redeploy and moves on; the deployment then runs like any other.
+//! When it failed, nothing told the operator: the failover alarm had already
+//! said the environment was being redeployed, and the environment stayed down.
+//!
+//! This listens for `DeploymentFailed` events, and for a deployment whose
+//! trigger is `failover_recovery` raises a critical `DeploymentFailed` alarm
+//! naming the environment, the deployment it replaced and why it failed. A
+//! later successful deployment of the environment closes it, together with
+//! any "can't fail over" alarm about the environment.
+//!
+//! Event-driven on purpose: a periodic scan for failed recoveries would read
+//! the deployments table every tick with no index to bound it. One lookup per
+//! failed deployment is O(changes). Database failures are retried a few times
+//! with backoff; an event missed while the listener lags is logged, and the
+//! deployment itself still shows as failed.
+
+use std::sync::Arc;
+
+use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use temps_core::retry::RetryConfig;
+use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
+use temps_entities::{deployments, projects};
+use temps_monitoring::alarm_service::{
+    AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
+};
+use tracing::{debug, error, info, warn};
+
+/// `context_vars.trigger` of a deployment queued by failover recovery.
+const FAILOVER_RECOVERY_TRIGGER: &str = "failover_recovery";
+
+/// Longest failure reason quoted in an alarm; the deployment's logs have the
+/// rest.
+const MAX_REASON_CHARS: usize = 500;
+
+/// Attempts per event: a database blip must not lose an alarm, and a
+/// database that stays down must not hold up the events behind it for long
+/// (at most about 7 s with the default backoff).
+const MAX_ATTEMPTS: u32 = 4;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FailoverRecoveryAlarmError {
+    #[error("Failed to load {what} for failed deployment {deployment_id}: {source}")]
+    Database {
+        deployment_id: i32,
+        what: &'static str,
+        #[source]
+        source: DbErr,
+    },
+
+    #[error(
+        "Failed to raise the alarm for failed failover recovery deployment {deployment_id}: \
+         {source}"
+    )]
+    Fire {
+        deployment_id: i32,
+        #[source]
+        source: AlarmError,
+    },
+
+    #[error(
+        "Failed to close the failover alarms of environment {environment_id} (project \
+         {project_id}) after deployment {deployment_id} succeeded: {source}"
+    )]
+    Resolve {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        #[source]
+        source: AlarmError,
+    },
+}
+
+impl FailoverRecoveryAlarmError {
+    /// Whether trying again may succeed: a database or alarm-store failure.
+    /// Every variant is one today; an alarm error that is not about storage
+    /// (validation, a missing alarm) is not.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Database { .. } => true,
+            Self::Fire { source, .. } | Self::Resolve { source, .. } => {
+                matches!(source, AlarmError::Database { .. })
+            }
+        }
+    }
+}
+
+/// Raises an alarm for failed failover recovery deployments; see the module
+/// documentation.
+pub struct FailoverRecoveryAlarms {
+    db: Arc<DatabaseConnection>,
+    alarm_service: Arc<AlarmService>,
+    retry: RetryConfig,
+}
+
+/// The deployment a failover recovery replaced, when `deployment` is one.
+fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
+    let context = deployment.context_vars.as_ref()?;
+    if context.get("trigger").and_then(serde_json::Value::as_str) != Some(FAILOVER_RECOVERY_TRIGGER)
+    {
+        return None;
+    }
+    Some(
+        context
+            .get("recovery_of_deployment_id")
+            .and_then(serde_json::Value::as_i64),
+    )
+}
+
+fn shortened(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.chars().count() <= MAX_REASON_CHARS {
+        return reason.to_string();
+    }
+    let mut short: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    short.push('…');
+    short
+}
+
+/// The alarm for a failed recovery deployment.
+pub(crate) fn failed_recovery_alarm(
+    deployment: &deployments::Model,
+    replaced_deployment_id: Option<i64>,
+    project_slug: &str,
+    environment_name: &str,
+    event_reason: Option<&str>,
+) -> FireAlarmRequest {
+    let label = format!("{project_slug}/{environment_name}");
+    let reason = deployment
+        .cancelled_reason
+        .as_deref()
+        .or(event_reason)
+        .filter(|reason| !reason.trim().is_empty())
+        .map(shortened)
+        .unwrap_or_else(|| "no reason was recorded".to_string());
+    let replaced = replaced_deployment_id
+        .map(|id| format!(" to replace deployment {id}"))
+        .unwrap_or_default();
+    FireAlarmRequest {
+        project_id: Some(deployment.project_id),
+        environment_id: Some(deployment.environment_id),
+        deployment_id: Some(deployment.id),
+        container_id: None,
+        service_id: None,
+        alarm_type: AlarmType::DeploymentFailed,
+        severity: AlarmSeverity::Critical,
+        title: format!("Failover recovery of {label} failed"),
+        message: format!(
+            "A node went offline and Temps redeployed {label}{replaced}, but the recovery \
+             deployment {id} failed: {reason}. Nothing retries it: {label} may have no running \
+             replica until it is redeployed. Read the deployment's logs at \
+             /projects/{project_slug}/deployments/{id}, fix the cause (for example a placement \
+             that only allows offline nodes), then redeploy.",
+            id = deployment.id,
+        ),
+        metadata: Some(serde_json::json!({
+            "trigger": FAILOVER_RECOVERY_TRIGGER,
+            "recovery_of_deployment_id": replaced_deployment_id,
+            "deployment_path": format!("/projects/{project_slug}/deployments/{}", deployment.id),
+        })),
+    }
+}
+
+impl FailoverRecoveryAlarms {
+    pub fn new(db: Arc<DatabaseConnection>, alarm_service: Arc<AlarmService>) -> Self {
+        Self {
+            db,
+            alarm_service,
+            retry: RetryConfig::new(MAX_ATTEMPTS),
+        }
+    }
+
+    /// [`Self::on_deployment_failed`], retrying transient failures.
+    pub async fn on_deployment_failed_retrying(
+        &self,
+        event: &DeploymentFailedJob,
+    ) -> Result<bool, FailoverRecoveryAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_deployment_failed(event),
+                FailoverRecoveryAlarmError::is_transient,
+            )
+            .await
+    }
+
+    /// [`Self::on_deployment_succeeded`], retrying transient failures.
+    pub async fn on_deployment_succeeded_retrying(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<(), FailoverRecoveryAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_deployment_succeeded(event),
+                FailoverRecoveryAlarmError::is_transient,
+            )
+            .await
+    }
+
+    /// Listen for deployment outcomes for as long as the process runs.
+    pub fn spawn(self: Arc<Self>, queue: Arc<dyn JobQueue>) -> tokio::task::JoinHandle<()> {
+        let mut receiver = queue.subscribe();
+        tokio::spawn(async move {
+            debug!("Failover recovery alarms are listening for deployment outcomes");
+            loop {
+                match receiver.recv().await {
+                    Ok(Job::DeploymentFailed(event)) => {
+                        if let Err(e) = self.on_deployment_failed_retrying(&event).await {
+                            error!(
+                                deployment_id = event.deployment_id,
+                                project_id = event.project_id,
+                                environment_id = event.environment_id,
+                                "{e}"
+                            );
+                        }
+                    }
+                    Ok(Job::DeploymentSucceeded(event)) => {
+                        if let Err(e) = self.on_deployment_succeeded_retrying(&event).await {
+                            warn!(deployment_id = event.deployment_id, "{e}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(QueueError::ChannelClosed) => {
+                        info!("Job queue closed; failover recovery alarms stopped listening");
+                        return;
+                    }
+                    Err(e) => {
+                        // Lagging behind the queue loses events; say so, the
+                        // failed deployment itself is still recorded.
+                        warn!(
+                            "Failover recovery alarms could not read a deployment event; a \
+                             failed recovery in it raises no alarm: {e}"
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    /// Raise the alarm when `event` is about a failover recovery deployment.
+    /// Returns whether it was one.
+    pub async fn on_deployment_failed(
+        &self,
+        event: &DeploymentFailedJob,
+    ) -> Result<bool, FailoverRecoveryAlarmError> {
+        let deployment_id = event.deployment_id;
+        let database = |what| {
+            move |source| FailoverRecoveryAlarmError::Database {
+                deployment_id,
+                what,
+                source,
+            }
+        };
+        let Some(deployment) = deployments::Entity::find_by_id(deployment_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("the deployment"))?
+        else {
+            debug!(deployment_id, "Failed deployment no longer exists");
+            return Ok(false);
+        };
+        let Some(replaced) = recovery_of(&deployment) else {
+            return Ok(false);
+        };
+        let project_slug = projects::Entity::find_by_id(deployment.project_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("the project"))?
+            .map(|project| project.slug)
+            .unwrap_or_else(|| format!("project-{}", deployment.project_id));
+
+        let request = failed_recovery_alarm(
+            &deployment,
+            replaced,
+            &project_slug,
+            &event.environment_name,
+            event.error_message.as_deref(),
+        );
+        self.alarm_service
+            .fire_alarm(request)
+            .await
+            .map_err(|source| FailoverRecoveryAlarmError::Fire {
+                deployment_id,
+                source,
+            })?;
+        warn!(
+            deployment_id,
+            project_id = deployment.project_id,
+            environment_id = deployment.environment_id,
+            recovery_of_deployment_id = ?replaced,
+            "Failover recovery deployment failed; alarm raised"
+        );
+        Ok(true)
+    }
+
+    /// A successful deployment ends the environment's failed-recovery and
+    /// "can't fail over" alarms: it runs again.
+    pub async fn on_deployment_succeeded(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<(), FailoverRecoveryAlarmError> {
+        for alarm_type in [AlarmType::DeploymentFailed, AlarmType::NodeFailover] {
+            let closed = self
+                .alarm_service
+                .resolve_environment_alarms(event.project_id, event.environment_id, alarm_type)
+                .await
+                .map_err(|source| FailoverRecoveryAlarmError::Resolve {
+                    project_id: event.project_id,
+                    environment_id: event.environment_id,
+                    deployment_id: event.deployment_id,
+                    source,
+                })?;
+            if !closed.is_empty() {
+                info!(
+                    project_id = event.project_id,
+                    environment_id = event.environment_id,
+                    deployment_id = event.deployment_id,
+                    alarm_type = alarm_type.as_str(),
+                    closed = closed.len(),
+                    "Environment deployed successfully; closed its failover alarms"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Mutex;
+    use temps_entities::alarms;
+
+    struct NoNotifications;
+
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingQueue(Mutex<Vec<Job>>);
+
+    #[async_trait::async_trait]
+    impl JobQueue for RecordingQueue {
+        async fn send(&self, job: Job) -> Result<(), QueueError> {
+            self.0.lock().expect("queue lock").push(job);
+            Ok(())
+        }
+        fn subscribe(&self) -> Box<dyn temps_core::JobReceiver> {
+            unimplemented!("not needed for these tests")
+        }
+    }
+
+    fn deployment(id: i32, context: Option<serde_json::Value>) -> deployments::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "project_id": 3,
+            "environment_id": 7,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "slug": format!("shop-{id}"),
+            "state": "failed",
+            "context_vars": context,
+            "cancelled_reason": "No node can run this deployment: node 'worker-2' is listed in \
+                                 target_nodes but is offline",
+            "docker_socket_mounted": false,
+        }))
+        .expect("deployment fixture matches the entity")
+    }
+
+    fn project() -> projects::Model {
+        let mut project = crate::jobs::temps_yaml::test_support::uploaded_source_project(3);
+        project.slug = "shop".to_string();
+        project
+    }
+
+    fn inserted_alarm(id: i32) -> alarms::Model {
+        let now = chrono::Utc::now();
+        alarms::Model {
+            id,
+            project_id: Some(3),
+            environment_id: Some(7),
+            deployment_id: Some(42),
+            container_id: None,
+            service_id: None,
+            alarm_type: "deployment_failed".to_string(),
+            severity: "critical".to_string(),
+            status: "firing".to_string(),
+            title: String::new(),
+            message: None,
+            metadata: None,
+            fired_at: now,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            silenced_until: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn failed_event(deployment_id: i32) -> DeploymentFailedJob {
+        DeploymentFailedJob {
+            deployment_id,
+            project_id: 3,
+            environment_id: 7,
+            environment_name: "production".to_string(),
+            error_message: None,
+        }
+    }
+
+    /// Runs `on_deployment_failed` against `mock` and returns whether it was
+    /// a recovery, the SQL it ran and the jobs it queued.
+    async fn failed(mock: MockDatabase, deployment_id: i32) -> (bool, String, Vec<Job>) {
+        let db = Arc::new(mock.into_connection());
+        let queue = Arc::new(RecordingQueue::default());
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            queue.clone(),
+        ));
+        let listener = FailoverRecoveryAlarms::new(db.clone(), alarms);
+        let recovery = listener
+            .on_deployment_failed(&failed_event(deployment_id))
+            .await
+            .expect("handled");
+        drop(listener);
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let jobs = std::mem::take(&mut *queue.0.lock().expect("queue lock"));
+        (recovery, format!("{log:?}"), jobs)
+    }
+
+    #[tokio::test]
+    async fn a_failed_recovery_redeploy_raises_an_alarm_naming_why() {
+        let context = serde_json::json!({
+            "trigger": "failover_recovery",
+            "source": "docker_image",
+            "recovery_of_deployment_id": 41,
+        });
+        let (recovery, sql, jobs) = failed(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![deployment(42, Some(context))]])
+                .append_query_results([vec![project()]])
+                // Cooldown: no recent alarm.
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([vec![inserted_alarm(5)]]),
+            42,
+        )
+        .await;
+        assert!(recovery);
+        assert!(sql.contains("INSERT INTO"), "{sql}");
+        assert!(sql.contains("deployment_failed"), "{sql}");
+        assert!(
+            sql.contains("Failover recovery of shop/production failed"),
+            "{sql}"
+        );
+        assert!(sql.contains("to replace deployment 41"), "{sql}");
+        assert!(sql.contains("is listed in"), "the failure reason: {sql}");
+        assert!(
+            jobs.iter().any(|job| matches!(job, Job::AlarmFired(_))),
+            "the alarm reaches notifications and webhooks"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_failed_deployment_raises_nothing() {
+        let (recovery, sql, jobs) = failed(
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![deployment(
+                42,
+                Some(serde_json::json!({ "trigger": "git_push" })),
+            )]]),
+            42,
+        )
+        .await;
+        assert!(!recovery);
+        assert!(!sql.contains("alarms"), "{sql}");
+        assert!(jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deployment_that_is_gone_raises_nothing() {
+        let (recovery, _, jobs) = failed(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<deployments::Model>::new()]),
+            42,
+        )
+        .await;
+        assert!(!recovery);
+        assert!(jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_database_error_names_the_deployment() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("connection lost".into())])
+                .into_connection(),
+        );
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(RecordingQueue::default()),
+        ));
+        let error = FailoverRecoveryAlarms::new(db, alarms)
+            .on_deployment_failed(&failed_event(42))
+            .await
+            .expect_err("a database error is returned");
+        let message = error.to_string();
+        assert!(message.contains("deployment 42"), "{message}");
+        assert!(message.contains("connection lost"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_database_blip_is_retried_and_the_alarm_still_raised() {
+        let context = serde_json::json!({ "trigger": "failover_recovery" });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .append_query_results([vec![deployment(42, Some(context))]])
+                .append_query_results([vec![project()]])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([vec![inserted_alarm(5)]])
+                .into_connection(),
+        );
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(RecordingQueue::default()),
+        ));
+        let mut listener = FailoverRecoveryAlarms::new(db, alarms);
+        listener.retry = RetryConfig::new(MAX_ATTEMPTS)
+            .with_base_delay(std::time::Duration::from_millis(1))
+            .with_max_delay(std::time::Duration::from_millis(1));
+        assert!(listener
+            .on_deployment_failed_retrying(&failed_event(42))
+            .await
+            .expect("the second attempt succeeds"));
+    }
+
+    #[test]
+    fn only_storage_failures_are_retried() {
+        let database = FailoverRecoveryAlarmError::Database {
+            deployment_id: 1,
+            what: "the deployment",
+            source: DbErr::Custom("gone".into()),
+        };
+        assert!(database.is_transient());
+        let fire = |source| FailoverRecoveryAlarmError::Fire {
+            deployment_id: 1,
+            source,
+        };
+        assert!(fire(AlarmError::Database {
+            operation: "insert".into(),
+            reason: "gone".into(),
+        })
+        .is_transient());
+        assert!(!fire(AlarmError::NotFound {
+            alarm_id: 1,
+            project_id: None,
+        })
+        .is_transient());
+    }
+
+    #[test]
+    fn the_alarm_falls_back_to_the_event_reason_and_shortens_long_ones() {
+        let mut failed = deployment(42, None);
+        failed.cancelled_reason = None;
+        let long = "x".repeat(MAX_REASON_CHARS + 50);
+        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some(&long));
+        assert!(alarm
+            .message
+            .contains(&format!("{}…", "x".repeat(MAX_REASON_CHARS))));
+        assert!(!alarm.message.contains("to replace deployment"));
+
+        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some("  "));
+        assert!(
+            alarm.message.contains("no reason was recorded"),
+            "{}",
+            alarm.message
+        );
+        assert_eq!(alarm.deployment_id, Some(42));
+        assert_eq!(alarm.environment_id, Some(7));
+    }
+
+    #[test]
+    fn only_the_failover_recovery_trigger_counts() {
+        assert_eq!(recovery_of(&deployment(1, None)), None);
+        assert_eq!(
+            recovery_of(&deployment(
+                1,
+                Some(serde_json::json!({ "trigger": "node_drain" }))
+            )),
+            None
+        );
+        assert_eq!(
+            recovery_of(&deployment(
+                1,
+                Some(serde_json::json!({ "trigger": "failover_recovery" }))
+            )),
+            Some(None),
+            "a source-bundle recovery may carry no source id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_deployment_closes_the_environments_failover_alarms() {
+        let mut open = inserted_alarm(5);
+        open.status = "firing".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![open]])
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "id",
+                    sea_orm::Value::from(5),
+                )])]])
+                // The resolved notification's project and environment
+                // lookups, then the second alarm type: nothing open.
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .into_connection(),
+        );
+        let queue = Arc::new(RecordingQueue::default());
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            queue.clone(),
+        ));
+        FailoverRecoveryAlarms::new(db.clone(), alarms)
+            .on_deployment_succeeded(&DeploymentSucceededJob {
+                deployment_id: 43,
+                project_id: 3,
+                environment_id: 7,
+                environment_name: "production".to_string(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            })
+            .await
+            .expect("resolved");
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("deployment_failed"), "{sql}");
+        assert!(sql.contains("node_failover"), "{sql}");
+        assert!(sql.contains("WHERE id IN (5)"), "{sql}");
+        assert!(queue
+            .0
+            .lock()
+            .expect("queue lock")
+            .iter()
+            .any(|job| matches!(job, Job::AlarmResolved(_))));
+    }
+}

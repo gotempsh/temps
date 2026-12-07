@@ -3,6 +3,7 @@
 
 pub mod archive_target_handlers;
 pub mod audit;
+pub mod cluster_dns_handlers;
 pub mod data_import_handlers;
 #[allow(clippy::module_inception)]
 pub mod handlers;

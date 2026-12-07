@@ -71,6 +71,12 @@ const componentRowSchema = z.object({
     .string()
     .trim()
     .max(MAX_GROUP_NAME_CHARS, `At most ${MAX_GROUP_NAME_CHARS} characters`),
+  /**
+   * Whether the page shows an outage while visitors cannot reach the
+   * environment, even though the app answers. `null` for a monitor it does
+   * not apply to (one created by hand probes the address visitors use).
+   */
+  counts_unreachable: z.boolean().nullable(),
 })
 
 /** The components of a page, in display order. */
@@ -101,6 +107,7 @@ export function componentRowsFromPage(
       environment_name: m.environment_name ?? null,
       display_name: m.display_name,
       group_name: m.group_name ?? '',
+      counts_unreachable: m.counts_unreachable ?? null,
     }))
 }
 
@@ -110,6 +117,10 @@ export function toSelection(rows: ComponentRow[]): StatusPageMonitorInput[] {
     monitor_id: row.monitor_id,
     display_name: row.display_name.trim(),
     group_name: row.group_name.trim() === '' ? null : row.group_name.trim(),
+    // Left out where it does not apply: the server stores what applies.
+    ...(row.counts_unreachable === null
+      ? {}
+      : { counts_unreachable: row.counts_unreachable }),
   }))
 }
 
@@ -305,7 +316,21 @@ export function componentRow(
       production ? project.name : `${project.name} ${choice.monitor.name}`
     ),
     group_name,
+    counts_unreachable: countsUnreachableByDefault(choice.monitor),
   }
+}
+
+/**
+ * What a new component starts with: on for the monitor Temps manages for an
+ * environment, which checks whether the app answers and so cannot see a
+ * broken route by itself; not applicable to any other monitor.
+ */
+export function countsUnreachableByDefault(
+  monitor: Pick<MonitorResponse, 'is_managed' | 'check_kind'>
+): boolean | null {
+  return monitor.is_managed && monitor.check_kind === 'environment'
+    ? true
+    : null
 }
 
 /** How a monitor is named in the environment dropdown. */
@@ -347,9 +372,14 @@ export function switchComponent(
   choice: MonitorChoice
 ): ComponentRow {
   const next = componentRow(project, choice, row.group_name)
+  // A choice the operator made is kept where it still applies.
+  const kept: ComponentRow =
+    next.counts_unreachable !== null && row.counts_unreachable !== null
+      ? { ...next, counts_unreachable: row.counts_unreachable }
+      : next
   return hasSuggestedName(row)
-    ? next
-    : { ...next, display_name: row.display_name }
+    ? kept
+    : { ...kept, display_name: row.display_name }
 }
 
 export const createStatusPageSchema = z.object({

@@ -95,3 +95,7 @@ ecret = "ecret"
 # IIFE = immediately invoked function expression (web/AGENTS.md); typos
 # "corrects" the plural to "IFEs".
 IIFEs = "IIFEs"
+# A bare host name in mixed case, in the route-table test of how hosts are
+# matched (crates/temps-routes/src/route_table/load.rs). typos splits it on
+# the capital and reads "Ba" as a misspelling of "By"/"Be".
+BaRe = "BaRe"

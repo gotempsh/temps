@@ -12,10 +12,12 @@ use temps_core::{EncryptionService, SecretsManagerResolver};
 use temps_deployment_logs::LogService;
 use temps_entities::{deployment_jobs, deployments, environments, projects, types::JobStatus};
 use temps_presets::templates::canonical_managed_service_type;
+use temps_providers::ExternalServiceError;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use super::env_resolver::merge_managed_service_environment;
+use super::linked_service_addresses::{plan_linked_service_addresses, LinkedServiceAddressPlan};
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
 
 #[derive(Debug, Error)]
@@ -31,6 +33,16 @@ pub enum WorkflowPlanningError {
         #[source]
         source: crate::services::sensitive_envelope::SensitiveEnvelopeError,
     },
+
+    /// A linked service runs on a node that is lost: the operator has to
+    /// bring the node back or replace the service, so the deploy is refused
+    /// (409) instead of failing as an internal error.
+    #[error(
+        "Failed to gather environment variables from {failed} external service(s), at least \
+         one of them on a lost node. The deployment cannot proceed without all required \
+         external services:\n{details}"
+    )]
+    LinkedServiceNodeLost { failed: usize, details: String },
 
     #[error("Failed to serialize {count} cross-node service blocker(s) into the deploy job config: {source}")]
     SerializeCrossNodeBlockers {
@@ -70,7 +82,7 @@ pub struct CrossNodeServiceBlocker {
 }
 
 impl CrossNodeServiceBlocker {
-    fn new(
+    pub(crate) fn new(
         link: &temps_providers::ServiceCrossNodeLink,
         reason: temps_providers::CrossNodeBlockReason,
     ) -> Self {
@@ -94,6 +106,14 @@ impl CrossNodeServiceBlocker {
         self.node_id != Some(replica_node_id)
     }
 
+    /// Whether a replica on the control plane is cut off from this service:
+    /// only when the service runs on a worker. A service on the control
+    /// plane shares its app network with the replica there, which keeps the
+    /// container name.
+    pub fn blocks_control_plane_replica(&self) -> bool {
+        self.node_id.is_some()
+    }
+
     /// Single-line, self-contained explanation for logs and job failures.
     pub fn describe(&self) -> String {
         format!(
@@ -108,8 +128,15 @@ impl CrossNodeServiceBlocker {
 /// to work.
 #[derive(Debug, Default, Clone)]
 pub struct RemoteEnvironmentPlan {
-    /// `None` in single-node mode / when there is nothing remote to plan for.
+    /// Variables for a replica on a worker. `None` in single-node mode /
+    /// when there is nothing remote to plan for.
     pub variables: Option<std::collections::HashMap<String, String>>,
+    /// Variables for a replica on the control plane: the local map with the
+    /// container name of every linked service that runs on a worker
+    /// rewritten to its internal DNS name, since that container name only
+    /// resolves on the worker's own app network. `None` exactly when
+    /// `variables` is: the local map is then correct as it is.
+    pub control_plane_variables: Option<std::collections::HashMap<String, String>>,
     /// Non-empty when at least one linked service has no working cross-node
     /// address. Those variables are deliberately left pointing at the
     /// same-host container name rather than at a plausible-looking address
@@ -183,53 +210,29 @@ pub fn planned_deploy_caller(
     }
 }
 
-/// Swap every occurrence of a linked service's Docker container name for the
-/// address a container on another node must use, in place.
+/// The variables a replica on the control plane starts with.
 ///
-/// Only the host part changes: the port inside the connection string is the
-/// container port, which is identical on every node, so services exposing
-/// several ports (S3/RustFS) keep working without special-casing.
-///
-/// Returns the keys that changed, so callers can log *which* variables were
-/// touched without ever logging a value (they contain credentials).
-fn rewrite_service_host(
-    env_vars: &mut std::collections::HashMap<String, String>,
-    container_name: &str,
-    replacement_host: &str,
-) -> Vec<String> {
-    let mut changed = Vec::new();
-    for (key, value) in env_vars.iter_mut() {
-        if value.contains(container_name) {
-            *value = value.replace(container_name, replacement_host);
-            changed.push(key.clone());
-        }
-    }
-    changed.sort();
-    changed
-}
-
-/// Decide what a linked service's container name should be rewritten to for
-/// a container on another node — or why nothing valid exists.
-///
-/// Pure: the whole cross-node addressing decision is exercised in unit tests
-/// without Docker, a cluster, or a database.
-fn cross_node_rewrite_target(
-    link: &temps_providers::ServiceCrossNodeLink,
-    cluster_dns_enabled: bool,
-) -> Result<String, temps_providers::CrossNodeBlockReason> {
-    let Some(fqdn) = link.fqdn.as_deref() else {
-        return Err(temps_providers::CrossNodeBlockReason::NoDnsName);
+/// The plan's control-plane map is a snapshot of `env_vars` taken before the
+/// source-specific planner adds its own variables (a Git deployment adds
+/// `SENTRY_RELEASE` and the Sentry upload settings). Every name `env_vars`
+/// has and the snapshot lacks was added after it, so it is carried over; a
+/// name the snapshot has keeps its value, which may hold a linked service's
+/// rewritten host. Without a control-plane map (single node) `env_vars` is
+/// used as it is.
+fn control_plane_deploy_variables(
+    plan: &RemoteEnvironmentPlan,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let Some(control_plane) = plan.control_plane_variables.as_ref() else {
+        return env_vars.clone();
     };
-    if !cluster_dns_enabled {
-        // Without the per-node resolver in the container's resolv.conf the
-        // FQDN is just an unresolvable string. There is no fallback: the
-        // service's host port is bound to loopback on its own node.
-        return Err(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled);
+    let mut variables = control_plane.clone();
+    for (name, value) in env_vars {
+        variables
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
     }
-    if !link.dns_record_published {
-        return Err(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
-    }
-    Ok(fqdn.to_string())
+    variables
 }
 
 /// Shared slot type for the optional [`temps_core::SecretsManagerResolver`].
@@ -587,6 +590,9 @@ impl WorkflowPlanner {
 
         // Track failed services to provide detailed error messages
         let mut failed_services: Vec<(i32, String)> = Vec::new();
+        // Whether one failed because its node is lost (see
+        // [`WorkflowPlanningError::LinkedServiceNodeLost`]).
+        let mut node_lost = false;
         let mut linked_service_vars: BTreeMap<String, Vec<HashMap<String, String>>> =
             BTreeMap::new();
 
@@ -632,6 +638,7 @@ impl WorkflowPlanner {
                 }
                 Err(e) => {
                     // Collect the error - we'll fail the entire deployment if any service fails
+                    node_lost |= matches!(e, ExternalServiceError::ServiceNodeLost { .. });
                     let error_msg = format!("{}", e);
                     failed_services.push((project_service.service_id, error_msg));
                     tracing::error!(
@@ -652,6 +659,13 @@ impl WorkflowPlanner {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            if node_lost {
+                return Err(WorkflowPlanningError::LinkedServiceNodeLost {
+                    failed: failed_services.len(),
+                    details: failure_details,
+                }
+                .into());
+            }
             let error_message = format!(
                 "Failed to gather environment variables from {} external service(s). \
                 The deployment cannot proceed without all required external services configured:\n{}",
@@ -1092,8 +1106,17 @@ impl WorkflowPlanner {
     /// a published A record. When either is missing there is no address that
     /// can work, so this method emits a [`CrossNodeServiceBlocker`] instead
     /// of a plausible-looking broken one. The deploy job fails loudly with
-    /// that blocker if — and only if — the replica really is scheduled
-    /// remotely; a deployment that stays on the control plane is unaffected.
+    /// that blocker if — and only if — a replica really is scheduled where
+    /// the service is out of reach: on another worker, or on the control
+    /// plane when the service runs on a worker.
+    ///
+    /// ## Replicas on the control plane
+    ///
+    /// The local map assumes every linked service runs on the control
+    /// plane's Docker. A service on a worker is not on the control plane's
+    /// app network, so its container name does not resolve there either:
+    /// [`RemoteEnvironmentPlan::control_plane_variables`] carries the same
+    /// FQDN rewrite for those services only.
     ///
     /// Returns an empty plan (no variables, no blockers) in single-node mode
     /// or when the project has no cross-node exposure at all.
@@ -1137,9 +1160,6 @@ impl WorkflowPlanner {
         // used for managed services — see the doc comment.
         let private_address = self.resolve_control_plane_private_address(&settings).await;
 
-        let mut remote_vars = local_env_vars.clone();
-        let mut blockers: Vec<CrossNodeServiceBlocker> = Vec::new();
-
         let project_services_list = match project_services::Entity::find()
             .filter(project_services::Column::ProjectId.eq(project.id))
             .all(self.db.as_ref())
@@ -1163,63 +1183,29 @@ impl WorkflowPlanner {
             cluster_dns_enabled
         );
 
+        let mut links = Vec::with_capacity(project_services_list.len());
         for project_service in &project_services_list {
-            let link = match self
+            match self
                 .external_service_manager
                 .get_service_cross_node_link(project_service.service_id)
                 .await
             {
-                Ok(link) => link,
+                Ok(link) => links.push(link),
                 Err(e) => {
                     warn!(
                         service_id = project_service.service_id,
                         error = %e,
                         "Failed to resolve cross-node link for linked service"
                     );
-                    continue;
-                }
-            };
-
-            // Only services actually referenced by a variable matter. A
-            // linked-but-unused service can't break anything, so it must not
-            // be able to block a deployment either.
-            let referenced = remote_vars
-                .values()
-                .any(|value| value.contains(&link.container_name));
-            if !referenced {
-                debug!(
-                    service_id = link.service_id,
-                    container = %link.container_name,
-                    "Linked service is not referenced by any environment variable; \
-                     nothing to rewrite"
-                );
-                continue;
-            }
-
-            match cross_node_rewrite_target(&link, cluster_dns_enabled) {
-                Ok(fqdn) => {
-                    let rewritten_keys =
-                        rewrite_service_host(&mut remote_vars, &link.container_name, &fqdn);
-                    // Connection strings carry credentials. Log the affected
-                    // keys only — never any value.
-                    info!(
-                        service_id = link.service_id,
-                        fqdn = %fqdn,
-                        keys = %rewritten_keys.join(", "),
-                        "Rewrote environment variables to the service's internal DNS name"
-                    );
-                }
-                Err(reason) => {
-                    warn!(
-                        service_id = link.service_id,
-                        service_name = %link.service_name,
-                        "No cross-node address exists for linked service: {}",
-                        reason.detail(&link.service_name)
-                    );
-                    blockers.push(CrossNodeServiceBlocker::new(&link, reason));
                 }
             }
         }
+
+        let LinkedServiceAddressPlan {
+            worker: mut remote_vars,
+            control_plane: control_plane_vars,
+            blockers,
+        } = plan_linked_service_addresses(local_env_vars, &links, cluster_dns_enabled);
 
         // The control-plane API listens on a real interface, so the private
         // address is the right substitution here (unlike managed services).
@@ -1234,6 +1220,7 @@ impl WorkflowPlanner {
 
         RemoteEnvironmentPlan {
             variables: Some(remote_vars),
+            control_plane_variables: Some(control_plane_vars),
             blockers,
         }
     }
@@ -1577,16 +1564,15 @@ impl WorkflowPlanner {
             &deployment.slug,
             default_port,
         );
-        if on_worker {
-            if let Some(remote) = self
-                .build_remote_environment_variables(project, &env_vars)
-                .await
-                .variables
-            {
-                return Ok(remote);
-            }
-        }
-        Ok(env_vars)
+        let plan = self
+            .build_remote_environment_variables(project, &env_vars)
+            .await;
+        let placed = if on_worker {
+            plan.variables
+        } else {
+            plan.control_plane_variables
+        };
+        Ok(placed.unwrap_or(env_vars))
     }
 
     /// Plan jobs based on project configuration and source type
@@ -2141,7 +2127,9 @@ impl WorkflowPlanner {
                 exposed_port, image_name
             );
 
-            let mut deploy_env_vars = env_vars.clone();
+            // A replica on the control plane reaches a linked service on a
+            // worker by its internal DNS name, not its container name.
+            let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
             deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
 
             let remote_deploy_env_vars = remote_env_plan.variables.as_ref().map(|rv| {
@@ -2150,12 +2138,13 @@ impl WorkflowPlanner {
                 remote
             });
 
-            let replicas = environment
-                .deployment_config
-                .as_ref()
-                .map(|c| c.replicas)
-                .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-                .unwrap_or(1);
+            // The same count the deploy job and a node drain resolve.
+            let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+                environment.deployment_config.as_ref(),
+                project.deployment_config.as_ref(),
+            )
+            .replicas
+            .unwrap_or(1);
 
             debug!("🔢 Planning deployment with {} replicas", replicas);
 
@@ -2807,7 +2796,9 @@ impl WorkflowPlanner {
             .or_else(|| image_ref_release(&external_image_ref))
             .unwrap_or_else(|| external_image_ref.clone());
 
-        let mut deploy_env_vars = env_vars.clone();
+        // A replica on the control plane reaches a linked service on a
+        // worker by its internal DNS name, not its container name.
+        let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
         deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
         deploy_env_vars
             .entry("SENTRY_RELEASE".to_string())
@@ -2828,12 +2819,13 @@ impl WorkflowPlanner {
             remote
         });
 
-        let replicas = environment
-            .deployment_config
-            .as_ref()
-            .map(|c| c.replicas)
-            .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-            .unwrap_or(1);
+        // The same count the deploy job and a node drain resolve.
+        let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+            environment.deployment_config.as_ref(),
+            project.deployment_config.as_ref(),
+        )
+        .replicas
+        .unwrap_or(1);
 
         // `use_external_image` only means "deploy this tag, there is no build
         // job". Whether a remote worker can pull it is a separate question: an
@@ -3125,6 +3117,7 @@ fn rewrite_control_plane_addresses_for_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::linked_service_addresses::tests::{env_with_db_and_cache, link};
 
     /// A replica on a worker reaches the control plane through its private
     /// address, also when the deployment got the container-host name because
@@ -3238,120 +3231,40 @@ mod tests {
     use temps_entities::{preset::Preset, upstream_config::UpstreamList};
     use temps_test_utils::TestDatabase;
 
-    // ── Cross-node linking of external services ────────────────────────
-    //
-    // Regression cover for: an app on node A linked to a database on node B
-    // used to be handed `<node B private address>:<host port>`, which can
-    // never connect because managed service ports bind to 127.0.0.1 on
-    // their own host. These tests pin the three outcomes: same-node keeps
-    // the container name, cross-node with DNS uses the FQDN, and cross-node
-    // without DNS produces a typed blocker instead of a broken address.
-
-    fn link(fqdn: Option<&str>, published: bool) -> temps_providers::ServiceCrossNodeLink {
-        temps_providers::ServiceCrossNodeLink {
-            service_id: 7,
-            service_name: "orders-db".to_string(),
-            container_name: "postgres-orders-db".to_string(),
-            node_id: Some(3),
-            fqdn: fqdn.map(str::to_string),
-            dns_record_published: published,
-        }
-    }
-
-    fn linked_env_vars() -> std::collections::HashMap<String, String> {
-        std::collections::HashMap::from([
-            (
-                "POSTGRES_URL".to_string(),
-                "postgresql://app:pw@postgres-orders-db:5432/orders".to_string(),
-            ),
-            (
-                "POSTGRES_HOST".to_string(),
-                "postgres-orders-db".to_string(),
-            ),
-            ("POSTGRES_PORT".to_string(), "5432".to_string()),
-            ("LOG_LEVEL".to_string(), "debug".to_string()),
-        ])
-    }
-
+    /// A Git deployment adds `SENTRY_RELEASE` and the Sentry upload settings
+    /// after the plan's snapshot: a control-plane replica must still get
+    /// them, along with the linked service's rewritten host.
     #[test]
-    fn same_node_env_vars_keep_the_container_name() {
-        // The local map is what a same-node container receives. Nothing in
-        // the cross-node path may mutate it, so linking over the shared
-        // bridge network keeps working exactly as before.
-        let local = linked_env_vars();
-        let mut remote = local.clone();
-
-        rewrite_service_host(&mut remote, "postgres-orders-db", "orders-db.temps.local");
-
-        assert_eq!(
-            local["POSTGRES_URL"], "postgresql://app:pw@postgres-orders-db:5432/orders",
-            "the same-node map must be untouched"
+    fn control_plane_deploy_variables_keep_values_added_after_the_plan() {
+        let local = env_with_db_and_cache();
+        let addresses = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true)],
+            true,
         );
-        assert_ne!(local["POSTGRES_URL"], remote["POSTGRES_URL"]);
-    }
+        let plan = RemoteEnvironmentPlan {
+            variables: Some(addresses.worker),
+            control_plane_variables: Some(addresses.control_plane),
+            blockers: addresses.blockers,
+        };
+        let mut env_vars = local;
+        env_vars.insert("SENTRY_RELEASE".to_string(), "abc123".to_string());
+        env_vars.insert("SENTRY_PROJECT".to_string(), "orders".to_string());
 
-    #[test]
-    fn cross_node_with_dns_rewrites_host_to_fqdn_and_keeps_the_port() {
-        let mut vars = linked_env_vars();
+        let deploy = control_plane_deploy_variables(&plan, &env_vars);
 
-        let changed =
-            rewrite_service_host(&mut vars, "postgres-orders-db", "orders-db.temps.local");
-
+        assert_eq!(deploy["SENTRY_RELEASE"], "abc123");
+        assert_eq!(deploy["SENTRY_PROJECT"], "orders");
         assert_eq!(
-            vars["POSTGRES_URL"],
+            deploy["POSTGRES_URL"],
             "postgresql://app:pw@orders-db.temps.local:5432/orders"
         );
-        assert_eq!(vars["POSTGRES_HOST"], "orders-db.temps.local");
-        // Port and unrelated variables are untouched.
-        assert_eq!(vars["POSTGRES_PORT"], "5432");
-        assert_eq!(vars["LOG_LEVEL"], "debug");
-        assert_eq!(changed, vec!["POSTGRES_HOST", "POSTGRES_URL"]);
-    }
+        assert_eq!(deploy.len(), env_vars.len());
 
-    #[test]
-    fn cross_node_never_emits_a_private_address_and_host_port() {
-        let mut vars = linked_env_vars();
-        rewrite_service_host(&mut vars, "postgres-orders-db", "orders-db.temps.local");
-
-        // The old, permanently-broken form. Managed service ports bind to
-        // loopback on their own host, so this must never be produced again.
-        for value in vars.values() {
-            assert!(
-                !value.contains("10.100."),
-                "cross-node values must not contain a node underlay address: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn rewrite_target_is_the_fqdn_when_dns_is_enabled_and_published() {
+        // Single node: no control-plane map, the variables are used as-is.
         assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), true), true),
-            Ok("orders-db.temps.local".to_string())
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_cluster_dns_is_disabled() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), true), false),
-            Err(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled)
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_no_record_is_published() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), false), true),
-            Err(temps_providers::CrossNodeBlockReason::DnsRecordMissing)
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_the_service_has_no_dns_name() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(None, true), true),
-            Err(temps_providers::CrossNodeBlockReason::NoDnsName)
+            control_plane_deploy_variables(&RemoteEnvironmentPlan::default(), &env_vars),
+            env_vars
         );
     }
 

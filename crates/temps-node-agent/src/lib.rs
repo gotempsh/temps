@@ -22,6 +22,7 @@ pub mod compose_handlers;
 pub mod connectors;
 mod control_plane_answer;
 pub mod dns_report;
+pub mod dns_standby;
 pub mod edge;
 pub mod edge_cache;
 mod exec_timeout;
@@ -32,16 +33,20 @@ pub mod internal_proxy;
 pub mod internal_redirect;
 pub mod internal_routing;
 pub mod labels;
+pub mod lifecycle_fence;
 pub mod mac_worker;
 pub mod mesh_listener;
 pub mod netpol_guard;
 pub mod network_policy;
 pub mod network_sync;
+pub mod node_removed;
 pub mod node_runtime;
+pub mod observation;
 mod output_buffer;
 pub mod overlay_addresses;
 mod overlay_driver;
 pub mod plugin_build_handler;
+pub mod primary_endpoint_sync;
 pub mod private_check;
 pub mod public_ingress;
 pub mod public_ingress_manager;
@@ -86,6 +91,13 @@ pub enum AgentError {
 
     #[error("Agent server error: {0}")]
     ServerError(String),
+
+    /// The control plane removed this agent's node (F-node-7).
+    #[error("{}", crate::node_removed::removal_explanation(*node_id, control_plane_url))]
+    NodeRemoved {
+        node_id: i32,
+        control_plane_url: String,
+    },
 
     #[error("Service operation failed for '{service_name}': {reason}")]
     ServiceOperation {
@@ -260,15 +272,49 @@ pub fn control_plane_client_builder(config: &AgentConfig) -> reqwest::ClientBuil
 
 /// Apply the trust from [`control_plane_ca`] to `builder`: the cluster CA,
 /// verifying the control plane by its reserved name, *instead of* the public
-/// roots when given; the public roots otherwise.
+/// roots when given; the public roots otherwise. A cluster CA that is
+/// unusable trusts nothing, so every TLS connection is refused.
+///
+/// Both cluster-CA cases replace the builder's TLS configuration as a whole,
+/// so they hold for a builder that already carries one, such as
+/// [`temps_core::http_client::client_builder`]: a TLS option like
+/// `tls_built_in_root_certs(false)` would be ignored on such a builder and
+/// leave it trusting the public and system roots.
 pub fn with_control_plane_trust(
     builder: reqwest::ClientBuilder,
     cluster_ca: Option<ControlPlaneCa>,
 ) -> reqwest::ClientBuilder {
     match cluster_ca {
         Some(ControlPlaneCa { tls: Some(tls) }) => builder.use_preconfigured_tls(tls),
-        Some(ControlPlaneCa { tls: None }) => builder.tls_built_in_root_certs(false),
+        Some(ControlPlaneCa { tls: None }) => match trust_nothing_tls() {
+            Some(tls) => builder.use_preconfigured_tls(tls),
+            // A value reqwest does not know as a TLS configuration makes
+            // `build()` fail: no client at all rather than one that trusts
+            // more than the cluster CA.
+            None => builder.use_preconfigured_tls(()),
+        },
         None => builder,
+    }
+}
+
+/// A TLS configuration with no trust roots: every server certificate is
+/// refused as coming from an unknown issuer.
+fn trust_nothing_tls() -> Option<rustls::ClientConfig> {
+    // Named rather than taken from the process default, as
+    // `temps_core::node_pki` does.
+    let provider = temps_core::tls_provider::crypto_provider();
+    match rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+    {
+        Ok(builder) => Some(
+            builder
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        ),
+        Err(error) => {
+            tracing::error!(%error, "cannot build the TLS configuration that refuses the control plane; its clients will not build");
+            None
+        }
     }
 }
 
@@ -617,6 +663,11 @@ pub struct ServiceCreateRequest {
     /// thanks to `#[serde(default)]`.
     #[serde(default)]
     pub resource_limits: Option<ServiceResourceLimits>,
+    /// How the container's overlay address is picked: the address the
+    /// service's records name now, and the addresses other records on this
+    /// node still name. Absent from older control planes.
+    #[serde(default)]
+    pub overlay: Option<temps_service_protocol::OverlayAddressHint>,
 }
 
 /// Subset of bollard `HostConfig` fields exposed for runtime caps. Mirrors
@@ -663,6 +714,10 @@ pub struct ServiceCreateResponse {
     /// and the DNS registry's A record (ADR-011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Request to execute a command inside a service container (for backups, etc.).
@@ -750,6 +805,20 @@ pub struct ServiceStatus {
     pub container_id: Option<String>,
     pub running: bool,
     pub health: Option<String>,
+    /// Docker's lifecycle state (`running`, `restarting`, `exited`, ...),
+    /// `None` when the container does not exist. Docker reports a container
+    /// it is restarting as running, so callers that must tell the two apart
+    /// read this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The address the container holds on the workload overlay, while it
+    /// runs there. The control plane keeps the service's record on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +917,7 @@ mod tests {
             network: Some("temps".to_string()),
             command: None,
             resource_limits: None,
+            overlay: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();
@@ -895,6 +965,9 @@ mod tests {
             container_id: None,
             running: false,
             health: None,
+            state: None,
+            compute_ip: None,
+            observed: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());
@@ -1371,6 +1444,79 @@ mod tests {
         let mut config = config_with_dns_data_dir("/var/lib/temps/dns");
         config.control_plane_trust = Some(ControlPlaneTrust::ClusterCa);
         assert!(control_plane_ca(&config).unwrap().tls.is_none());
+    }
+
+    /// A builder that already carries a TLS configuration, as one from
+    /// `temps_core::http_client` does, trusts nothing once the cluster CA is
+    /// unusable: its own roots are not kept.
+    #[tokio::test]
+    async fn an_unusable_cluster_ca_refuses_a_builder_that_has_its_own_roots() {
+        use std::io::{Read, Write};
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let provider = temps_core::tls_provider::crypto_provider();
+        let server_config = std::sync::Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.clone()], key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().unwrap();
+                let connection = rustls::ServerConnection::new(server_config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                // Drives the handshake; fails when the client refuses it.
+                if stream.read(&mut [0u8; 1024]).is_ok() {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+                    let _ = stream.flush();
+                }
+            }
+        });
+        // A builder whose own roots include the server's certificate.
+        let trusting_builder = || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certificate.clone()).unwrap();
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .use_preconfigured_tls(tls)
+        };
+        let url = format!("https://localhost:{port}/");
+
+        let trusted = with_control_plane_trust(trusting_builder(), None)
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trusted.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let error =
+            with_control_plane_trust(trusting_builder(), Some(ControlPlaneCa { tls: None }))
+                .build()
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap_err();
+        assert!(format!("{error:?}").contains("UnknownIssuer"), "{error:?}");
+        server.join().unwrap();
     }
 
     #[test]

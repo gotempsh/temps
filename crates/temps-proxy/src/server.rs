@@ -598,6 +598,8 @@ pub fn setup_proxy_server(
     // visible to real traffic within at most 60 seconds via that loop.
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
     refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),
@@ -976,7 +978,12 @@ pub fn setup_proxy_server(
     proxy_service.set_connection_filter(tcp_filter);
     debug!("TCP connection filter configured for early IP blocking");
 
-    server.add_service(proxy_service);
+    // A panic in the service (its listeners cannot bind) ends the process
+    // instead of one thread, so the service manager sees it (issue #2251).
+    server.add_service(crate::fatal_service::ExitOnPanic::new(
+        proxy_service,
+        proxy_config.listeners_bound.clone().unwrap_or_default(),
+    ));
 
     info!("Starting proxy server on {}", proxy_config.address);
     if let Some(ref tls_addr) = proxy_config.tls_address {
@@ -1199,6 +1206,8 @@ pub fn create_proxy_service(
     // `has_route_for_host` never query Postgres on the request hot path (WS6-G).
     refresh_runtime()?.spawn(lb_service.clone().run_refresh_loop());
     refresh_runtime()?.spawn(route_table.clone().run_active_probes());
+    // Pass over replicas on worker nodes that stopped sending heartbeats.
+    refresh_runtime()?.spawn(route_table.clone().run_node_liveness_watch());
 
     let upstream_resolver = Arc::new(UpstreamResolverImpl::new(
         Arc::new(proxy_config.clone()),
@@ -1677,7 +1686,7 @@ mod preflight_bind_tests {
     /// TLS listener (or the console's) is configured on, wildcard included:
     /// they are bound after the choice, so the probe would find them free.
     #[test]
-    fn the_tunnel_origin_never_takes_the_listener_ports_of_the_proxy() {
+    fn the_tunnel_origin_never_takes_the_proxy_listener_ports() {
         let candidates: Vec<std::net::SocketAddr> = (7480..=7485)
             .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();

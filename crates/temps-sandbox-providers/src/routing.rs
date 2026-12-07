@@ -395,6 +395,22 @@ impl SandboxProvider for RoutingSandboxProvider {
         first_error.map_or(Ok(()), Err)
     }
 
+    async fn release_orphaned_resources_keeping_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), AgentError> {
+        let mut first_error = None;
+        for provider in self.scan_order() {
+            if let Err(error) = provider
+                .release_orphaned_resources_keeping_data(container_name)
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Answers for exactly the backends registered on this host, so a
     /// request for an unprovisioned one is rejected before any work starts
     /// (the trait default is permissive).
@@ -419,6 +435,12 @@ impl SandboxProvider for RoutingSandboxProvider {
         self.get(backend.unwrap_or(self.default))
             .map(|provider| provider.default_resource_limits(backend))
             .unwrap_or_default()
+    }
+
+    fn temps_api_url(&self, config: &super::SandboxCreateConfig) -> Option<String> {
+        self.get(config.backend.unwrap_or(self.default))
+            .ok()
+            .and_then(|provider| provider.temps_api_url(config))
     }
 
     fn name(&self) -> &str {

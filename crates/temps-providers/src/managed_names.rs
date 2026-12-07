@@ -684,15 +684,23 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ProjectNotFound { .. }
         | ExternalServiceError::EnvironmentNotFound { .. }
         | ExternalServiceError::DatabaseError { .. }
+        | ExternalServiceError::MonitorDropNotRecorded { .. }
         | ExternalServiceError::ArchiveSourceDesynced { .. }
         | ExternalServiceError::ParameterValidationFailed { .. }
         | ExternalServiceError::DataSafetyRefusal { .. }
+        | ExternalServiceError::ClusterDnsUnavailable { .. }
         | ExternalServiceError::StartFailed { .. }
         | ExternalServiceError::UpgradeInProgress { .. }
         | ExternalServiceError::StopFailed { .. }
         | ExternalServiceError::ClusterMemberProvisioning { .. }
         | ExternalServiceError::ClusterNotSettled { .. }
         | ExternalServiceError::ClusterBusy { .. }
+        | ExternalServiceError::SwitchoverRefused { .. }
+        | ExternalServiceError::SwitchoverFailed { .. }
+        | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
+        | ExternalServiceError::ClusterClaimTakenOver { .. }
+        | ExternalServiceError::ClusterClaimUnconfirmed { .. }
         | ExternalServiceError::LockTimeout { .. }
         | ExternalServiceError::HealthcheckSettingsBusy { .. }
         | ExternalServiceError::DeletionFailed { .. }
@@ -706,6 +714,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
         | ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }
         | ExternalServiceError::LocalWorkloadsDisabled { .. }
         | ExternalServiceError::ControlPlaneAddressRequired { .. }
@@ -714,6 +723,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterMemberLimitExceeded { .. }
         | ExternalServiceError::InvalidHealthcheck { .. }
         | ExternalServiceError::HealthcheckUnsupported { .. }
+        | ExternalServiceError::ContinuousArchiveUnsupported { .. }
         | ExternalServiceError::HealthcheckDefaultConflictsWithService { .. }
         | ExternalServiceError::NoSandboxAccessEngine { .. }
         | ExternalServiceError::SandboxAccessUnsupported { .. } => error_builder::internal_server_error()

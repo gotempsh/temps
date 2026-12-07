@@ -4273,7 +4273,7 @@ Test S3 connectivity against a prospective source configuration (before creating
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--access-key-id <value>` | Access key ID of the bucket's credentials, for example 'AKIA...' on AWS [required] | - | No |
+| `--access-key-id <value>` | Access key ID of the bucket's credentials, for example 'AKIA...' on AWS; filled from --backing-service-id when omitted | - | No |
 | `--backing-service-id <n>` | Managed RustFS/S3 service that supplies this destination | - | No |
 | `--bucket-name <value>` | Body field bucket_name [required] | - | No |
 | `--bucket-path <value>` | Body field bucket_path [required] | - | No |
@@ -4283,9 +4283,9 @@ Test S3 connectivity against a prospective source configuration (before creating
 | `--is-default` | When true, make this the default source (will swap out any existing default) | - | No |
 | `--no-is-default` | Set is_default to false | - | No |
 | `--name <value>` | Body field name [required] | - | No |
-| `--region <value>` | Body field region [required] | - | No |
-| `--secret-key-stdin` | Secret access key that goes with the access key ID [required] (read from stdin) | - | No |
-| `--secret-key-file <path>` | Secret access key that goes with the access key ID [required] (read from a file) | - | No |
+| `--region <value>` | Bucket region; defaults to us-east-1 for a managed store | - | No |
+| `--secret-key-stdin` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from stdin) | - | No |
+| `--secret-key-file <path>` | Secret access key that goes with the access key ID; filled from --backing-service-id when omitted (read from a file) | - | No |
 | `--use-tls` | Whether the endpoint is reached over TLS | - | No |
 | `--no-use-tls` | Set use_tls to false | - | No |
 | `--worker-credentials <value>` | What a worker node may receive from an S3 source (ADR-102) (one of: scoped, allow_full) | - | No |
@@ -4315,6 +4315,7 @@ Test connectivity to an existing S3 source using its stored credentials
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--service-id <n>` | Also check from this PostgreSQL service's container, where its WAL-G backups run | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `backups cancel-schedule-run`
@@ -5083,7 +5084,7 @@ Manage external services (databases, caches, storage)
 - `add-cluster-member` - Begin adding a single new member to a running cluster
 - `remove-cluster-member` - Remove a single member from a running cluster
 - `get-cluster-member` - Get a single cluster member's current state
-- `promote-cluster-member` - Promote a replica to primary by triggering a pg_auto_failover failover
+- `promote-cluster-member` - Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 - `migrate-s3` - Copy every bucket of another managed S3 service into this one
 - `reveal-parameter` - Reveal one sensitive service parameter
 - `get-preview-environment-variables-masked` - Get environment variables preview with masked sensitive values
@@ -5995,7 +5996,7 @@ Get a single cluster member's current state
 
 ### `services promote-cluster-member`
 
-Promote a replica to primary by triggering a pg_auto_failover failover
+Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 
 **Usage:** `services promote-cluster-member <id> <member-id> [options]`
 

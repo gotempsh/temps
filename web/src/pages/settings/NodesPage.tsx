@@ -19,6 +19,7 @@ import {
   type ClusterNetworkNode,
 } from '@/lib/cluster-network'
 import { AddWorkerNode } from '@/components/nodes/AddWorkerNode'
+import { drainResultToast } from '@/components/nodes/drain-result'
 import { MeshTurnOffCard } from '@/components/nodes/MeshTurnOffCard'
 import { MeshHubCard } from '@/components/nodes/MeshHubCard'
 import { NetworkIdAction } from '@/components/nodes/NetworkIdAction'
@@ -67,6 +68,7 @@ import {
 } from '@/hooks/useNodeCapability'
 import {
   canAddWorkerNode,
+  goneHostRetirement,
   nodeIsUnreachable,
   nodeRemoval,
   nodeRemovalBlocker,
@@ -639,11 +641,17 @@ function NodeRoleDescription({ labels }: { labels: unknown }) {
 // ── Node Table ──
 
 /** A node's cross-node overlay (ADR 056); the cause is in the title. */
-function OverlayBadge({ node }: { node: ClusterNetworkNode | undefined }) {
+function OverlayBadge({
+  node,
+  nodeStatus,
+}: {
+  node: ClusterNetworkNode | undefined
+  nodeStatus: string
+}) {
   if (!node) {
     return <span className="text-xs text-muted-foreground">—</span>
   }
-  const view = nodeOverlayStatus(node)
+  const view = nodeOverlayStatus(node, nodeStatus)
   const variant =
     view.tone === 'ok'
       ? 'success-subtle'
@@ -775,7 +783,10 @@ function NodeTable({
                 )}
                 {showOverlay && (
                   <TableCell>
-                    <OverlayBadge node={overlayNodes.get(node.id)} />
+                    <OverlayBadge
+                      node={overlayNodes.get(node.id)}
+                      nodeStatus={node.status}
+                    />
                   </TableCell>
                 )}
                 <TableCell>
@@ -1133,6 +1144,7 @@ function NodeDetail({
     nodeId,
     nodeName: node?.name ?? '',
     onRemoved: onBack,
+    goneHost: node ? goneHostRetirement(node) : null,
     // Live sandboxes block removal and draining doesn't move them: point
     // straight at the tab that can destroy them.
     onShowSandboxes: () =>
@@ -1174,7 +1186,12 @@ function NodeDetail({
         })
         return
       }
-      toast.success(`Node is now draining`)
+      const result = drainResultToast(resp.data)
+      if (result.tone === 'warning') {
+        toast.warning(result.title, { description: result.description })
+      } else {
+        toast.success(result.title)
+      }
       queryClient.invalidateQueries({
         queryKey: adminGetNodeOptions({ path: { node_id: nodeId } }).queryKey,
       })
@@ -1335,11 +1352,12 @@ function NodeDetail({
               <span className="max-sm:sr-only">Undrain</span>
             </Button>
           )}
-          {removal.kind === 'drain-first' && removalBlocker && (
-            <span className="text-xs text-muted-foreground">
-              {removalBlocker}
-            </span>
-          )}
+          {(removal.kind === 'drain-first' || removal.kind === 'services') &&
+            removalBlocker && (
+              <span className="text-xs text-muted-foreground">
+                {removalBlocker}
+              </span>
+            )}
           {canRemove && (
             <Button
               variant="destructive"
@@ -1476,6 +1494,36 @@ function NodeDetail({
               Sandboxes tab
             </Link>
             , then remove the node.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {removal.kind === 'services' && (
+        <Alert>
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>
+            This node still hosts {removal.services.length} managed service(s)
+            or cluster member(s)
+          </AlertTitle>
+          <AlertDescription>
+            <p>
+              Draining does not move managed services, so the node can&rsquo;t
+              be removed yet. Add a member on another node and remove this one
+              from the service&rsquo;s Members tab, or delete or recreate a
+              standalone service elsewhere, then remove the node.
+            </p>
+            <ul className="mt-2 list-disc space-y-1 pl-5">
+              {removal.services.map((service) => (
+                <li key={service.description}>
+                  <Link
+                    to={`/storage/${service.service_id}`}
+                    className="underline underline-offset-2"
+                  >
+                    {service.description}
+                  </Link>
+                </li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}
@@ -1788,8 +1836,12 @@ export function NodesPage() {
   } = useWireguardMesh()
   const stranded = strandedPublicNodes(mesh)
   const { data: clusterNetwork } = useClusterNetwork()
+  // An offline node's overlay state is its agent's last report, not now.
+  const nodeStatuses = new Map(
+    (data?.nodes ?? []).map((node) => [node.id, node.status])
+  )
   const overlayDown = (clusterNetwork?.nodes ?? []).filter(
-    (node) => nodeOverlayStatus(node).tone === 'warn'
+    (node) => nodeOverlayStatus(node, nodeStatuses.get(node.id)).tone === 'warn'
   )
   const invalidateCapability = useInvalidateNodeCapability()
   const nodes = data?.nodes ?? []

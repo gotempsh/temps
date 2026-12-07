@@ -123,6 +123,16 @@ pub enum AlarmType {
     /// itself, or a connection tried from inside a container's network does
     /// not open. Instance-wide: no project owns it.
     ControlPlaneUnreachable,
+    /// A managed service's container held another overlay address than the
+    /// one its records and stored address named. The records were moved to
+    /// it; until then the service's name sent traffic to whatever held the
+    /// old address, possibly another service.
+    ServiceAddressDrift,
+    /// An address of an environment that visitors could reach is no longer
+    /// reachable (DNS, a tunnel, a certificate, the route in front of Temps).
+    /// The app may well be answering: that is the uptime monitor's `Outage`.
+    /// One per environment until every such address is reachable again.
+    AddressUnreachable,
 }
 
 impl AlarmType {
@@ -162,6 +172,8 @@ impl AlarmType {
             Self::DnsQueryFailures => "dns_query_failures",
             Self::DnsInternalProxyDown => "dns_internal_proxy_down",
             Self::ControlPlaneUnreachable => "control_plane_unreachable",
+            Self::ServiceAddressDrift => "service_address_drift",
+            Self::AddressUnreachable => "address_unreachable",
         }
     }
 
@@ -216,6 +228,8 @@ impl AlarmType {
             "dns_query_failures" => Some(Self::DnsQueryFailures),
             "dns_internal_proxy_down" => Some(Self::DnsInternalProxyDown),
             "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
+            "service_address_drift" => Some(Self::ServiceAddressDrift),
+            "address_unreachable" => Some(Self::AddressUnreachable),
             _ => None,
         }
     }
@@ -979,6 +993,323 @@ impl AlarmService {
         self.resolve_firing_alarms(firing_alarms, alarm_type).await
     }
 
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
+    /// one environment, whichever deployment they name: for conditions a
+    /// later successful deployment of the environment ends, such as a failed
+    /// failover recovery. Returns the IDs this call closed.
+    pub async fn resolve_environment_alarms(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
+    /// Whether a firing or acknowledged alarm of `alarm_type` is open about
+    /// one environment, whichever deployment it names: so a condition that
+    /// lasts is raised once, not again after a restart or a retry.
+    pub async fn has_open_environment_alarm(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<bool, AlarmError> {
+        use sea_orm::PaginatorTrait;
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .count(self.db.as_ref())
+            .await?;
+        Ok(open > 0)
+    }
+
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type`
+    /// about one environment, only while that environment is gone
+    /// ([`environment_gone_condition`]): for a condition only a later look
+    /// at the environment ends, which a deleted one never gets. Whether it
+    /// is gone is decided by the update itself, so a deletion handled late,
+    /// after the environment was restored, closes nothing and tells nobody
+    /// of a recovery. Returns the IDs this call closed.
+    pub async fn resolve_alarms_of_environment_if_gone(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms_where(
+            open_alarms,
+            alarm_type,
+            Some(environment_gone_condition()),
+        )
+        .await
+    }
+
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// whose environment is gone ([`environment_gone_condition`]). Only for
+    /// a type that is always raised about an environment: an alarm of it
+    /// that names none had its environment's row deleted under it.
+    ///
+    /// Read and closed [`GONE_ENVIRONMENT_BATCH`] alarms at a time, in
+    /// order of their IDs, however many there are. Whether the environment
+    /// is gone is checked again by each update. Returns the IDs this call
+    /// closed.
+    pub async fn resolve_alarms_of_gone_environments(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        use sea_orm::{QueryOrder, QuerySelect};
+        let gone = environment_gone_condition();
+        let mut closed = Vec::new();
+        let mut after = 0;
+        loop {
+            let batch = alarms::Entity::find()
+                .filter(alarms::Column::Id.gt(after))
+                .filter(sea_orm::sea_query::Expr::cust(gone.sql.clone()))
+                .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+                .filter(alarms::Column::Status.is_in([
+                    AlarmStatus::Firing.as_str(),
+                    AlarmStatus::Acknowledged.as_str(),
+                ]))
+                .order_by_asc(alarms::Column::Id)
+                .limit(GONE_ENVIRONMENT_BATCH)
+                .all(self.db.as_ref())
+                .await?;
+            let read = batch.len() as u64;
+            let Some(last) = batch.last().map(|alarm| alarm.id) else {
+                break;
+            };
+            after = last;
+            closed.extend(
+                self.resolve_firing_alarms_where(
+                    batch,
+                    alarm_type,
+                    Some(environment_gone_condition()),
+                )
+                .await?,
+            );
+            if read < GONE_ENVIRONMENT_BATCH {
+                break;
+            }
+        }
+        Ok(closed)
+    }
+
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// about service `service_id`, whichever project it was scoped to: the
+    /// project a service's alarms are scoped to can change while one is open
+    /// (a link removed or added), and an acknowledgement does not end the
+    /// condition. Also matches the alarms of a deleted service, whose
+    /// `service_id` the foreign key cleared, by the `metadata.service_id`
+    /// they were raised with. Returns the IDs this call closed.
+    pub async fn resolve_service_alarms(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = self.open_service_alarms(service_id, alarm_type).await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
+    /// [`Self::resolve_service_alarms`] for a recovery a health check
+    /// observed: closes them only while the service row is still the one the
+    /// check read (`observed`: its lifecycle status, failure count and
+    /// `updated_at`), checked in the update itself. A check that read the
+    /// service before it changed closes nothing: its node lost (marked
+    /// `unavailable` before that outage's alarm is raised), even if a restore
+    /// has put the status and count back since, because both writes move
+    /// `updated_at`. Returns the IDs this call closed.
+    pub async fn resolve_service_alarms_observed(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+        observed: ObservedService<'_>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = self.open_service_alarms(service_id, alarm_type).await?;
+        let condition = AlarmCondition {
+            sql: "EXISTS (SELECT 1 FROM external_services \
+                  WHERE external_services.id = $1 \
+                  AND external_services.status = $2 \
+                  AND external_services.consecutive_health_failures = $3 \
+                  AND external_services.updated_at = $4)"
+                .to_string(),
+            values: vec![
+                service_id.into(),
+                observed.status.into(),
+                observed.failures.into(),
+                observed.updated_at.into(),
+            ],
+        };
+        self.resolve_firing_alarms_where(open, alarm_type, Some(condition))
+            .await
+    }
+
+    /// The open (firing or acknowledged) alarms of `alarm_type` about
+    /// service `service_id`, whichever project they were scoped to, including
+    /// those of a deleted service matched by the `metadata.service_id` they
+    /// were raised with.
+    async fn open_service_alarms(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(alarms::Column::ServiceId.eq(service_id))
+                    .add(
+                        Condition::all()
+                            .add(alarms::Column::ServiceId.is_null())
+                            .add(sea_orm::sea_query::Expr::cust_with_values(
+                                "metadata->>'service_id' = $1",
+                                [service_id.to_string()],
+                            )),
+                    ),
+            )
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Record `service_id` in the metadata of its open alarms of
+    /// `alarm_type` that do not carry it yet, before the service is deleted:
+    /// the foreign key clears `service_id` on deletion, and the metadata is
+    /// then the only way to tell the alarm belonged to a deleted service
+    /// (see [`Self::resolve_alarms_of_deleted_services`]). Harmless when the
+    /// deletion then fails: it only states which service the alarm is about.
+    pub async fn record_service_in_alarms(
+        &self,
+        service_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<u64, AlarmError> {
+        let result = self
+            .db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE alarms \
+                 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{service_id}', \
+                     to_jsonb($1::integer)) \
+                 WHERE service_id = $1 AND alarm_type = $2 \
+                   AND status IN ('firing', 'acknowledged') \
+                   AND metadata->>'service_id' IS NULL",
+                [service_id.into(), alarm_type.as_str().into()],
+            ))
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Resolve every open (firing or acknowledged) alarm of `alarm_type`
+    /// whose service was deleted: the foreign key cleared its `service_id`,
+    /// and the service its metadata names no longer exists. An alarm with
+    /// neither (one written before alarms recorded their service) is left
+    /// alone: it cannot be told apart from one about a live service.
+    /// Returns the IDs this call closed.
+    pub async fn resolve_alarms_of_deleted_services(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::ServiceId.is_null())
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'service_id' IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \
+                 external_services WHERE external_services.id::text = \
+                 alarms.metadata->>'service_id')",
+            ))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open, alarm_type).await
+    }
+
+    /// The open (firing or acknowledged) alarms of `alarm_type` about a
+    /// running service that has been probed healthy since the alarm fired and
+    /// counts no failures: the alarm outlived its condition. The usual
+    /// recovery closes an alarm when a healthy probe follows the failures
+    /// that raised it; this finds one raised after its service's failure
+    /// count was reset under it (a lost node coming back while the check
+    /// that counted the third failure was still raising it), which no later
+    /// probe would see as a recovery. `healthy_statuses` are the
+    /// `health_status` values that mean the service answers. Close them with
+    /// [`Self::resolve_alarms_if_service_recovered`], which checks again.
+    pub async fn open_alarms_of_recovered_services(
+        &self,
+        alarm_type: AlarmType,
+        healthy_statuses: &[&str],
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        if healthy_statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let condition = recovered_service_condition(healthy_statuses);
+        Ok(alarms::Entity::find()
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                condition.sql,
+                condition.values,
+            ))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve those of `open` (from
+    /// [`Self::open_alarms_of_recovered_services`]) whose service is still
+    /// recovered when they are closed: the condition is checked again in the
+    /// update itself, so a failure stored since they were read (an on-demand
+    /// check) or the service's node lost again keeps the alarm open. Returns
+    /// the IDs this call closed.
+    pub async fn resolve_alarms_if_service_recovered(
+        &self,
+        open: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        healthy_statuses: &[&str],
+    ) -> Result<Vec<i32>, AlarmError> {
+        if healthy_statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.resolve_firing_alarms_where(
+            open,
+            alarm_type,
+            Some(recovered_service_condition(healthy_statuses)),
+        )
+        .await
+    }
+
     /// The open (firing or acknowledged) alarm of `alarm_type` that belongs to
     /// no project, when there is one: for instance-wide conditions a monitor
     /// raises once and reads back, not on every pass.
@@ -1036,8 +1367,29 @@ impl AlarmService {
             .await?)
     }
 
-    /// Resolve `alarms`, read with [`Self::open_system_alarms`] for the same
-    /// `alarm_type`. Returns the ones this call closed: one that was closed
+    /// Every open (firing or acknowledged) alarm of `alarm_type` that names a
+    /// node in `metadata.node_id`, whichever project it belongs to: a node's
+    /// outage raises alarms for the node itself and, for a failover that
+    /// cannot move an environment, for that environment.
+    pub async fn open_node_alarms(
+        &self,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<alarms::Model>, AlarmError> {
+        Ok(alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'node_id' IS NOT NULL",
+            ))
+            .all(self.db.as_ref())
+            .await?)
+    }
+
+    /// Resolve `alarms`, read with [`Self::open_system_alarms`] or
+    /// [`Self::open_node_alarms`] for the same `alarm_type`. Returns the ones this call closed: one that was closed
     /// meanwhile sends no second recovery notification.
     pub async fn resolve_open_alarms(
         &self,
@@ -1096,6 +1448,18 @@ impl AlarmService {
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
+        self.resolve_firing_alarms_where(firing_alarms, alarm_type, None)
+            .await
+    }
+
+    /// [`Self::resolve_firing_alarms`], closing only the alarms that also
+    /// match `condition` (SQL over the `alarms` row) when they are updated.
+    async fn resolve_firing_alarms_where(
+        &self,
+        firing_alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        condition: Option<AlarmCondition>,
+    ) -> Result<Vec<i32>, AlarmError> {
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
         }
@@ -1107,9 +1471,12 @@ impl AlarmService {
             .collect::<Vec<_>>()
             .join(", ");
 
+        let (condition_sql, condition_values) = condition
+            .map(|condition| (format!(" AND {}", condition.sql), condition.values))
+            .unwrap_or_default();
         let update_sql = format!(
             "UPDATE alarms SET status = 'resolved', resolved_at = '{now}' \
-             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged') \
+             WHERE id IN ({id_list}) AND status IN ('firing', 'acknowledged'){condition_sql} \
              RETURNING id",
             now = now.to_rfc3339(),
             id_list = id_list,
@@ -1124,9 +1491,10 @@ impl AlarmService {
         };
         let closed = self
             .db
-            .query_all(Statement::from_string(
+            .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 update_sql,
+                condition_values,
             ))
             .await
             .map_err(database_error)?
@@ -1617,7 +1985,21 @@ impl AlarmService {
             }
         }
 
+        // Whether visitors can get to an environment is about the environment,
+        // whichever deployment is live. Keyed by deployment, two environments
+        // of a project with no deployment recorded shared one bucket (the
+        // first one's alarm swallowed the second's), and a redeploy between
+        // two outages of one environment escaped the cooldown.
+        let per_environment = request.alarm_type == AlarmType::AddressUnreachable;
+        if per_environment {
+            query = query.filter(match request.environment_id {
+                Some(environment_id) => alarms::Column::EnvironmentId.eq(environment_id),
+                None => alarms::Column::EnvironmentId.is_null(),
+            });
+        }
+
         match request.deployment_id {
+            _ if per_environment => {}
             Some(deployment_id) => {
                 query = query.filter(alarms::Column::DeploymentId.eq(deployment_id));
             }
@@ -1867,6 +2249,65 @@ pub struct AlarmFilters {
     pub fired_before: Option<chrono::DateTime<Utc>>,
 }
 
+/// The service row a health check read, as it decided a recovery: the
+/// alarms close only while the row is still this one.
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedService<'a> {
+    /// Its lifecycle status (`external_services.status`).
+    pub status: &'a str,
+    /// Its consecutive health failures.
+    pub failures: i32,
+    /// Its `updated_at`: moved by every lifecycle write (a lost node's
+    /// marking and its restore included), so an outage that came and went
+    /// since the read no longer matches.
+    pub updated_at: chrono::DateTime<Utc>,
+}
+
+/// An extra SQL condition over an `alarms` row, with its bound values
+/// (`$1`, `$2`, … in `sql`).
+struct AlarmCondition {
+    sql: String,
+    values: Vec<sea_orm::Value>,
+}
+
+/// Alarms read and closed at a time by
+/// [`AlarmService::resolve_alarms_of_gone_environments`].
+const GONE_ENVIRONMENT_BATCH: u64 = 100;
+
+/// An `alarms` row's environment is gone: soft-deleted, or its row deleted
+/// (with its project), which clears the alarm's `environment_id`.
+fn environment_gone_condition() -> AlarmCondition {
+    AlarmCondition {
+        sql: "(alarms.environment_id IS NULL OR NOT EXISTS (SELECT 1 FROM environments WHERE \
+              environments.id = alarms.environment_id AND environments.deleted_at IS NULL))"
+            .to_string(),
+        values: Vec::new(),
+    }
+}
+
+/// An `alarms` row's service is running, counts no failures and has stored
+/// a probe in `healthy_statuses` since the alarm fired.
+fn recovered_service_condition(healthy_statuses: &[&str]) -> AlarmCondition {
+    let placeholders = (1..=healthy_statuses.len())
+        .map(|index| format!("${index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    AlarmCondition {
+        sql: format!(
+            "EXISTS (SELECT 1 FROM external_services \
+             WHERE external_services.id = alarms.service_id \
+             AND external_services.status = 'running' \
+             AND external_services.consecutive_health_failures = 0 \
+             AND external_services.health_status IN ({placeholders}) \
+             AND external_services.last_health_check_at > alarms.fired_at)"
+        ),
+        values: healthy_statuses
+            .iter()
+            .map(|status| sea_orm::Value::from(status.to_string()))
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2035,6 +2476,8 @@ mod tests {
             AlarmType::DnsQueryFailures,
             AlarmType::DnsInternalProxyDown,
             AlarmType::ControlPlaneUnreachable,
+            AlarmType::ServiceAddressDrift,
+            AlarmType::AddressUnreachable,
         ];
 
         for t in &types {
@@ -2186,6 +2629,59 @@ mod tests {
         assert_eq!(job_queue.send_count(), 1);
     }
 
+    /// The cooldown of an unreachable address is the environment's, whichever
+    /// deployment is live; every other alarm keeps its deployment bucket.
+    #[tokio::test]
+    async fn the_cooldown_of_an_unreachable_address_is_per_environment() {
+        async fn cooldown_query(alarm_type: AlarmType) -> String {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([[maplit::btreemap! {
+                        "num_items" => sea_orm::Value::BigInt(Some(1)),
+                    }]])
+                    .into_connection(),
+            );
+            let service = AlarmService::new(
+                db.clone(),
+                Arc::new(TrackingNotificationService::new()),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            let fired = service
+                .fire_alarm(FireAlarmRequest {
+                    environment_id: Some(7),
+                    deployment_id: Some(11),
+                    alarm_type,
+                    ..sample_fire_request()
+                })
+                .await
+                .expect("cooldown check");
+            assert_eq!(fired, None, "inside the cooldown");
+            drop(service);
+            let log = format!(
+                "{:?}",
+                Arc::try_unwrap(db)
+                    .expect("one owner")
+                    .into_transaction_log()
+            )
+            .replace('\\', "");
+            // What the query filters on, without the columns it selects.
+            log.split_once(" WHERE ")
+                .map(|(_, filters)| filters.to_string())
+                .expect("a filtered query")
+        }
+
+        let route = cooldown_query(AlarmType::AddressUnreachable).await;
+        assert!(
+            route.contains(r#""alarms"."environment_id" = $"#),
+            "{route}"
+        );
+        assert!(!route.contains("deployment_id"), "{route}");
+
+        let other = cooldown_query(AlarmType::ContainerRestart).await;
+        assert!(other.contains(r#""alarms"."deployment_id" = $"#), "{other}");
+        assert!(!other.contains("environment_id"), "{other}");
+    }
+
     #[tokio::test]
     async fn test_fire_alarm_suppressed_by_cooldown() {
         // Mock: cooldown check returns count > 0
@@ -2247,6 +2743,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 
@@ -2642,6 +3140,118 @@ mod tests {
         assert!(resolved.is_empty());
         assert_eq!(notification_service.send_count(), 0);
         assert_eq!(job_queue.send_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_environment_alarms_closes_that_environments_alarms_of_any_deployment() {
+        let alarm = sample_alarm(11, "deployment_failed", "critical", "acknowledged");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm]])
+                .append_query_results([closed_ids(&[11])])
+                .into_connection(),
+        );
+        let notification_service = Arc::new(TrackingNotificationService::new());
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service =
+            AlarmService::new(db.clone(), notification_service.clone(), job_queue.clone());
+
+        let resolved = service
+            .resolve_environment_alarms(1, 2, AlarmType::DeploymentFailed)
+            .await
+            .expect("environment resolve succeeds");
+
+        assert_eq!(resolved, vec![11]);
+        assert_eq!(job_queue.send_count(), 1, "one AlarmResolved job");
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let select = &log[0].statements()[0].sql;
+        for expected in [
+            r#""project_id" = "#,
+            r#""environment_id" = "#,
+            r#""alarm_type" = "#,
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."deployment_id" ="#),
+            "any deployment of the environment: {select}"
+        );
+        assert!(
+            format!("{:?}", log[0]).contains("acknowledged"),
+            "acknowledged alarms close too"
+        );
+    }
+
+    /// A service's down alarms close on its recovery whichever project they
+    /// were scoped to and even once acknowledged, and a deleted service's
+    /// by the ID its alarms recorded.
+    #[tokio::test]
+    async fn test_resolve_service_alarms_ignores_project_and_acknowledgement() {
+        let mut alarm = sample_alarm(12, "external_service_down", "critical", "acknowledged");
+        alarm.service_id = Some(7);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm]])
+                .append_query_results([closed_ids(&[12])])
+                .into_connection(),
+        );
+        let job_queue = Arc::new(TrackingJobQueue::new());
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            job_queue.clone(),
+        );
+
+        let resolved = service
+            .resolve_service_alarms(7, AlarmType::ExternalServiceDown)
+            .await
+            .expect("resolve succeeds");
+
+        assert_eq!(resolved, vec![12]);
+        assert_eq!(job_queue.send_count(), 1, "one AlarmResolved job");
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let statement = &log[0].statements()[0];
+        let select = &statement.sql;
+        let values = format!("{:?}", statement.values);
+        for expected in [
+            r#""alarms"."service_id" = "#,
+            r#""alarms"."service_id" IS NULL"#,
+            "metadata->>'service_id' = ",
+            r#""alarms"."alarm_type" = "#,
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        for expected in ["acknowledged", "firing", "String(Some(\"7\"))"] {
+            assert!(values.contains(expected), "{expected} not in: {values}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."project_id" ="#)
+                && !select.contains(r#""alarms"."project_id" IS"#),
+            "whichever project: {select}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_environment_alarms_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let service = AlarmService::new(
+            Arc::new(db),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let error = service
+            .resolve_environment_alarms(1, 2, AlarmType::DeploymentFailed)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
     }
 
     // ── AlarmService runtime health alarm tests ───────────────────────
@@ -3052,6 +3662,350 @@ mod tests {
         let result = service.fire_alarm(request).await;
         assert!(result.is_ok());
         assert_eq!(notification_service.send_count(), 1);
+    }
+
+    /// CodeRabbit on #2287, against a real database: the sweep closes only
+    /// the down alarms of a deleted service. An alarm whose service still
+    /// exists, or one that names no service at all (written before alarms
+    /// recorded it), stays open; recording the service before deletion lets
+    /// an older alarm be matched once the foreign key clears it.
+    #[tokio::test]
+    async fn only_the_down_alarms_of_deleted_services_are_swept() {
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        use temps_entities::external_services;
+        let Some(fixture) =
+            test_support::alarm_db("only_the_down_alarms_of_deleted_services_are_swept").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let service = |name: &str| external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let live = service("live-db").insert(db.as_ref()).await.expect("live");
+        let doomed = service("doomed-db")
+            .insert(db.as_ref())
+            .await
+            .expect("doomed");
+        let down = |service_id: Option<i32>, metadata: Option<serde_json::Value>| {
+            let now = Utc::now();
+            alarms::ActiveModel {
+                service_id: Set(service_id),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                metadata: Set(metadata),
+                fired_at: Set(now),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+        };
+        // An alarm about a live service written before `service_id` existed.
+        let legacy_live = down(None, None).insert(db.as_ref()).await.expect("legacy");
+        // One naming a live service in its metadata, with the column cleared.
+        let named_live = down(None, Some(serde_json::json!({ "service_id": live.id })))
+            .insert(db.as_ref())
+            .await
+            .expect("named live");
+        // An older alarm of the service about to be deleted: no metadata id.
+        let older = down(
+            Some(doomed.id),
+            Some(serde_json::json!({ "service_name": "doomed-db" })),
+        )
+        .insert(db.as_ref())
+        .await
+        .expect("older");
+
+        assert_eq!(
+            fixture
+                .service
+                .record_service_in_alarms(doomed.id, AlarmType::ExternalServiceDown)
+                .await
+                .expect("record"),
+            1
+        );
+        external_services::Entity::delete_by_id(doomed.id)
+            .exec(db.as_ref())
+            .await
+            .expect("delete the service");
+
+        let closed = fixture
+            .service
+            .resolve_alarms_of_deleted_services(AlarmType::ExternalServiceDown)
+            .await
+            .expect("sweep");
+        assert_eq!(closed, vec![older.id]);
+        for kept in [legacy_live.id, named_live.id] {
+            assert_eq!(fixture.reload(kept).await.status, "firing");
+        }
+        let older = fixture.reload(older.id).await;
+        assert_eq!(older.status, "resolved");
+        assert_eq!(
+            older.metadata.as_ref().and_then(|m| m.get("service_name")),
+            Some(&serde_json::json!("doomed-db")),
+            "recording the service keeps the rest of the metadata"
+        );
+    }
+
+    /// CodeRabbit on #2287, against a real database: a down alarm is closed
+    /// once its running service has been probed healthy since it fired with
+    /// no failure counted, and only then.
+    #[tokio::test]
+    async fn only_down_alarms_outlived_by_a_healthy_probe_are_swept() {
+        use sea_orm::ActiveModelTrait;
+        let Some(fixture) =
+            test_support::alarm_db("only_down_alarms_outlived_by_a_healthy_probe_are_swept").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let fired = Utc::now() - chrono::Duration::minutes(5);
+        let service = |name: &str, failures: i32, health: &str, checked: chrono::DateTime<Utc>| {
+            external_services::ActiveModel {
+                name: Set(name.to_string()),
+                service_type: Set("postgres".to_string()),
+                status: Set("running".to_string()),
+                topology: Set("standalone".to_string()),
+                consecutive_health_failures: Set(failures),
+                health_status: Set(Some(health.to_string())),
+                last_health_check_at: Set(Some(checked)),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+        };
+        let later = Utc::now();
+        let recovered = service("recovered-db", 0, "operational", later);
+        let still_failing = service("failing-db", 3, "down", later);
+        let not_probed_since = service(
+            "quiet-db",
+            0,
+            "operational",
+            fired - chrono::Duration::minutes(1),
+        );
+        let mut alarm_ids = Vec::new();
+        for service in [recovered, still_failing, not_probed_since] {
+            let service = service.insert(db.as_ref()).await.expect("service");
+            let alarm = alarms::ActiveModel {
+                service_id: Set(Some(service.id)),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                fired_at: Set(fired),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("alarm");
+            alarm_ids.push(alarm.id);
+        }
+
+        let healthy = ["operational", "degraded"];
+        let open = fixture
+            .service
+            .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
+            .await
+            .expect("read");
+        assert_eq!(
+            open.iter().map(|alarm| alarm.id).collect::<Vec<_>>(),
+            vec![alarm_ids[0]]
+        );
+        let closed = fixture
+            .service
+            .resolve_alarms_if_service_recovered(open, AlarmType::ExternalServiceDown, &healthy)
+            .await
+            .expect("close");
+        assert_eq!(closed, vec![alarm_ids[0]]);
+        assert_eq!(fixture.reload(alarm_ids[0]).await.status, "resolved");
+        assert_eq!(fixture.reload(alarm_ids[1]).await.status, "firing");
+        assert_eq!(fixture.reload(alarm_ids[2]).await.status, "firing");
+    }
+
+    /// CodeRabbit on #2287, against a real database: an alarm read as
+    /// outlived is not closed if its service failed again before the close
+    /// (an on-demand check stored a failure in between), nor if its node
+    /// was lost again (the service is `unavailable`).
+    #[tokio::test]
+    async fn a_down_alarm_is_not_closed_once_its_service_fails_again() {
+        use sea_orm::{ActiveModelTrait, EntityTrait};
+        let Some(fixture) =
+            test_support::alarm_db("a_down_alarm_is_not_closed_once_its_service_fails_again").await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let fired = Utc::now() - chrono::Duration::minutes(5);
+        let healthy = ["operational", "degraded"];
+        for (name, relapse) in [("failing-again-db", "failed"), ("lost-again-db", "lost")] {
+            let service = external_services::ActiveModel {
+                name: Set(name.to_string()),
+                service_type: Set("postgres".to_string()),
+                status: Set("running".to_string()),
+                topology: Set("standalone".to_string()),
+                health_status: Set(Some("operational".to_string())),
+                last_health_check_at: Set(Some(Utc::now())),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("service");
+            let alarm = alarms::ActiveModel {
+                service_id: Set(Some(service.id)),
+                alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+                severity: Set("critical".to_string()),
+                status: Set("firing".to_string()),
+                title: Set("Service down".to_string()),
+                fired_at: Set(fired),
+                created_at: Set(fired),
+                updated_at: Set(fired),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("alarm");
+            let open = fixture
+                .service
+                .open_alarms_of_recovered_services(AlarmType::ExternalServiceDown, &healthy)
+                .await
+                .expect("read");
+            assert!(open.iter().any(|open| open.id == alarm.id), "{relapse}");
+
+            let mut changed: external_services::ActiveModel =
+                external_services::Entity::find_by_id(service.id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("load")
+                    .expect("service")
+                    .into();
+            if relapse == "failed" {
+                changed.consecutive_health_failures = Set(1);
+                changed.health_status = Set(Some("down".to_string()));
+            } else {
+                changed.status = Set("unavailable".to_string());
+            }
+            changed.update(db.as_ref()).await.expect("relapse");
+
+            let closed = fixture
+                .service
+                .resolve_alarms_if_service_recovered(open, AlarmType::ExternalServiceDown, &healthy)
+                .await
+                .expect("close");
+            assert!(!closed.contains(&alarm.id), "{relapse}: {closed:?}");
+            assert_eq!(fixture.reload(alarm.id).await.status, "firing", "{relapse}");
+        }
+    }
+
+    /// CodeRabbit on #2287, against a real database: a recovery a health
+    /// check observed closes the service's down alarms only while the row
+    /// still reads as the check saw it. Once failover marked it `unavailable`
+    /// (and raised that outage's alarm), the stale recovery closes nothing.
+    #[tokio::test]
+    async fn an_observed_recovery_closes_nothing_once_the_service_changed() {
+        use sea_orm::ActiveModelTrait;
+        let Some(fixture) =
+            test_support::alarm_db("an_observed_recovery_closes_nothing_once_the_service_changed")
+                .await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let now = Utc::now();
+        let service = external_services::ActiveModel {
+            name: Set("orders-db".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("unavailable".to_string()),
+            topology: Set("standalone".to_string()),
+            consecutive_health_failures: Set(6),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("service");
+        let alarm = alarms::ActiveModel {
+            service_id: Set(Some(service.id)),
+            alarm_type: Set(AlarmType::ExternalServiceDown.as_str().to_string()),
+            severity: Set("critical".to_string()),
+            status: Set("firing".to_string()),
+            title: Set("Service 'orders-db' unavailable".to_string()),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("alarm");
+
+        // The check read the service while it was still running.
+        let read_at = service.updated_at - chrono::Duration::minutes(1);
+        let stale = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: read_at,
+                },
+            )
+            .await
+            .expect("stale close");
+        assert!(stale.is_empty(), "{stale:?}");
+        assert_eq!(fixture.reload(alarm.id).await.status, "firing");
+
+        // A restore put the status and count back as the check read them;
+        // the row was still written since, so the stale recovery stays out.
+        let mut restored: external_services::ActiveModel = service.clone().into();
+        restored.status = Set("running".to_string());
+        restored.updated_at = Set(Utc::now());
+        let restored = restored.update(db.as_ref()).await.expect("restore");
+        let after_restore = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: read_at,
+                },
+            )
+            .await
+            .expect("stale close after restore");
+        assert!(after_restore.is_empty(), "{after_restore:?}");
+        assert_eq!(fixture.reload(alarm.id).await.status, "firing");
+
+        // A recovery observed on the row as it is now closes it.
+        let closed = fixture
+            .service
+            .resolve_service_alarms_observed(
+                service.id,
+                AlarmType::ExternalServiceDown,
+                ObservedService {
+                    status: "running",
+                    failures: 6,
+                    updated_at: restored.updated_at,
+                },
+            )
+            .await
+            .expect("close");
+        assert_eq!(closed, vec![alarm.id]);
     }
 
     // ── Bulk acknowledge/resolve against a real database ──────────────
@@ -3666,6 +4620,303 @@ mod tests {
         assert!(sql.contains("\"9\""), "{sql}");
         assert!(sql.contains("dns_sync_stale"), "{sql}");
         assert!(sql.contains("acknowledged"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn an_open_environment_alarm_is_found_for_that_environment_whatever_the_deployment() {
+        let count = |open: i64| {
+            [[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(open)),
+            }]]
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(count(1))
+                .append_query_results(count(0))
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        assert!(service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect("an open alarm is found"));
+        assert!(!service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect("none is open"));
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let select = &log[0].statements()[0].sql;
+        for expected in [
+            r#""project_id" = "#,
+            r#""environment_id" = "#,
+            r#""alarm_type" = "#,
+        ] {
+            assert!(select.contains(expected), "{expected} not in: {select}");
+        }
+        assert!(
+            !select.contains(r#""alarms"."deployment_id" ="#),
+            "any deployment of the environment: {select}"
+        );
+        let sql = format!("{log:?}");
+        assert!(sql.contains("address_unreachable"), "{sql}");
+        assert!(
+            sql.contains("acknowledged"),
+            "an acknowledged alarm is still open: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_environment_alarm_lookup_surfaces_a_database_error() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+            .into_connection();
+        let service = AlarmService::new(
+            Arc::new(db),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let error = service
+            .has_open_environment_alarm(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
+    }
+
+    /// Against a real database: an environment's alarms are closed only
+    /// while it is gone, an acknowledged one included. A deletion handled
+    /// after the environment was restored closes nothing and tells nobody
+    /// of a recovery. The sweep closes the alarms of every gone environment
+    /// (one whose row was deleted with its project names none), and leaves
+    /// those of a live one and of another type.
+    #[tokio::test]
+    async fn the_alarms_of_an_environment_are_closed_only_while_it_is_gone() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait};
+        use temps_entities::environments;
+        let Some(fixture) =
+            test_support::alarm_db("the_alarms_of_an_environment_are_closed_only_while_it_is_gone")
+                .await
+        else {
+            return;
+        };
+        let db = fixture.db.clone();
+        let now = Utc::now();
+        let unreachable = AlarmType::AddressUnreachable.as_str();
+        let about = |environment_id: Option<i32>| alarms::ActiveModel {
+            project_id: Set(Some(fixture.project_id)),
+            environment_id: Set(environment_id),
+            alarm_type: Set(unreachable.to_string()),
+            severity: Set("critical".to_string()),
+            status: Set("firing".to_string()),
+            title: Set("shop.example.com is not reachable".to_string()),
+            fired_at: Set(now),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let set_deleted = |deleted: bool| {
+            let db = db.clone();
+            let environment_id = fixture.environment_id;
+            async move {
+                db.execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE environments SET deleted_at = CASE WHEN $2 THEN now() END \
+                     WHERE id = $1",
+                    [environment_id.into(), deleted.into()],
+                ))
+                .await
+                .expect("delete or restore the environment");
+            }
+        };
+        let close = || {
+            fixture.service.resolve_alarms_of_environment_if_gone(
+                fixture.project_id,
+                fixture.environment_id,
+                AlarmType::AddressUnreachable,
+            )
+        };
+
+        // The fixture's environment, deleted below.
+        let firing = fixture.alarm(None, unreachable, "firing", now).await;
+        let acknowledged = fixture.alarm(None, unreachable, "acknowledged", now).await;
+        let other_type = fixture
+            .alarm(None, AlarmType::DeploymentFailed.as_str(), "firing", now)
+            .await;
+        // Another environment of the project, which stays.
+        let doomed = environments::Entity::find_by_id(fixture.environment_id)
+            .one(db.as_ref())
+            .await
+            .expect("read the environment")
+            .expect("the environment exists");
+        let live = environments::ActiveModel {
+            project_id: Set(fixture.project_id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.example.com".to_string()),
+            subdomain: Set("staging.example.com".to_string()),
+            upstreams: Set(doomed.upstreams.clone()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert the live environment");
+        let elsewhere = about(Some(live.id))
+            .insert(db.as_ref())
+            .await
+            .expect("insert the alarm of the live environment");
+
+        // A live environment: nothing is closed, by either way.
+        assert!(close().await.expect("live").is_empty());
+        assert!(fixture
+            .service
+            .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("nothing is gone")
+            .is_empty());
+        assert_eq!(fixture.reload(firing.id).await.status, "firing");
+
+        set_deleted(true).await;
+        let mut closed = close().await.expect("closed");
+        closed.sort_unstable();
+        assert_eq!(closed, vec![firing.id, acknowledged.id]);
+        for alarm in [firing.id, acknowledged.id] {
+            let alarm = fixture.reload(alarm).await;
+            assert_eq!(alarm.status, "resolved");
+            assert!(alarm.resolved_at.is_some());
+        }
+        assert_eq!(fixture.reload(other_type.id).await.status, "firing");
+        assert_eq!(fixture.jobs.resolved(), 2);
+
+        // Restored, and broken again. The deletion handled only now closes
+        // nothing: the outage is the restored environment's.
+        set_deleted(false).await;
+        let again = fixture.alarm(None, unreachable, "firing", now).await;
+        assert!(close().await.expect("restored").is_empty());
+        assert_eq!(fixture.reload(again.id).await.status, "firing");
+        assert_eq!(fixture.jobs.resolved(), 2, "nobody is told of a recovery");
+
+        // An alarm whose environment's row went with its project names no
+        // environment any more. The sweep closes it, more than a batch of
+        // them, and nothing about an environment that lives.
+        let orphans = GONE_ENVIRONMENT_BATCH as usize + 5;
+        alarms::Entity::insert_many((0..orphans).map(|_| about(None)))
+            .exec(db.as_ref())
+            .await
+            .expect("insert the alarms of deleted rows");
+        let swept = fixture
+            .service
+            .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("swept");
+        assert_eq!(swept.len(), orphans);
+        for kept in [again.id, elsewhere.id, other_type.id] {
+            assert_eq!(fixture.reload(kept).await.status, "firing");
+        }
+        assert!(fixture
+            .service
+            .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("again")
+            .is_empty());
+    }
+
+    /// The sweep never holds more than a batch of alarms: it reads the next
+    /// ones after the last ID it saw, until a read comes back short, and
+    /// each update checks again that the environment is gone.
+    #[tokio::test]
+    async fn the_alarms_of_gone_environments_are_read_a_batch_at_a_time() {
+        let batch = |ids: std::ops::RangeInclusive<i32>| {
+            ids.map(|id| sample_alarm(id, "address_unreachable", "critical", "firing"))
+                .collect::<Vec<_>>()
+        };
+        let full = GONE_ENVIRONMENT_BATCH as i32;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([batch(1..=full)])
+                // Restored since they were read: the update closes none.
+                .append_query_results([closed_ids(&[])])
+                .append_query_results([batch(full + 1..=full + 3)])
+                .append_query_results([closed_ids(&[])])
+                .into_connection(),
+        );
+        let notifications = Arc::new(TrackingNotificationService::new());
+        let service = AlarmService::new(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let closed = service
+            .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect("swept");
+        assert!(closed.is_empty(), "{closed:?}");
+        assert_eq!(notifications.send_count(), 0);
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let statements: Vec<String> = log
+            .iter()
+            .flat_map(|transaction| transaction.statements().iter().map(|s| format!("{s:?}")))
+            .collect();
+        assert_eq!(
+            statements.len(),
+            4,
+            "two reads and two updates: {statements:?}"
+        );
+        let gone = "environments.deleted_at IS NULL";
+        for read in [&statements[0], &statements[2]] {
+            assert!(read.contains("LIMIT"), "{read}");
+            assert!(read.contains("ASC LIMIT"), "in order of their IDs: {read}");
+            assert!(read.contains(gone), "{read}");
+            assert!(read.contains("acknowledged"), "{read}");
+        }
+        assert!(
+            statements[2].contains(&format!("Int(Some({full}))")),
+            "after the last ID read: {}",
+            statements[2]
+        );
+        for update in [&statements[1], &statements[3]] {
+            assert!(update.contains("UPDATE alarms"), "{update}");
+            assert!(
+                update.contains(gone),
+                "checked again by the update: {update}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_alarms_of_gone_environments_surfaces_a_database_error() {
+        let service = |db: sea_orm::DatabaseConnection| {
+            AlarmService::new(
+                Arc::new(db),
+                Arc::new(TrackingNotificationService::new()),
+                Arc::new(TrackingJobQueue::new()),
+            )
+        };
+        let failing = || {
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
+                .into_connection()
+        };
+        let error = service(failing())
+            .resolve_alarms_of_gone_environments(AlarmType::AddressUnreachable)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
+        let error = service(failing())
+            .resolve_alarms_of_environment_if_gone(1, 2, AlarmType::AddressUnreachable)
+            .await
+            .expect_err("a database error is returned");
+        assert!(error.to_string().contains("connection lost"), "{error}");
     }
 
     #[tokio::test]

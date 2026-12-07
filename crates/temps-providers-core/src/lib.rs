@@ -14,6 +14,7 @@
         reason = "tests read fixture configuration (database/service URLs) from the environment"
     )
 )]
+pub mod cluster_dns;
 pub mod data_import;
 pub mod env_overrides;
 pub mod externalsvc;

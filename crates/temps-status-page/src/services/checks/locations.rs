@@ -646,7 +646,7 @@ mod tests {
             built: Instant::now()
                 .checked_sub(age)
                 .expect("the clock is past the age"),
-            client: reqwest::Client::new(),
+            client: temps_core::http_client::client(),
             url: "https://worker.example.test/probe".to_string(),
             token: "node-token".to_string(),
             sealing: NodeSealing::NoKey,
