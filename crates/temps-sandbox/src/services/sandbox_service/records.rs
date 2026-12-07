@@ -145,22 +145,25 @@ impl SandboxService {
         }
     }
 
-    /// The operations timeline for a sandbox, newest first. Ownership is
-    /// enforced by resolving the sandbox through `find_owned`, which, unlike
-    /// `find_by_public_id`, still finds a destroyed sandbox: its last event
-    /// (`destroyed` or `destroyed_by_retention`) is how its owner learns why
-    /// it is gone.
+    /// The operations timeline for a sandbox, newest first. Access is
+    /// enforced by resolving the sandbox through `find_accessible_history`,
+    /// which, unlike `find_accessible`, still finds a destroyed sandbox: its
+    /// last event (`destroyed` or `destroyed_by_retention`) is how its owner
+    /// learns why it is gone.
     pub async fn list_events(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         limit: u64,
     ) -> Result<Vec<sandbox_events::Model>, SandboxError> {
         // Bounded — the timeline is append-only and a UI only ever shows the
         // most recent slice. Cap the page so a long-lived sandbox can't force
         // an unbounded scan.
         let limit = limit.clamp(1, 500);
-        let row = self.find_owned(public_id_value, user_id).await?;
+        let row = self
+            .find_accessible_history(public_id_value, caller, SandboxAction::Read)
+            .await?
+            .row;
         let events = sandbox_events::Entity::find()
             .filter(sandbox_events::Column::SandboxId.eq(row.id))
             .order_by_desc(sandbox_events::Column::CreatedAt)
