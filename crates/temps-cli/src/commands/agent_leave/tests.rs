@@ -1216,3 +1216,30 @@ fn a_path_that_is_gone_is_reported_absent_and_a_directory_is_removed() {
     assert_eq!(remove_path(&keys), StepOutcome::Removed);
     assert!(!keys.exists());
 }
+
+/// A `temps join` that creates the data directory and writes to it after
+/// `leave` found it missing, but before `leave` took the join lock, is not
+/// taken for a missing directory: what it wrote is cleaned up like any
+/// present data directory. With nothing written, the directory still counts
+/// as missing.
+#[test]
+fn a_join_writing_before_the_lock_is_not_taken_for_a_missing_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let created = dir.path().join("temps");
+    std::fs::create_dir(&created).expect("dir");
+    let prepared = |missing: &Path| Prepared {
+        real: created.clone(),
+        missing: Some(missing.to_path_buf()),
+    };
+
+    let quiet = lock_data_dir(prepared(&created), BARE_RETRY, |_| {}).expect("locked");
+    assert_eq!(quiet.missing.as_deref(), Some(created.as_path()));
+    drop(quiet);
+
+    let joined = lock_data_dir(prepared(&created), BARE_RETRY, |dir| {
+        std::fs::write(dir.join("agent.json"), r#"{"node_name":"w1"}"#).expect("join wrote");
+    })
+    .expect("locked");
+    assert_eq!(joined.missing, None);
+    assert_eq!(joined.real, created);
+}

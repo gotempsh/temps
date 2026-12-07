@@ -524,25 +524,33 @@ impl LeaveArgs {
                      root's), then run `{retry}` again.",
                     dir = data_dir.display()
                 ),
-                Ok(Prepared { real, missing }) => {
-                    match &missing {
+                Ok(prepared) => {
+                    if prepared.missing.is_none() && prepared.real != data_dir {
+                        println!(
+                            "{} leads to {}: cleaning that up.",
+                            data_dir.display(),
+                            prepared.real.display()
+                        );
+                    }
+                    let created = prepared.missing.is_some();
+                    let locked = lock_data_dir(prepared, &retry, |_| {})?;
+                    match &locked.missing {
                         Some(missing) => println!(
                             "Data directory {} not found ({} does not exist): nothing in it to \
                              remove. Created {} empty, for root only, to hold the join lock \
                              while `leave` runs, so no `temps join` starts meanwhile.",
                             data_dir.display(),
                             missing.display(),
-                            real.display()
+                            locked.real.display()
                         ),
-                        None if real != data_dir => println!(
-                            "{} leads to {}: cleaning that up.",
-                            data_dir.display(),
-                            real.display()
+                        None if created => println!(
+                            "A `temps join` wrote to {} before `leave` took its lock: cleaning \
+                             up what it wrote.",
+                            locked.real.display()
                         ),
                         None => {}
                     }
-                    let lock = hold_join_lock(&real, &retry)?;
-                    (real, missing.is_some(), Some(lock))
+                    (locked.real, locked.missing.is_some(), Some(locked.lock))
                 }
             }
         };
@@ -725,6 +733,55 @@ struct Prepared {
     /// The first path on the way that did not exist, when `real` had to be
     /// created to hold the join lock (there is nothing in it to remove).
     missing: Option<PathBuf>,
+}
+
+/// The data directory `leave` works on, its join lock held.
+struct LockedDataDir {
+    real: PathBuf,
+    /// Set while the directory `leave` created still holds nothing but lock
+    /// files: there is nothing in it to remove.
+    missing: Option<PathBuf>,
+    lock: std::fs::File,
+}
+
+/// Take the join lock in `prepared`'s directory, then decide under it
+/// whether there is anything to clean up there. A directory `leave` just
+/// created counts as missing only while it holds nothing but lock files: a
+/// `temps join` that wrote to it before the lock was taken (`before_lock`
+/// stands for that gap in tests) left something to remove.
+fn lock_data_dir(
+    prepared: Prepared,
+    retry: &str,
+    before_lock: impl FnOnce(&Path),
+) -> anyhow::Result<LockedDataDir> {
+    before_lock(&prepared.real);
+    let lock = hold_join_lock(&prepared.real, retry)?;
+    let missing = match prepared.missing {
+        Some(missing) if holds_only_locks(&prepared.real)? => Some(missing),
+        _ => None,
+    };
+    Ok(LockedDataDir {
+        real: prepared.real,
+        missing,
+        lock,
+    })
+}
+
+/// Whether `dir` holds nothing but the agent's and join's lock files.
+fn holds_only_locks(dir: &Path) -> anyhow::Result<bool> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| anyhow::anyhow!("could not list {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| anyhow::anyhow!("could not list {}: {error}", dir.display()))?;
+        let name = entry.file_name();
+        if name != super::process_lock::JOIN_LOCK_FILE
+            && name != super::process_lock::AGENT_LOCK_FILE
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`trusted_data_dir`], and a data directory that does not exist created
