@@ -37,6 +37,8 @@ import { registerAttachmentCommands } from './attachments.js'
 import { registerSourceControlCommands } from './source-control.js'
 import { applySavedSearch, loadSavedSearch, registerSavedSearchCommands } from './saved-searches.js'
 import { fieldFlags } from '../../lib/endpoint.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
+import { ValidationError } from '../../utils/errors.js'
 import type { ListErrorEventsData } from '../../api/types.gen.js'
 
 interface ListOptions {
@@ -506,17 +508,41 @@ interface DeleteResponse {
   deleted: number
 }
 
+/** Help for `-p, --project`, the same form the other `errors` commands take. */
+const PROJECT_HELP = 'Project slug or ID (default: the linked project)'
+
+/**
+ * Resolve `-p, --project` or `--project-id` (a slug or an ID, or the linked
+ * project when neither is given) to the numeric ID the actions read from
+ * `projectId`. Only for commands that declare both flags.
+ */
+export async function resolveProjectOptions(command: Command): Promise<void> {
+  const longs = new Set(command.options.map((option) => option.long))
+  if (!longs.has('--project') || !longs.has('--project-id')) return
+  const { project, projectId } = command.opts<{ project?: string; projectId?: string }>()
+  if (project !== undefined && projectId !== undefined && project.trim() !== projectId.trim()) {
+    throw new ValidationError('Pass -p/--project or --project-id, not both')
+  }
+  const value = (project ?? projectId)?.trim()
+  // An ID needs no lookup; a slug or the linked project does.
+  if (value === undefined || !/^\d+$/.test(value)) await setupClient()
+  const resolved = await resolveProjectFlag(value)
+  command.setOptionValue('projectId', String(resolved.id))
+}
+
 export function registerErrorsCommands(program: Command): void {
   const errors = program
     .command('errors')
     .alias('error')
     .description('Manage error tracking and error groups')
+    .hook('preAction', (_errors, action) => resolveProjectOptions(action))
 
   errors
     .command('list')
     .alias('ls')
     .description('List error groups for a project')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--status <status>', 'Filter by status (unresolved, resolved, ignored)')
     .option('--page <page>', 'Page number')
     .option('--page-size <size>', 'Page size')
@@ -535,7 +561,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('assign')
     .description('Assign an error group to a user or team, or unassign it')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Error group ID')
     .option('--user-id <id>', 'Assign to this user')
     .option('--team-id <id>', 'Assign to this team')
@@ -547,7 +574,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('show')
     .description('Show error group details')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Error group ID')
     .option('--json', 'Output in JSON format')
     .action(showErrorGroup)
@@ -556,7 +584,8 @@ export function registerErrorsCommands(program: Command): void {
     errors
       .command('update')
       .description('Update error group status')
-      .requiredOption('--project-id <id>', 'Project ID')
+      .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
       .requiredOption('--group-id <id>', 'Error group ID')
       .requiredOption('--status <status>', 'New status (unresolved, resolved, ignored)')
       .option('--assigned-to <email>', 'Assign to the user with this email ("" unassigns); see also errors assign')
@@ -565,7 +594,8 @@ export function registerErrorsCommands(program: Command): void {
   const bulk = errors
     .command('bulk')
     .description('Resolve, reopen or ignore many error groups in one request')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--action <action>', `Transition to apply (${BULK_ERROR_ACTIONS.join(', ')})`)
     .option('--group-ids <ids>', `Comma-separated group IDs (at most ${BULK_ERROR_GROUP_LIMIT})`)
     .option('--status <status>', 'Select every group in this status instead of listing IDs')
@@ -580,7 +610,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('merge')
     .description('Merge other error groups into one surviving group')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Surviving error group ID')
     .requiredOption('--source-group-ids <ids>', `Comma-separated group IDs to merge in (at most ${MAX_MERGE_SOURCES})`)
     .option('--json', 'Output in JSON format')
@@ -589,7 +620,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('unmerge')
     .description('Take an error group back out of the merge it is part of')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Merged-away error group ID')
     .option('--json', 'Output in JSON format')
     .action(unmergeErrorGroupAction)
@@ -597,7 +629,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('split')
     .description('Split fingerprints out of an error group into a new one')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Error group ID')
     .requiredOption('--fingerprints <hashes>', 'Comma-separated fingerprint hashes to move out')
     .option('--title <title>', 'Title for the new group')
@@ -607,7 +640,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('fingerprints')
     .description('List the fingerprints routing to an error group')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--group-id <id>', 'Error group ID')
     .option('--json', 'Output in JSON format')
     .action(listErrorGroupFingerprintsAction)
@@ -624,7 +658,8 @@ export function registerErrorsCommands(program: Command): void {
     errors
       .command('events')
       .description('List events in an error group')
-      .requiredOption('--project-id <id>', 'Project ID')
+      .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
       .requiredOption('--group-id <id>', 'Error group ID')
       .option('--page <page>', 'Page number')
       .option('--page-size <size>', 'Page size')
@@ -634,7 +669,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('event')
     .description('Show a specific error event, by its stored ID or the ID the SDK returned')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--group-id <id>', 'Error group ID (needed with a stored event ID)')
     .requiredOption('--event-id <id>', 'Stored event ID, or the 32-hex-digit event ID the SDK returned')
     .option('--json', 'Output in JSON format')
@@ -643,14 +679,16 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('stats')
     .description('Get error statistics for a project')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--json', 'Output in JSON format')
     .action(getErrorStatsAction)
 
   errors
     .command('timeline')
     .description('Get error time series data')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--days <days>', 'Number of days to show', '7')
     .option('--bucket <bucket>', 'Time bucket size (e.g., "1h", "15m", "1d")', '1h')
     .option('--environment-id <id>', 'Filter chart data to a specific environment ID')
@@ -660,7 +698,8 @@ export function registerErrorsCommands(program: Command): void {
   errors
     .command('dashboard')
     .description('Get error dashboard statistics')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--days <days>', 'Number of days to show', '7')
     .option('--compare', 'Compare to previous period')
     .option('--json', 'Output in JSON format')
@@ -675,7 +714,8 @@ export function registerErrorsCommands(program: Command): void {
   sourcemaps
     .command('upload')
     .description('Upload a source map file for a release')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--release <version>', 'Release version (e.g. commit SHA)')
     .requiredOption('--file <path>', 'Path to the .map file')
     .option('--file-path <urlpath>', 'URL path in stack traces (e.g. ~/assets/main.js)')
@@ -686,7 +726,8 @@ export function registerErrorsCommands(program: Command): void {
     .command('list')
     .alias('ls')
     .description('List source maps for a release')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--release <version>', 'Release version')
     .option('--json', 'Output in JSON format')
     .action(listSourceMaps)
@@ -694,21 +735,24 @@ export function registerErrorsCommands(program: Command): void {
   sourcemaps
     .command('releases')
     .description('List all releases that have source maps')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .option('--json', 'Output in JSON format')
     .action(listSourceMapReleases)
 
   sourcemaps
     .command('delete')
     .description('Delete all source maps for a release')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--release <version>', 'Release version')
     .action(deleteReleaseSourceMaps)
 
   sourcemaps
     .command('delete-one')
     .description('Delete a specific source map by ID')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--source-map-id <id>', 'Source map ID')
     .action(deleteSourceMap)
 
@@ -720,7 +764,8 @@ export function registerErrorsCommands(program: Command): void {
   sourceFiles
     .command('upload')
     .description('Upload source file(s) for a release (single --file or a --dir tree)')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption(
       '--release <version>',
       'Release version (must match the app\'s SENTRY_RELEASE, e.g. the deployed commit SHA)'
@@ -741,7 +786,8 @@ export function registerErrorsCommands(program: Command): void {
     .command('list')
     .alias('ls')
     .description('List uploaded source files for a release')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--release <version>', 'Release version')
     .option('--json', 'Output in JSON format')
     .action(listSourceFilesAction)
@@ -749,7 +795,8 @@ export function registerErrorsCommands(program: Command): void {
   sourceFiles
     .command('delete')
     .description('Delete all source files for a release')
-    .requiredOption('--project-id <id>', 'Project ID')
+    .option('-p, --project <slug-or-id>', PROJECT_HELP)
+    .option('--project-id <slug-or-id>', 'Same as --project')
     .requiredOption('--release <version>', 'Release version')
     .action(deleteSourceFilesAction)
 }

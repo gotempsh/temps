@@ -461,7 +461,7 @@ export function registerErrorsEndpoints(program: Command): void {
 
   endpoint(group, updateDsnForwarding, {
     name: "dsn-forwarding set",
-    description: "Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop",
+    description: "Also forward a DSN's events to another Sentry DSN, read from --forward-dsn-file or --forward-dsn-stdin; pass neither to stop forwarding",
     path: { project_id: 'project', dsn_id: 'int' },
     body: {
       forward_dsn: { kind: 'secret', help: "The Sentry DSN to forward to" },
