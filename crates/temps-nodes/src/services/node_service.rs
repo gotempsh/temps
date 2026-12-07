@@ -813,6 +813,9 @@ pub struct RegisterNodeRequest {
     /// `None` for first-time registration or when no proof is offered.
     /// (ADR-020 WS-1.2 / enroll-1.)
     pub prior_token_hash: Option<String>,
+    /// The enrollment token is bound to this name: an identity conflict
+    /// suggests no other name, which that token could not register.
+    pub name_bound: bool,
 }
 
 /// A node's container platform changed (or was reported for the first time).
@@ -1902,7 +1905,13 @@ impl NodeService {
                 let proven = request.prior_token_hash.as_deref().is_some_and(holds)
                     || holds(&request.token_hash);
                 if !proven {
-                    let suggested_name = self.free_node_name(&existing_node.name).await?;
+                    // A token bound to this name cannot register another, so
+                    // a suggestion would only send the join into a 403.
+                    let suggested_name = if request.name_bound {
+                        None
+                    } else {
+                        self.free_node_name(&existing_node.name).await?
+                    };
                     tracing::warn!(
                         node_id = existing_node.id,
                         node_name = %existing_node.name,
@@ -5012,6 +5021,7 @@ mod tests {
             labels: serde_json::json!({}),
             edge_public_key: None,
             prior_token_hash: None,
+            name_bound: false,
         }
     }
 
@@ -6809,6 +6819,41 @@ mod tests {
                 "{log:?}"
             );
         }
+    }
+
+    /// Lp1: a join with an enrollment token bound to the name another node
+    /// holds is told of the conflict without a suggested name, which that
+    /// token could not register; nothing is looked up for one.
+    #[tokio::test]
+    async fn a_name_bound_token_gets_no_suggested_name() {
+        let mut held = sample_node();
+        held.name = "worker-1".to_string();
+        held.token_hash = "other-node-token".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![held]]) // find by name
+                .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        request.name_bound = true;
+        let error = service.register(request).await.unwrap_err();
+        drop(service);
+
+        let NodeError::IdentityConflict {
+            ref suggested_name, ..
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(suggested_name, &None);
+        assert!(!error.to_string().contains("for example"), "{error}");
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "no free-name lookup: {log:?}");
     }
 
     fn name_row(name: &str) -> std::collections::BTreeMap<String, sea_orm::Value> {
@@ -9435,6 +9480,7 @@ mod tests {
             edge_public_key: None,
             architecture: None,
             prior_token_hash: None,
+            name_bound: false,
         };
         let joined = serde_json::json!({ "region": "eu" });
         let wanted = serde_json::json!({ "region": "eu", "temps.sh/role": "dedicated" });

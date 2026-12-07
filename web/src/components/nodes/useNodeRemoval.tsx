@@ -45,7 +45,20 @@ export function removeNodeConsequences(
       .join(', ')
     return `The node was not removed: it is the only target node of ${targets}. Removing it would leave them with no target, so they could run on any node. Change their target nodes in each environment’s settings, then remove the node.`
   }
-  if (retiring) {
+  // A forced removal of a gone host retires its cluster members whichever
+  // refusal offered it, so every forceable refusal names them.
+  const membersRetired = retiring && (
+    <>
+      {' '}
+      Removing it anyway also retires its cluster members:{' '}
+      <span className="break-words">
+        {retiring.members.map((member) => member.description).join(', ')}
+      </span>
+      ; each is dropped from its cluster’s failover monitor and its container
+      recorded as orphaned.
+    </>
+  )
+  if (retiring && !servingOnGoneNode && !unremovedContainers) {
     return (
       <>
         This node stopped sending heartbeats, so its cluster members cannot be
@@ -81,6 +94,7 @@ export function removeNodeConsequences(
         is gone for good, remove it anyway: those containers are recorded as
         orphaned, and any of these environments with no replicas on another node
         stops serving until you redeploy it.
+        {membersRetired}
       </>
     )
   }
@@ -95,10 +109,50 @@ export function removeNodeConsequences(
         . Start the agent on the node and try again, or remove them on that host
         with docker rm -f. If the host is gone for good, remove the node anyway:
         these containers are then recorded as orphaned and never touched again.
+        {membersRetired}
       </>
     )
   }
   return 'Temps removes the containers it left on the node and takes it out of the target nodes of every environment that lists it. The node must host no sandboxes and run no deployment containers; drain it first if it still does.'
+}
+
+/**
+ * What to tell the operator after a node is removed: `description` is set
+ * when something needs their attention (shown as a warning), absent for a
+ * plain success.
+ */
+export function removedNodeNotice(removal: RemoveNodeResponse | undefined): {
+  description?: string
+} {
+  const orphaned = removal?.orphaned_containers ?? []
+  const lost = removal?.lost_environments ?? []
+  const retired = removal?.retired_members ?? []
+  // Environments whose target nodes listed this node no longer do; say
+  // which, since a rejoined machine gets a new ID and is not targeted.
+  const placements = describeUpdatedPlacements(removal?.placements_updated)
+  const parts: (string | null | undefined)[] = []
+  if (lost.length > 0) {
+    parts.push(
+      `These environments were still serving from it; redeploy any with no replicas on another node: ${lost.join(', ')}.`,
+      'If the host comes back, remove its containers there with docker rm -f.'
+    )
+  } else if (orphaned.length > 0) {
+    parts.push(
+      'Some containers could not be removed and were recorded as orphaned. If the host still exists, remove them there with docker rm -f.'
+    )
+  }
+  if (retired.length > 0) {
+    // Each line comes from the server and carries the manual
+    // `pg_autoctl drop node --force` command when the monitor did not
+    // confirm the drop.
+    parts.push(
+      `Cluster members retired with it: ${retired.join('; ')}.`,
+      'Add a member on another node to each of these services to restore its redundancy.'
+    )
+  }
+  parts.push(placements)
+  const description = parts.filter(Boolean).join(' ')
+  return description ? { description } : {}
 }
 
 export interface UseNodeRemovalOptions {
@@ -207,6 +261,8 @@ export function useNodeRemoval({
         const serving = servingOnUnreachableNode(resp.error)
         if (serving && !force) {
           setServingOnGoneNode(serving)
+          // The forced removal this offers retires the members too.
+          setRetiring(goneHost ?? null)
           keepDialogOpen = true
           setOpen(true)
           return
@@ -214,6 +270,7 @@ export function useNodeRemoval({
         const unremoved = unremovedNodeContainers(resp.error)
         if (unremoved && !force) {
           setUnremovedContainers(unremoved)
+          setRetiring(goneHost ?? null)
           keepDialogOpen = true
           setOpen(true)
           return
@@ -234,33 +291,11 @@ export function useNodeRemoval({
         })
         return
       }
-      const removal = resp.data as RemoveNodeResponse | undefined
-      const orphaned = removal?.orphaned_containers ?? []
-      const lost = removal?.lost_environments ?? []
-      // Environments whose target nodes listed this node no longer do; say
-      // which, since a rejoined machine gets a new ID and is not targeted.
-      const placements = describeUpdatedPlacements(removal?.placements_updated)
-      if (lost.length > 0) {
-        toast.warning('Node removed', {
-          description: [
-            `These environments were still serving from it; redeploy any with no replicas on another node: ${lost.join(', ')}.`,
-            'If the host comes back, remove its containers there with docker rm -f.',
-            placements,
-          ]
-            .filter(Boolean)
-            .join(' '),
-        })
-      } else if (orphaned.length > 0) {
-        toast.warning('Node removed', {
-          description: [
-            'Some containers could not be removed and were recorded as orphaned. If the host still exists, remove them there with docker rm -f.',
-            placements,
-          ]
-            .filter(Boolean)
-            .join(' '),
-        })
-      } else if (placements) {
-        toast.warning('Node removed', { description: placements })
+      const notice = removedNodeNotice(
+        resp.data as RemoveNodeResponse | undefined
+      )
+      if (notice.description) {
+        toast.warning('Node removed', { description: notice.description })
       } else {
         toast.success('Node removed')
       }

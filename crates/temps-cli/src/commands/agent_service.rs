@@ -343,9 +343,12 @@ fn uninstall_units() -> anyhow::Result<bool> {
     }
     refuse_foreign_unit(unit)?;
     // Stopping a unit that is not running is not an error worth failing on.
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", SERVICE_NAME])
-        .status();
+    // Bounded: a stop that hangs past the unit's own stop timeout is left to
+    // systemd, and `temps agent leave` checks afterwards that the agent is
+    // no longer running.
+    if let Err(error) = systemctl_output(&["disable", "--now", SERVICE_NAME], UNIT_CHANGE_TIMEOUT) {
+        tracing::warn!(%error, "stopping the agent unit did not complete");
+    }
     // The standby resolver outlives agent restarts on purpose; with the
     // agent removed, it goes too. Not running is not an error; one that
     // keeps running is, before the agent unit goes, so uninstall can run
@@ -370,9 +373,10 @@ fn uninstall_units() -> anyhow::Result<bool> {
     let guard = Path::new(GUARD_UNIT_PATH);
     if guard.exists() {
         refuse_foreign_unit(guard)?;
-        let _ = Command::new("systemctl")
-            .args(["disable", GUARD_SERVICE_NAME])
-            .status();
+        if let Err(error) = systemctl_output(&["disable", GUARD_SERVICE_NAME], UNIT_CHANGE_TIMEOUT)
+        {
+            tracing::warn!(%error, "disabling the network policy boot guard did not complete");
+        }
         std::fs::remove_file(guard)?;
     }
     systemctl(&["daemon-reload"])?;
@@ -935,6 +939,10 @@ pub(super) const STAY_UP_INTERVAL: Duration = Duration::from_millis(500);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a read-only `systemctl` query may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a unit change (`enable`, `restart`, `disable --now`, `stop`,
+/// `daemon-reload`) may take: longer than a unit's stop timeout (the agent's
+/// is 30 s, systemd's default 90 s).
+pub(super) const UNIT_CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long one stay-up sample may take, so the watch ends near its window.
 pub(super) const SAMPLE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1412,7 +1420,7 @@ pub(super) fn systemctl_query(args: &[&str]) -> Result<String, String> {
 }
 
 /// Run `systemctl args`, killed after `timeout`, and return its stdout.
-fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(super) fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> {
     // By absolute path: join runs as root, maybe with the caller's PATH.
     let program = ["/usr/bin/systemctl", "/bin/systemctl"]
         .into_iter()
@@ -1441,11 +1449,23 @@ fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> 
 /// Stop the standby resolver unit, or fail while it still runs.
 fn stop_standby() -> anyhow::Result<()> {
     let unit = temps_node_agent::dns_standby::STANDBY_UNIT;
-    let stopped = Command::new("systemctl").args(["stop", unit]).output();
-    let still_active = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .status()
-        .map(|status| status.success());
+    let bounded = |args: &[&str], timeout: Duration| {
+        let mut command = Command::new("systemctl");
+        command.args(args);
+        temps_wireguard::vm::output_within(command, None, timeout)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "`systemctl {}` did not finish within {}s and was stopped",
+                    args.join(" "),
+                    timeout.as_secs()
+                ),
+            )
+        })
+    };
+    let stopped = bounded(&["stop", unit], UNIT_CHANGE_TIMEOUT);
+    let still_active = bounded(&["is-active", "--quiet", unit], QUERY_TIMEOUT)
+        .map(|output| output.status.success());
     standby_stop_outcome(unit, stopped, still_active)
 }
 
@@ -1483,14 +1503,9 @@ fn standby_stop_outcome(
 }
 
 fn systemctl(args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("systemctl")
-        .args(args)
-        .status()
-        .map_err(|error| anyhow::anyhow!("could not run systemctl: {error}"))?;
-    if !status.success() {
-        anyhow::bail!("systemctl {} failed ({status})", args.join(" "));
-    }
-    Ok(())
+    systemctl_output(args, UNIT_CHANGE_TIMEOUT)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(unix)]

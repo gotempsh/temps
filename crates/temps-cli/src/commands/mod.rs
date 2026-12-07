@@ -35,6 +35,7 @@ pub mod microsandbox;
 pub mod migrate;
 pub mod network;
 pub mod node;
+pub mod process_lock;
 pub mod proxy;
 pub mod reset_password;
 pub mod sandbox;

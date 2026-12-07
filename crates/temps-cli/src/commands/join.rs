@@ -699,22 +699,39 @@ fn saved_config_for_reenrollment<'a>(
     (saved.node_name == node_name && same_control_plane).then_some(saved)
 }
 
-/// The name a join without `--name` uses: the saved node's, when this
-/// machine is already a node of this control plane (a name the control
-/// plane chose for it, such as `web-1-2` when another node held `web-1`,
-/// stays its name), else the hostname.
+/// The name a join without `--name` uses:
+///
+/// 1. `staged`, the name the last join to this control plane registered
+///    with when its answer may have been lost (see `join_staged_token`): the
+///    control plane may hold it now, with the staged token;
+/// 2. the saved node's, when this machine is already a node of this control
+///    plane (a name the control plane chose for it, such as `web-1-2` when
+///    another node held `web-1`, stays its name);
+/// 3. the hostname.
 fn default_join_name(
+    staged: Option<String>,
     saved: Option<&temps_node_agent::AgentConfig>,
     control_plane_url: &str,
     plane: PlaneMatch,
     hostname: Option<String>,
 ) -> String {
-    saved
-        .filter(|saved| !saved.node_name.is_empty() && !saved.token.is_empty())
-        .and_then(|saved| {
-            saved_config_for_reenrollment(Some(saved), &saved.node_name, control_plane_url, plane)
+    // A staged entry is newer than `agent.json`: every saved join clears
+    // its control plane's entries.
+    staged
+        .filter(|_| plane != PlaneMatch::Different)
+        .or_else(|| {
+            saved
+                .filter(|saved| !saved.node_name.is_empty() && !saved.token.is_empty())
+                .and_then(|saved| {
+                    saved_config_for_reenrollment(
+                        Some(saved),
+                        &saved.node_name,
+                        control_plane_url,
+                        plane,
+                    )
+                })
+                .map(|saved| saved.node_name.clone())
         })
-        .map(|saved| saved.node_name.clone())
         .or(hostname)
         .unwrap_or_else(|| "worker".to_string())
 }
@@ -1085,6 +1102,24 @@ impl JoinCommand {
         super::agent_labels::check_join_target(
             &crate::commands::agent::agent_data_dir().join("agent.json"),
         )?;
+        // F-node-9: one join per data directory at a time, from choosing the
+        // staged token until the config is saved (`join_staged_token`).
+        let lock_path =
+            crate::commands::agent::agent_data_dir().join(super::process_lock::JOIN_LOCK_FILE);
+        let _join_lock = super::process_lock::hold(&lock_path)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "could not take the join lock {}: {error}",
+                    lock_path.display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "another `temps join` for this data directory is running (it holds {}); \
+                     wait for it to finish and run this join again",
+                    lock_path.display()
+                )
+            })?;
 
         // F-node-9: a name the operator chose is kept as given; a hostname we
         // picked may be replaced by a free one when a dead node holds it.
@@ -1095,6 +1130,10 @@ impl JoinCommand {
         self.preflight().await?;
         let node_name = given_name.unwrap_or_else(|| {
             default_join_name(
+                super::join_staged_token::latest_staged_name(
+                    &crate::commands::agent::agent_data_dir(),
+                    self.target(),
+                ),
                 load_saved_agent_config().as_ref(),
                 self.target(),
                 self.plane_match,
@@ -1339,7 +1378,8 @@ impl JoinCommand {
         // this join cannot write the old enrollment back over the new one.
         super::agent_labels::replace_agent_config(&config_path, &json)?;
         // F-node-9: agent.json holds the registered token now.
-        if let Err(error) = super::join_staged_token::clear_staged_token(&temps_dir) {
+        if let Err(error) = super::join_staged_token::clear_staged_token(&temps_dir, self.target())
+        {
             eprintln!(
                 "Warning: could not remove {}: {error}. Remove it by hand.",
                 temps_dir
@@ -3232,12 +3272,19 @@ mod tests {
 
         for plane in [PlaneMatch::Same, PlaneMatch::Unknown] {
             assert_eq!(
-                default_join_name(Some(&saved), "https://control.example.com", plane, host()),
+                default_join_name(
+                    None,
+                    Some(&saved),
+                    "https://control.example.com",
+                    plane,
+                    host()
+                ),
                 "web-1-2"
             );
         }
         assert_eq!(
             default_join_name(
+                None,
                 Some(&saved),
                 "https://control.example.com",
                 PlaneMatch::Different,
@@ -3247,6 +3294,7 @@ mod tests {
         );
         assert_eq!(
             default_join_name(
+                None,
                 Some(&saved),
                 "https://other.example.com",
                 PlaneMatch::Unknown,
@@ -3257,8 +3305,31 @@ mod tests {
         assert_eq!(
             default_join_name(
                 None,
+                None,
                 "https://control.example.com",
                 PlaneMatch::Same,
+                host()
+            ),
+            "web-1"
+        );
+        // The name the last join staged, its answer lost, comes first: the
+        // control plane may already hold it (a suggested `web-1-2`).
+        assert_eq!(
+            default_join_name(
+                Some("web-1-3".to_string()),
+                Some(&saved),
+                "https://control.example.com",
+                PlaneMatch::Same,
+                host()
+            ),
+            "web-1-3"
+        );
+        assert_eq!(
+            default_join_name(
+                Some("web-1-3".to_string()),
+                None,
+                "https://control.example.com",
+                PlaneMatch::Different,
                 host()
             ),
             "web-1"
@@ -3266,6 +3337,7 @@ mod tests {
         saved.token.clear();
         assert_eq!(
             default_join_name(
+                None,
                 Some(&saved),
                 "https://control.example.com",
                 PlaneMatch::Same,

@@ -11,7 +11,6 @@
 //! offers to at a terminal, or says exactly which command to run.
 
 use std::path::Path;
-use std::process::Command;
 
 /// The units Temps installs that run its binary.
 const CANDIDATE_UNITS: [&str; 2] = ["temps.service", "temps-agent.service"];
@@ -96,12 +95,15 @@ pub(super) fn units_running(binary: &Path) -> Vec<String> {
     CANDIDATE_UNITS
         .iter()
         .filter(|unit| {
-            Command::new("systemctl")
-                .args(["show", "-p", "ActiveState", "-p", "ExecStart", unit])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .is_some_and(|output| runs_binary(&String::from_utf8_lossy(&output.stdout), binary))
+            crate::commands::agent_service::systemctl_query(&[
+                "show",
+                "-p",
+                "ActiveState",
+                "-p",
+                "ExecStart",
+                unit,
+            ])
+            .is_ok_and(|shown| runs_binary(&shown, binary))
         })
         .map(|unit| unit.to_string())
         .collect()
@@ -157,18 +159,17 @@ pub(super) fn apply(
     }
 }
 
-/// `systemctl restart` the units.
+/// `systemctl restart` the units, bounded by
+/// [`crate::commands::agent_service::UNIT_CHANGE_TIMEOUT`]: a restart still
+/// running then is stopped and reported.
 pub(super) fn systemctl_restart(units: &[String]) -> Result<(), String> {
-    let status = Command::new("systemctl")
-        .arg("restart")
-        .args(units)
-        .status()
-        .map_err(|error| format!("could not run systemctl: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("systemctl exited with {status}"))
-    }
+    let mut args = vec!["restart"];
+    args.extend(units.iter().map(String::as_str));
+    crate::commands::agent_service::systemctl_output(
+        &args,
+        crate::commands::agent_service::UNIT_CHANGE_TIMEOUT,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]

@@ -223,6 +223,29 @@ impl AgentCommand {
                 path.display()
             );
         }
+        // F-node-7: held for as long as this agent runs, so `temps agent
+        // leave` sees a running agent whatever the binary is called.
+        let lock_path = agent_data_dir().join(super::process_lock::AGENT_LOCK_FILE);
+        let _agent_lock = match super::process_lock::hold(&lock_path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                tracing::warn!(
+                    lock = %lock_path.display(),
+                    "another temps agent holds this data directory's lock; two agents with one \
+                     data directory share one node identity"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    lock = %lock_path.display(),
+                    error = %error,
+                    "could not take the agent lock; `temps agent leave` falls back to the \
+                     process list to see this agent"
+                );
+                None
+            }
+        };
         let available_parallelism = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);

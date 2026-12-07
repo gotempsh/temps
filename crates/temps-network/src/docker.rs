@@ -23,8 +23,17 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use tracing::{debug, info, warn};
 
-const NETWORK_OWNER_LABEL: &str = "sh.temps.network";
-const NETWORK_OWNER_VALUE: &str = "multi-node-overlay";
+/// The label Temps puts on the overlay Docker network it creates, and its
+/// value: a network is Temps' own only with exactly this pair.
+pub const NETWORK_OWNER_LABEL: &str = "sh.temps.network";
+pub const NETWORK_OWNER_VALUE: &str = "multi-node-overlay";
+
+/// Whether `value`, the overlay network's [`NETWORK_OWNER_LABEL`], says Temps
+/// created it. The one ownership rule for reusing the network and for
+/// removing it (`temps agent leave`).
+pub fn owns_overlay_label(value: &str) -> bool {
+    value == NETWORK_OWNER_VALUE
+}
 
 /// Refuse a setup before any kernel state is changed when Docker already owns
 /// an overlapping address range. Docker rejects these late with a generic
@@ -170,7 +179,7 @@ pub async fn validate_owned_network(docker: &Docker, config: &NetworkConfig) -> 
         .labels
         .as_ref()
         .and_then(|labels| labels.get(NETWORK_OWNER_LABEL))
-        .is_some_and(|value| value == NETWORK_OWNER_VALUE);
+        .is_some_and(|value| owns_overlay_label(value));
     let bridge_matches = inspect
         .options
         .as_ref()

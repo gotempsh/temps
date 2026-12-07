@@ -2034,6 +2034,10 @@ async fn register_node_inner(
         // Hash the proof-of-possession token (if any) so the service can
         // constant-time compare it against the stored hash. (ADR-020 WS-1.2.)
         prior_token_hash: request.prior_token.as_deref().map(sha256_hex),
+        name_bound: authorized
+            .token
+            .as_ref()
+            .is_some_and(|token| token.bound_node_name.is_some()),
     };
 
     // The service refuses a node claiming the control plane's own identity
