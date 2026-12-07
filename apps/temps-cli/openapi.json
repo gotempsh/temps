@@ -24071,7 +24071,7 @@
             ]
           },
           "status": {
-            "description": "`pending`, `running`, `completed`, `failed`, or `deleting` while its\nstored dump is being deleted.",
+            "description": "`pending`, `running`, `completed`, `failed`, or `deleting` while its\nstored dump is being deleted. A `deleting` dump is never restored or\ndownloaded. If its delete was interrupted, deleting it again (409 while\nthe first delete may still be running, for up to an hour) or retention\nfinishes it once that hour has passed.",
             "type": "string"
           },
           "trigger": {

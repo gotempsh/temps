@@ -12786,6 +12786,19 @@ async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<(
         0,
         "a schedule authorizes no other project by default"
     );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_get_indexdef('database_backups_deleting_idx'::regclass) AS def".to_string(),
+        ))
+        .await?
+        .expect("the abandoned-delete index exists");
+    let definition = row.try_get::<String>("", "def")?;
+    assert!(
+        definition.contains("(deletion_claimed_at)")
+            && definition.contains("WHERE ((status)::text = 'deleting'::text)"),
+        "retention finds abandoned deletes through a partial index: {definition}"
+    );
 
     db.execute_unprepared("DELETE FROM database_backup_schedules WHERE id = 9701")
         .await?;

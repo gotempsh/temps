@@ -716,6 +716,29 @@ impl BackupService {
             )));
         }
 
+        // A per-database dump records its key, not its bucket: moving the
+        // source to another bucket would send its download, restore and
+        // delete to a bucket that does not hold it, and a delete there
+        // "succeeds" while the dump stays behind untracked.
+        if request
+            .bucket_name
+            .as_deref()
+            .is_some_and(|bucket| bucket != current.bucket_name)
+        {
+            let database_backup_count = temps_entities::database_backups::Entity::find()
+                .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
+                .count(self.db.as_ref())
+                .await?;
+            if database_backup_count > 0 {
+                return Err(BackupError::Validation(format!(
+                    "Cannot move S3 source '{}' to another bucket: it holds {} per-database \
+                     backup(s) in bucket '{}'; delete them from their projects first, or add \
+                     the new bucket as a new source",
+                    current.name, database_backup_count, current.bucket_name
+                )));
+            }
+        }
+
         // Responses mask stored credentials as `***`, and an edit form sends
         // that value back for a field the operator did not retype. It means
         // "unchanged": storing it would replace a working credential.

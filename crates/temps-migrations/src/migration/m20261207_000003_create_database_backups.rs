@@ -102,6 +102,12 @@ impl MigrationTrait for Migration {
                 ON database_backups (expires_at) WHERE expires_at IS NOT NULL",
         )
         .await?;
+        // Abandoned deletes, found by retention without reading the history.
+        db.execute_unprepared(
+            "CREATE INDEX IF NOT EXISTS database_backups_deleting_idx
+                ON database_backups (deletion_claimed_at) WHERE status = 'deleting'",
+        )
+        .await?;
         db.execute_unprepared(
             "CREATE UNIQUE INDEX IF NOT EXISTS database_backups_one_active_uidx
                 ON database_backups (service_id, database_name)

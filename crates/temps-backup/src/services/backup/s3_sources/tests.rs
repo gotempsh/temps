@@ -123,7 +123,7 @@ async fn delete_s3_source_refuses_a_source_holding_per_database_backups() {
             .append_query_results(vec![vec![count_row(3)]])
             .into_connection(),
     );
-    let service = build_service_for_mock(db.clone()).expect("mock service should construct");
+    let service = make_scope_test_service(db.clone());
 
     let error = service
         .delete_s3_source(18)
@@ -143,6 +143,74 @@ async fn delete_s3_source_refuses_a_source_holding_per_database_backups() {
             .flat_map(|transaction| transaction.statements())
             .any(|statement| statement.sql.starts_with("DELETE")),
         "validation must stop before DELETE"
+    );
+}
+
+#[tokio::test]
+async fn update_s3_source_refuses_to_move_per_database_dumps_to_another_bucket() {
+    let source = s3_sources::Model {
+        id: 19,
+        backing_service_id: None,
+        name: "database-dumps".to_string(),
+        bucket_name: "dumps".to_string(),
+        bucket_path: String::new(),
+        access_key_id: "key".to_string(),
+        secret_key: "secret".to_string(),
+        session_token: None,
+        credentials_expire_at: None,
+        region: "us-east-1".to_string(),
+        endpoint: None,
+        force_path_style: Some(true),
+        is_default: false,
+        managed_by_cloud: false,
+        lifecycle_reconcile_failed_at: None,
+        lifecycle_reconcile_generation: 0,
+        worker_credentials: "scoped".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let mut row = std::collections::BTreeMap::new();
+    row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(2)));
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source]])
+            .append_query_results(vec![vec![row]])
+            .into_connection(),
+    );
+    let service = make_scope_test_service(db.clone());
+
+    let error = service
+        .update_s3_source(
+            19,
+            crate::handlers::backup_handler::UpdateS3SourceRequest {
+                name: None,
+                bucket_name: Some("other-dumps".to_string()),
+                bucket_path: None,
+                access_key_id: None,
+                secret_key: None,
+                region: None,
+                endpoint: None,
+                use_tls: None,
+                force_path_style: None,
+                worker_credentials: None,
+            },
+        )
+        .await
+        .expect_err("the source holds per-database dumps");
+
+    assert!(matches!(
+        error,
+        BackupError::Validation(message)
+            if message.contains("2 per-database backup(s)") && message.contains("'dumps'")
+    ));
+    drop(service);
+    let db = Arc::try_unwrap(db).expect("service must release the mock database");
+    assert!(
+        !db.into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE")),
+        "nothing is saved"
     );
 }
 

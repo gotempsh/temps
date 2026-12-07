@@ -139,7 +139,10 @@ pub struct DatabaseBackupResponse {
     /// (gzipped SQL).
     pub format: String,
     /// `pending`, `running`, `completed`, `failed`, or `deleting` while its
-    /// stored dump is being deleted.
+    /// stored dump is being deleted. A `deleting` dump is never restored or
+    /// downloaded. If its delete was interrupted, deleting it again (409 while
+    /// the first delete may still be running, for up to an hour) or retention
+    /// finishes it once that hour has passed.
     pub status: String,
     /// `manual` or `scheduled`.
     pub trigger: String,

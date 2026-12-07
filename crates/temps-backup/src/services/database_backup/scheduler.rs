@@ -202,12 +202,7 @@ impl DatabaseBackupService {
                 &schedule.authorized_project_ids,
             );
             if !unauthorized.is_empty() {
-                let reason = format!(
-                    "Not backed up: database '{}' is now also used by projects {unauthorized:?}, \
-                     which this schedule was not authorized for. Delete and re-create the \
-                     schedule as someone allowed to back it up in those projects.",
-                    target.database
-                );
+                let reason = unauthorized_reason(&target.database, &unauthorized);
                 warn!(
                     schedule_id = schedule.id,
                     project_id = schedule.project_id,
@@ -304,35 +299,33 @@ impl DatabaseBackupService {
     /// tick.
     async fn delete_expired(&self) -> Result<usize> {
         let now = Utc::now();
-        // Finished dumps past their expiry, and dumps whose deletion was
-        // abandoned (its claim outlived the lease), whether or not they expire.
-        let expired = database_backups::Entity::find()
-            .filter(
-                Condition::any()
-                    .add(
-                        Condition::all()
-                            .add(database_backups::Column::ExpiresAt.lte(now))
-                            .add(
-                                database_backups::Column::Status
-                                    .is_in([STATUS_COMPLETED, STATUS_FAILED]),
-                            ),
-                    )
-                    .add(
-                        Condition::all()
-                            .add(database_backups::Column::Status.eq(STATUS_DELETING))
-                            .add(
-                                Condition::any()
-                                    .add(database_backups::Column::DeletionClaimedAt.is_null())
-                                    .add(database_backups::Column::DeletionClaimedAt.lt(
-                                        now - chrono::Duration::minutes(DELETION_LEASE_MINUTES)
-                                    )),
-                            ),
-                    ),
-            )
+        // Two bounded queries, each served by a partial index, so a tick
+        // reads what is due rather than the backup history: finished dumps
+        // past their expiry (`database_backups_expiry_idx`), and dumps whose
+        // deletion was abandoned, its claim having outlived the lease,
+        // whether or not they expire (`database_backups_deleting_idx`).
+        let mut expired = database_backups::Entity::find()
+            .filter(database_backups::Column::ExpiresAt.lte(now))
+            .filter(database_backups::Column::Status.is_in([STATUS_COMPLETED, STATUS_FAILED]))
             .order_by_asc(database_backups::Column::ExpiresAt)
             .limit(TICK_BATCH)
             .all(self.db.as_ref())
             .await?;
+        let abandoned = database_backups::Entity::find()
+            .filter(database_backups::Column::Status.eq(STATUS_DELETING))
+            .filter(
+                Condition::any()
+                    .add(database_backups::Column::DeletionClaimedAt.is_null())
+                    .add(
+                        database_backups::Column::DeletionClaimedAt
+                            .lt(now - chrono::Duration::minutes(DELETION_LEASE_MINUTES)),
+                    ),
+            )
+            .order_by_asc(database_backups::Column::DeletionClaimedAt)
+            .limit(TICK_BATCH)
+            .all(self.db.as_ref())
+            .await?;
+        expired.extend(abandoned);
         let mut deleted = 0;
         for backup in expired {
             match self.delete_backup_row(&backup).await {
@@ -381,6 +374,16 @@ impl DatabaseBackupService {
 
 /// The projects now sharing the database that the schedule was not
 /// authorized for when it was made.
+/// Why a scheduled dump of `database` was refused: `unauthorized` started
+/// sharing it after its schedule was made.
+pub(crate) fn unauthorized_reason(database: &str, unauthorized: &[i32]) -> String {
+    format!(
+        "Not backed up: database '{database}' is now also used by projects {unauthorized:?}, \
+         which this schedule was not authorized for. Delete and re-create the schedule as \
+         someone allowed to back it up in those projects."
+    )
+}
+
 pub(crate) fn unauthorized_sharers(sharing: &[i32], authorized: &[i32]) -> Vec<i32> {
     sharing
         .iter()

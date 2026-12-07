@@ -459,6 +459,42 @@ fn credentials_come_from_the_service_configuration() {
     ));
 }
 
+/// A project's custom link may name the database the server was created
+/// with; it is still the server's, so an overwrite restore refuses it.
+#[test]
+fn a_restore_never_replaces_the_servers_own_database() {
+    let postgres = service(10, "shared-pg", "postgres");
+    let access = server_access_from_config(
+        &postgres,
+        DatabaseEngine::Postgres,
+        r#"{"username":"admin","password":"pw","database":"appdb"}"#,
+    )
+    .expect("access");
+    assert_eq!(access.configured_database.as_deref(), Some("appdb"));
+    for owned in ["appdb", "postgres", "template1"] {
+        let refused = refuse_server_owned(&access, owned).expect_err(owned);
+        assert!(matches!(
+            refused,
+            DatabaseBackupError::Validation {
+                field: "target_database",
+                ..
+            }
+        ));
+    }
+    refuse_server_owned(&access, "shop").expect("a project's own database");
+
+    let legacy = server_access_from_config(
+        &postgres,
+        DatabaseEngine::Postgres,
+        r#"{"username":"admin","password":"pw","db_name":"legacy_app"}"#,
+    )
+    .expect("access");
+    assert!(legacy.is_server_owned("legacy_app"));
+    let unnamed =
+        server_access_from_config(&postgres, DatabaseEngine::Postgres, "{}").expect("access");
+    assert!(!unnamed.is_server_owned("shop"));
+}
+
 // ── Schedules ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -567,24 +603,43 @@ fn a_schedule_runs_only_while_every_sharer_was_authorized() {
 
 #[tokio::test(start_paused = true)]
 async fn a_finished_runs_outcome_is_written_even_after_a_failed_write() {
-    let done = backup_row(STATUS_COMPLETED);
+    let still_running = || {
+        sea_orm::Condition::all()
+            .add(database_backups::Column::Id.eq(5))
+            .add(database_backups::Column::Status.eq(STATUS_RUNNING))
+    };
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
-        .append_query_results([vec![done.clone()]])
+        .append_exec_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
         .into_connection();
     let mut finished = backup_row(STATUS_RUNNING).into_active_model();
     finished.status = Set(STATUS_COMPLETED.to_string());
-    persist_with_retry(&db, finished)
-        .await
-        .expect("the second attempt records it");
+    assert_eq!(
+        persist_with_retry(&db, finished.clone(), still_running())
+            .await
+            .expect("the second attempt records it"),
+        1
+    );
+    let written = db.into_transaction_log();
+    assert!(
+        written
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .all(|statement| statement.sql.contains(r#""status" = $"#)
+                && statement.sql.starts_with("UPDATE")),
+        "only a row still running is written: {written:?}"
+    );
 
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_errors(
+        .append_exec_errors(
             (0..OUTCOME_WRITE_ATTEMPTS).map(|_| sea_orm::DbErr::Custom("down".to_string())),
         )
         .into_connection();
     assert!(
-        persist_with_retry(&db, done.into_active_model())
+        persist_with_retry(&db, finished, still_running())
             .await
             .is_err(),
         "gives up after a bounded number of attempts"
@@ -980,6 +1035,7 @@ mod real_servers {
             user: "admin".to_string(),
             password: "admin-password".to_string(),
             over_tcp: false,
+            configured_database: None,
         };
         back_up_one_database_of_two(&docker, access, &client).await;
     }
@@ -1002,6 +1058,7 @@ mod real_servers {
             user: "root".to_string(),
             password: "root-password".to_string(),
             over_tcp: false,
+            configured_database: None,
         };
         back_up_one_database_of_two(&docker, access, &client).await;
     }
@@ -1018,10 +1075,14 @@ mod with_database {
     async fn shared_server() -> Option<(temps_test_utils::TestDatabase, DatabaseBackupService)> {
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
-                println!("Docker/TestDatabase unavailable, skipping: {error}");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("No container runtime, skipping: {error}");
                 return None;
             }
+            // A migration or schema failure must fail the test, not skip it.
+            Err(error) => panic!("could not set up the test database: {error}"),
         };
         let db = test_db.connection_arc();
         db.execute_unprepared(
@@ -1327,6 +1388,97 @@ mod with_database {
     }
 
     #[tokio::test]
+    async fn a_late_outcome_write_leaves_a_dump_claimed_for_deletion_alone() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        let claim = Utc::now().trunc_subsecs(6);
+        mark_deleting(&service, &backup, claim).await;
+        let mut finished = backup.clone().into_active_model();
+        finished.status = Set(STATUS_COMPLETED.to_string());
+
+        let written = persist_with_retry(
+            service.db.as_ref(),
+            finished,
+            sea_orm::Condition::all()
+                .add(database_backups::Column::Id.eq(backup.id))
+                .add(database_backups::Column::Status.eq(STATUS_RUNNING)),
+        )
+        .await
+        .expect("write");
+
+        assert_eq!(written, 0);
+        let row = reload(&service, &backup).await;
+        assert_eq!(row.status, STATUS_DELETING, "the delete's claim stands");
+        assert_eq!(row.deletion_claimed_at, Some(claim));
+    }
+
+    /// A scheduled dump queued while `shop` was project 1's alone, that
+    /// starts after project 2 linked it.
+    async fn queued_scheduled_dump(
+        service: &DatabaseBackupService,
+        authorized_project_ids: Vec<i32>,
+    ) -> database_backups::Model {
+        let schedule = insert_schedule(service, authorized_project_ids).await;
+        database_backups::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            database_name: Set("shop".to_string()),
+            engine: Set("postgres".to_string()),
+            format: Set("pg_custom".to_string()),
+            status: Set(STATUS_PENDING.to_string()),
+            trigger: Set(TRIGGER_SCHEDULED.to_string()),
+            schedule_id: Set(Some(schedule.id)),
+            s3_source_id: Set(Some(3)),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("queue a scheduled dump")
+    }
+
+    #[tokio::test]
+    async fn a_queued_scheduled_dump_is_refused_once_the_database_is_newly_shared() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let queued = queued_scheduled_dump(&service, Vec::new()).await;
+
+        service.run_backup(queued.id).await;
+
+        let row = reload(&service, &queued).await;
+        assert_eq!(row.status, STATUS_FAILED);
+        let message = row.error_message.unwrap_or_default();
+        assert!(
+            message.contains("now also used by projects [2]"),
+            "refused before dumping, naming the new sharer: {message}"
+        );
+        assert!(row.started_at.is_none(), "the dump never started");
+    }
+
+    #[tokio::test]
+    async fn a_queued_scheduled_dump_authorized_for_every_sharer_starts() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let queued = queued_scheduled_dump(&service, vec![2]).await;
+
+        service.run_backup(queued.id).await;
+
+        let row = reload(&service, &queued).await;
+        assert!(
+            row.started_at.is_some(),
+            "it got past the check (and then failed only for want of Docker here)"
+        );
+        assert!(!row
+            .error_message
+            .unwrap_or_default()
+            .contains("now also used by projects"));
+    }
+
+    #[tokio::test]
     async fn a_dump_another_caller_is_deleting_is_refused() {
         let Some((_db, service)) = shared_server().await else {
             return;
@@ -1411,13 +1563,12 @@ mod with_database {
         let Some((test_db, service)) = shared_server().await else {
             return;
         };
-        let rustfs = match rustfs_container_request().start().await {
-            Ok(container) => container,
-            Err(error) => {
-                println!("RustFS unavailable, skipping: {error}");
-                return;
-            }
-        };
+        // The database already started, so a runtime is there: a RustFS that
+        // does not start (a bad image, say) is a failure, not a skip.
+        let rustfs = rustfs_container_request()
+            .start()
+            .await
+            .expect("start RustFS");
         let port = rustfs
             .get_host_port_ipv4(RUSTFS_S3_PORT)
             .await
@@ -1714,18 +1865,31 @@ mod with_database {
         )
         .await;
         break_restore_updates(&service).await;
+        let service = Arc::new(service);
         let cancel = CancellationToken::new();
+        let recovering = {
+            let service = service.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                service
+                    .recover_interrupted_every(
+                        started,
+                        &cancel,
+                        std::time::Duration::from_secs(3600),
+                    )
+                    .await
+            })
+        };
+        // Long enough for the first attempt to fail and the hour's wait to
+        // begin.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!recovering.is_finished(), "waiting to retry");
+
         cancel.cancel();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            service.recover_interrupted_every(
-                started,
-                &cancel,
-                std::time::Duration::from_secs(3600),
-            ),
-        )
-        .await
-        .expect("returns on shutdown instead of waiting an hour");
+        tokio::time::timeout(std::time::Duration::from_secs(10), recovering)
+            .await
+            .expect("returns on shutdown instead of finishing the hour's wait")
+            .expect("recovery task");
     }
 
     #[tokio::test]

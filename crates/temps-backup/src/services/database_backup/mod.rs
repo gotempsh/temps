@@ -37,7 +37,7 @@ use chrono::{DateTime, SubsecRound, Utc};
 use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_entities::{
@@ -355,6 +355,36 @@ impl DatabaseBackupService {
                 return;
             }
         };
+        let refusal = match self.scheduled_refusal(&row).await {
+            Ok(refusal) => refusal,
+            Err(failure) => Some(format!(
+                "Not backed up: could not check which projects now share the database: {failure}"
+            )),
+        };
+        if let Some(reason) = refusal {
+            warn!(
+                backup_id,
+                schedule_id = row.schedule_id,
+                database = %row.database_name,
+                reason = %reason,
+                "refusing a queued scheduled database backup"
+            );
+            if let Err(error) = database_backups::Entity::update_many()
+                .col_expr(database_backups::Column::Status, Expr::value(STATUS_FAILED))
+                .col_expr(database_backups::Column::ErrorMessage, Expr::value(reason))
+                .col_expr(
+                    database_backups::Column::FinishedAt,
+                    Expr::value(Utc::now()),
+                )
+                .filter(database_backups::Column::Id.eq(backup_id))
+                .filter(database_backups::Column::Status.eq(STATUS_PENDING))
+                .exec(self.db.as_ref())
+                .await
+            {
+                error!(backup_id, error = %error, "could not record a refused database backup");
+            }
+            return;
+        }
         let mut running = row.clone().into_active_model();
         running.status = Set(STATUS_RUNNING.to_string());
         running.started_at = Set(Some(Utc::now()));
@@ -391,9 +421,47 @@ impl DatabaseBackupService {
                 );
             }
         }
-        if let Err(error) = persist_with_retry(self.db.as_ref(), finished).await {
-            error!(backup_id, error = %error, "could not record the database backup's outcome");
+        let still_running = Condition::all()
+            .add(database_backups::Column::Id.eq(backup_id))
+            .add(database_backups::Column::Status.eq(STATUS_RUNNING));
+        match persist_with_retry(self.db.as_ref(), finished, still_running).await {
+            Ok(0) => warn!(
+                backup_id,
+                "a database backup's row moved on before its outcome was written; left as it is"
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                error!(backup_id, error = %error, "could not record the database backup's outcome");
+            }
         }
+    }
+
+    /// Why a queued scheduled dump may not start now that it has a slot, if
+    /// so. It may have waited behind other dumps while another project
+    /// linked the database, so the sharing its schedule was authorized for
+    /// is checked again here, as the tick did before queueing it.
+    async fn scheduled_refusal(&self, row: &database_backups::Model) -> Result<Option<String>> {
+        if row.trigger != TRIGGER_SCHEDULED {
+            return Ok(None);
+        }
+        let schedule = match row.schedule_id {
+            Some(schedule_id) => {
+                database_backup_schedules::Entity::find_by_id(schedule_id)
+                    .one(self.db.as_ref())
+                    .await?
+            }
+            None => None,
+        };
+        let Some(schedule) = schedule else {
+            return Ok(Some(
+                "Not backed up: its schedule was deleted before the backup started".to_string(),
+            ));
+        };
+        let sharing = self.projects_sharing_backup(row).await?;
+        let unauthorized =
+            scheduler::unauthorized_sharers(&sharing, &schedule.authorized_project_ids);
+        Ok((!unauthorized.is_empty())
+            .then(|| scheduler::unauthorized_reason(&row.database_name, &unauthorized)))
     }
 
     async fn execute_backup(&self, row: &database_backups::Model) -> Result<(String, u64)> {
@@ -779,6 +847,7 @@ impl DatabaseBackupService {
             });
         }
         if exists {
+            refuse_server_owned(&access, &target)?;
             self.require_own_unshared(project_id, service.id, &target)
                 .await?;
         }
@@ -885,8 +954,18 @@ impl DatabaseBackupService {
                 );
             }
         }
-        if let Err(error) = persist_with_retry(self.db.as_ref(), finished).await {
-            error!(restore_id, error = %error, "could not record the database restore's outcome");
+        let still_running = Condition::all()
+            .add(database_restores::Column::Id.eq(restore_id))
+            .add(database_restores::Column::Status.eq(STATUS_RUNNING));
+        match persist_with_retry(self.db.as_ref(), finished, still_running).await {
+            Ok(0) => warn!(
+                restore_id,
+                "a database restore's row moved on before its outcome was written; left as it is"
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                error!(restore_id, error = %error, "could not record the database restore's outcome");
+            }
         }
     }
 
@@ -916,6 +995,9 @@ impl DatabaseBackupService {
         let (source, client) = self.storage(s3_source_id, "read the dump").await?;
         let docker = self.docker("restore a database")?;
         let access = self.server_access(&service, engine, &docker).await?;
+        if row.overwrite {
+            refuse_server_owned(&access, &row.target_database)?;
+        }
         restore_into(
             &access,
             &docker,
@@ -1227,6 +1309,12 @@ pub(crate) async fn restore_into(
 ) -> Result<()> {
     // Open the dump first: if it cannot be read, the target is untouched.
     let body = engine::open_dump(client, bucket, key).await?;
+    // On PostgreSQL, replacing a database also cuts off anything still
+    // connected to it, such as the client of a restore a restart interrupted
+    // after it had sent the whole dump: `DROP DATABASE … WITH (FORCE)`
+    // terminates those connections. MariaDB's `DROP DATABASE` only waits for
+    // statements in flight and does not end their sessions. Without
+    // `replace`, an existing target is refused before this point.
     if replace {
         access.drop_database(docker, target).await?;
     }
@@ -1244,6 +1332,21 @@ pub(crate) async fn restore_into(
             );
         }
         return Err(failure.into());
+    }
+    Ok(())
+}
+
+/// Refuse to replace one of the server's own databases, which a project's
+/// custom link may name but never owns.
+fn refuse_server_owned(access: &ServerAccess, target: &str) -> Result<()> {
+    if access.is_server_owned(target) {
+        return Err(DatabaseBackupError::Validation {
+            field: "target_database",
+            message: format!(
+                "'{target}' is the server's own database (the one it was created with, or a \
+                 system database), so a restore may not replace it; restore into a new database"
+            ),
+        });
     }
     Ok(())
 }
@@ -1286,6 +1389,7 @@ pub(crate) fn server_access_from_config(
         user,
         password,
         over_tcp: false,
+        configured_database: text("database").or_else(|| text("db_name")),
     })
 }
 
@@ -1370,18 +1474,28 @@ const OUTCOME_WRITE_ATTEMPTS: u32 = 5;
 /// Write a finished run's row, retrying a failed write with backoff: the
 /// dump or restore already happened and is not run again, and a row left
 /// `running` would hold its database until the next restart.
+///
+/// The write applies only where `only_where` still holds (the row is still
+/// `running`), so a retry of a write that did land, after something else
+/// moved the row on (a delete claimed the dump), cannot undo that. Returns
+/// the rows written: 0 means the row had already moved on.
 pub(crate) async fn persist_with_retry<A>(
     db: &DatabaseConnection,
     active: A,
-) -> std::result::Result<(), sea_orm::DbErr>
+    only_where: Condition,
+) -> std::result::Result<u64, sea_orm::DbErr>
 where
-    A: ActiveModelTrait + sea_orm::ActiveModelBehavior + Send + Clone,
-    <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
+    A: ActiveModelTrait + Send + Clone,
 {
     let mut attempt = 1;
     loop {
-        match active.clone().update(db).await {
-            Ok(_) => return Ok(()),
+        match <A::Entity as EntityTrait>::update_many()
+            .set(active.clone())
+            .filter(only_where.clone())
+            .exec(db)
+            .await
+        {
+            Ok(result) => return Ok(result.rows_affected),
             Err(error) if attempt < OUTCOME_WRITE_ATTEMPTS => {
                 warn!(attempt, error = %error, "could not record a finished run; retrying");
                 tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;

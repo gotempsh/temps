@@ -122,6 +122,19 @@ pub fn is_reserved_database(engine: DatabaseEngine, name: &str) -> bool {
         .any(|reserved| reserved.eq_ignore_ascii_case(name))
 }
 
+impl ServerAccess {
+    /// Whether `name` belongs to the server itself rather than to a project:
+    /// one of the engine's system databases, or the database the server was
+    /// created with.
+    pub fn is_server_owned(&self, name: &str) -> bool {
+        is_reserved_database(self.engine, name)
+            || self
+                .configured_database
+                .as_deref()
+                .is_some_and(|configured| configured == name)
+    }
+}
+
 /// How to reach the server inside its container.
 #[derive(Clone)]
 pub struct ServerAccess {
@@ -134,6 +147,10 @@ pub struct ServerAccess {
     /// Connect to PostgreSQL over local TCP instead of the socket; set by
     /// [`ServerAccess::probe`] when the socket refuses the user.
     pub over_tcp: bool,
+    /// The database the server was created with (its configured `database`),
+    /// if any: the server's own, so a restore never replaces it, even when a
+    /// project's custom link names it.
+    pub configured_database: Option<String>,
 }
 
 impl std::fmt::Debug for ServerAccess {
@@ -791,13 +808,29 @@ pub fn dump_key(
         engine.file_extension()
     );
     let path = format!(
-        "database_backups/{}/{service_name}/{database}/{file}",
-        engine.as_str()
+        "database_backups/{}/{}/{database}/{file}",
+        engine.as_str(),
+        key_segment(service_name)
     );
     if prefix.is_empty() {
         path
     } else {
         format!("{prefix}/{path}")
+    }
+}
+
+/// `name` as one key segment: a service's display name may contain `/` (an
+/// imported `team/primary`), which would otherwise add segments and make the
+/// key fail [`key_belongs_to`]. The segment only groups a service's dumps;
+/// the dump is identified by its database and id.
+fn key_segment(name: &str) -> String {
+    let segment: String = name
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    match segment.as_str() {
+        "" | "." | ".." => "service".to_string(),
+        _ => segment,
     }
 }
 
@@ -862,6 +895,7 @@ mod tests {
             user: "admin".to_string(),
             password: "s3cret".to_string(),
             over_tcp: false,
+            configured_database: Some("appdb".to_string()),
         }
     }
 
@@ -1031,6 +1065,13 @@ mod tests {
         );
         let bare = dump_key("", DatabaseEngine::Mariadb, "maria", "shop", 7, at);
         assert!(key_belongs_to(&bare, DatabaseEngine::Mariadb, "shop", 7));
+        for service in ["team/primary", "..", "", "a\\b"] {
+            let key = dump_key("tenant", DatabaseEngine::Postgres, service, "shop", 5, at);
+            assert!(
+                key_belongs_to(&key, DatabaseEngine::Postgres, "shop", 5),
+                "a dump of service {service:?} stays reachable: {key}"
+            );
+        }
         for prefix in ["tenant//daily", "/tenant/./daily/", "a/../b"] {
             let under = dump_key(prefix, DatabaseEngine::Postgres, "shared-pg", "shop", 5, at);
             assert!(
