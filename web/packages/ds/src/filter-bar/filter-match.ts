@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { FilterField, FilterOption, FilterSchema } from './types'
+import type {
+  FilterField,
+  FilterOption,
+  FilterOptionSource,
+  FilterSchema,
+} from './types'
 
 /** At most this many finished filters ("Method: POST") under the fields. */
 export const MAX_SHORTCUTS = 8
@@ -25,20 +30,24 @@ export function matchFields(
 export type ValueShortcut = { field: FilterField; option: FilterOption }
 
 /**
- * Static options of enum fields matching the query, offered as finished
- * filters. Two characters at least, so a single letter does not flood the list.
+ * Options of enum fields with a static list matching the query, offered as
+ * finished filters. Two characters at least, so a single letter does not
+ * flood the list. When the page narrows a field's list (`sources`, the agents
+ * of the chosen provider), the shortcuts offer what the field's editor
+ * offers, never a value the other filters rule out.
  */
 export function matchShortcuts(
   schema: FilterSchema,
   query: string,
-  disabled: Partial<Record<string, string>> = {}
+  disabled: Partial<Record<string, string>> = {},
+  sources: Partial<Record<string, FilterOptionSource>> = {}
 ): ValueShortcut[] {
   const q = query.trim().toLowerCase()
   if (q.length < 2) return []
   const found: ValueShortcut[] = []
   for (const field of schema.fields) {
     if (field.kind !== 'enum' || !field.options || disabled[field.id]) continue
-    for (const option of field.options) {
+    for (const option of sources[field.id]?.options ?? field.options) {
       if (
         matches(q, [option.label, option.value, ...(option.keywords ?? [])])
       ) {

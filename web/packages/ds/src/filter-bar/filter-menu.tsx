@@ -14,13 +14,20 @@ import {
 } from '@temps-sdk/ui'
 import { cn } from '../lib/cn'
 import { matchFields, matchShortcuts } from './filter-match'
-import type { AnyFilterValue, FilterField, FilterSchema } from './types'
+import type {
+  AnyFilterValue,
+  FilterField,
+  FilterOptionSource,
+  FilterSchema,
+} from './types'
 
 export type FilterFieldListProps = {
   schema: FilterSchema
   values: Record<string, unknown>
   /** Fields that cannot be used yet, with the reason shown under them. */
   disabledFields?: Partial<Record<string, string>>
+  /** The page's options per field; value shortcuts offer the same ones. */
+  optionSources?: Partial<Record<string, FilterOptionSource>>
   onPickField: (field: FilterField) => void
   onApplyShortcut: (field: FilterField, value: AnyFilterValue) => void
   autoFocus?: boolean
@@ -36,6 +43,7 @@ export function FilterFieldList({
   schema,
   values,
   disabledFields = {},
+  optionSources,
   onPickField,
   onApplyShortcut,
   autoFocus = true,
@@ -43,7 +51,7 @@ export function FilterFieldList({
 }: FilterFieldListProps) {
   const [query, setQuery] = useState('')
   const fields = matchFields(schema, query)
-  const shortcuts = matchShortcuts(schema, query, disabledFields)
+  const shortcuts = matchShortcuts(schema, query, disabledFields, optionSources)
 
   return (
     <Command

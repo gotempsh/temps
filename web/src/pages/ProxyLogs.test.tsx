@@ -284,6 +284,22 @@ test('adding a filter from the menu sends it without an Apply click and resets t
   view.unmount()
 })
 
+test("with a provider chosen, the menu offers only that provider's agents", async () => {
+  const view = mountFiltered('/proxy-logs?ai_provider=OpenAI')
+  await view.findByText('/checkout/1')
+  fireEvent.click(view.getByRole('button', { name: 'Filter' }))
+  const input = await view.findByPlaceholderText('Filter by…')
+  fireEvent.change(input, { target: { value: 'claudebot' } })
+  // Switching the provider stays possible; an agent it rules out is not offered.
+  await view.findByRole('option', { name: /AI provider: Anthropic/ })
+  expect(view.queryByRole('option', { name: /AI agent: ClaudeBot/ })).toBeNull()
+  fireEvent.change(input, { target: { value: 'gptbot' } })
+  fireEvent.click(await view.findByRole('option', { name: /AI agent: GPTBot/ }))
+  await waitFor(() => expect(view.last().get('ai_agent')).toBe('GPTBot'))
+  expect(view.last().get('ai_provider')).toBe('OpenAI')
+  view.unmount()
+})
+
 test('the AI agents preset sends is_ai_agent and stops when released', async () => {
   const view = mountFiltered('/proxy-logs')
   await view.findByText('/checkout/1')

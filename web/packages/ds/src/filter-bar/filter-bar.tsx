@@ -218,6 +218,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
       schema={schema}
       values={values}
       disabledFields={disabled}
+      optionSources={optionSources}
       autoFocus={where === 'add'}
       onPickField={(field) => pickFromList(field, where)}
       onApplyShortcut={(field, value) => {
