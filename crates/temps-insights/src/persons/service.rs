@@ -103,6 +103,12 @@ const VISITOR_COLUMNS: &str = "v.id, v.user_id, v.first_seen, v.last_seen, \
      v.first_utm_campaign";
 
 #[derive(Debug, FromQueryResult)]
+struct SearchCountRow {
+    total: i64,
+    truncated: bool,
+}
+
+#[derive(Debug, FromQueryResult)]
 struct SearchRow {
     user_id: Option<String>,
     anon_id: Option<i32>,
@@ -221,11 +227,13 @@ impl PersonService {
                 format!("({user_id} OR {email} OR {customer_ref} OR {name} OR {plan})")
             }
         };
+        // The count of a page past the end reuses the condition's binds.
+        let count_binds = binds.clone();
         let limit = binds.push(page_size as i64);
         let offset = binds.push(((page - 1) * page_size) as i64);
         // One more than the cap, to tell "exactly 5,000" from "more".
         let over = MAX_SEARCH_VISITORS + 1;
-        let sql = format!(
+        let ctes = format!(
             "WITH hits AS ( \
                  SELECT v.id, v.user_id, \
                         row_number() OVER (ORDER BY v.last_seen DESC, v.id DESC) AS n \
@@ -244,7 +252,10 @@ impl PersonService {
                  SELECT k.user_id, k.anon_id, v.first_seen, v.last_seen, v.custom_data \
                  FROM keys k JOIN visitor v ON v.id = k.anon_id \
                  WHERE k.user_id IS NULL \
-             ) \
+             )"
+        );
+        let sql = format!(
+            "{ctes} \
              SELECT user_id, anon_id, COUNT(*)::bigint AS visitor_count, \
                     MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen, \
                     (array_agg(custom_data ->> 'email' ORDER BY last_seen DESC) \
@@ -265,11 +276,27 @@ impl PersonService {
             .all(self.db.as_ref())
             .await
             .map_err(InsightsError::db(project_id, "search persons"))?;
-        if rows.is_empty() {
-            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
-        }
-        let total = rows.first().map_or(0, |r| r.total.max(0) as u64);
-        let truncated = rows.first().is_some_and(|r| r.truncated);
+        let (total, truncated) = match rows.first() {
+            Some(r) => (r.total.max(0) as u64, r.truncated),
+            None => {
+                crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+                if page > 1 {
+                    // A page past the end still reports how many there are.
+                    let sql = format!(
+                        "{ctes} SELECT \
+                             (SELECT COUNT(*) FROM (SELECT 1 FROM members GROUP BY user_id, anon_id) g)::bigint AS total, \
+                             (SELECT COUNT(*) FROM hits) > {MAX_SEARCH_VISITORS} AS truncated"
+                    );
+                    let count = SearchCountRow::find_by_statement(statement(sql, count_binds))
+                        .one(self.db.as_ref())
+                        .await
+                        .map_err(InsightsError::db(project_id, "count matching persons"))?;
+                    count.map_or((0, false), |c| (c.total.max(0) as u64, c.truncated))
+                } else {
+                    (0, false)
+                }
+            }
+        };
         Ok(PersonSearchResponse {
             persons: rows
                 .into_iter()

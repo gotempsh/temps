@@ -164,6 +164,24 @@ async fn cost_is_attributed_only_to_tagged_known_persons() {
     assert_eq!(only_free.customers.len(), 1);
     assert_eq!(only_free.customers[0].user_id, "u-free");
 
+    // A page past the end is empty but still counts the people, filter
+    // included.
+    let beyond = service
+        .by_customer(
+            project_id,
+            &AiCostQuery {
+                plan: Some("free".into()),
+                page: Some(3),
+                page_size: Some(1),
+                ..query()
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("past the end");
+    assert!(beyond.customers.is_empty());
+    assert_eq!((beyond.total, beyond.total_pages), (1, 1));
+
     let error = service
         .by_customer(
             project_id,

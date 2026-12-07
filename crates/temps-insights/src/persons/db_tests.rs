@@ -388,6 +388,12 @@ async fn a_search_over_5000_visitors_reads_the_most_recent_and_says_so() {
         Some(oldest_kept),
         "the cut is by recency, not by whatever order the table returns"
     );
+    // A page past the end is empty but still counts what matched.
+    let beyond = page(51).await;
+    assert!(beyond.persons.is_empty());
+    assert_eq!(beyond.total, 5_000);
+    assert_eq!(beyond.total_pages, 50);
+    assert!(beyond.truncated);
 }
 
 #[derive(Debug, sea_orm::FromQueryResult)]

@@ -55,6 +55,11 @@ pub struct AiCostService {
 }
 
 #[derive(Debug, FromQueryResult)]
+struct CountRow {
+    total: i64,
+}
+
+#[derive(Debug, FromQueryResult)]
 struct PersonRow {
     user_id: String,
     plan: Option<String>,
@@ -202,6 +207,7 @@ impl AiCostService {
             Some(plan) => format!("WHERE a.plan = {}", b.push(plan.to_string())),
             None => String::new(),
         };
+        let count_binds = b.clone();
         let limit = b.push(page_size as i64);
         let offset = b.push(((page - 1) * page_size) as i64);
         let people = PersonRow::find_by_statement(statement(
@@ -287,7 +293,21 @@ impl AiCostService {
             paying_cost: 0,
         });
         let attributed_requests = summary.requests;
-        let total = people.first().map(|p| p.total.max(0) as u64).unwrap_or(0);
+        let total = match people.first() {
+            Some(p) => p.total.max(0) as u64,
+            // A page past the end still reports how many there are.
+            None if page > 1 => CountRow::find_by_statement(statement(
+                format!(
+                    "{prefix} SELECT COUNT(*)::bigint AS total FROM attributed a {plan_filter}"
+                ),
+                count_binds,
+            ))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "count people with AI cost"))?
+            .map_or(0, |c| c.total.max(0) as u64),
+            None => 0,
+        };
         let customers = people
             .into_iter()
             .map(|p| {
