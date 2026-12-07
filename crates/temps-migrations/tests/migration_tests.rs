@@ -13362,6 +13362,93 @@ async fn test_error_group_status_changed_at_starts_empty_and_reverses() -> anyho
     Ok(())
 }
 
+/// `error_alert_fires.notification_error` is added empty: an existing fire
+/// keeps whether it was sent and has no reason. `down` removes it.
+#[tokio::test]
+async fn test_error_alert_fire_delivery_keeps_existing_fires_and_reverses() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error alert fire delivery migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error alert fire delivery migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000010_error_alert_fire_delivery";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    db.execute_unprepared(
+        "WITH project AS ( \
+           INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+           VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id), \
+         grp AS ( \
+           INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+             status, project_id, created_at, updated_at) \
+           SELECT 'TypeError', 'TypeError', now(), now(), 1, 'unresolved', id, now(), now() \
+           FROM project RETURNING id, project_id), \
+         rule AS ( \
+           INSERT INTO error_alert_rules (project_id, name, trigger_type) \
+           SELECT project_id, 'new issues', 'new_issue' FROM grp RETURNING id) \
+         INSERT INTO error_alert_fires (rule_id, error_group_id, notification_sent) \
+         SELECT rule.id, grp.id, false FROM rule, grp",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let fire = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT notification_sent, notification_error FROM error_alert_fires".to_string(),
+        ))
+        .await?
+        .expect("the fire");
+    assert!(!fire.try_get::<bool>("", "notification_sent")?);
+    assert_eq!(
+        fire.try_get::<Option<String>>("", "notification_error")?,
+        None
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_alert_fires' AND column_name = 'notification_error'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // m20261206_000003 — orphaned_service_containers
 // ---------------------------------------------------------------------------

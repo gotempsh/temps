@@ -8,7 +8,7 @@ use temps_core::UtcDateTime;
 use temps_entities::{environments, error_groups, projects};
 use tokio::sync::OnceCell;
 
-use super::error_alert_service::{AlertNotification, ErrorAlertService};
+use super::error_alert_service::{AlertDelivery, AlertNotification, ErrorAlertService};
 use super::error_analytics_service::{ErrorAnalyticsService, ErrorDashboardStats};
 use super::error_crud_service::ErrorCRUDService;
 use super::error_ingestion_service::ErrorIngestionService;
@@ -20,9 +20,18 @@ use super::types::*;
 
 mod ingest;
 
-/// Callback for sending alert notifications through the notification system
+/// Callback for handing an alert to another subsystem (autopilot).
 pub type NotificationCallback =
     Arc<dyn Fn(AlertNotification) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// Callback that sends an alert's notification and says whether it was sent.
+pub type AlertDeliveryCallback = Arc<
+    dyn Fn(AlertNotification) -> futures::future::BoxFuture<'static, AlertDelivery> + Send + Sync,
+>;
+
+/// The reason a fire was not sent when this server has no notification
+/// system to send it through.
+const NO_NOTIFIER: &str = "Notifications are not available on this server";
 
 /// Facade service that coordinates all error tracking functionality
 ///
@@ -53,7 +62,7 @@ pub struct ErrorTrackingService {
     pub inbound_filters: super::inbound_filters::InboundFilterService,
     inbound_filter_registry: Arc<super::inbound_filters::InboundFilterRegistry>,
     source_map_service: OnceCell<Arc<SourceMapService>>,
-    notification_callback: OnceCell<NotificationCallback>,
+    notification_callback: OnceCell<AlertDeliveryCallback>,
     autopilot_callback: OnceCell<NotificationCallback>,
     job_queue: OnceCell<Arc<dyn temps_core::JobQueue>>,
     /// Sends the email that tells a user a group was assigned to them
@@ -128,7 +137,7 @@ impl ErrorTrackingService {
 
     /// Set a callback for sending alert notifications.
     /// This is called during plugin initialization to wire up with NotificationService.
-    pub fn set_notification_callback(&self, callback: NotificationCallback) {
+    pub fn set_notification_callback(&self, callback: AlertDeliveryCallback) {
         let _ = self.notification_callback.set(callback);
     }
 
@@ -363,6 +372,17 @@ impl ErrorTrackingService {
         }
     }
 
+    async fn record_delivery(&self, notification: &AlertNotification, delivery: &AlertDelivery) {
+        self.alerts
+            .record_delivery(
+                notification.rule_id,
+                notification.group_id,
+                notification.fired_at,
+                delivery,
+            )
+            .await;
+    }
+
     /// Send notifications for alert results
     async fn send_alert_notifications(&self, notifications: Vec<AlertNotification>) {
         if notifications.is_empty() {
@@ -379,13 +399,18 @@ impl ErrorTrackingService {
                     notification.group_title,
                     notification.priority
                 );
-                callback(notification.clone()).await;
+                let delivery = callback(notification.clone()).await;
+                self.record_delivery(notification, &delivery).await;
             }
         } else {
             tracing::warn!(
                 "Alert notifications generated ({}) but no notification callback is set",
                 notifications.len()
             );
+            let delivery = AlertDelivery::not_sent(NO_NOTIFIER);
+            for notification in &notifications {
+                self.record_delivery(notification, &delivery).await;
+            }
         }
 
         // Fire autopilot callback for new_issue and regression triggers
@@ -1228,5 +1253,118 @@ mod assignment_mail_tests {
     async fn without_access_control_every_member_is_mailed() {
         let to = recipients_with_access(None, 7, 42, &team()).await;
         assert_eq!(to.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod alert_delivery_tests {
+    use super::*;
+    use crate::services::error_alert_service::RuleActions;
+    use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+    use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+    /// A fire is recorded as sent only when its notification was sent; when
+    /// it was not, the fire says why.
+    #[tokio::test]
+    async fn a_fire_records_whether_its_notification_was_sent_and_why_not() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert delivery test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert delivery test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let service = ErrorTrackingService::new(db.clone());
+        let rule = service
+            .alerts
+            .create_rule(
+                project,
+                "Every new issue".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions::default(),
+            )
+            .await
+            .expect("create rule");
+        let fire_for = |name: &'static str| {
+            let service = &service;
+            let db = db.clone();
+            async move {
+                let group_id = create_group(
+                    db.as_ref(),
+                    project,
+                    GroupSpec {
+                        title: name,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let group = temps_entities::error_groups::Entity::find_by_id(group_id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("load")
+                    .expect("group");
+                let fired = service
+                    .alerts
+                    .evaluate_new_group(&group, false, Some("error"))
+                    .await;
+                assert_eq!(fired.len(), 1, "{fired:?}");
+                service.send_alert_notifications(fired).await;
+            }
+        };
+        let fires = || async {
+            service
+                .alerts
+                .list_rule_fires(project, rule.id, 1, 10)
+                .await
+                .expect("fires")
+                .fires
+        };
+
+        // No notification system on this server.
+        fire_for("First failure").await;
+        let first = fires().await;
+        assert!(!first[0].notification_sent);
+        assert_eq!(
+            first[0].notification_error.as_deref(),
+            Some("Notifications are not available on this server")
+        );
+
+        // A notifier that sends, then one that finds no provider.
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let answer = sent.clone();
+        service.set_notification_callback(Arc::new(move |_| {
+            let sent = answer.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if sent {
+                    AlertDelivery::Sent
+                } else {
+                    AlertDelivery::not_sent(
+                        "No notification provider is configured for error alerts",
+                    )
+                }
+            })
+        }));
+        fire_for("Second failure").await;
+        let second = fires().await;
+        assert!(second[0].notification_sent, "{:?}", second[0]);
+        assert_eq!(second[0].notification_error, None);
+
+        sent.store(false, std::sync::atomic::Ordering::SeqCst);
+        fire_for("Third failure").await;
+        let third = fires().await;
+        assert!(!third[0].notification_sent);
+        assert_eq!(
+            third[0].notification_error.as_deref(),
+            Some("No notification provider is configured for error alerts")
+        );
     }
 }

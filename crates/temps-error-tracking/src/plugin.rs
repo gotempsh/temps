@@ -415,9 +415,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
                             }
                         }
 
-                        if let Err(e) = ns.send_notification(notification).await {
-                            tracing::error!("Failed to send error alert notification: {}", e);
-                        }
+                        crate::services::alert_delivery::deliver_alert(&ns, notification).await
                     })
                 }));
             } else {

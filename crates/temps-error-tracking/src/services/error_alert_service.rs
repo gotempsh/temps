@@ -484,6 +484,10 @@ impl LaterInBatch {
 /// Result of alert evaluation — carries rich context for notification rendering
 #[derive(Debug, Clone)]
 pub struct AlertNotification {
+    pub rule_id: i32,
+    /// When the fire was recorded; with the rule and group it names the
+    /// fire row its delivery result is written to.
+    pub fired_at: chrono::DateTime<Utc>,
     pub rule_name: String,
     pub trigger_type: String,
     pub group_title: String,
@@ -518,6 +522,25 @@ impl AlertNotification {
     }
 }
 
+/// What became of an alert's notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertDelivery {
+    Sent,
+    /// Not sent, and why: no destination is configured, a similar
+    /// notification was sent moments ago, or the provider failed.
+    NotSent {
+        reason: String,
+    },
+}
+
+impl AlertDelivery {
+    pub fn not_sent(reason: impl Into<String>) -> Self {
+        Self::NotSent {
+            reason: reason.into(),
+        }
+    }
+}
+
 /// Service for evaluating error alert rules and firing notifications
 /// One time a rule fired, with the group it fired for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,6 +548,8 @@ pub struct AlertRuleFire {
     pub id: i32,
     pub fired_at: chrono::DateTime<Utc>,
     pub notification_sent: bool,
+    /// Why the notification was not sent, when it was not.
+    pub notification_error: Option<String>,
     pub group_id: i32,
     /// `SLUG-12`; `None` only for a group an older binary inserted.
     pub group_short_id: Option<String>,
@@ -572,6 +597,7 @@ struct AlertRuleFireRow {
     id: i32,
     fired_at: chrono::DateTime<Utc>,
     notification_sent: bool,
+    notification_error: Option<String>,
     group_id: i32,
     group_title: String,
     group_status: String,
@@ -861,7 +887,8 @@ impl ErrorAlertService {
                 continue;
             }
             budget -= notify.len();
-            self.record_fires(rule, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
+            let fired_at = self
+                .record_fires(rule, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
                 .await;
             for group in notify {
                 info!(
@@ -869,6 +896,8 @@ impl ErrorAlertService {
                     rule.name, group.id, group.project_id
                 );
                 notifications.push(AlertNotification {
+                    rule_id: rule.id,
+                    fired_at,
                     rule_name: rule.name.clone(),
                     trigger_type: AlertTriggerType::StatusChange.as_str().to_string(),
                     group_title: group.title.clone(),
@@ -927,20 +956,26 @@ impl ErrorAlertService {
     }
 
     /// Record one fire per group in a single insert, and one `alert_fired`
-    /// entry per group in their activity in another.
-    async fn record_fires(&self, rule: &error_alert_rules::Model, group_ids: &[i32]) {
+    /// entry per group in their activity in another. A fire starts unsent;
+    /// [`Self::record_delivery`] writes what became of its notification.
+    /// Returns the time the fires were recorded at.
+    async fn record_fires(
+        &self,
+        rule: &error_alert_rules::Model,
+        group_ids: &[i32],
+    ) -> chrono::DateTime<Utc> {
+        let now = Utc::now();
         if group_ids.is_empty() {
-            return;
+            return now;
         }
         let rule_id = rule.id;
-        let now = Utc::now();
         let fires = group_ids
             .iter()
             .map(|group_id| error_alert_fires::ActiveModel {
                 rule_id: Set(rule_id),
                 error_group_id: Set(*group_id),
                 fired_at: Set(now),
-                notification_sent: Set(true),
+                notification_sent: Set(false),
                 ..Default::default()
             })
             .collect::<Vec<_>>();
@@ -956,6 +991,35 @@ impl ErrorAlertService {
             );
         }
         self.record_fired_activity(rule, group_ids).await;
+        now
+    }
+
+    /// Write what became of a fire's notification. A failed write is logged.
+    pub async fn record_delivery(
+        &self,
+        rule_id: i32,
+        group_id: i32,
+        fired_at: chrono::DateTime<Utc>,
+        delivery: &AlertDelivery,
+    ) {
+        let (sent, reason) = match delivery {
+            AlertDelivery::Sent => (true, None),
+            AlertDelivery::NotSent { reason } => (false, Some(reason.clone())),
+        };
+        let result = error_alert_fires::Entity::update_many()
+            .col_expr(error_alert_fires::Column::NotificationSent, sent.into())
+            .col_expr(error_alert_fires::Column::NotificationError, reason.into())
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .filter(error_alert_fires::Column::ErrorGroupId.eq(group_id))
+            .filter(error_alert_fires::Column::FiredAt.eq(fired_at))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            error!(
+                "Failed to record the notification result of alert rule {} for group {}: {}",
+                rule_id, group_id, e
+            );
+        }
     }
 
     /// The groups' activity says the rule fired. A failed write is logged
@@ -1088,7 +1152,7 @@ impl ErrorAlertService {
             .await?;
         let rows = AlertRuleFireRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
-            r#"SELECT f.id, f.fired_at, f.notification_sent, g.id AS group_id,
+            r#"SELECT f.id, f.fired_at, f.notification_sent, f.notification_error, g.id AS group_id,
                       g.title AS group_title, g.status AS group_status,
                       g.short_id_number, p.slug AS project_slug
                  FROM error_alert_fires f
@@ -1113,6 +1177,7 @@ impl ErrorAlertService {
                     id: row.id,
                     fired_at: row.fired_at,
                     notification_sent: row.notification_sent,
+                    notification_error: row.notification_error,
                     group_id: row.group_id,
                     group_short_id: row.short_id_number.map(|number| {
                         super::group_workflow::short_id::format_short_id(&row.project_slug, number)
@@ -1531,18 +1596,19 @@ impl ErrorAlertService {
         }
     }
 
+    /// Record a fire, unsent until [`Self::record_delivery`]; returns its time.
     async fn record_fire(
         &self,
         rule: &error_alert_rules::Model,
         group_id: i32,
-        notification_sent: bool,
-    ) {
+    ) -> chrono::DateTime<Utc> {
         let rule_id = rule.id;
+        let fired_at = Utc::now();
         let fire = error_alert_fires::ActiveModel {
             rule_id: Set(rule_id),
             error_group_id: Set(group_id),
-            fired_at: Set(Utc::now()),
-            notification_sent: Set(notification_sent),
+            fired_at: Set(fired_at),
+            notification_sent: Set(false),
             ..Default::default()
         };
 
@@ -1553,6 +1619,7 @@ impl ErrorAlertService {
             );
         }
         self.record_fired_activity(rule, &[group_id]).await;
+        fired_at
     }
 
     async fn try_fire_rule(
@@ -1567,7 +1634,7 @@ impl ErrorAlertService {
 
         let message = self.build_notification_message(rule, group, trigger_type);
 
-        self.record_fire(rule, group.id, true).await;
+        let fired_at = self.record_fire(rule, group.id).await;
 
         info!(
             "Alert rule '{}' (type: {}) fired for error group {} in project {}",
@@ -1578,6 +1645,8 @@ impl ErrorAlertService {
         );
 
         Some(AlertNotification {
+            rule_id: rule.id,
+            fired_at,
             rule_name: rule.name.clone(),
             trigger_type: trigger_type.as_str().to_string(),
             group_title: group.title.clone(),
@@ -1987,6 +2056,8 @@ mod tests {
     #[test]
     fn a_notification_names_its_group_by_short_id_once_the_slug_is_known() {
         let mut notification = AlertNotification {
+            rule_id: 1,
+            fired_at: Utc::now(),
             rule_name: "Busy".into(),
             trigger_type: "frequency".into(),
             group_title: "TypeError".into(),

@@ -116,6 +116,10 @@ pub struct AlertRuleFireResponse {
     pub fired_at: chrono::DateTime<chrono::Utc>,
     /// Whether the rule's notification was sent for this fire.
     pub notification_sent: bool,
+    /// Why it was not sent ("No notification provider is configured for
+    /// error alerts", a provider error); `null` when it was sent, and for
+    /// fires recorded before delivery results were kept.
+    pub notification_error: Option<String>,
     pub group_id: i32,
     /// The group's short ID, `SLUG-12`.
     pub group_short_id: Option<String>,
@@ -158,6 +162,7 @@ impl From<crate::services::error_alert_service::AlertRuleFire> for AlertRuleFire
             id: fire.id,
             fired_at: fire.fired_at,
             notification_sent: fire.notification_sent,
+            notification_error: fire.notification_error,
             group_id: fire.group_id,
             group_short_id: fire.group_short_id,
             group_title: fire.group_title,

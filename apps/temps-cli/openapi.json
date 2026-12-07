@@ -4256,6 +4256,13 @@
             "format": "int32",
             "type": "integer"
           },
+          "notification_error": {
+            "description": "Why it was not sent (\"No notification provider is configured for\nerror alerts\", a provider error); `null` when it was sent, and for\nfires recorded before delivery results were kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notification_sent": {
             "description": "Whether the rule's notification was sent for this fire.",
             "type": "boolean"

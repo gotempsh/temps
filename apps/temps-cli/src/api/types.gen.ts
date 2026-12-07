@@ -1828,6 +1828,12 @@ export type AlertRuleFireResponse = {
     group_title: string;
     id: number;
     /**
+     * Why it was not sent ("No notification provider is configured for
+     * error alerts", a provider error); `null` when it was sent, and for
+     * fires recorded before delivery results were kept.
+     */
+    notification_error?: string | null;
+    /**
      * Whether the rule's notification was sent for this fire.
      */
     notification_sent: boolean;
