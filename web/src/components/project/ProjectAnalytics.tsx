@@ -97,6 +97,7 @@ import { AnalyticsOnboardingGate } from '@/components/analytics/AnalyticsOnboard
 import { RequestLogsRedirect } from '@/components/analytics/RequestLogsRedirect'
 import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { Button } from '@/components/ui/button'
+import { analyticsAlertHref } from '@/lib/alert-analytics'
 import {
   Card,
   CardContent,
@@ -195,6 +196,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Ban,
+  BellPlus,
   Check,
   Code2,
   FileCode,
@@ -1314,35 +1316,46 @@ export function ProjectAnalyticsOverview({
           description={`Traffic, audience, and engagement for ${project.name}.`}
           className="sm:items-center"
           actions={
-            <AnalyticsFilters
-              project={project}
-              activeFilter={dateFilter.quickFilter}
-              dateRange={dateFilter.dateRange}
-              selectedEnvironment={selectedEnvironment}
-              onFilterChange={(filter) =>
-                updateDateFilter({
-                  ...dateFilter,
-                  quickFilter: filter,
-                  dateRange: undefined,
-                })
-              }
-              onDateRangeChange={(range) =>
-                updateDateFilter({
-                  quickFilter: range ? 'custom' : dateFilter.quickFilter,
-                  dateRange: range,
-                })
-              }
-              onEnvironmentChange={setSelectedEnvironment}
-              refreshQueryKeys={[
-                queryKeyPrefix(hasAnalyticsEventsQueryKey),
-                queryKeyPrefix(getUniqueCountsQueryKey),
-                queryKeyPrefix(getHourlyVisitsQueryKey),
-                queryKeyPrefix(getEventsCountQueryKey),
-                queryKeyPrefix(getPropertyBreakdownQueryKey),
-                queryKeyPrefix(getAiAgentBreakdownQueryKey),
-              ]}
-              onRefresh={advance}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <AnalyticsFilters
+                project={project}
+                activeFilter={dateFilter.quickFilter}
+                dateRange={dateFilter.dateRange}
+                selectedEnvironment={selectedEnvironment}
+                onFilterChange={(filter) =>
+                  updateDateFilter({
+                    ...dateFilter,
+                    quickFilter: filter,
+                    dateRange: undefined,
+                  })
+                }
+                onDateRangeChange={(range) =>
+                  updateDateFilter({
+                    quickFilter: range ? 'custom' : dateFilter.quickFilter,
+                    dateRange: range,
+                  })
+                }
+                onEnvironmentChange={setSelectedEnvironment}
+                refreshQueryKeys={[
+                  queryKeyPrefix(hasAnalyticsEventsQueryKey),
+                  queryKeyPrefix(getUniqueCountsQueryKey),
+                  queryKeyPrefix(getHourlyVisitsQueryKey),
+                  queryKeyPrefix(getEventsCountQueryKey),
+                  queryKeyPrefix(getPropertyBreakdownQueryKey),
+                  queryKeyPrefix(getAiAgentBreakdownQueryKey),
+                ]}
+                onRefresh={advance}
+              />
+              <Button variant="outline" size="sm" asChild>
+                <Link
+                  to={analyticsAlertHref(project.slug)}
+                  title="Alert when visitors cross a threshold"
+                >
+                  <BellPlus className="h-4 w-4" />
+                  Create alert
+                </Link>
+              </Button>
+            </div>
           }
         />
 

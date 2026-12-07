@@ -92,6 +92,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MoreHorizontal, Plus, Target } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { Link } from 'react-router'
+import { analyticsAlertHref } from '@/lib/alert-analytics'
 import { toast } from 'sonner'
 
 const DOCS_URL = 'https://temps.sh/docs/analytics#conversions'
@@ -199,6 +201,7 @@ export function ConversionsCard({
           hasRevenue={hasRevenue}
           selectedId={selectedId}
           onSelect={(id) => setSelectedId(id === selectedId ? null : id)}
+          alertHref={(id) => analyticsAlertHref(project.slug, id)}
           onCreate={openCreate}
           onEdit={(id) => {
             const goal = definitionOrExplain(definitions, id)
@@ -278,6 +281,8 @@ interface ConversionsBodyProps {
   hasRevenue: boolean
   selectedId: number | null
   onSelect: (id: number) => void
+  /** Opens a new alert rule on this goal's conversions. */
+  alertHref: (id: number) => string
   onCreate: () => void
   onEdit: (id: number) => void
   onDelete: (id: number) => void
@@ -398,6 +403,9 @@ function ConversionsBody(props: ConversionsBodyProps) {
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onSelect={() => props.onEdit(row.goal_id)}>
                     Edit
+                  </DropdownMenuItem>
+                  <DropdownMenuItem asChild>
+                    <Link to={props.alertHref(row.goal_id)}>Alert on goal</Link>
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     className="text-destructive"
