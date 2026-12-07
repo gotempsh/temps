@@ -155,6 +155,15 @@ pub(super) async fn keep_address_inside_node_subnet<C: sea_orm::ConnectionTrait>
     Ok(Some(ip))
 }
 
+/// Take the overlay address's observation order out of `parameters`: it is
+/// the control plane's own bookkeeping (merged under the row lock when the
+/// configuration is saved), never shown in a service's settings nor taken
+/// from a client, which could only send back a stale copy.
+pub(super) fn hide_observation(parameters: &mut HashMap<String, serde_json::Value>) {
+    parameters.remove(COMPUTE_IP_OBSERVED);
+    parameters.remove(COMPUTE_IP_RECEIVED_AT);
+}
+
 /// [`ObservationOrder`] for a log line.
 pub(super) fn describe(order: &ObservationOrder) -> String {
     match order {
