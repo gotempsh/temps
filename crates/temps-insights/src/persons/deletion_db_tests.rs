@@ -636,35 +636,27 @@ async fn deleting_a_person_clears_every_table_that_records_them() {
         .await,
         "cus_2"
     );
-    // Subscription and customer state: the amounts stay, nothing left names
-    // the person's customer or subscription, the stranger's are untouched.
+    // Subscription and customer state: the person's rows are gone, the
+    // stranger's are untouched.
     assert_eq!(
         text(
             &db,
-            "SELECT string_agg(coalesce(customer_ref, '-') || '/' || provider_subscription_id || '/' || mrr_minor::text, \
-                               ',' ORDER BY id) AS t \
+            "SELECT string_agg(provider_subscription_id || '/' || coalesce(customer_ref, '-'), ',' ORDER BY id) AS t \
              FROM revenue_subscriptions_state WHERE project_id = $1",
             vec![p.into()]
         )
         .await,
-        text(
-            &db,
-            "SELECT '-/erased:' || min(id)::text || '/2500,cus_2/sub_2/2500' AS t \
-             FROM revenue_subscriptions_state WHERE project_id = $1",
-            vec![p.into()]
-        )
-        .await
+        "sub_2/cus_2"
     );
     assert_eq!(
         text(
             &db,
-            "SELECT string_agg(CASE WHEN provider_customer_ref = 'erased:' || id::text THEN 'erased' \
-                                    ELSE provider_customer_ref END, ',' ORDER BY id) AS t \
+            "SELECT string_agg(provider_customer_ref, ',' ORDER BY id) AS t \
              FROM revenue_customers_state WHERE project_id = $1",
             vec![p.into()]
         )
         .await,
-        "erased,cus_2"
+        "cus_2"
     );
     // AI usage: the person's tag is gone, the cost and other tags stay.
     assert_eq!(

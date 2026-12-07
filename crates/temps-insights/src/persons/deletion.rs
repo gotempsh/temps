@@ -515,31 +515,32 @@ async fn delete_person_rows<C: ConnectionTrait>(
         // id that links a request, and the provider's raw payload (names,
         // addresses, cards).
         //
-        // The provider's current-state rows go the same way, first, while
-        // the events still name the person's subscriptions: each keeps its
-        // status and recurring amount (so revenue totals hold) under a
-        // placeholder key in place of the provider's customer or
-        // subscription id.
+        // The provider's current-state rows (subscriptions and customer) are
+        // deleted first, while the events still name the person's
+        // subscriptions. They are derived state, not records: revenue over
+        // time is rebuilt from the events kept above. A row kept under a
+        // placeholder would go on counting in live totals and be duplicated
+        // by the provider's next event for that subscription, which instead
+        // starts a fresh row.
         let mut b = Binds::default();
         let p = b.push(project_id);
         let refs = b.push(traits.customer_refs.clone());
         let sql = format!(
-            "UPDATE revenue_subscriptions_state \
-             SET customer_ref = NULL, provider_subscription_id = 'erased:' || id::text \
+            "DELETE FROM revenue_subscriptions_state \
              WHERE project_id = {p} AND (customer_ref = ANY({refs}::text[]) \
                OR provider_subscription_id IN (SELECT subscription_ref FROM revenue_events \
                                                WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
                                                  AND subscription_ref IS NOT NULL))"
         );
-        run(txn, "anonymise the person's subscriptions", sql, b).await?;
+        run(txn, "delete the person's subscription state", sql, b).await?;
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE revenue_customers_state SET provider_customer_ref = 'erased:' || id::text \
+            "DELETE FROM revenue_customers_state \
              WHERE project_id = {} AND provider_customer_ref = ANY({}::text[])",
             b.push(project_id),
             b.push(traits.customer_refs.clone())
         );
-        run(txn, "anonymise the person's customer record", sql, b).await?;
+        run(txn, "delete the person's customer state", sql, b).await?;
         let mut b = Binds::default();
         let p = b.push(project_id);
         let refs = b.push(traits.customer_refs.clone());
