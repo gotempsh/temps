@@ -10,13 +10,18 @@
 //! second spend the first's budget without either crate depending on the
 //! other.
 
-/// Slots for ACME orders, taken right before an order is sent.
+/// Slots for ACME orders. An attempt reserves one before its first step
+/// that could lead to an order, spends it at the moment it sends the order,
+/// and gives it back if it ends without sending one.
 pub trait AcmeOrderBudget: Send + Sync {
-    /// Take one slot for an order about to be sent. `false` means the cap is
-    /// reached: no order may be sent now.
+    /// Reserve one slot for an order this attempt may send. `false` means the
+    /// cap is reached: no order may be sent now.
     fn try_take(&self) -> bool;
 
-    /// Return a slot taken by [`Self::try_take`] for an attempt that ended
+    /// The order the slot was reserved for is being sent: it stays spent.
+    fn spend(&self);
+
+    /// Return a slot reserved by [`Self::try_take`] for an attempt that ended
     /// without sending an order.
     fn give_back(&self);
 }

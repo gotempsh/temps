@@ -154,34 +154,44 @@ fn sorted_domains_query(
     query.order_by(domains::Column::Id, tiebreak)
 }
 
-/// A slot of the proxy's hourly order cap, taken for one on-demand attempt.
-/// Given back when dropped, unless the attempt sent an order
-/// ([`Self::spend`]): every early return gives it back on its own.
+/// A slot of the proxy's hourly order cap, reserved for one on-demand
+/// attempt. Spent only when the certificate provider is about to send the
+/// order ([`Self::order_going_out`], the hook it calls right before
+/// `new_order`), and given back when dropped otherwise: every step that can
+/// fail before the order (database reads, the DNS preflight, loading or
+/// creating the ACME account) returns it.
 struct OrderSlot<'a> {
     budget: &'a dyn AcmeOrderBudget,
-    spent: bool,
+    sent: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> OrderSlot<'a> {
-    /// Take a slot from `budget`, or `None` when the cap is reached. Built
-    /// lazily: a refused slot must never exist, or dropping it would give
-    /// back a slot that was never taken.
+    /// Reserve a slot from `budget`, or `None` when the cap is reached.
+    /// Built lazily: a refused slot must never exist, or dropping it would
+    /// give back a slot that was never taken.
     fn take(budget: &'a dyn AcmeOrderBudget) -> Option<Self> {
         budget.try_take().then(|| Self {
             budget,
-            spent: false,
+            sent: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    /// The attempt is sending its order: the slot stays spent.
-    fn spend(mut self) {
-        self.spent = true;
+    /// The order is being sent: the slot is spent, once.
+    fn order_going_out(&self) {
+        if !self.sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.budget.spend();
+        }
+    }
+
+    /// Whether the attempt sent its order to the CA.
+    fn order_sent(&self) -> bool {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
 impl Drop for OrderSlot<'_> {
     fn drop(&mut self) {
-        if !self.spent {
+        if !self.order_sent() {
             self.budget.give_back();
         }
     }
@@ -710,8 +720,14 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<ChallengeData, DomainServiceError> {
-        self.request_challenge_with(DomainLookup::Name(domain_name), user_email, true, None)
-            .await
+        self.request_challenge_with(
+            DomainLookup::Name(domain_name),
+            user_email,
+            true,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::request_challenge`] without `ssl_certificate_failed` telemetry,
@@ -728,16 +744,21 @@ impl DomainService {
             user_email,
             false,
             Some(challenge),
+            None,
         )
         .await
     }
 
+    /// `order_going_out`, when given, is called right before the provider
+    /// sends the order to the CA (on-demand issuance spends its order slot
+    /// there).
     async fn request_challenge_with(
         &self,
         target: DomainLookup<'_>,
         user_email: &str,
         report_telemetry: bool,
         challenge_override: Option<ChallengeType>,
+        order_going_out: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<ChallengeData, DomainServiceError> {
         info!(
             "Requesting Let's Encrypt challenge for domain: {} with email: {}",
@@ -786,11 +807,24 @@ impl DomainService {
         };
 
         // Request challenge from Let's Encrypt
-        let provisioning_result = match self
-            .cert_provider
-            .provision(domain_name, challenge_type.clone(), user_email)
-            .await
-        {
+        let provisioned = match order_going_out {
+            Some(order_going_out) => {
+                self.cert_provider
+                    .provision_announcing_order(
+                        domain_name,
+                        challenge_type.clone(),
+                        user_email,
+                        order_going_out,
+                    )
+                    .await
+            }
+            None => {
+                self.cert_provider
+                    .provision(domain_name, challenge_type.clone(), user_email)
+                    .await
+            }
+        };
+        let provisioning_result = match provisioned {
             Ok(result) => result,
             Err(e) => {
                 // Previously this error propagated via `?` straight out of the
@@ -1074,7 +1108,7 @@ impl DomainService {
         domain_id: i32,
         user_email: &str,
     ) -> Result<ChallengeData, DomainServiceError> {
-        self.request_challenge_with(DomainLookup::Id(domain_id), user_email, true, None)
+        self.request_challenge_with(DomainLookup::Id(domain_id), user_email, true, None, None)
             .await
     }
 
@@ -1800,8 +1834,9 @@ impl DomainService {
             }
         }
 
-        // 1. Take an order slot from the proxy's hourly cap. It is given back
-        //    on every path below that ends without sending an order.
+        // 1. Reserve an order slot from the proxy's hourly cap. It is spent
+        //    when the provider sends the order, and given back on every path
+        //    that ends without sending one.
         let Some(slot) = OrderSlot::take(budget) else {
             info!(
                 hostname = %hostname,
@@ -1840,7 +1875,7 @@ impl DomainService {
 
         // 3. Run the ACME order: request_challenge persists the order + serves the
         //    token, complete_challenge finalizes and stores cert+key as "active".
-        match self.issue_on_demand(hostname, email, slot).await {
+        match self.issue_on_demand(hostname, email, &slot).await {
             Ok(()) => {
                 let duration_ms = Self::elapsed_ms(started);
                 info!(
@@ -1850,10 +1885,11 @@ impl DomainService {
                     duration_ms,
                     "on-demand TLS: certificate issued"
                 );
+                let order_sent = slot.order_sent();
                 self.record_on_demand_outcome(
                     hostname,
-                    true,
-                    true,
+                    order_sent,
+                    order_sent,
                     Some("200".to_string()),
                     None,
                     started,
@@ -1892,9 +1928,11 @@ impl DomainService {
                     duration_ms,
                     "on-demand TLS: issuance failed"
                 );
-                // acme_request_sent is true whenever we reached request_challenge;
-                // a DNS preflight failure never reached the CA.
-                let reached_ca = !Self::is_dns_preflight_failure(&e);
+                // acme_request_sent is true when the order was sent: the
+                // same signal that kept the order slot spent. A failure
+                // before it (the DNS preflight, a database read, loading the
+                // ACME account) never reached the CA.
+                let reached_ca = slot.order_sent();
                 let acme_status = Self::acme_status_for(&e);
                 self.record_on_demand_outcome(
                     hostname,
@@ -1950,19 +1988,18 @@ impl DomainService {
     }
 
     /// Run the optional DNS preflight, then the ACME order. `slot` is spent
-    /// only once the preflight passed and the order is about to be sent; a
-    /// failed preflight gives it back.
+    /// only when the provider is about to send the order; a failure before
+    /// that leaves it to be given back.
     async fn issue_on_demand(
         &self,
         hostname: &str,
         email: &str,
-        slot: OrderSlot<'_>,
+        slot: &OrderSlot<'_>,
     ) -> Result<(), DomainServiceError> {
         if self.dns_preflight {
             Self::preflight_dns(hostname).await?;
         }
-        slot.spend();
-        self.run_on_demand_acme(hostname, email).await
+        self.run_on_demand_acme(hostname, email, slot).await
     }
 
     /// Fail fast when `hostname` has no DNS records at all.
@@ -2006,14 +2043,6 @@ impl DomainService {
                 "DNS lookup for {hostname} failed: {e}; point an A/AAAA record at this server"
             ))),
         }
-    }
-
-    fn is_dns_preflight_failure(err: &DomainServiceError) -> bool {
-        matches!(
-            err,
-            DomainServiceError::OnDemandIssuanceFailed { error_chain, .. }
-                if error_chain.starts_with(DNS_PREFLIGHT_MARKER)
-        )
     }
 
     /// Of `hostnames`, return those a serving certificate already covers: a
@@ -2154,6 +2183,7 @@ impl DomainService {
         &self,
         hostname: &str,
         email: &str,
+        slot: &OrderSlot<'_>,
     ) -> Result<(), DomainServiceError> {
         // Step 1: create + persist a fresh ACME order. This sets the HTTP-01
         // token on the domains row, which the proxy serves.
@@ -2165,6 +2195,7 @@ impl DomainService {
                 email,
                 true,
                 Some(ChallengeType::Http01),
+                Some(&|| slot.order_going_out()),
             )
             .await
             .map_err(|e| Self::map_acme_error(hostname, e))?;
@@ -2330,8 +2361,10 @@ impl DomainService {
         } else if chain.contains("incorrect")
             || chain.contains("invalid response")
             || chain.contains("key authorization")
-            || chain.contains("challenge")
         {
+            // Not the bare word "challenge": a CA that offered no HTTP-01
+            // challenge ("Unsupported challenge type") says nothing about what
+            // answers on port 80.
             "challenge_mismatch"
         } else {
             "internal"
@@ -2721,6 +2754,7 @@ mod tests {
         cap: u32,
         taken: std::sync::atomic::AtomicU32,
         given_back: std::sync::atomic::AtomicU32,
+        sent: std::sync::atomic::AtomicU32,
     }
 
     impl TestBudget {
@@ -2733,6 +2767,7 @@ mod tests {
                 cap,
                 taken: Default::default(),
                 given_back: Default::default(),
+                sent: Default::default(),
             }
         }
 
@@ -2745,6 +2780,11 @@ mod tests {
         fn taken(&self) -> u32 {
             self.taken.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        /// Slots spent at the moment an order went out.
+        fn sent(&self) -> u32 {
+            self.sent.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     impl AcmeOrderBudget for TestBudget {
@@ -2754,6 +2794,10 @@ mod tests {
             }
             self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
+        }
+
+        fn spend(&self) {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn give_back(&self) {
@@ -3189,6 +3233,9 @@ mod tests {
     enum OnDemandMockMode {
         ImmediateCert,
         Fail(String),
+        /// Fails before the order goes out, as loading or creating the ACME
+        /// account does: the provider never announces an order.
+        FailBeforeOrder(String),
     }
 
     struct OnDemandMockProvider {
@@ -3223,8 +3270,23 @@ mod tests {
                 OnDemandMockMode::ImmediateCert => {
                     Ok(ProvisioningResult::Certificate(mock_certificate(domain)))
                 }
-                OnDemandMockMode::Fail(msg) => Err(crate::tls::ProviderError::Acme(msg.clone())),
+                OnDemandMockMode::Fail(msg) | OnDemandMockMode::FailBeforeOrder(msg) => {
+                    Err(crate::tls::ProviderError::Acme(msg.clone()))
+                }
             }
+        }
+
+        async fn provision_announcing_order(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            email: &str,
+            order_going_out: &(dyn Fn() + Send + Sync),
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            if !matches!(self.mode, OnDemandMockMode::FailBeforeOrder(_)) {
+                order_going_out();
+            }
+            self.provision(domain, challenge, email).await
         }
 
         async fn complete_challenge(
@@ -3235,7 +3297,9 @@ mod tests {
         ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
             match &self.mode {
                 OnDemandMockMode::ImmediateCert => Ok(mock_certificate(domain)),
-                OnDemandMockMode::Fail(msg) => Err(crate::tls::ProviderError::Acme(msg.clone())),
+                OnDemandMockMode::Fail(msg) | OnDemandMockMode::FailBeforeOrder(msg) => {
+                    Err(crate::tls::ProviderError::Acme(msg.clone()))
+                }
             }
         }
 
@@ -3985,6 +4049,63 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// The order slot is spent where the provider sends the order: a failure
+    /// before that (loading or creating the ACME account) gives it back and
+    /// records that no request reached the CA, and a failure after it keeps
+    /// the charge.
+    #[tokio::test]
+    async fn only_an_order_that_went_out_keeps_its_slot() {
+        let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::FailBeforeOrder(
+            "could not load the ACME account: connection reset".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "before-order.example.com";
+        let budget = TestBudget::unlimited();
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("the account could not be loaded");
+        assert_eq!(
+            (budget.taken(), budget.spent(), budget.sent()),
+            (1, 0, 0),
+            "reserved, then given back: no order was sent"
+        );
+        let attempt = service
+            .latest_on_demand_attempt(hostname)
+            .await
+            .unwrap()
+            .expect("the failure is recorded");
+        assert_eq!(attempt.acme_request_sent, Some(false));
+
+        let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "urn:ietf:params:acme:error:connection: Connection refused".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "after-order.example.com";
+        let budget = TestBudget::unlimited();
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("the CA could not validate");
+        assert_eq!(
+            (budget.taken(), budget.spent(), budget.sent()),
+            (1, 1, 1),
+            "the order went out: the slot stays spent"
+        );
+        let attempt = service
+            .latest_on_demand_attempt(hostname)
+            .await
+            .unwrap()
+            .expect("the failure is recorded");
+        assert_eq!(attempt.acme_request_sent, Some(true));
     }
 
     #[tokio::test]
@@ -4873,6 +4994,42 @@ mod tests {
             let (category, _) = DomainService::categorize_on_demand_error(&err);
             assert_eq!(category, expected, "message: {msg}");
         }
+    }
+
+    /// The audit row's category agrees with the stored cause: the CA refusing
+    /// the ACME account (`unauthorized`, the same type as a wrong answer on
+    /// port 80) is a configuration problem, and a CA that offered no HTTP-01
+    /// challenge says nothing about what answers on port 80.
+    #[test]
+    fn an_account_refusal_or_a_missing_challenge_is_not_a_port_80_mismatch() {
+        let refused = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "Failed to create order: urn:ietf:params:acme:error:unauthorized: Account is not valid, has status \"deactivated\""
+                .to_string(),
+        ));
+        let (category, _) = DomainService::categorize_on_demand_error(&refused);
+        assert_eq!(category, "internal");
+        assert_eq!(
+            category,
+            crate::failure_cause::classify(&error_chain_string(&refused)).legacy_category(),
+            "the audit category and the stored cause agree"
+        );
+
+        let no_http01 =
+            DomainServiceError::Provider(crate::tls::ProviderError::UnsupportedChallenge(
+                "No HTTP-01 challenge found".to_string(),
+            ));
+        let (category, _) = DomainService::categorize_on_demand_error(&no_http01);
+        assert_ne!(category, "challenge_mismatch");
+
+        // A wrong answer on port 80 still is one.
+        let wrong_answer = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: 522"
+                .to_string(),
+        ));
+        assert_eq!(
+            DomainService::categorize_on_demand_error(&wrong_answer).0,
+            "challenge_mismatch"
+        );
     }
 
     #[test]

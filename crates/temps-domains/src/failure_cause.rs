@@ -187,8 +187,25 @@ fn problem_types(text: &str) -> impl Iterator<Item = &str> {
 /// A rate limit anywhere wins, because it says nothing more may be tried for
 /// now. Otherwise the first recognised per-challenge problem names the cause;
 /// an authorization can carry several, and the first is the one the CA hit.
+/// `unauthorized` is also how the CA refuses a deactivated or invalid account
+/// (RFC 8555 §7.3.6): nothing answered a challenge then, and the account must
+/// be fixed, so that reads as [`CertFailureCause::Config`]. Every caller (the
+/// stored cause and the on-demand audit category) gets that check here.
 /// `None` when the text carries no recognised ACME problem type.
 pub fn classify_problem(text: &str) -> Option<CertFailureCause> {
+    let cause = first_problem_cause(text)?;
+    if cause == CertFailureCause::UpstreamAnswered {
+        let lower = text.to_ascii_lowercase();
+        if ACCOUNT_REFUSALS.iter().any(|phrase| lower.contains(phrase)) {
+            return Some(CertFailureCause::Config);
+        }
+    }
+    Some(cause)
+}
+
+/// The cause named by the CA's problem types in `text`, before the account
+/// check of [`classify_problem`].
+fn first_problem_cause(text: &str) -> Option<CertFailureCause> {
     let mut first = None;
     for kind in problem_types(text) {
         let cause = cause_of_problem_type(kind);
@@ -224,18 +241,10 @@ pub fn classify_for(text: &str, challenge: &ChallengeType) -> CertFailureCause {
 /// found no DNS, the contact email is missing, the order poll gave up, or the
 /// CA could not be reached at all.
 pub fn classify(text: &str) -> CertFailureCause {
-    let lower = text.to_ascii_lowercase();
     if let Some(cause) = classify_problem(text) {
-        // `unauthorized` is also how the CA refuses a deactivated or invalid
-        // account; nothing answered a challenge then, the account must be
-        // fixed.
-        if cause == CertFailureCause::UpstreamAnswered
-            && ACCOUNT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
-        {
-            return CertFailureCause::Config;
-        }
         return cause;
     }
+    let lower = text.to_ascii_lowercase();
 
     if text.contains(DNS_PREFLIGHT_PREFIX) {
         return CertFailureCause::DnsLookup;
@@ -427,6 +436,11 @@ mod tests {
         let refused = "urn:ietf:params:acme:error:unauthorized: \
                        Account is not valid, has status \"deactivated\"";
         assert_eq!(classify(refused), CertFailureCause::Config);
+        assert_eq!(
+            classify_problem(refused),
+            Some(CertFailureCause::Config),
+            "the problem classifier the audit category uses applies it too"
+        );
         assert_eq!(
             classify_for(refused, &ChallengeType::Http01),
             CertFailureCause::Config

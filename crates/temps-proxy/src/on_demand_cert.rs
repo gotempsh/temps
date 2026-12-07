@@ -241,59 +241,180 @@ const _: () = assert!(
 /// Pingora hot path.
 const JOB_CHANNEL_CAPACITY: usize = 256;
 
+/// How soon a host refused while some of the window's slots were only
+/// reserved is tried again. A reservation ends within one attempt (at most
+/// [`ISSUANCE_TIMEOUT_SECS`]): spent on an order or given back, and a slot
+/// given back must not stay idle until the window rolls over.
+const RESERVED_RETRY_SECS: u64 = 30;
+
+/// How often expired per-host entries (issued markers, deferrals, elapsed
+/// backoffs) are removed from the state cache, at most.
+const STATE_SWEEP_INTERVAL_SECS: u64 = ISSUED_MARKER_SECS;
+
+/// One state of the [`HourlyOrderCap`]: its window, the orders sent in it
+/// and the slots reserved in it by attempts that have not sent theirs yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapWindow {
+    /// Start of the window, in epoch seconds (32 bits last until 2106).
+    start: u32,
+    spent: u16,
+    reserved: u16,
+}
+
+impl CapWindow {
+    fn pack(self) -> u64 {
+        (u64::from(self.start) << 32) | (u64::from(self.spent) << 16) | u64::from(self.reserved)
+    }
+
+    fn unpack(packed: u64) -> Self {
+        Self {
+            start: (packed >> 32) as u32,
+            spent: (packed >> 16) as u16,
+            reserved: packed as u16,
+        }
+    }
+
+    /// This window at `now`: a fresh one once it has ended.
+    fn at(self, now: u32) -> Self {
+        if u64::from(now.saturating_sub(self.start)) >= HOURLY_WINDOW_SECS {
+            Self {
+                start: now,
+                spent: 0,
+                reserved: 0,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn end(self) -> u64 {
+        u64::from(self.start) + HOURLY_WINDOW_SECS
+    }
+}
+
+/// `now` (epoch seconds) as the cap stores it.
+fn cap_seconds(now: u64) -> u32 {
+    u32::try_from(now).unwrap_or(u32::MAX)
+}
+
+/// Why the cap refused a slot, and when the host may try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapRefusal {
+    /// The end of the window that refused it, or sooner
+    /// ([`RESERVED_RETRY_SECS`]) when some of its slots were only reserved.
+    retry_at: u64,
+}
+
 /// The global hourly cap on certificate orders (ADR §4 Layer 3): a fixed
-/// window and a count, both atomics. Spent only by an attempt about to send
-/// an order, through [`JobBudget`].
+/// window, the orders sent in it and the slots reserved in it, packed in one
+/// atomic ([`CapWindow`]) so the rollover, a reservation, a spend and a
+/// refund each change all of them in a single compare-and-swap. No lock: the
+/// cap sits next to the TLS path. Reserved by an attempt that may send an
+/// order, spent when it sends one, through [`JobBudget`]. Each count has 16
+/// bits, so the cap is at most 65,535 orders an hour.
 struct HourlyOrderCap {
-    cap: u32,
-    /// Start of the current window (epoch seconds).
-    window_start: AtomicU64,
-    /// Orders counted in the current window.
-    count: AtomicU32,
+    cap: u16,
+    window: AtomicU64,
 }
 
 impl HourlyOrderCap {
     fn new(cap: u32, now: u64) -> Self {
         Self {
-            cap,
-            window_start: AtomicU64::new(now),
-            count: AtomicU32::new(0),
+            cap: u16::try_from(cap).unwrap_or(u16::MAX),
+            window: AtomicU64::new(
+                CapWindow {
+                    start: cap_seconds(now),
+                    spent: 0,
+                    reserved: 0,
+                }
+                .pack(),
+            ),
         }
     }
 
-    /// Take a slot at `now`, returning the window it was taken in, or `None`
-    /// when the window's slots are spent.
-    fn try_take(&self, now: u64) -> Option<u64> {
-        let window_start = self.window_start.load(Ordering::Relaxed);
-        if now.saturating_sub(window_start) >= HOURLY_WINDOW_SECS {
-            self.window_start.store(now, Ordering::Relaxed);
-            self.count.store(1, Ordering::Relaxed);
-            return Some(now);
-        }
-        let prev = self.count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.cap {
-            // Over cap — back the counter out so it doesn't overflow forever.
-            self.count.fetch_sub(1, Ordering::Relaxed);
-            return None;
-        }
-        Some(window_start)
-    }
-
-    /// Return a slot taken in `window`. One taken in a window that has since
-    /// rolled over is not returned: it would free a slot of the new window.
-    fn give_back(&self, window: u64) {
-        if self.window_start.load(Ordering::Relaxed) == window {
-            let _ = self
-                .count
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+    /// Apply `change` to the window at `now` (rolled over if it has ended)
+    /// in one compare-and-swap, retried until no other worker changed it in
+    /// between. `change` returns the new window and what to answer, or only
+    /// what to answer to leave the window as it is.
+    fn update<T>(&self, now: u64, change: impl Fn(CapWindow) -> (Option<CapWindow>, T)) -> T {
+        let now = cap_seconds(now);
+        let mut current = self.window.load(Ordering::Acquire);
+        loop {
+            let (next, answer) = change(CapWindow::unpack(current).at(now));
+            let Some(next) = next else {
+                return answer;
+            };
+            match self.window.compare_exchange_weak(
+                current,
+                next.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return answer,
+                Err(actual) => current = actual,
+            }
         }
     }
 
-    /// When the current window ends (epoch seconds).
-    fn window_end(&self) -> u64 {
-        self.window_start
-            .load(Ordering::Relaxed)
-            .saturating_add(HOURLY_WINDOW_SECS)
+    /// Reserve a slot at `now`, returning the start of the window it was
+    /// reserved in, or why there is none.
+    fn try_take(&self, now: u64) -> Result<u32, CapRefusal> {
+        self.update(now, |window| {
+            if u32::from(window.spent) + u32::from(window.reserved) >= u32::from(self.cap) {
+                let retry_at = if window.spent < self.cap {
+                    window.end().min(now.saturating_add(RESERVED_RETRY_SECS))
+                } else {
+                    window.end()
+                };
+                return (None, Err(CapRefusal { retry_at }));
+            }
+            let reserved = CapWindow {
+                reserved: window.reserved + 1,
+                ..window
+            };
+            (Some(reserved), Ok(window.start))
+        })
+    }
+
+    /// The order a slot reserved in window `start` was for is being sent. A
+    /// reservation from a window that has since rolled over counts in the
+    /// current one, where its order goes out.
+    fn spend(&self, start: u32, now: u64) {
+        self.update(now, |window| {
+            let reserved = if window.start == start {
+                window.reserved.saturating_sub(1)
+            } else {
+                window.reserved
+            };
+            let spent = CapWindow {
+                spent: window.spent.saturating_add(1),
+                reserved,
+                ..window
+            };
+            (Some(spent), ())
+        })
+    }
+
+    /// Return a slot reserved in window `start` and not spent. One reserved
+    /// in a window that has since rolled over is not returned: it would free
+    /// a slot of the new window.
+    fn give_back(&self, start: u32, now: u64) {
+        self.update(now, |window| {
+            if window.start != start || window.reserved == 0 {
+                return (None, ());
+            }
+            let returned = CapWindow {
+                reserved: window.reserved - 1,
+                ..window
+            };
+            (Some(returned), ())
+        })
+    }
+
+    /// The window as it stands at `now`.
+    #[cfg(test)]
+    fn window_at(&self, now: u64) -> CapWindow {
+        CapWindow::unpack(self.window.load(Ordering::Acquire)).at(cap_seconds(now))
     }
 }
 
@@ -301,14 +422,17 @@ impl HourlyOrderCap {
 const NO_SLOT: u64 = u64::MAX;
 
 /// One issuance job's access to the [`HourlyOrderCap`], handed to the
-/// provisioner. Records whether the job sent an order (it took a slot and
-/// kept it) or was refused one, so the manager can tell an issued certificate
-/// from one that already existed, and a cap refusal from a failure.
+/// provisioner. Records whether the job sent an order (it spent its slot) or
+/// was refused one and until when, so the manager can tell an issued
+/// certificate from one that already existed, and a cap refusal from a
+/// failure. A slot still reserved when the job ends is given back.
 struct JobBudget {
     cap: Arc<HourlyOrderCap>,
     /// Window of the slot this job holds, or [`NO_SLOT`].
     held_window: AtomicU64,
-    refused: AtomicBool,
+    spent: AtomicBool,
+    /// When the refused host may try again (epoch seconds), or 0.
+    refused_until: AtomicU64,
 }
 
 impl JobBudget {
@@ -316,40 +440,72 @@ impl JobBudget {
         Self {
             cap,
             held_window: AtomicU64::new(NO_SLOT),
-            refused: AtomicBool::new(false),
+            spent: AtomicBool::new(false),
+            refused_until: AtomicU64::new(0),
         }
     }
 
-    /// The job kept a slot: it sent an order.
+    /// The job spent a slot: it sent an order.
     fn sent_order(&self) -> bool {
-        self.held_window.load(Ordering::Relaxed) != NO_SLOT
+        self.spent.load(Ordering::Acquire)
     }
 
-    /// The job needed an order and the cap had no slot left.
-    fn was_refused(&self) -> bool {
-        self.refused.load(Ordering::Relaxed)
+    /// When the job needed an order and the cap had no slot left: when the
+    /// host may try again.
+    fn refused_until(&self) -> Option<u64> {
+        match self.refused_until.load(Ordering::Acquire) {
+            0 => None,
+            until => Some(until),
+        }
+    }
+
+    /// The window this job's reservation is in, released from the job.
+    fn release(&self) -> Option<u32> {
+        let window = self.held_window.swap(NO_SLOT, Ordering::AcqRel);
+        u32::try_from(window).ok()
     }
 }
 
 impl AcmeOrderBudget for JobBudget {
     fn try_take(&self) -> bool {
         match self.cap.try_take(now_epoch_secs()) {
-            Some(window) => {
-                self.held_window.store(window, Ordering::Relaxed);
+            Ok(window) => {
+                if let Ok(earlier) =
+                    u32::try_from(self.held_window.swap(u64::from(window), Ordering::AcqRel))
+                {
+                    // A second reservation without the first spent or given
+                    // back: return the first rather than leak it.
+                    self.cap.give_back(earlier, now_epoch_secs());
+                }
                 true
             }
-            None => {
-                self.refused.store(true, Ordering::Relaxed);
+            Err(refusal) => {
+                self.refused_until
+                    .store(refusal.retry_at.max(1), Ordering::Release);
                 false
             }
         }
     }
 
-    fn give_back(&self) {
-        let window = self.held_window.swap(NO_SLOT, Ordering::Relaxed);
-        if window != NO_SLOT {
-            self.cap.give_back(window);
+    fn spend(&self) {
+        if let Some(window) = self.release() {
+            self.cap.spend(window, now_epoch_secs());
+            self.spent.store(true, Ordering::Release);
         }
+    }
+
+    fn give_back(&self) {
+        if let Some(window) = self.release() {
+            self.cap.give_back(window, now_epoch_secs());
+        }
+    }
+}
+
+impl Drop for JobBudget {
+    /// A job that ends (or is cut off by the issuance timeout) with its slot
+    /// still reserved never sent the order: give the slot back.
+    fn drop(&mut self) {
+        self.give_back();
     }
 }
 
@@ -393,6 +549,9 @@ pub struct OnDemandCertManager {
     /// Global hourly cap on certificate orders, spent by the jobs that send
     /// one.
     order_cap: Arc<HourlyOrderCap>,
+
+    /// When expired entries were last removed from `state` (epoch seconds).
+    last_state_sweep: AtomicU64,
 }
 
 impl std::fmt::Debug for OnDemandCertManager {
@@ -430,6 +589,7 @@ impl OnDemandCertManager {
             ip_novelty: DashMap::new(),
             provisioner: Arc::clone(&provisioner),
             order_cap: Arc::new(HourlyOrderCap::new(hourly_cap, now_epoch_secs())),
+            last_state_sweep: AtomicU64::new(now_epoch_secs()),
         });
 
         manager.clone().spawn_consumer(job_rx, provisioner);
@@ -677,6 +837,7 @@ impl OnDemandCertManager {
                     // Held for the duration of the issuance; dropped on return.
                     let _permit = permit;
                     manager.run_issuance(job.hostname, provisioner).await;
+                    manager.sweep_expired_state(manager.current_epoch_secs());
                 });
             }
             debug!("on-demand cert job channel drained; consumer exiting");
@@ -745,11 +906,15 @@ impl OnDemandCertManager {
                     );
                 }
             }
-            Ok(Err(failure)) if budget.was_refused() => {
-                // Nothing was attempted: the hourly order cap is spent. Hold
-                // the host until the window rolls over; one line per host and
-                // window, not one per handshake.
-                let until = self.order_cap.window_end();
+            Ok(Err(failure)) if budget.refused_until().is_some() => {
+                // Nothing was attempted: the hourly order cap is reached. Hold
+                // the host until the window that refused it rolls over, or
+                // briefly when some of its slots were only reserved (they may
+                // come back); one line per host and window, not one per
+                // handshake.
+                let until = budget
+                    .refused_until()
+                    .unwrap_or_else(|| self.current_epoch_secs() + RESERVED_RETRY_SECS);
                 self.state.insert(
                     hostname.clone(),
                     OnDemandCertState::Deferred { until_epoch: until },
@@ -760,7 +925,7 @@ impl OnDemandCertManager {
                     retry_at = until,
                     reason = %failure.error_chain,
                     "on-demand cert: hourly cap on certificate orders reached; this host is \
-                     tried again when the window rolls over"
+                     tried again at retry_at"
                 );
             }
             Ok(Err(failure)) => {
@@ -800,6 +965,34 @@ impl OnDemandCertManager {
                 );
             }
         }
+    }
+
+    /// Remove the per-host entries whose window has passed (an issued marker,
+    /// a deferral, an elapsed backoff) at `now`, at most once every
+    /// [`STATE_SWEEP_INTERVAL_SECS`]. The gate treats an expired entry as no
+    /// entry, so removing it changes nothing but memory: without this, each
+    /// host that ever got a certificate kept its marker for the proxy's
+    /// lifetime. Runs after an issuance job (control path, never the TLS
+    /// callback), so the map holds the hosts handled recently, not every
+    /// host ever seen.
+    fn sweep_expired_state(&self, now: u64) {
+        let last = self.last_state_sweep.load(Ordering::Acquire);
+        if now.saturating_sub(last) < STATE_SWEEP_INTERVAL_SECS
+            || self
+                .last_state_sweep
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let before = self.state.len();
+        self.state
+            .retain(|_, state| Self::held_by(state, now).is_some());
+        debug!(
+            removed = before.saturating_sub(self.state.len()),
+            tracked_hosts = self.state.len(),
+            "on-demand cert: removed expired host entries"
+        );
     }
 
     /// Conservative in-process backoff (first rung of the ADR §4 ladder, 5m)
@@ -861,6 +1054,8 @@ mod tests {
                     backoff_until_epoch: None,
                 });
             }
+            // The (fake) order goes out.
+            budget.spend();
             if self.succeed {
                 Ok(())
             } else {
@@ -952,7 +1147,7 @@ mod tests {
 
     /// Orders counted against the hourly cap in its current window.
     fn orders_spent(mgr: &OnDemandCertManager) -> u32 {
-        mgr.order_cap.count.load(Ordering::SeqCst)
+        u32::from(mgr.order_cap.window_at(now_epoch_secs()).spent)
     }
 
     /// Wait until `host`'s state satisfies `done`, failing after two seconds.
@@ -1421,8 +1616,9 @@ mod tests {
         assert_eq!(
             state,
             OnDemandCertState::Deferred {
-                until_epoch: mgr.order_cap.window_end()
-            }
+                until_epoch: mgr.order_cap.window_at(now_epoch_secs()).end()
+            },
+            "every slot was spent: held until the window rolls over"
         );
         assert_eq!(orders_spent(&mgr), 2, "no order past the cap");
 
@@ -1465,24 +1661,239 @@ mod tests {
         );
     }
 
+    /// With the window expired, workers taking at once roll it over once:
+    /// exactly `cap` of them get a slot.
+    #[test]
+    fn workers_rolling_the_window_over_at_once_never_pass_the_cap() {
+        for trial in 0..2_000 {
+            let cap = HourlyOrderCap::new(1, 1_000);
+            let now = 1_000 + HOURLY_WINDOW_SECS;
+            let barrier = std::sync::Barrier::new(8);
+            let taken = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            cap.try_take(now).is_ok()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|w| w.join().expect("worker"))
+                    .filter(|took| *took)
+                    .count()
+            });
+            assert_eq!(taken, 1, "trial {trial}: a cap of one gave {taken} slots");
+        }
+    }
+
+    /// A slot taken in a window that rolls over while it is given back never
+    /// frees the next window's slot.
+    #[test]
+    fn a_refund_racing_a_rollover_never_frees_the_next_windows_slot() {
+        for trial in 0..20_000 {
+            let cap = HourlyOrderCap::new(1, 1_000);
+            let old = cap.try_take(1_000).expect("a slot");
+            let next = 1_000 + HOURLY_WINDOW_SECS;
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    cap.give_back(old, next);
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    cap.try_take(next).expect("the new window has a slot");
+                });
+            });
+            assert!(
+                cap.try_take(next + 1).is_err(),
+                "trial {trial}: the old refund freed the new window's only slot"
+            );
+        }
+    }
+
     /// A slot given back returns to the window it was taken in, never to a
     /// later one, and never below zero.
     #[test]
     fn a_slot_is_given_back_only_to_its_own_window() {
         let cap = HourlyOrderCap::new(1, 1_000);
         let window = cap.try_take(1_000).expect("a slot");
-        assert_eq!(cap.try_take(1_001), None, "the cap is one");
-        cap.give_back(window);
-        assert_eq!(cap.try_take(1_002), Some(window), "given back");
+        assert!(cap.try_take(1_001).is_err(), "the cap is one");
+        cap.give_back(window, 1_001);
+        assert_eq!(cap.try_take(1_002), Ok(window), "given back");
 
         // The window rolls over: the old slot is not returned to the new one.
-        let next = cap
-            .try_take(1_000 + HOURLY_WINDOW_SECS)
-            .expect("new window");
-        cap.give_back(window);
-        assert_eq!(cap.count.load(Ordering::SeqCst), 1);
-        cap.give_back(next);
-        cap.give_back(next);
-        assert_eq!(cap.count.load(Ordering::SeqCst), 0, "never below zero");
+        let rolled = 1_000 + HOURLY_WINDOW_SECS;
+        let next = cap.try_take(rolled).expect("new window");
+        cap.give_back(window, rolled);
+        assert_eq!(cap.window_at(rolled).reserved, 1);
+        cap.give_back(next, rolled);
+        cap.give_back(next, rolled);
+        assert_eq!(cap.window_at(rolled).reserved, 0, "never below zero");
+    }
+
+    /// A spent slot stays spent, and an order sent after its window rolled
+    /// over counts in the window it went out in.
+    #[test]
+    fn a_spent_slot_is_counted_where_its_order_went_out() {
+        let cap = HourlyOrderCap::new(2, 1_000);
+        let window = cap.try_take(1_000).expect("a slot");
+        cap.spend(window, 1_001);
+        cap.give_back(window, 1_001);
+        let now = cap.window_at(1_001);
+        assert_eq!((now.spent, now.reserved), (1, 0));
+
+        let late = cap.try_take(1_002).expect("a slot");
+        let rolled = 1_000 + HOURLY_WINDOW_SECS;
+        cap.spend(late, rolled);
+        let next = cap.window_at(rolled);
+        assert_eq!(
+            (next.start, next.spent, next.reserved),
+            (cap_seconds(rolled), 1, 0)
+        );
+    }
+
+    /// The cap refuses with the end of the window that refused it when its
+    /// slots are spent, and with a short retry when some are only reserved:
+    /// a reservation given back must not leave the host waiting an hour.
+    #[test]
+    fn a_refusal_says_when_to_try_again() {
+        let cap = HourlyOrderCap::new(2, 1_000);
+        let spent = cap.try_take(1_000).expect("a slot");
+        cap.spend(spent, 1_000);
+        let reserved = cap.try_take(1_010).expect("a slot");
+        assert_eq!(
+            cap.try_take(1_020),
+            Err(CapRefusal {
+                retry_at: 1_020 + RESERVED_RETRY_SECS
+            }),
+            "one slot is only reserved"
+        );
+        cap.give_back(reserved, 1_030);
+        assert!(
+            cap.try_take(1_030 + RESERVED_RETRY_SECS).is_ok(),
+            "it came back"
+        );
+
+        let full = HourlyOrderCap::new(1, 1_000);
+        let window = full.try_take(1_000).expect("a slot");
+        full.spend(window, 1_000);
+        assert_eq!(
+            full.try_take(4_500),
+            Err(CapRefusal {
+                retry_at: 1_000 + HOURLY_WINDOW_SECS
+            }),
+            "every slot spent: the end of this window"
+        );
+        // Near the end of a window with a reservation, never past its end.
+        let late = HourlyOrderCap::new(1, 1_000);
+        late.try_take(4_590).expect("a slot");
+        assert_eq!(
+            late.try_take(4_595),
+            Err(CapRefusal {
+                retry_at: 1_000 + HOURLY_WINDOW_SECS
+            })
+        );
+    }
+
+    /// A job records the deadline of the window that refused it, not of
+    /// whichever window is current when the manager reads it; and a job
+    /// that ends with its slot still reserved gives it back.
+    #[test]
+    fn a_job_keeps_its_refusal_deadline_and_returns_an_unspent_slot() {
+        let now = now_epoch_secs();
+        let cap = Arc::new(HourlyOrderCap::new(1, now));
+        let first = cap.try_take(now).expect("a slot");
+        cap.spend(first, now);
+        let refused = JobBudget::new(Arc::clone(&cap));
+        assert!(!refused.try_take());
+        let deadline = refused.refused_until().expect("refused");
+        assert_eq!(deadline, cap.window_at(now).end());
+        // Another worker rolls the window over before the manager reads it.
+        cap.try_take(now + HOURLY_WINDOW_SECS)
+            .expect("the next window");
+        assert_eq!(refused.refused_until(), Some(deadline));
+        assert!(!refused.sent_order());
+
+        let cap = Arc::new(HourlyOrderCap::new(1, now));
+        {
+            let job = JobBudget::new(Arc::clone(&cap));
+            assert!(job.try_take());
+            assert!(!JobBudget::new(Arc::clone(&cap)).try_take(), "reserved");
+        }
+        assert_eq!(cap.window_at(now).reserved, 0, "given back on drop");
+        let job = JobBudget::new(Arc::clone(&cap));
+        assert!(job.try_take());
+        job.spend();
+        drop(job);
+        let window = cap.window_at(now);
+        assert_eq!(
+            (window.spent, window.reserved),
+            (1, 0),
+            "a spent slot stays spent"
+        );
+    }
+
+    /// Expired entries (issued markers, deferrals, elapsed backoffs) are
+    /// removed after a job, at most once per interval; live ones stay.
+    #[tokio::test]
+    async fn expired_host_entries_are_removed() {
+        let (p, _) = fake(true);
+        let mgr = manager_with("1.2.3.4.sslip.io", empty_route_table(), p);
+        let now = now_epoch_secs() + STATE_SWEEP_INTERVAL_SECS;
+        let host = |h: &str| format!("{h}.1.2.3.4.sslip.io");
+        mgr.seed_state(vec![
+            (
+                host("issued"),
+                OnDemandCertState::Issued {
+                    until_epoch: now - 1,
+                },
+            ),
+            (
+                host("deferred"),
+                OnDemandCertState::Deferred { until_epoch: now },
+            ),
+            (
+                host("failed"),
+                OnDemandCertState::Failed {
+                    backoff_until_epoch: now - 10,
+                },
+            ),
+            (
+                host("live"),
+                OnDemandCertState::Issued {
+                    until_epoch: now + 60,
+                },
+            ),
+            (
+                host("backoff"),
+                OnDemandCertState::Failed {
+                    backoff_until_epoch: now + 60,
+                },
+            ),
+            (host("pending"), OnDemandCertState::Pending),
+            (host("issuing"), OnDemandCertState::Issuing),
+        ]);
+        mgr.sweep_expired_state(now);
+        let mut left: Vec<String> = mgr.state.iter().map(|e| e.key().clone()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["backoff", "issuing", "live", "pending"].map(host).to_vec()
+        );
+
+        // Not again within the interval.
+        mgr.seed_state(vec![(
+            host("issued"),
+            OnDemandCertState::Issued {
+                until_epoch: now - 1,
+            },
+        )]);
+        mgr.sweep_expired_state(now + 1);
+        assert!(mgr.state_of(&host("issued")).is_some());
+        mgr.sweep_expired_state(now + STATE_SWEEP_INTERVAL_SECS);
+        assert!(mgr.state_of(&host("issued")).is_none());
     }
 }
