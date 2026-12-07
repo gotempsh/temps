@@ -26397,6 +26397,50 @@
         },
         "type": "object"
       },
+      "DirectAccessResponse": {
+        "description": "One person's direct access to a project.",
+        "properties": {
+          "created_at": {
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "granted_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who gave them access; `None` if that user no longer exists."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "role": {
+            "$ref": "#/components/schemas/TeamRole"
+          },
+          "updated_at": {
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/ProjectUserSummary"
+          }
+        },
+        "required": [
+          "project_id",
+          "user",
+          "role",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "Direction": {
         "description": "Which side(s) of an anomaly band count as a deviation.",
         "enum": [
@@ -41096,6 +41140,25 @@
         ],
         "type": "object"
       },
+      "GrantDirectAccessRequest": {
+        "additionalProperties": false,
+        "description": "Give one person access to a project.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/TeamRole",
+            "description": "No higher than the caller's own role on the project."
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user_id",
+          "role"
+        ],
+        "type": "object"
+      },
       "GrantEnforcement": {
         "description": "Observed worker enforcement, independent of the requested authorization.",
         "enum": [
@@ -48649,6 +48712,29 @@
         ],
         "type": "object"
       },
+      "ListProjectPeopleQuery": {
+        "properties": {
+          "page": {
+            "description": "1-indexed page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_size": {
+            "description": "Default 20, max 100.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ListProviderDomainsResponse": {
         "description": "Domains discoverable on a provider's side for the \"import existing\ndomain\" picker.\n\n`supported: false` means this provider type has no domain-listing API at\nall (SMTP) — the UI must fall back to manual domain entry rather than\ntreat it as an error to retry. `error` is set when `supported` is `true`\nbut the live fetch still failed (network, revoked credentials); the same\nmanual-entry fallback applies, but it's worth surfacing as a warning.",
         "properties": {
@@ -53467,6 +53553,58 @@
         "required": [
           "accepts_mail",
           "records"
+        ],
+        "type": "object"
+      },
+      "MyProjectAccessResponse": {
+        "description": "What the caller may do on a project.",
+        "properties": {
+          "can_manage_access": {
+            "description": "Whether they may give, change and take away people's access.",
+            "type": "boolean"
+          },
+          "is_creator": {
+            "description": "Whether they created the project.",
+            "type": "boolean"
+          },
+          "is_instance_admin": {
+            "description": "Instance administrators are not limited by project roles.",
+            "type": "boolean"
+          },
+          "permissions": {
+            "description": "Every project permission the caller holds here: what their instance\nrole allows, narrowed by their project role when the project is\nrestricted. This is what the API enforces.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "restricted": {
+            "description": "Whether the project has any grant. An unrestricted project is open\nto everyone under their instance role.",
+            "type": "boolean"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The role the caller holds on the project through its grants, or\n`owner` as the creator of an unrestricted project. `None` when they\nhold none (they may still act on an unrestricted project, or as an\ninstance administrator; see `permissions`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "restricted",
+          "permissions",
+          "can_manage_access",
+          "is_creator",
+          "is_instance_admin"
         ],
         "type": "object"
       },
@@ -63611,6 +63749,149 @@
         ],
         "type": "string"
       },
+      "ProjectPeopleResponse": {
+        "description": "Who can reach a project.",
+        "properties": {
+          "created_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who created the project, when Temps knows it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "people": {
+            "description": "Newest access first.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectPersonResponse"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "restricted": {
+            "description": "`false` while the project has no grant: then everyone on this Temps\nmay reach it under their instance role, and `people` is empty.",
+            "type": "boolean"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "restricted",
+          "people",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "ProjectPersonResponse": {
+        "description": "Someone who can reach a project, and how.",
+        "properties": {
+          "direct_role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "Their direct access, changed and removed through\n`/projects/{project_id}/access/users/{user_id}`. `None` when they\nreach the project only through teams."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "granted_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who gave them direct access."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The highest fixed role whose permissions they hold on the project,\nthrough every grant together, as the access checker resolves them\n(a permission plugin's custom role included). `None` when that is\nless than any fixed role. Their stored direct role, for editing, is\n`direct_role`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "description": "When they first had access.",
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "teams": {
+            "description": "Teams (other than direct access) through which they reach it.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectPersonTeam"
+            },
+            "type": "array"
+          },
+          "user": {
+            "$ref": "#/components/schemas/ProjectUserSummary"
+          }
+        },
+        "required": [
+          "user",
+          "teams",
+          "since"
+        ],
+        "type": "object"
+      },
+      "ProjectPersonTeam": {
+        "description": "A team through which someone reaches a project.",
+        "properties": {
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The role this team gives them on the project: the highest fixed role\nwhose permissions they hold through it (their role in the team,\ncapped by the team's grant, or what a permission plugin resolves\ntheir membership to). `None` when a plugin's custom role gives less\nthan any fixed role."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "team_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "team_id",
+          "team_name"
+        ],
+        "type": "object"
+      },
       "ProjectPresetResponse": {
         "properties": {
           "composeFiles": {
@@ -64446,6 +64727,24 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ProjectUserSummary": {
+        "description": "The few things anyone who may see or share a project learns about a\nperson: never their email or anything about their account.",
+        "properties": {
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
         "type": "object"
       },
       "ProjectsHealthResponse": {
@@ -85256,6 +85555,14 @@
           "name": {
             "type": "string"
           },
+          "project_id": {
+            "description": "Set when this team holds that project's direct access: the people\nits owners shared it with, managed through\n`/projects/{project_id}/access/users`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "slug": {
             "type": "string"
           },
@@ -89924,6 +90231,19 @@
         },
         "type": "object"
       },
+      "UpdateDirectAccessRequest": {
+        "additionalProperties": false,
+        "description": "Change a person's role on a project.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/TeamRole"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
       "UpdateDnsProviderRequest": {
         "description": "Request to update a DNS provider",
         "properties": {
@@ -93752,6 +94072,26 @@
           "unpriced_requests",
           "priced_requests"
         ],
+        "type": "object"
+      },
+      "UserLookupQuery": {
+        "description": "Exactly one of `email` or `name`, matched exactly (case-insensitively).",
+        "properties": {
+          "email": {
+            "description": "The person's email address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The person's display name. Refused when more than one user has it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UserResponse": {
@@ -157731,6 +158071,368 @@
         ]
       }
     },
+    "/projects/{project_id}/access/lookup": {
+      "get": {
+        "operationId": "lookup_project_user",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The person's email address.",
+            "in": "query",
+            "name": "email",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The person's display name. Refused when more than one user has it.",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectUserSummary"
+                }
+              }
+            },
+            "description": "The person"
+          },
+          "400": {
+            "description": "Neither or both of `email` and `name` given"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access"
+          },
+          "404": {
+            "description": "Project not found, or no user matches"
+          },
+          "409": {
+            "description": "More than one user has that name (or email)"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Find one person to share a project with, by their exact email or name.\nOnly for someone who may manage the project's access; answers the\nperson's id and name and nothing else. There is no listing or search.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/me": {
+      "get": {
+        "operationId": "get_my_project_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyProjectAccessResponse"
+                }
+              }
+            },
+            "description": "Your access to the project"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to this project"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What you may do on a project: your role on it, every permission you hold\nthere, and whether you may share it.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/users": {
+      "get": {
+        "operationId": "list_project_people",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1-indexed page.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Default 20, max 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPeopleResponse"
+                }
+              }
+            },
+            "description": "People with access"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to this project"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Who can reach a project: each person's name, their highest role, their\ndirect access and who gave it, and the teams they reach it through.\nVisible to everyone with access to the project.",
+        "tags": [
+          "Teams"
+        ]
+      },
+      "post": {
+        "description": "On a project with no access grants yet (open to everyone), its creator\nmay do this too: the project becomes restricted to the people with\naccess, and the creator is made its owner. Instance administrators are\nnot bound by your-own-role or owner rules; when one restricts a project,\nits recorded creator is kept as owner unless they are the person being\ngiven a role here, in which case that role is the one they get.",
+        "operationId": "grant_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantDirectAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectAccessResponse"
+                }
+              }
+            },
+            "description": "Access given"
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or the role is above your own"
+          },
+          "404": {
+            "description": "Project or user not found"
+          },
+          "409": {
+            "description": "The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give one person access to a project, with a role no higher than your own.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/users/{user_id}": {
+      "delete": {
+        "operationId": "revoke_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Access taken away"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or their role is above your own"
+          },
+          "404": {
+            "description": "Project not found, or the person has no direct access"
+          },
+          "409": {
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Take away a person's direct access to a project. Their role may not be\nabove your own, and a restricted project keeps an owner. Instance\nadministrators are not bound by either rule.",
+        "tags": [
+          "Teams"
+        ]
+      },
+      "patch": {
+        "operationId": "update_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDirectAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectAccessResponse"
+                }
+              }
+            },
+            "description": "Role changed"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or a role involved is above your own"
+          },
+          "404": {
+            "description": "Project not found, or the person has no direct access"
+          },
+          "409": {
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a person's role on a project. Neither the new role nor the one it\nreplaces may be above your own, and a restricted project keeps an owner.\nInstance administrators are not bound by either rule.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
     "/projects/{project_id}/access/{team_id}": {
       "delete": {
         "operationId": "revoke_project_access",
@@ -157763,6 +158465,9 @@
           },
           "404": {
             "description": "Grant not found"
+          },
+          "409": {
+            "description": "Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -157874,6 +158579,9 @@
           },
           "404": {
             "description": "Project not found, or the team has no grant on it"
+          },
+          "409": {
+            "description": "The change would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -202697,6 +203405,9 @@
             },
             "description": "Member added"
           },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
+          },
           "403": {
             "description": "Insufficient permissions"
           },
@@ -202744,6 +203455,9 @@
         "responses": {
           "204": {
             "description": "Member removed"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"
@@ -202861,6 +203575,9 @@
               }
             },
             "description": "Updated membership"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"

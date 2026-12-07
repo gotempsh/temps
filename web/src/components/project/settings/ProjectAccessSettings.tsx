@@ -15,7 +15,6 @@ import { ProjectResponse } from '@/api/client'
 import {
   grantProjectAccessMutation,
   listProjectAccessOptions,
-  listProjectAccessQueryKey,
   listTeamsOptions,
   revokeProjectAccessMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -59,6 +58,8 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { PageHeader, SettingsSurface } from '@temps-sdk/ds'
+import { ProjectPeopleAccess } from './ProjectPeopleAccess'
+import { invalidateProjectAccess } from './ProjectPeopleAccess-shared'
 
 interface ProjectAccessSettingsProps {
   project: ProjectResponse
@@ -71,10 +72,6 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const [role, setRole] = useState<TeamRole>('viewer')
   const [grantToRevoke, setGrantToRevoke] =
     useState<ProjectAccessResponse | null>(null)
-
-  const accessQueryKey = listProjectAccessQueryKey({
-    path: { project_id: project.id },
-  })
 
   const {
     data: grants,
@@ -107,7 +104,7 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const grantMutation = useMutation({
     ...grantProjectAccessMutation(),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: accessQueryKey })
+      void invalidateProjectAccess(queryClient, project.id)
       toast.success('Team access granted')
       setGrantOpen(false)
       setTeamId('')
@@ -121,7 +118,7 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const revokeMutation = useMutation({
     ...revokeProjectAccessMutation(),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: accessQueryKey })
+      void invalidateProjectAccess(queryClient, project.id)
       toast.success('Team access revoked')
       setGrantToRevoke(null)
     },
@@ -138,7 +135,7 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
       <div className="space-y-6">
         <PageHeader
           title="Access"
-          description="Control which teams can reach this service."
+          description="Control who can reach this service."
           actions={
             <Button
               onClick={() => setGrantOpen(true)}
@@ -176,16 +173,18 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
             )}
             <AlertTitle>
               {isRestricted
-                ? 'Restricted to the teams below'
+                ? 'Restricted to the people and teams below'
                 : 'Open to everyone'}
             </AlertTitle>
             <AlertDescription>
               {isRestricted
-                ? 'Only members of these teams — and instance administrators — can see or open this service. Revoking the last grant makes it open again.'
-                : 'Any user with the relevant instance permission can see and open this service. Granting a team access is what restricts it.'}
+                ? 'Only the people below, members of these teams, and instance administrators can see or open this service. Revoking the last grant makes it open again.'
+                : 'Any user with the relevant instance permission can see and open this service. Sharing it with someone, or granting a team access, restricts it.'}
             </AlertDescription>
           </Alert>
         )}
+
+        <ProjectPeopleAccess projectId={project.id} />
 
         <Card>
           <CardHeader>

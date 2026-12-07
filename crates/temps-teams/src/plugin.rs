@@ -29,6 +29,7 @@ use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
 use crate::checker::TeamProjectAccessChecker;
+use crate::direct_access::ProjectDirectAccessService;
 use crate::handlers::{router, TeamsApiDoc, TeamsAppState};
 use crate::service::{DefaultTeamService, TeamService};
 
@@ -74,11 +75,15 @@ impl TempsPlugin for TeamsPlugin {
             let sensitive_action_authorizer =
                 context.require_service::<dyn temps_core::SensitiveActionAuthorizer>();
 
+            let direct_access =
+                Arc::new(ProjectDirectAccessService::new(db.clone(), checker.clone()));
+
             let app_state = Arc::new(TeamsAppState::new(
                 team_service,
                 audit,
                 checker.clone(),
                 sensitive_action_authorizer,
+                direct_access,
             ));
             context.register_service(app_state);
 

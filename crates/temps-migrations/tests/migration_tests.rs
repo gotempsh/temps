@@ -12682,3 +12682,146 @@ async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow
     assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
     Ok(())
 }
+
+/// `teams.project_id` and `project_creators`: existing teams stay ordinary,
+/// creators are backfilled from the earliest `PROJECT_CREATED` audit row of
+/// a live project and user (a malformed payload is skipped, not fatal), and
+/// `down` drops both without touching the teams.
+#[tokio::test]
+async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_project_direct_access_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000002_project_direct_access";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+           (9701, 'First', 'first@example.test', now(), now()), \
+           (9702, 'Second', 'second@example.test', now(), now()); \
+         INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, \
+           slug, created_at, updated_at) VALUES \
+           (9711, 'One', 'repo', 'owner', '/', 'main', 'nodejs', 'one', now(), now()), \
+           (9712, 'Two', 'repo', 'owner', '/', 'main', 'nodejs', 'two', now(), now()), \
+           (9713, 'Three', 'repo', 'owner', '/', 'main', 'nodejs', 'three', now(), now()); \
+         INSERT INTO audit_logs (user_id, user_agent, operation_type, audit_date, created_at, data) \
+         VALUES \
+           (9701, 'test', 'PROJECT_CREATED', now() - interval '2 days', now() - interval '2 days', \
+            '{\"context\":{\"user_id\":9701},\"project_id\":9711,\"project_name\":\"One\"}'), \
+           (9702, 'test', 'PROJECT_CREATED', now() - interval '1 day', now() - interval '1 day', \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9711}'), \
+           (9702, 'test', 'PROJECT_CREATED', now(), now(), \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9712}'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), 'not json'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), '{\"project_id\":999999}'), \
+           (9701, 'test', 'PROJECT_UPDATED', now(), now(), '{\"project_id\":9713}'); \
+         INSERT INTO teams (id, name, slug, created_by, created_at, updated_at) VALUES \
+           (9721, 'Ops', 'ops-direct-access-test', 9701, now(), now()), \
+           (9722, 'Lookalike', 'project-9712-direct-access', 9701, now(), now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    let creators: Vec<(i32, i32)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id, user_id FROM project_creators ORDER BY project_id".to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "project_id")?,
+                row.try_get::<i32>("", "user_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        creators,
+        vec![(9711, 9701), (9712, 9702)],
+        "the earliest creation row wins; updates, unknown projects and bad payloads are skipped"
+    );
+    let team = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id FROM teams WHERE id = 9721".to_string(),
+        ))
+        .await?
+        .expect("team row");
+    assert_eq!(team.try_get::<Option<i32>>("", "project_id")?, None);
+
+    // One direct-access team per project.
+    db.execute_unprepared(
+        "INSERT INTO teams (id, name, slug, description, created_by, project_id, created_at, \
+           updated_at) \
+         VALUES (9723, 'One (direct access)', 'project-9711-direct-access', \
+           'People given access to project ''one'' directly by its owners. Managed from the \
+            project''s access settings.', 9701, 9711, now(), now()); \
+         INSERT INTO project_team_access (project_id, team_id, role, granted_by, created_at, \
+           updated_at) VALUES (9711, 9723, 'owner', 9701, now(), now());",
+    )
+    .await?;
+    assert!(db
+        .execute_unprepared(
+            "INSERT INTO teams (name, slug, created_by, project_id, created_at, updated_at) \
+             VALUES ('Again', 'again-9711', 9701, 9711, now(), now())",
+        )
+        .await
+        .is_err());
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+    let creators_table = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('project_creators') IS NULL AS gone".to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert!(creators_table.try_get::<bool>("", "gone")?);
+    let teams_left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM teams WHERE id = 9721 OR slug = 'project-9711-direct-access'"
+                .to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert_eq!(
+        teams_left.try_get::<i64>("", "n")?,
+        2,
+        "teams survive the rollback"
+    );
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    // The direct-access team is bound to its project again, so its members
+    // stay manageable; ordinary teams, even one with a lookalike slug, are not.
+    let bound: Vec<(i32, Option<i32>)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id, project_id FROM teams WHERE id IN (9721, 9722, 9723) ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "id")?,
+                row.try_get::<Option<i32>>("", "project_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(bound, vec![(9721, None), (9722, None), (9723, Some(9711))]);
+    Ok(())
+}
