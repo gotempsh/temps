@@ -19,11 +19,14 @@
 //!   [`MemberFence::restore_if_fenced`]).
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use tracing::{info, warn};
 
 use super::MonitorNode;
+use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
 use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
 use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuck_demotions};
 
@@ -37,19 +40,29 @@ pub const REFENCE_INTERVAL: Duration = Duration::from_secs(10);
 /// attempt and is retried on the next tick.
 pub const GUARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `command` within [`GUARD_COMMAND_TIMEOUT`], as `Err` past it.
+/// How long the guard trusts that it confirmed the primary writable. A
+/// command that ran in the member after the guard stopped waiting for it
+/// could still change it; past this the primary is checked again.
+pub const CONFIRMATION_TTL: Duration = Duration::from_secs(60);
+
+/// `command` within [`GUARD_COMMAND_TIMEOUT`]. Past it the command may
+/// still run in the member: [`CommandError::OutcomeUnknown`].
 async fn bounded<T>(
     what: &str,
     member: &str,
-    command: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+    command: impl std::future::Future<Output = Result<T, MemberScriptError>>,
+) -> Result<T, MemberScriptError> {
     tokio::time::timeout(GUARD_COMMAND_TIMEOUT, command)
         .await
         .unwrap_or_else(|_| {
-            Err(format!(
-                "{what} on '{member}' did not answer within {}s",
-                GUARD_COMMAND_TIMEOUT.as_secs()
-            ))
+            Err(MemberScriptError::Command {
+                what: what.to_string(),
+                member: member.to_string(),
+                source: CommandError::OutcomeUnknown {
+                    command: "the guard command".to_string(),
+                    reason: format!("no answer within {}s", GUARD_COMMAND_TIMEOUT.as_secs()),
+                },
+            })
         })
 }
 
@@ -59,20 +72,26 @@ async fn bounded<T>(
 pub trait MemberFence: Send + Sync {
     /// Make the member the monitor calls `node.nodename` read-only and end
     /// its client sessions.
-    async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String>;
+    async fn fence(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<FenceReport, MemberScriptError>;
 
     /// Lift a fence on `node` if one is set and it is a primary, unless a
     /// switchover of `service_id` is running or began after `seen` was read:
     /// then `Ok(None)` and nothing is done, because that switchover owns the
     /// fence. The check and the restore must be atomic with a switchover's
     /// start, so a restore in flight can never lift a fence a switchover
-    /// that began meanwhile set.
+    /// that began meanwhile set; the monitor, read again inside that, must
+    /// confirm `node` may take writes; and the command must leave alone a
+    /// fence applied after `seen.read_at_ms`, should it run late.
     async fn restore_if_fenced(
         &self,
         service_id: i32,
         node: &MonitorNode,
         seen: SwitchoverEpoch,
-    ) -> Result<Option<RestoreOutcome>, String>;
+    ) -> Result<Option<RestoreOutcome>, MemberScriptError>;
 
     /// The switchovers of `service_id`: whether one is running, and how many
     /// have begun.
@@ -89,6 +108,9 @@ pub struct SwitchoverEpoch {
     pub active: bool,
     /// How many switchovers have begun (since the process started).
     pub begun: u64,
+    /// When this was read, in ms since the Unix epoch: a restore decided
+    /// on it leaves alone any fence applied since.
+    pub read_at_ms: u64,
 }
 
 /// What the guard remembers between ticks of one reconciler.
@@ -96,11 +118,12 @@ pub struct SwitchoverEpoch {
 pub struct GuardMemory {
     /// When each stuck member was last fenced.
     fenced_at: HashMap<String, Instant>,
-    /// The writable primary whose read-write mode was last confirmed, and
-    /// how many switchovers had begun then: any switchover since, even one
-    /// that began and failed between two ticks, may have left a fence it
-    /// could not lift, so the primary is checked again.
-    confirmed_writable: Option<(String, u64)>,
+    /// The writable primary whose read-write mode was last confirmed, how
+    /// many switchovers had begun then, and when: any switchover since, even
+    /// one that began and failed between two ticks, may have left a fence it
+    /// could not lift, so the primary is checked again, as it is once
+    /// [`CONFIRMATION_TTL`] has passed.
+    confirmed_writable: Option<(String, u64, Instant)>,
 }
 
 /// One pass of the guard over the monitor's `nodes`.
@@ -161,10 +184,10 @@ pub async fn guard_writes(
             }
             // PostgreSQL stopped (the keeper demoting it after all) also
             // lands here: then nothing takes writes. Retried next tick.
-            Err(reason) => warn!(
+            Err(error) => warn!(
                 service_id,
                 member = %node.nodename,
-                %reason,
+                %error,
                 "Could not fence a member the failover monitor is demoting; retrying next tick"
             ),
         }
@@ -186,7 +209,9 @@ pub async fn guard_writes(
     let confirmed = lock()
         .confirmed_writable
         .as_ref()
-        .is_some_and(|(name, begun)| *name == primary.nodename && *begun == epoch.begun);
+        .is_some_and(|(name, begun, at)| {
+            *name == primary.nodename && *begun == epoch.begun && at.elapsed() < CONFIRMATION_TTL
+        });
     if confirmed {
         return;
     }
@@ -207,14 +232,28 @@ pub async fn guard_writes(
                     "Lifted a read-only fence from the cluster's writable primary"
                 );
             }
-            if outcome != RestoreOutcome::InRecovery {
-                lock().confirmed_writable = Some((primary.nodename.clone(), epoch.begun));
+            match outcome {
+                RestoreOutcome::Restored | RestoreOutcome::AlreadyWritable => {
+                    lock().confirmed_writable =
+                        Some((primary.nodename.clone(), epoch.begun, Instant::now()));
+                }
+                RestoreOutcome::FencedSince => info!(
+                    service_id,
+                    member = %primary.nodename,
+                    "Left alone a fence applied after the read-write check was decided"
+                ),
+                RestoreOutcome::NotConfirmed => info!(
+                    service_id,
+                    member = %primary.nodename,
+                    "Kept the primary's fence: the failover monitor does not confirm it may take writes"
+                ),
+                RestoreOutcome::InRecovery => {}
             }
         }
-        Err(reason) => warn!(
+        Err(error) => warn!(
             service_id,
             member = %primary.nodename,
-            %reason,
+            %error,
             "Could not check the primary's read-write mode; retrying next tick"
         ),
     }
@@ -256,7 +295,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemberFence for Recorder {
-        async fn fence(&self, _: i32, node: &MonitorNode) -> Result<FenceReport, String> {
+        async fn fence(
+            &self,
+            _: i32,
+            node: &MonitorNode,
+        ) -> Result<FenceReport, MemberScriptError> {
             self.calls
                 .lock()
                 .unwrap()
@@ -265,7 +308,12 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             if self.fence_fails {
-                return Err("connection refused".into());
+                return Err(MemberScriptError::Exited {
+                    what: "the fence".to_string(),
+                    member: node.nodename.clone(),
+                    exit_code: 2,
+                    detail: "connection refused".to_string(),
+                });
             }
             Ok(FenceReport::Fenced {
                 sessions_ended: 1,
@@ -278,7 +326,7 @@ mod tests {
             _: i32,
             node: &MonitorNode,
             seen: SwitchoverEpoch,
-        ) -> Result<Option<RestoreOutcome>, String> {
+        ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
             assert_eq!(seen, self.switchover_epoch(7), "the epoch the guard read");
             self.calls
                 .lock()
@@ -289,13 +337,21 @@ mod tests {
             }
             self.restore
                 .map(Some)
-                .ok_or_else(|| "agent unreachable".to_string())
+                .ok_or_else(|| MemberScriptError::Command {
+                    what: "the read-write check".to_string(),
+                    member: node.nodename.clone(),
+                    source: CommandError::NotStarted {
+                        command: "exec".to_string(),
+                        reason: "agent unreachable".to_string(),
+                    },
+                })
         }
 
         fn switchover_epoch(&self, _: i32) -> SwitchoverEpoch {
             SwitchoverEpoch {
                 active: self.active,
                 begun: self.begun,
+                read_at_ms: 0,
             }
         }
 
@@ -357,6 +413,44 @@ mod tests {
         guard_writes(&fence, 7, &[node("old", "demoted", "catchingup")], &memory).await;
         assert!(fence.still.lock().unwrap().is_empty());
         assert!(memory.lock().unwrap().fenced_at.is_empty());
+    }
+
+    /// A confirmation expires: a command that ran in the member after the
+    /// guard stopped waiting for it could have fenced it since, so the
+    /// primary is checked again once [`CONFIRMATION_TTL`] has passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_primary_is_checked_again_once_the_confirmation_expires() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        let one = [node("a", "primary", "primary")];
+        guard_writes(&fence, 7, &one, &memory).await;
+        tokio::time::advance(CONFIRMATION_TTL - Duration::from_secs(1)).await;
+        guard_writes(&fence, 7, &one, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a"]);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        guard_writes(&fence, 7, &one, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a", "restore:a"]);
+    }
+
+    /// A restore that left the fence (the monitor did not confirm the
+    /// primary, or a newer fence is there) confirms nothing: next tick the
+    /// primary is checked again.
+    #[tokio::test]
+    async fn a_restore_that_kept_the_fence_is_retried() {
+        for outcome in [RestoreOutcome::NotConfirmed, RestoreOutcome::FencedSince] {
+            let fence = Recorder {
+                restore: Some(outcome),
+                ..Default::default()
+            };
+            let memory = Mutex::new(GuardMemory::default());
+            let one = [node("a", "primary", "primary")];
+            guard_writes(&fence, 7, &one, &memory).await;
+            guard_writes(&fence, 7, &one, &memory).await;
+            assert_eq!(fence.calls(), ["restore:a", "restore:a"], "{outcome:?}");
+        }
     }
 
     /// A fence left on a member that is the settled primary again (it came

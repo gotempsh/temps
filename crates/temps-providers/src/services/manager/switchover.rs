@@ -25,14 +25,18 @@ use utoipa::ToSchema;
 
 use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BACKOFF};
 use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
+use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
 use crate::externalsvc::postgres_switchover::driver::{
     start_switchover, supervise_promotion, PromotionEnd, ScriptOutput, SwitchoverError,
     SwitchoverHost, SwitchoverStage, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    parse_fence, parse_restore, FenceReport, RestoreOutcome, FENCE_SCRIPT, RESTORE_IF_FENCED_SCRIPT,
+    fence_script, now_ms, parse_fence, parse_restore, restore_if_fenced_script, FenceReport,
+    RestoreOutcome,
 };
-use crate::externalsvc::postgres_switchover::{format_lsn, perform_promotion_on_monitor};
+use crate::externalsvc::postgres_switchover::{
+    format_lsn, perform_promotion_on_monitor, primary_may_resume_writes,
+};
 use crate::services::*;
 
 /// Where a switchover stands, as the console and the API show it.
@@ -191,6 +195,7 @@ impl SwitchoverRegistry {
                 .as_ref()
                 .is_some_and(|s| s.phase.is_active()),
             begun: state.begun,
+            read_at_ms: now_ms(),
         })
     }
 
@@ -335,9 +340,25 @@ impl ManagerHost<'_> {
     }
 }
 
+/// A member command that failed, by what it may have done: a node agent
+/// busy with other work ran nothing; any other failure may have come after
+/// the command started.
+fn member_command_error(error: ExternalServiceError) -> CommandError {
+    match error {
+        ExternalServiceError::NodeBusy { .. } => CommandError::NotStarted {
+            command: "the member command".to_string(),
+            reason: error.to_string(),
+        },
+        other => CommandError::OutcomeUnknown {
+            command: "the member command".to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl SwitchoverHost for ManagerHost<'_> {
-    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, String> {
+    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, CommandError> {
         query_monitor(
             self.service_id,
             &self.monitor_host,
@@ -345,18 +366,34 @@ impl SwitchoverHost for ManagerHost<'_> {
             self.auth.as_ref(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|error| CommandError::NotStarted {
+            command: "reading the failover monitor".to_string(),
+            reason: error.to_string(),
+        })
     }
 
-    async fn run_in_member(&self, nodename: &str, script: &str) -> Result<ScriptOutput, String> {
-        let member = self.member(nodename).map_err(|e| e.to_string())?;
+    async fn run_in_member(
+        &self,
+        nodename: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, CommandError> {
+        let member = self
+            .member(nodename)
+            .map_err(|error| CommandError::NotStarted {
+                command: "the member command".to_string(),
+                reason: error.to_string(),
+            })?;
         self.manager
             .run_script_in_member(&member, script)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(member_command_error)
     }
 
-    async fn perform_promotion(&self, formation: &str, nodename: &str) -> Result<bool, String> {
+    async fn perform_promotion(
+        &self,
+        formation: &str,
+        nodename: &str,
+    ) -> Result<bool, CommandError> {
         let conn = crate::externalsvc::postgres_cluster::monitor_connection_string(
             &self.monitor_host,
             self.monitor_port,
@@ -716,25 +753,72 @@ impl ExternalServiceManager {
     }
 }
 
+/// Run `script` in `member` for the write guard and read its result.
+async fn guard_script<T>(
+    manager: &ExternalServiceManager,
+    member: &service_members::Model,
+    nodename: &str,
+    what: &str,
+    script: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, MemberScriptError> {
+    let output = manager
+        .run_script_in_member(member, script)
+        .await
+        .map_err(|error| MemberScriptError::Command {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            source: member_command_error(error),
+        })?;
+    if output.exit_code != 0 {
+        return Err(MemberScriptError::Exited {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            exit_code: output.exit_code,
+            detail: output.stderr.trim().to_string(),
+        });
+    }
+    parse(&output.stdout).map_err(|reason| MemberScriptError::Unparsed {
+        what: what.to_string(),
+        member: nodename.to_string(),
+        reason,
+    })
+}
+
+/// `error` (looking up the member or the monitor) as a guard command that
+/// never ran.
+fn not_run(what: &str, nodename: &str, error: SwitchoverHostError) -> MemberScriptError {
+    MemberScriptError::Command {
+        what: what.to_string(),
+        member: nodename.to_string(),
+        source: CommandError::NotStarted {
+            command: "the member command".to_string(),
+            reason: error.to_string(),
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServiceManager {
-    async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String> {
+    async fn fence(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<FenceReport, MemberScriptError> {
+        const WHAT: &str = "the write guard's fence";
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
             .await
-            .map_err(|e| e.to_string())?;
-        let output = self
-            .run_script_in_member(&member, FENCE_SCRIPT)
-            .await
-            .map_err(|e| e.to_string())?;
-        if output.exit_code != 0 {
-            return Err(format!(
-                "the fence exited with {}: {}",
-                output.exit_code,
-                output.stderr.trim()
-            ));
-        }
-        let report = parse_fence(&output.stdout)?;
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
+        let report = guard_script(
+            self,
+            &member,
+            &node.nodename,
+            WHAT,
+            &fence_script(now_ms()),
+            parse_fence,
+        )
+        .await?;
         self.switchovers.fenced(
             service_id,
             &node.nodename,
@@ -752,24 +836,31 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         service_id: i32,
         node: &MonitorNode,
         seen: SwitchoverEpoch,
-    ) -> Result<Option<RestoreOutcome>, String> {
-        let member = self
-            .member_by_monitor_name(service_id, &node.nodename)
+    ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
+        const WHAT: &str = "the read-write check";
+        let host = self
+            .switchover_host(service_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
+        let member = host
+            .member(&node.nodename)
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
         let restore = async {
-            let output = self
-                .run_script_in_member(&member, RESTORE_IF_FENCED_SCRIPT)
-                .await
-                .map_err(|e| e.to_string())?;
-            if output.exit_code != 0 {
-                return Err(format!(
-                    "the read-write check exited with {}: {}",
-                    output.exit_code,
-                    output.stderr.trim()
-                ));
+            // The monitor, read again now that no switchover can begin,
+            // must still show this member as the one that may take writes.
+            match host.monitor_nodes().await {
+                Ok(nodes) if primary_may_resume_writes(&nodes, &node.nodename) => {}
+                Ok(_) | Err(_) => return Ok(RestoreOutcome::NotConfirmed),
             }
-            parse_restore(&output.stdout)
+            guard_script(
+                self,
+                &member,
+                &node.nodename,
+                WHAT,
+                &restore_if_fenced_script(seen.read_at_ms),
+                parse_restore,
+            )
+            .await
         };
         self.switchovers
             .unless_switchover_began(service_id, seen, restore)
@@ -823,14 +914,9 @@ mod tests {
             registry.switchover(7).map(|s| s.target),
             Some("pg-3".into())
         );
-        assert_eq!(
-            registry.epoch(7),
-            SwitchoverEpoch {
-                active: true,
-                begun: 2
-            },
-            "a refused begin is not counted"
-        );
+        let epoch = registry.epoch(7);
+        assert!(epoch.active);
+        assert_eq!(epoch.begun, 2, "a refused begin is not counted");
     }
 
     /// The write guard's restore of a fenced primary and a switchover's

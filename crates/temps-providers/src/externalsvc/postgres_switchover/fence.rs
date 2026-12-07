@@ -34,39 +34,56 @@ q() { psql -X -At -v ON_ERROR_STOP=1 -p "${NODE_PORT:-5432}" -d postgres "$@"; }
 ///   takes the new primary's;
 /// - its first line records the member's own `default_transaction_read_only`
 ///   from `postgresql.auto.conf` before the fence (`prior-read-only=unset`,
-///   `on` or `off`), which lifting it puts back.
+///   `on` or `off`), which lifting it puts back, and when Temps last applied
+///   it (`fenced-at=<ms since the Unix epoch>`, Temps' clock), so a restore
+///   decided before that leaves it alone.
 ///
 /// Only a member holding this block is ever unfenced or restored by Temps:
 /// a read-only mode an operator set is never touched.
 ///
+/// Every script holds one lock per member (`flock` on a file in the
+/// container's `/tmp`) from before it reads the file until it is done, so a
+/// switchover's fence, its re-fence and the write guard's fence or restore
+/// never interleave, and the file is only ever replaced whole (a new file
+/// in the same directory, then `mv`), never rewritten in place.
+///
 /// Shell functions shared by the fence scripts (they need [`prelude!`]'s
 /// `q`): `fence_hba_set` prints `t` when the block is in `pg_hba.conf`;
-/// `fence_prior` prints the recorded prior value; `fence_hba_on <prior>`
-/// writes the block, checked by PostgreSQL's parser before anything loads
-/// it; `fence_hba_off` removes it; `fence_settings_back` puts the prior
-/// read-only mode back.
+/// `fence_prior` prints the recorded prior value and `fence_token` the
+/// recorded time; `fence_hba_on <prior> <token>` writes the block (keeping
+/// the prior value of a block already there), checked by PostgreSQL's
+/// parser before anything loads it; `fence_hba_off` removes it;
+/// `fence_settings_back` puts the prior read-only mode back.
 macro_rules! hba_functions {
     () => {
-        r##"hba=$(q -c 'SHOW hba_file') || exit 2
+        r##"exec 9>>/tmp/temps-fence.lock || exit 2
+flock 9 || exit 2
+hba=$(q -c 'SHOW hba_file') || exit 2
 fence_hba_set() { if grep -q '^# temps-fence begin' "$hba"; then echo t; else echo f; fi; }
 fence_prior() { sed -n 's/^# temps-fence begin prior-read-only=\([a-z]*\).*/\1/p' "$hba" | head -n 1; }
+fence_token() { sed -n 's/^# temps-fence begin .*fenced-at=\([0-9]*\).*/\1/p' "$hba" | head -n 1; }
+fence_hba_replace() {
+  fence_tmp=$(mktemp "$hba.temps-fence.XXXXXX") || return 1
+  if cat > "$fence_tmp" && mv -f "$fence_tmp" "$hba"; then return 0; fi
+  rm -f "$fence_tmp"; return 1
+}
 fence_hba_off() {
   [ "$(fence_hba_set)" = t ] || return 0
-  sed '/^# temps-fence begin/,/^# temps-fence end/d' "$hba" > "$hba.temps-fence" && cat "$hba.temps-fence" > "$hba" && rm -f "$hba.temps-fence"
+  sed '/^# temps-fence begin/,/^# temps-fence end/d' "$hba" | fence_hba_replace
 }
 fence_hba_on() {
-  [ "$(fence_hba_set)" = f ] || return 0
-  cp "$hba" "$hba.temps-fence-prev" || return 1
-  { printf '%s\n' "# temps-fence begin prior-read-only=$1: Temps fenced this member for a switchover and removes these lines" 'host all "/^(?!pgautofailover_)" all reject' '# temps-fence end'; cat "$hba.temps-fence-prev"; } > "$hba.temps-fence" && cat "$hba.temps-fence" > "$hba" || { cat "$hba.temps-fence-prev" > "$hba"; return 1; }
-  rm -f "$hba.temps-fence"
+  if [ "$(fence_hba_set)" = t ]; then fence_keep=$(fence_prior); else fence_keep=$1; fi
+  fence_saved=$(mktemp "$hba.temps-fence-prev.XXXXXX") || return 1
+  cat "$hba" > "$fence_saved" || { rm -f "$fence_saved"; return 1; }
+  { printf '%s\n' "# temps-fence begin prior-read-only=$fence_keep fenced-at=$2: Temps fenced this member for a switchover and removes these lines" 'host all "/^(?!pgautofailover_)" all reject' '# temps-fence end'; sed '/^# temps-fence begin/,/^# temps-fence end/d' "$fence_saved"; } | fence_hba_replace || { rm -f "$fence_saved"; return 1; }
   # A file PostgreSQL cannot parse would be ignored on reload: never leave one.
   bad=$(q -c "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL") || bad=1
   if [ "$bad" != 0 ]; then
-    cat "$hba.temps-fence-prev" > "$hba"; rm -f "$hba.temps-fence-prev"
+    fence_hba_replace < "$fence_saved"; rm -f "$fence_saved"
     echo "temps: PostgreSQL could not parse pg_hba.conf with the fence's rule; left it as it was" >&2
     return 1
   fi
-  rm -f "$hba.temps-fence-prev"
+  rm -f "$fence_saved"
 }
 fence_settings_back() {
   case "$(fence_prior)" in
@@ -89,8 +106,35 @@ fence_wait_read_only() {
     };
 }
 
+/// The fence's body, after `token=<ms>`.
+const FENCE_BODY: &str = r#"prior=$(q -c "SELECT coalesce((SELECT setting FROM pg_settings WHERE name = 'default_transaction_read_only' AND sourcefile LIKE '%postgresql.auto.conf'), 'unset')") || exit 2
+fence_hba_on "$prior" "$token" || exit 2
+q -c "ALTER SYSTEM SET default_transaction_read_only = on" >/dev/null || exit 2
+q -c "SELECT pg_reload_conf()" >/dev/null || exit 2
+fence_wait_read_only on || exit 3
+pids=$(q -c "SELECT coalesce(string_agg(pid::text, ','), '') FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND usename NOT LIKE 'pgautofailover%' AND NOT (client_addr IS NULL AND usename = current_user)") || exit 4
+ended=0
+if [ -n "$pids" ]; then
+  ended=$(q -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid IN ($pids)") || exit 4
+  i=0
+  until [ "$(q -c "SELECT count(*) FROM pg_stat_activity WHERE pid IN ($pids)" 2>/dev/null)" = 0 ]; do
+    i=$((i + 1))
+    if [ "$i" -ge 50 ]; then
+      echo "temps: ended sessions had not exited within 5s, so a commit may still land after the fence: $(q -c "SELECT string_agg(pid::text || ' (' || usename || ', ' || coalesce(application_name, '') || ')', ', ') FROM pg_stat_activity WHERE pid IN ($pids)" 2>&1)" >&2
+      exit 6
+    fi
+    sleep 0.1
+  done
+fi
+lsn=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' ELSE pg_current_wal_insert_lsn()::text END") || exit 5
+echo "temps-fence:$ended:$lsn"
+"#;
+
 /// Fence the member so it takes no write, then print
-/// `temps-fence:<sessions ended>:<WAL position>`.
+/// `temps-fence:<sessions ended>:<WAL position>`. `token_ms` is when Temps
+/// applies it (ms since the Unix epoch, its own clock), recorded in the
+/// block: see [`restore_if_fenced_script`]. Applying it again is safe: the
+/// block is replaced with the newer time and the first prior value kept.
 ///
 /// Order matters:
 /// 1. Write the fence's block into `pg_hba.conf` (see [`hba_functions!`])
@@ -116,38 +160,27 @@ fence_wait_read_only() {
 ///    its WAL was written or flushed, which `pg_current_wal_lsn()` (the
 ///    write position) can trail. The standby's flush position must reach
 ///    it before the promotion.
-pub const FENCE_SCRIPT: &str = concat!(
-    prelude!(),
-    hba_functions!(),
-    r#"prior=$(q -c "SELECT coalesce((SELECT setting FROM pg_settings WHERE name = 'default_transaction_read_only' AND sourcefile LIKE '%postgresql.auto.conf'), 'unset')") || exit 2
-fence_hba_on "$prior" || exit 2
-q -c "ALTER SYSTEM SET default_transaction_read_only = on" >/dev/null || exit 2
-q -c "SELECT pg_reload_conf()" >/dev/null || exit 2
-fence_wait_read_only on || exit 3
-pids=$(q -c "SELECT coalesce(string_agg(pid::text, ','), '') FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND usename NOT LIKE 'pgautofailover%' AND NOT (client_addr IS NULL AND usename = current_user)") || exit 4
-ended=0
-if [ -n "$pids" ]; then
-  ended=$(q -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid IN ($pids)") || exit 4
-  i=0
-  until [ "$(q -c "SELECT count(*) FROM pg_stat_activity WHERE pid IN ($pids)" 2>/dev/null)" = 0 ]; do
-    i=$((i + 1))
-    if [ "$i" -ge 50 ]; then
-      echo "temps: ended sessions had not exited within 5s, so a commit may still land after the fence: $(q -c "SELECT string_agg(pid::text || ' (' || usename || ', ' || coalesce(application_name, '') || ')', ', ') FROM pg_stat_activity WHERE pid IN ($pids)" 2>&1)" >&2
-      exit 6
-    fi
-    sleep 0.1
-  done
-fi
-lsn=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' ELSE pg_current_wal_insert_lsn()::text END") || exit 5
-echo "temps-fence:$ended:$lsn"
-"#
-);
+pub fn fence_script(token_ms: u64) -> String {
+    [
+        prelude!(),
+        hba_functions!(),
+        &format!("token={token_ms}\n"),
+        FENCE_BODY,
+    ]
+    .concat()
+}
+
+/// Whether `script` is a [`fence_script`].
+pub fn is_fence_script(script: &str) -> bool {
+    script.contains(FENCE_BODY)
+}
 
 /// Lift the fence: the member's own read-only mode back, the fence's
 /// `pg_hba.conf` block removed, reloaded, and the setting confirmed from a
 /// new session; then print `temps-unfenced`. Does nothing to a member
 /// without the fence's block (`temps-unfenced` too): Temps lifts only what
-/// it set.
+/// it set. Run only by the switchover that holds the cluster's switchover
+/// lock, which owns any fence on it.
 pub const UNFENCE_SCRIPT: &str = concat!(
     prelude!(),
     hba_functions!(),
@@ -162,26 +195,57 @@ echo "temps-unfenced"
 "#
 );
 
-/// Lift a fence Temps left on a member pg_auto_failover now runs as its
-/// writable primary: one not in recovery that holds the fence's
-/// `pg_hba.conf` block. A read-only mode set by anyone else is left alone.
-/// Prints `temps-writable:<what>`, `<what>` being `restored`, `already` or
-/// `recovery`.
-pub const RESTORE_IF_FENCED_SCRIPT: &str = concat!(
-    prelude!(),
-    hba_functions!(),
-    r#"state=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' ELSE 'already' END") || exit 2
+/// The restore's body, after `decided_at=<ms>`.
+const RESTORE_BODY: &str = r#"state=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' ELSE 'already' END") || exit 2
 if [ "$state" = already ] && [ "$(fence_hba_set)" = t ]; then
-  expected=$(fence_expected_read_only)
-  fence_settings_back || exit 3
-  fence_hba_off || exit 3
-  q -c "SELECT pg_reload_conf()" >/dev/null || exit 3
-  fence_wait_read_only "$expected" || exit 4
-  state=restored
+  fenced_at=$(fence_token)
+  if [ -n "$fenced_at" ] && [ "$fenced_at" -ge "$decided_at" ]; then
+    state=newer
+  else
+    expected=$(fence_expected_read_only)
+    fence_settings_back || exit 3
+    fence_hba_off || exit 3
+    q -c "SELECT pg_reload_conf()" >/dev/null || exit 3
+    fence_wait_read_only "$expected" || exit 4
+    state=restored
+  fi
 fi
 echo "temps-writable:$state"
-"#
-);
+"#;
+
+/// Lift a fence Temps left on a member pg_auto_failover now runs as its
+/// writable primary: one not in recovery that holds the fence's
+/// `pg_hba.conf` block, applied before `decided_at_ms` (when the write
+/// guard read the cluster's switchover state and decided to restore). A
+/// fence applied at or after it belongs to a switchover that began since,
+/// and is left alone (`newer`): so a restore whose command ran late (its
+/// caller stopped waiting, but the command still ran in the container)
+/// never lifts a fence a new switchover just set. A read-only mode set by
+/// anyone else is left alone. Prints `temps-writable:<what>`, `<what>`
+/// being `restored`, `already`, `newer` or `recovery`.
+pub fn restore_if_fenced_script(decided_at_ms: u64) -> String {
+    [
+        prelude!(),
+        hba_functions!(),
+        &format!("decided_at={decided_at_ms}\n"),
+        RESTORE_BODY,
+    ]
+    .concat()
+}
+
+/// Whether `script` is a [`restore_if_fenced_script`].
+pub fn is_restore_script(script: &str) -> bool {
+    script.contains(RESTORE_BODY)
+}
+
+/// Now, in ms since the Unix epoch: a fence's time, or a restore decision's.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
 
 /// Ask the primary how far the standby the monitor knows as node
 /// `standby_nodeid` has flushed, against `fence_lsn`. Prints
@@ -205,7 +269,7 @@ pub fn catch_up_script(standby_nodeid: i64, fence_lsn: u64) -> String {
     .concat()
 }
 
-/// What [`FENCE_SCRIPT`] reported.
+/// What [`fence_script`] reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FenceReport {
     /// Fenced: `sessions_ended` client sessions ended, every committed
@@ -234,7 +298,7 @@ fn marked<'a>(stdout: &'a str, marker: &str) -> Option<&'a str> {
         .find_map(|line| line.trim().strip_prefix(marker))
 }
 
-/// Parse [`FENCE_SCRIPT`]'s output.
+/// Parse [`fence_script`]'s output.
 pub fn parse_fence(stdout: &str) -> Result<FenceReport, String> {
     let value = marked(stdout, "temps-fence:")
         .ok_or_else(|| format!("the fence printed no result: {:?}", stdout.trim()))?;
@@ -279,7 +343,7 @@ pub fn parse_unfence(stdout: &str) -> Result<(), String> {
         .ok_or_else(|| format!("lifting the fence printed no result: {:?}", stdout.trim()))
 }
 
-/// What [`RESTORE_IF_FENCED_SCRIPT`] did.
+/// What [`restore_if_fenced_script`] (or the platform around it) did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreOutcome {
     /// A fence was lifted.
@@ -288,14 +352,21 @@ pub enum RestoreOutcome {
     AlreadyWritable,
     /// It is a standby; nothing to do.
     InRecovery,
+    /// It holds a fence applied after the restore was decided, which a
+    /// switchover that began since owns: left alone.
+    FencedSince,
+    /// The failover monitor, read again just before, does not confirm it
+    /// may take writes (or could not be read): the fence is kept.
+    NotConfirmed,
 }
 
-/// Parse [`RESTORE_IF_FENCED_SCRIPT`]'s output.
+/// Parse [`restore_if_fenced_script`]'s output.
 pub fn parse_restore(stdout: &str) -> Result<RestoreOutcome, String> {
     match marked(stdout, "temps-writable:") {
         Some("restored") => Ok(RestoreOutcome::Restored),
         Some("already") => Ok(RestoreOutcome::AlreadyWritable),
         Some("recovery") => Ok(RestoreOutcome::InRecovery),
+        Some("newer") => Ok(RestoreOutcome::FencedSince),
         other => Err(format!(
             "the read-write check printed no result ({other:?}): {:?}",
             stdout.trim()
@@ -374,6 +445,10 @@ mod tests {
             parse_restore("temps-writable:recovery"),
             Ok(RestoreOutcome::InRecovery)
         );
+        assert_eq!(
+            parse_restore("temps-writable:newer"),
+            Ok(RestoreOutcome::FencedSince)
+        );
         assert!(parse_restore("temps-writable:fenced").is_err());
     }
 
@@ -382,15 +457,23 @@ mod tests {
     #[test]
     fn the_fence_records_itself_first_ends_sessions_after_read_only_holds_and_reads_the_position_last(
     ) {
-        let body = &FENCE_SCRIPT[FENCE_SCRIPT.find("prior=$(").expect("the script body")..];
+        let script = fence_script(1);
+        let body = &script[script.find("prior=$(").expect("the script body")..];
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        let record = at("fence_hba_on \"$prior\"");
+        let record = at("fence_hba_on \"$prior\" \"$token\"");
         let set = at("default_transaction_read_only = on");
         let confirm = at("fence_wait_read_only on");
         let terminate = at("pg_terminate_backend");
         let position = at("pg_current_wal_insert_lsn()");
         assert!(record < set && set < confirm && confirm < terminate && terminate < position);
-        assert!(FENCE_SCRIPT.contains("backend_type = 'client backend'"));
-        assert!(FENCE_SCRIPT.contains("pid <> pg_backend_pid()"));
+        assert!(script.contains("backend_type = 'client backend'"));
+        assert!(script.contains("pid <> pg_backend_pid()"));
+        // The lock is taken before anything reads pg_hba.conf.
+        assert!(
+            script.find("flock 9").unwrap_or(usize::MAX)
+                < script.find("SHOW hba_file").unwrap_or(0)
+        );
+        assert!(script.contains("token=1\n") && is_fence_script(&script));
+        assert!(!is_restore_script(&script));
     }
 }

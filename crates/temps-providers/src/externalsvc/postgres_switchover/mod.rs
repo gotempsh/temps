@@ -35,6 +35,7 @@
 //! monitor is demoting but which still reports a writable state (see
 //! [`stuck_demotions`]) is made read-only by the role reconciler.
 
+pub mod command;
 pub mod driver;
 pub mod fence;
 #[cfg(test)]
@@ -43,6 +44,7 @@ mod fence_docker_tests;
 
 use super::postgres_role_reconciler::MonitorNode;
 use super::PgAutoFailoverState;
+use command::CommandError;
 
 /// How far (bytes of WAL) the target may trail the primary when a switchover
 /// starts: one WAL segment. The fence then waits for the exact position, so
@@ -511,60 +513,64 @@ const PROMOTION_CALL_ATTEMPTS: u32 = 3;
 
 /// Call `pgautofailover.perform_promotion(formation, nodename)` on the
 /// monitor at `conn_str` (the `autoctl_node` login every keeper uses), with
-/// a 10 s statement timeout. `Ok(true)` when the monitor started a
-/// promotion. Unlike `pg_autoctl perform promotion`, it does not wait for the
-/// promotion to finish (that waited up to 60 s and left the API hanging):
-/// the caller follows it on the monitor.
+/// a [`command::MONITOR_STATEMENT_TIMEOUT`] statement timeout. `Ok(true)`
+/// when the monitor started a promotion. Unlike `pg_autoctl perform
+/// promotion`, it does not wait for the promotion to finish (that waited up
+/// to 60 s and left the API hanging): the caller follows it on the monitor.
+///
+/// A failure says what it may have done: no connection, or the statement
+/// timeout not set, is [`CommandError::NotStarted`]; an error the monitor
+/// answered (the call rolled back) is [`CommandError::Refused`]; a
+/// connection lost while the call ran is [`CommandError::OutcomeUnknown`].
 pub async fn perform_promotion_on_monitor(
     conn_str: &str,
     formation: &str,
     nodename: &str,
-) -> Result<bool, String> {
+) -> Result<bool, CommandError> {
+    let command = || format!("pgautofailover.perform_promotion('{formation}', '{nodename}')");
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let result = async {
-            let client = temps_providers_postgres::query::connect_with_self_signed_tls(conn_str)
-                .await
-                .map_err(|e| {
-                    (
-                        None,
-                        format!("could not connect to the failover monitor: {e}"),
-                    )
-                })?;
-            let sql_error = |e: tokio_postgres::Error| {
-                let detail = e
-                    .as_db_error()
-                    .map(|db| db.message().to_string())
-                    .unwrap_or_else(|| e.to_string());
-                (e.code().cloned(), detail)
-            };
-            client
-                .batch_execute("SET statement_timeout = '10s'")
-                .await
-                .map_err(sql_error)?;
-            request_promotion(&client, formation, nodename)
-                .await
-                .map_err(sql_error)
-        }
-        .await;
-        match result {
+        let client = temps_providers_postgres::query::connect_with_self_signed_tls(conn_str)
+            .await
+            .map_err(|e| CommandError::NotStarted {
+                command: command(),
+                reason: format!("could not connect to the failover monitor: {e}"),
+            })?;
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout = '{}s'",
+                command::MONITOR_STATEMENT_TIMEOUT.as_secs()
+            ))
+            .await
+            .map_err(|e| CommandError::NotStarted {
+                command: command(),
+                reason: format!("could not set its statement timeout: {e}"),
+            })?;
+        let error = match request_promotion(&client, formation, nodename).await {
             Ok(started) => return Ok(started),
-            Err((Some(code), reason))
-                if attempt < PROMOTION_CALL_ATTEMPTS
-                    && (code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
-                        || code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
-            {
-                tracing::warn!(formation, nodename, attempt, %reason, "The failover monitor aborted perform_promotion; retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
-                    .await;
-            }
-            Err((_, reason)) => {
-                return Err(format!(
-                    "pgautofailover.perform_promotion('{formation}', '{nodename}') failed: {reason}"
-                ))
-            }
+            Err(error) => error,
+        };
+        let Some(db) = error.as_db_error() else {
+            // No answer from the monitor: the call may have committed.
+            return Err(CommandError::OutcomeUnknown {
+                command: command(),
+                reason: error.to_string(),
+            });
+        };
+        let code = db.code();
+        if attempt < PROMOTION_CALL_ATTEMPTS
+            && (*code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+                || *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+        {
+            tracing::warn!(formation, nodename, attempt, reason = %db.message(), "The failover monitor aborted perform_promotion; retrying");
+            tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt))).await;
+            continue;
         }
+        return Err(CommandError::Refused {
+            command: command(),
+            reason: db.message().to_string(),
+        });
     }
 }
 
