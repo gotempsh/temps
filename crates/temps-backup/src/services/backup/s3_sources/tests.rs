@@ -1827,3 +1827,38 @@ fn other_pre_check_failures_keep_their_classification() {
     );
     assert!(matches!(error, BackupError::NotFound { .. }), "{error:?}");
 }
+
+/// Reported: a source created with a managed store's internal name failed
+/// with a bare DNS error, because the control plane that checks it cannot
+/// resolve that name. The failure now says so and what to do instead.
+#[test]
+fn an_internal_name_that_fails_the_check_says_why_and_what_to_do() {
+    for endpoint in [
+        "http://store.temps.local:9000",
+        "store.temps.local:9000",
+        "https://STORE.TEMPS.LOCAL.:9000",
+    ] {
+        let cause = explain_internal_endpoint(Some(endpoint), "dns error".to_string());
+        assert!(cause.starts_with("dns error. "), "{endpoint}: {cause}");
+        assert!(
+            cause.contains("resolves only inside containers")
+                && cause.contains("backing service")
+                && cause.contains("internal name automatically"),
+            "{endpoint}: {cause}"
+        );
+    }
+    // Any other endpoint keeps its cause as it was.
+    for endpoint in [
+        Some("http://10.0.0.5:9000"),
+        Some("https://s3.example.com"),
+        Some("http://store.temps.local.example.com:9000"),
+        Some("http://nottemps.local:9000"),
+        None,
+    ] {
+        assert_eq!(
+            explain_internal_endpoint(endpoint, "dns error".to_string()),
+            "dns error",
+            "{endpoint:?}"
+        );
+    }
+}
