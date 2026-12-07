@@ -166,6 +166,9 @@ pub(crate) struct FakeRepository {
     /// `find_issue_with_marker` finds nothing, as when the provider has not
     /// finished applying a create it timed out on.
     pub hide_from_search: AtomicBool,
+    /// `create_issue` answers as if the answer was lost but opens nothing
+    /// (a timeout on a request the provider never applied).
+    pub fail_create_ambiguously: AtomicBool,
     /// Calls to `create_issue` that reached the provider.
     pub create_calls: std::sync::atomic::AtomicUsize,
     pub entered: tokio::sync::Notify,
@@ -223,6 +226,15 @@ impl ProjectSourceControl for FakeRepository {
                 repository: "acme/shop".into(),
                 operation: "create an issue",
                 status: 403,
+            });
+        }
+        if self.fail_create_ambiguously.load(Ordering::SeqCst) {
+            return Err(SourceControlError::Ambiguous {
+                project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "operation timed out".into(),
             });
         }
         self.labels.lock().expect("lock").push(labels.to_vec());
@@ -901,6 +913,227 @@ mod database {
             .try_get::<i64>("", "n")
             .expect("n");
         assert_eq!(claims, 0, "the claim is released");
+    }
+
+    /// The claims left on opening issues, as `(project, group)`.
+    async fn issue_claims(db: &DatabaseConnection) -> Vec<(i32, i32)> {
+        db.query_all(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT project_id, error_group_id FROM error_group_issue_claims ORDER BY 1, 2",
+        ))
+        .await
+        .expect("claims")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "project_id").expect("project"),
+                row.try_get("", "error_group_id").expect("group"),
+            )
+        })
+        .collect()
+    }
+
+    /// Make every claim older than the stale window.
+    async fn age_claims(db: &DatabaseConnection) {
+        db.execute_unprepared(
+            "UPDATE error_group_issue_claims SET claimed_at = now() - interval '11 minutes'",
+        )
+        .await
+        .expect("age claims");
+    }
+
+    /// A rule's worker, retrying fast.
+    fn automation_worker(
+        service: &Arc<SourceControlService>,
+        db: &Arc<DatabaseConnection>,
+    ) -> (
+        automation::IssueAutomation,
+        automation::IssueAutomationWorker,
+    ) {
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        )
+        .with_retry(
+            temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(1)),
+        );
+        (automation, worker)
+    }
+
+    /// A rule's create timed out after the provider applied it, and the
+    /// provider had not listed the issue yet: the job ends with the claim
+    /// kept. The recovery pass leaves the fresh claim alone, and once it is
+    /// stale links the issue the lost attempt opened, without a second
+    /// create.
+    #[tokio::test]
+    async fn the_recovery_pass_links_an_issue_whose_create_answer_was_lost() {
+        let test_db = test_db!("recover a lost create answer");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (automation, mut worker) = automation_worker(&service, &db);
+
+        assert!(automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: group,
+        }));
+        worker.drain().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "not retried");
+        assert!(service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        // The provider lists the issue now, but the claim is still fresh.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        worker.recover_claims().await;
+        assert!(service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://github.com/acme/shop/issues/1");
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            1,
+            "no second create"
+        );
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+
+        // A later pass has nothing left to do.
+        worker.recover_claims().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            service
+                .list_links(project, group)
+                .await
+                .expect("links")
+                .len(),
+            1
+        );
+    }
+
+    /// A rule's create timed out and the provider never applied it: no
+    /// issue exists. Once the claim is stale the recovery pass opens the
+    /// issue, once, and a later pass opens nothing more.
+    #[tokio::test]
+    async fn the_recovery_pass_opens_an_issue_whose_create_really_failed() {
+        let test_db = test_db!("recover a failed create");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.fail_create_ambiguously.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (automation, mut worker) = automation_worker(&service, &db);
+
+        assert!(automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: group,
+        }));
+        worker.drain().await;
+        assert!(fake.opened.lock().expect("lock").is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        fake.fail_create_ambiguously.store(false, Ordering::SeqCst);
+        worker.recover_claims().await;
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            1,
+            "fresh claim: no create"
+        );
+
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        worker.recover_claims().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1, "one issue");
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1);
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+    }
+
+    /// A stale claim on a group that has an issue linked is dropped, and one
+    /// whose recovery fails is deferred, not retried on every pass.
+    #[tokio::test]
+    async fn the_recovery_pass_drops_finished_claims_and_defers_failed_ones() {
+        let test_db = test_db!("recovery pass bookkeeping");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let linked = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let refused = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), linked.into()],
+        ))
+        .await
+        .expect("link");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour'), ($1, $3, now() - interval '1 hour')",
+            [project.into(), linked.into(), refused.into()],
+        ))
+        .await
+        .expect("claims");
+        // The repository was disconnected: the attempt fails before it
+        // reaches the claim.
+        *fake.repository.lock().expect("lock") = None;
+
+        worker.recover_claims().await;
+        assert_eq!(
+            issue_claims(db.as_ref()).await,
+            vec![(project, refused)],
+            "the linked group's claim is dropped; the failed one stays"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 0);
+        // Deferred: fresh again, so later passes skip it until it is stale.
+        let fresh: bool = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT claimed_at > now() - interval '1 minute' AS fresh \
+                 FROM error_group_issue_claims WHERE error_group_id = $1",
+                [refused.into()],
+            ))
+            .await
+            .expect("claim")
+            .expect("row")
+            .try_get("", "fresh")
+            .expect("fresh");
+        assert!(fresh, "the failed claim is deferred");
+        assert!(service
+            .claims_to_recover(automation::CLAIM_RECOVERY_BATCH)
+            .await
+            .expect("claims")
+            .is_empty());
     }
 
     #[tokio::test]

@@ -10,6 +10,15 @@
 //! group per cooldown, never per event. A full queue drops the job, counted
 //! in [`IssueAutomationStats::dropped`]; the group keeps its alert and can
 //! have its issue opened from the console.
+//!
+//! An attempt whose outcome is unknown (the provider may have opened the
+//! issue but its answer was lost) keeps its durable claim and is not
+//! retried. The same worker revisits such claims once they are stale:
+//! every [`CLAIM_RECOVERY_INTERVAL`] it takes at most
+//! [`CLAIM_RECOVERY_BATCH`] stale claims on groups with no issue linked and
+//! opens their issue again, which links the issue the lost attempt opened
+//! when the provider lists it and opens one otherwise. A claim made by an
+//! issue opened from the console is finished the same way.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,6 +36,11 @@ use crate::services::types::ErrorTrackingError;
 pub const AUTO_ISSUE_QUEUE: usize = 256;
 /// Tries to open one issue, the first included.
 pub const AUTO_ISSUE_ATTEMPTS: u32 = 3;
+/// How often stale claims are revisited.
+pub const CLAIM_RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
+/// Stale claims revisited per pass, at most. Each costs at most a search
+/// and one create at the provider, so a pass stays short.
+pub const CLAIM_RECOVERY_BATCH: u64 = 16;
 
 /// A group a rule asked an issue for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +181,70 @@ impl IssueAutomationWorker {
     }
 
     pub async fn run(mut self) {
-        while let Some(job) = self.rx.recv().await {
-            self.handle(job).await;
+        let mut recovery = tokio::time::interval(CLAIM_RECOVERY_INTERVAL);
+        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                job = self.rx.recv() => match job {
+                    Some(job) => self.handle(job).await,
+                    None => break,
+                },
+                _ = recovery.tick() => self.recover_claims().await,
+            }
         }
         tracing::debug!("Issue automation worker stopped: its queue closed");
+    }
+
+    /// One recovery pass: open the issue of each stale claim left on a
+    /// group with no issue linked. A claim that is still fresh is never
+    /// touched, so no second create is sent while an attempt may still be
+    /// applying. A failure is logged and its claim deferred to a later pass.
+    pub(crate) async fn recover_claims(&self) {
+        let claims = match self.service.claims_to_recover(CLAIM_RECOVERY_BATCH).await {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(%error, "Could not list the stale claims on opening issues for error groups");
+                return;
+            }
+        };
+        if claims.is_empty() {
+            return;
+        }
+        let base_url = console_base_url(&self.db).await;
+        for (project_id, group_id) in claims {
+            match self
+                .service
+                .auto_open_issue(project_id, group_id, base_url.as_deref())
+                .await
+            {
+                Ok(AutoIssueOutcome::Opened(link)) => {
+                    self.stats.opened.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        project_id,
+                        group_id,
+                        url = %link.url,
+                        "Finished opening the issue a stale claim left for error group {group_id}"
+                    );
+                }
+                Ok(AutoIssueOutcome::Skipped) => {
+                    tracing::debug!(
+                        project_id,
+                        group_id,
+                        "A stale claim for error group {group_id} needed nothing more"
+                    );
+                }
+                Err(error) => {
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    self.service.defer_claim(project_id, group_id).await;
+                    tracing::warn!(
+                        project_id,
+                        group_id,
+                        %error,
+                        "Could not finish opening the issue for error group {group_id} of project {project_id}; retrying once its claim is stale again"
+                    );
+                }
+            }
+        }
     }
 
     /// Handle the jobs already queued, then return.

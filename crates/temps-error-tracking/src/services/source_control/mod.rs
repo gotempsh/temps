@@ -914,6 +914,71 @@ impl SourceControlService {
         }
     }
 
+    /// Stale claims on groups with no issue linked, oldest first and at most
+    /// `limit`: an attempt that lost the provider's answer, or stopped
+    /// before linking, left them. A stale claim whose group has an issue
+    /// linked has nothing left to finish and is dropped here.
+    pub(crate) async fn claims_to_recover(
+        &self,
+        limit: u64,
+    ) -> Result<Vec<(i32, i32)>, ErrorTrackingError> {
+        let stale = ISSUE_CLAIM_STALE_AFTER_SECS as f64;
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM error_group_issue_claims c \
+                 WHERE c.claimed_at < now() - make_interval(secs => $1) \
+                   AND EXISTS (SELECT 1 FROM error_group_issue_links l \
+                               WHERE l.error_group_id = c.error_group_id)",
+                [stale.into()],
+            ))
+            .await?;
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT c.project_id, c.error_group_id FROM error_group_issue_claims c \
+                 WHERE c.claimed_at < now() - make_interval(secs => $1) \
+                   AND NOT EXISTS (SELECT 1 FROM error_group_issue_links l \
+                                   WHERE l.error_group_id = c.error_group_id) \
+                 ORDER BY c.claimed_at, c.error_group_id LIMIT $2",
+                [stale.into(), (limit as i64).into()],
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("", "project_id")?,
+                    row.try_get("", "error_group_id")?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Put a stale claim whose recovery failed at the back of the queue: it
+    /// is fresh again, so it is retried once it is next stale and does not
+    /// hold back the other claims meanwhile. A claim taken over or released
+    /// by the attempt itself is left as that attempt left it.
+    pub(crate) async fn defer_claim(&self, project_id: i32, group_id: i32) {
+        if let Err(error) = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE error_group_issue_claims SET claimed_at = now() \
+                 WHERE project_id = $1 AND error_group_id = $2 \
+                   AND claimed_at < now() - make_interval(secs => $3)",
+                [
+                    project_id.into(),
+                    group_id.into(),
+                    (ISSUE_CLAIM_STALE_AFTER_SECS as f64).into(),
+                ],
+            ))
+            .await
+        {
+            tracing::warn!(project_id, group_id, %error, "Could not defer the claim on opening an issue for an error group");
+        }
+    }
+
     /// Link an issue that now exists and release the claim, in one
     /// transaction. A failure says which issue it was, so it can be linked
     /// by URL instead of opened again; the claim stays, so the next
