@@ -5,6 +5,7 @@ import { Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { InsightsHub } from '@/components/insights/InsightsHub'
 import { AiCost } from './AiCost'
+import { DeployImpacts } from './DeployImpacts'
 import { ImpactReport } from './ImpactReport'
 import { IncidentImpact } from './IncidentImpact'
 import { Retention } from './Retention'
@@ -26,6 +27,7 @@ export default function InsightsAnalytics({
       />
       <Route path="retention" element={<Retention project={project} />} />
       <Route path="ai-cost" element={<AiCost project={project} />} />
+      <Route path="deploys" element={<DeployImpacts project={project} />} />
       <Route path="impact" element={<ImpactReport project={project} />} />
     </Routes>
   )

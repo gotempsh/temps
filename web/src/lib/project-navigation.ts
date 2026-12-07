@@ -79,6 +79,7 @@ import {
   Target,
   TrendingUp,
   Repeat,
+  Rocket,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -413,6 +414,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
           icon: Repeat,
           url: 'analytics/insights/retention',
         },
+        { title: 'Deploys', icon: Rocket, url: 'analytics/insights/deploys' },
         { title: 'AI cost', icon: Bot, url: 'analytics/insights/ai-cost' },
       ]),
       tabOf(
