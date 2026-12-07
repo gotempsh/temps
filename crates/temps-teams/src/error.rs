@@ -95,6 +95,32 @@ pub enum TeamError {
     #[error("Failed to revoke the ingress login grants of {scope}: {reason}")]
     IngressGrantRevocation { scope: String, reason: String },
 
+    #[error("User {user_id} does not exist")]
+    UserNotFound { user_id: i32 },
+
+    #[error("No user has the {field} '{value}'")]
+    UserLookupNotFound { field: &'static str, value: String },
+
+    #[error("More than one user is named '{name}'; look them up by email instead")]
+    UserLookupAmbiguous { name: String },
+
+    #[error("User {user_id} has no direct access to project {project_id}")]
+    DirectAccessNotFound { project_id: i32, user_id: i32 },
+
+    #[error(
+        "User {user_id} already has direct access to project {project_id}; change their role \
+         with PATCH /projects/{project_id}/access/users/{user_id}"
+    )]
+    DuplicateDirectAccess { project_id: i32, user_id: i32 },
+
+    /// Outside instance administrators, nobody may leave a project without
+    /// someone holding `owner` on it.
+    #[error(
+        "This change would leave project {project_id} with no owner. Make someone else an \
+         owner of it first."
+    )]
+    LastOwner { project_id: i32 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -108,7 +134,10 @@ impl From<TeamError> for Problem {
 
             TeamError::NotFound { .. }
             | TeamError::MemberNotFound { .. }
-            | TeamError::ProjectAccessNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
+            | TeamError::ProjectAccessNotFound { .. }
+            | TeamError::UserNotFound { .. }
+            | TeamError::UserLookupNotFound { .. }
+            | TeamError::DirectAccessNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Resource Not Found")
                 .with_detail(error.to_string()),
 
@@ -132,6 +161,26 @@ impl From<TeamError> for Problem {
                 .with_detail(error.to_string())
                 .with_value("project_id", project_id)
                 .with_value("team_id", team_id),
+
+            TeamError::DuplicateDirectAccess {
+                project_id,
+                user_id,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-direct-access-exists")
+                .with_title("Direct Access Already Granted")
+                .with_detail(error.to_string())
+                .with_value("project_id", project_id)
+                .with_value("user_id", user_id),
+
+            TeamError::LastOwner { project_id } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/project-last-owner")
+                .with_title("Project Needs an Owner")
+                .with_detail(error.to_string())
+                .with_value("project_id", project_id),
+
+            TeamError::UserLookupAmbiguous { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Ambiguous User Lookup")
+                .with_detail(error.to_string()),
 
             TeamError::SlugConflict { .. } | TeamError::DuplicateMember { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)

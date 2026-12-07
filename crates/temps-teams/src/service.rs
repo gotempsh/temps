@@ -124,9 +124,9 @@ impl GrantAuthz {
 
 /// [`GrantAuthz`] plus the permissions the caller actually holds on the
 /// project, resolved under the transaction's row lock.
-struct ResolvedAuthz {
-    is_instance_admin: bool,
-    held: std::collections::HashSet<String>,
+pub(crate) struct ResolvedAuthz {
+    pub(crate) is_instance_admin: bool,
+    pub(crate) held: std::collections::HashSet<String>,
 }
 
 impl ResolvedAuthz {
@@ -137,7 +137,7 @@ impl ResolvedAuthz {
     /// the same snapshot as the write. Passing the locked `grants` rather
     /// than re-reading them means no concurrent mutation can change the
     /// grant set out from under the answer.
-    async fn resolve(
+    pub(crate) async fn resolve(
         txn: &sea_orm::DatabaseTransaction,
         checker: Option<&TeamProjectAccessChecker>,
         authz: &GrantAuthz,
@@ -172,7 +172,7 @@ impl ResolvedAuthz {
         })
     }
 
-    fn holds(&self, permission: &Permission) -> bool {
+    pub(crate) fn holds(&self, permission: &Permission) -> bool {
         self.held.contains(&permission.to_string())
     }
 
@@ -182,7 +182,7 @@ impl ResolvedAuthz {
     /// *overwritten*: without the latter, a project-admin could demote or
     /// delete an `owner` grant and become the highest authority on the
     /// project, having removed everyone above them.
-    fn check_role_ceiling(&self, role: TeamRole) -> Result<(), TeamError> {
+    pub(crate) fn check_role_ceiling(&self, role: TeamRole) -> Result<(), TeamError> {
         if let Some(excess) = crate::role_permissions::fixed_role_permissions(role)
             .into_iter()
             .find(|p| !self.holds(p))
@@ -202,11 +202,47 @@ impl ResolvedAuthz {
 /// statement timeouts and permission-denied-on-table. Mapping that whole
 /// class to "already exists" tells an operator debugging an outage to go
 /// look for a duplicate row that does not exist.
-fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
+pub(crate) fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
     matches!(err, sea_orm::DbErr::RecordNotInserted)
         || err
             .sql_err()
             .is_some_and(|e| matches!(e, sea_orm::SqlErr::UniqueConstraintViolation(_)))
+}
+
+/// A team holding a project's direct access (`teams.project_id`) holds one
+/// grant: `owner`, on that project. Its members' own roles then decide what
+/// each may do, which is what `/projects/{id}/access/users` shows and
+/// changes. Granting it elsewhere would hand a project's direct members a
+/// second project; capping its grant would make the roles shown there lie.
+fn check_direct_access_team_grant(
+    team: &teams::Model,
+    project_id: i32,
+    role: TeamRole,
+) -> Result<(), TeamError> {
+    let Some(bound_project_id) = team.project_id else {
+        return Ok(());
+    };
+    if bound_project_id != project_id {
+        return Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {bound_project_id} and cannot be \
+                 granted project {project_id}; give people access to project {project_id} \
+                 through /projects/{project_id}/access/users or another team",
+                team.id
+            ),
+        });
+    }
+    if role != TeamRole::Owner {
+        return Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {project_id}; its grant stays \
+                 'owner' and each member's role decides. Change a person's role with PATCH \
+                 /projects/{project_id}/access/users/{{user_id}}",
+                team.id
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Parses a `role` column, reporting corruption with the row it came from.
@@ -214,7 +250,11 @@ fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
 /// Stored roles are never caller input — the API takes roles as a typed
 /// enum — so a parse failure here is a data-integrity fault, and the error
 /// says which row to go look at.
-fn parse_stored_role(entity: &'static str, id: i32, role: &str) -> Result<TeamRole, TeamError> {
+pub(crate) fn parse_stored_role(
+    entity: &'static str,
+    id: i32,
+    role: &str,
+) -> Result<TeamRole, TeamError> {
     role.parse().map_err(|_| TeamError::CorruptStoredRole {
         entity,
         id,
@@ -502,6 +542,11 @@ impl DefaultTeamService {
         // secrecy and would tell a project admin they lack a permission they
         // hold, sending them to look for a problem that isn't there.
         // Keep this lookup last.
+        let team = teams::Entity::find_by_id(team_id)
+            .one(&txn)
+            .await?
+            .ok_or(TeamError::NotFound { team_id })?;
+        check_direct_access_team_grant(&team, project_id, role)?;
         let written = match (mode, existing) {
             (GrantWrite::Update, Some(existing)) => {
                 let mut active: project_team_access::ActiveModel = existing.clone().into();
@@ -511,13 +556,6 @@ impl DefaultTeamService {
                 active.update(&txn).await?
             }
             _ => {
-                if teams::Entity::find_by_id(team_id)
-                    .one(&txn)
-                    .await?
-                    .is_none()
-                {
-                    return Err(TeamError::NotFound { team_id });
-                }
                 let now = Utc::now();
                 let model = project_team_access::ActiveModel {
                     project_id: Set(project_id),
@@ -1243,6 +1281,7 @@ mod tests {
             slug: "platform".into(),
             description: None,
             created_by: 1,
+            project_id: None,
             created_at: now,
             updated_at: now,
         }
@@ -1840,6 +1879,7 @@ mod tests {
             slug: "platform".into(),
             description: Some("old".into()),
             created_by: 1,
+            project_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -1916,6 +1956,8 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![project_id_row(42)]])
             .append_query_results(vec![vec![grant_row(1, 7, TeamRole::Deployer)]])
+            // The team, read to keep a direct-access team's grant `owner`.
+            .append_query_results(vec![vec![sample_team(7)]])
             .append_query_results(vec![vec![grant_row(1, 7, TeamRole::Viewer)]])
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,

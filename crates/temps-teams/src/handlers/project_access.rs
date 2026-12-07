@@ -133,7 +133,7 @@ pub(crate) fn router() -> Router<Arc<TeamsAppState>> {
 /// snapshot taken before the lock — which is what let two concurrent
 /// revokes each believe they were not removing the last grant, and let a
 /// just-revoked project admin re-grant themselves from a stale read.
-fn grant_authz(auth: &temps_auth::context::AuthContext) -> GrantAuthz {
+pub(crate) fn grant_authz(auth: &temps_auth::context::AuthContext) -> GrantAuthz {
     if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
         GrantAuthz::instance_admin()
     } else {
@@ -428,8 +428,12 @@ mod tests {
         Arc::new(TeamsAppState::new(
             Arc::new(crate::service::DefaultTeamService::new(db.clone())),
             Arc::new(NoAudit),
-            Arc::new(crate::checker::TeamProjectAccessChecker::new(db)),
+            Arc::new(crate::checker::TeamProjectAccessChecker::new(db.clone())),
             Arc::new(AllowSensitive),
+            Arc::new(crate::direct_access::ProjectDirectAccessService::new(
+                db.clone(),
+                Arc::new(crate::checker::TeamProjectAccessChecker::new(db)),
+            )),
         ))
     }
 

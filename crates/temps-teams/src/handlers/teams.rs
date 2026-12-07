@@ -218,6 +218,10 @@ pub struct TeamResponse {
     pub slug: String,
     pub description: Option<String>,
     pub created_by: i32,
+    /// Set when this team holds that project's direct access: the people
+    /// its owners shared it with, managed through
+    /// `/projects/{project_id}/access/users`.
+    pub project_id: Option<i32>,
     #[schema(example = "2026-07-30T12:15:47.609192Z")]
     pub created_at: chrono::DateTime<chrono::Utc>,
     #[schema(example = "2026-07-30T12:15:47.609192Z")]
@@ -232,6 +236,7 @@ impl From<teams::Model> for TeamResponse {
             slug: m.slug,
             description: m.description,
             created_by: m.created_by,
+            project_id: m.project_id,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }
@@ -716,8 +721,12 @@ mod tests {
         Arc::new(TeamsAppState::new(
             Arc::new(DefaultTeamService::new(db.clone())),
             Arc::new(NoAudit),
-            Arc::new(TeamProjectAccessChecker::new(db)),
+            Arc::new(TeamProjectAccessChecker::new(db.clone())),
             Arc::new(AllowSensitive),
+            Arc::new(crate::direct_access::ProjectDirectAccessService::new(
+                db.clone(),
+                Arc::new(TeamProjectAccessChecker::new(db)),
+            )),
         ))
     }
 

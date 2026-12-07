@@ -9617,3 +9617,42 @@ fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
         "{failed:?}"
     );
 }
+
+/// A signed-in caller is recorded as the project's creator, which is what
+/// lets them share it while it is open to everyone; a creation with no
+/// caller behind it (an importer) records nobody.
+#[tokio::test]
+async fn create_project_records_the_signed_in_creator() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let writer = SlugClaimSession::project_writer(&db).await;
+
+    let project = project_service
+        .create_project_as(create_request("Shared App"), &writer.caller())
+        .await
+        .expect("a project writer may create a project");
+    let creator = temps_entities::project_creators::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
+
+    let imported = project_service
+        .create_project(create_request("Imported App"))
+        .await
+        .expect("an internal creation succeeds");
+    assert!(
+        temps_entities::project_creators::Entity::find_by_id(imported.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        "nobody created an imported project through a session"
+    );
+}
