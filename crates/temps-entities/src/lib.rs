@@ -218,6 +218,7 @@ pub mod user_roles;
 pub mod users;
 
 // Teams + project-scoped RBAC entities
+pub mod project_creators;
 pub mod project_team_access;
 pub mod team_members;
 pub mod team_role;

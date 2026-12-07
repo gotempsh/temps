@@ -16186,6 +16186,7 @@ dependencies = [
  "temps-auth",
  "temps-core",
  "temps-entities",
+ "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
  "tower",

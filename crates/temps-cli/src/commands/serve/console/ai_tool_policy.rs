@@ -453,6 +453,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["set_egress_recording", "set_environment_egress_recording"],
     ),
     (
+        "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
+        &["lookup_project_user"],
+    ),
+    (
         "changes who can access the platform; a prompt injection could escalate privilege",
         &[
             "add_team_member",
@@ -467,13 +471,16 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_project_shield_entry",
             "delete_rule",
             "delete_team",
+            "grant_direct_access",
             "grant_project_access",
             "reject_shield_proposal",
             "remove_team_member",
+            "revoke_direct_access",
             "revoke_project_access",
             "set_egress_policy",
             "set_profile",
             "update_compose_security",
+            "update_direct_access",
             "update_ingress_settings",
             "update_ip_access_control",
             "update_project_access",

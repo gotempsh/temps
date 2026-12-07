@@ -12981,6 +12981,18 @@ export type DigestSections = {
 };
 
 /**
+ * One person's direct access to a project.
+ */
+export type DirectAccessResponse = {
+    created_at: string;
+    granted_by?: ProjectUserSummary | null;
+    project_id: number;
+    role: TeamRole;
+    updated_at: string;
+    user: ProjectUserSummary;
+};
+
+/**
  * Which side(s) of an anomaly band count as a deviation.
  */
 export type Direction = 'both' | 'above' | 'below';
@@ -19580,6 +19592,17 @@ export type GoalResponse = {
 };
 
 /**
+ * Give one person access to a project.
+ */
+export type GrantDirectAccessRequest = {
+    /**
+     * No higher than the caller's own role on the project.
+     */
+    role: TeamRole;
+    user_id: number;
+};
+
+/**
  * Observed worker enforcement, independent of the requested authorization.
  */
 export type GrantEnforcement = 'not_requested' | 'pending' | 'active' | 'stopping' | 'stopped';
@@ -23135,6 +23158,17 @@ export type ListPresetsResponse = {
     total: number;
 };
 
+export type ListProjectPeopleQuery = {
+    /**
+     * 1-indexed page.
+     */
+    page?: number | null;
+    /**
+     * Default 20, max 100.
+     */
+    page_size?: number | null;
+};
+
 /**
  * Domains discoverable on a provider's side for the "import existing
  * domain" picker.
@@ -25316,6 +25350,37 @@ export type MxResult = {
      * List of MX records for the domain
      */
     records: Array<string>;
+};
+
+/**
+ * What the caller may do on a project.
+ */
+export type MyProjectAccessResponse = {
+    /**
+     * Whether they may give, change and take away people's access.
+     */
+    can_manage_access: boolean;
+    /**
+     * Whether they created the project.
+     */
+    is_creator: boolean;
+    /**
+     * Instance administrators are not limited by project roles.
+     */
+    is_instance_admin: boolean;
+    /**
+     * Every project permission the caller holds here: what their instance
+     * role allows, narrowed by their project role when the project is
+     * restricted. This is what the API enforces.
+     */
+    permissions: Array<string>;
+    project_id: number;
+    /**
+     * Whether the project has any grant. An unrestricted project is open
+     * to everyone under their instance role.
+     */
+    restricted: boolean;
+    role?: TeamRole | null;
 };
 
 /**
@@ -30325,6 +30390,53 @@ export type ProjectMonitorHealth = {
  */
 export type ProjectOrder = 'last_deployed' | 'created';
 
+/**
+ * Who can reach a project.
+ */
+export type ProjectPeopleResponse = {
+    created_by?: ProjectUserSummary | null;
+    page: number;
+    page_size: number;
+    /**
+     * Newest access first.
+     */
+    people: Array<ProjectPersonResponse>;
+    project_id: number;
+    /**
+     * `false` while the project has no grant: then everyone on this Temps
+     * may reach it under their instance role, and `people` is empty.
+     */
+    restricted: boolean;
+    total: number;
+};
+
+/**
+ * Someone who can reach a project, and how.
+ */
+export type ProjectPersonResponse = {
+    direct_role?: TeamRole | null;
+    granted_by?: ProjectUserSummary | null;
+    role?: TeamRole | null;
+    /**
+     * When they first had access.
+     */
+    since: string;
+    /**
+     * Teams (other than direct access) through which they reach it.
+     */
+    teams: Array<ProjectPersonTeam>;
+    user: ProjectUserSummary;
+};
+
+/**
+ * A team through which someone reaches a project.
+ */
+export type ProjectPersonTeam = {
+    role?: TeamRole | null;
+    team_id: number;
+    team_name: string;
+};
+
 export type ProjectPresetResponse = {
     /**
      * Compose file paths found in the repository (only for docker-compose preset)
@@ -30775,6 +30887,18 @@ export type ProjectUsageQueryParams = {
      * ISO 8601 end time (defaults to now)
      */
     to?: string | null;
+};
+
+/**
+ * The few things anyone who may see or share a project learns about a
+ * person: never their email or anything about their account.
+ */
+export type ProjectUserSummary = {
+    id: number;
+    /**
+     * Display name.
+     */
+    name: string;
 };
 
 /**
@@ -40377,6 +40501,12 @@ export type TeamResponse = {
     description?: string | null;
     id: number;
     name: string;
+    /**
+     * Set when this team holds that project's direct access: the people
+     * its owners shared it with, managed through
+     * `/projects/{project_id}/access/users`.
+     */
+    project_id?: number | null;
     slug: string;
     updated_at: string;
 };
@@ -42684,6 +42814,13 @@ export type UpdateDeploymentTokenRequest = {
 };
 
 /**
+ * Change a person's role on a project.
+ */
+export type UpdateDirectAccessRequest = {
+    role: TeamRole;
+};
+
+/**
  * Request to update a DNS provider
  */
 export type UpdateDnsProviderRequest = {
@@ -44498,6 +44635,20 @@ export type UsageSummary = {
      * is unpriced, rather than as free.
      */
     unpriced_requests: number;
+};
+
+/**
+ * Exactly one of `email` or `name`, matched exactly (case-insensitively).
+ */
+export type UserLookupQuery = {
+    /**
+     * The person's email address.
+     */
+    email?: string | null;
+    /**
+     * The person's display name. Refused when more than one user has it.
+     */
+    name?: string | null;
 };
 
 export type UserResponse = {
@@ -82167,6 +82318,248 @@ export type CreateAccessSessionResponses = {
 
 export type CreateAccessSessionResponse = CreateAccessSessionResponses[keyof CreateAccessSessionResponses];
 
+export type LookupProjectUserData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The person's email address.
+         */
+        email?: string;
+        /**
+         * The person's display name. Refused when more than one user has it.
+         */
+        name?: string;
+    };
+    url: '/projects/{project_id}/access/lookup';
+};
+
+export type LookupProjectUserErrors = {
+    /**
+     * Neither or both of `email` and `name` given
+     */
+    400: unknown;
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access
+     */
+    403: unknown;
+    /**
+     * Project not found, or no user matches
+     */
+    404: unknown;
+    /**
+     * More than one user has that name (or email)
+     */
+    409: unknown;
+};
+
+export type LookupProjectUserResponses = {
+    /**
+     * The person
+     */
+    200: ProjectUserSummary;
+};
+
+export type LookupProjectUserResponse = LookupProjectUserResponses[keyof LookupProjectUserResponses];
+
+export type GetMyProjectAccessData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/me';
+};
+
+export type GetMyProjectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to this project
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+};
+
+export type GetMyProjectAccessResponses = {
+    /**
+     * Your access to the project
+     */
+    200: MyProjectAccessResponse;
+};
+
+export type GetMyProjectAccessResponse = GetMyProjectAccessResponses[keyof GetMyProjectAccessResponses];
+
+export type ListProjectPeopleData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: {
+        /**
+         * 1-indexed page.
+         */
+        page?: number;
+        /**
+         * Default 20, max 100.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/access/users';
+};
+
+export type ListProjectPeopleErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to this project
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+};
+
+export type ListProjectPeopleResponses = {
+    /**
+     * People with access
+     */
+    200: ProjectPeopleResponse;
+};
+
+export type ListProjectPeopleResponse = ListProjectPeopleResponses[keyof ListProjectPeopleResponses];
+
+export type GrantDirectAccessData = {
+    body: GrantDirectAccessRequest;
+    path: {
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users';
+};
+
+export type GrantDirectAccessErrors = {
+    /**
+     * Invalid request
+     */
+    400: unknown;
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or the role is above your own
+     */
+    403: unknown;
+    /**
+     * Project or user not found
+     */
+    404: unknown;
+    /**
+     * The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)
+     */
+    409: unknown;
+};
+
+export type GrantDirectAccessResponses = {
+    /**
+     * Access given
+     */
+    201: DirectAccessResponse;
+};
+
+export type GrantDirectAccessResponse = GrantDirectAccessResponses[keyof GrantDirectAccessResponses];
+
+export type RevokeDirectAccessData = {
+    body?: never;
+    path: {
+        project_id: number;
+        user_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users/{user_id}';
+};
+
+export type RevokeDirectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or their role is above your own
+     */
+    403: unknown;
+    /**
+     * Project not found, or the person has no direct access
+     */
+    404: unknown;
+    /**
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
+};
+
+export type RevokeDirectAccessResponses = {
+    /**
+     * Access taken away
+     */
+    204: void;
+};
+
+export type RevokeDirectAccessResponse = RevokeDirectAccessResponses[keyof RevokeDirectAccessResponses];
+
+export type UpdateDirectAccessData = {
+    body: UpdateDirectAccessRequest;
+    path: {
+        project_id: number;
+        user_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users/{user_id}';
+};
+
+export type UpdateDirectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or a role involved is above your own
+     */
+    403: unknown;
+    /**
+     * Project not found, or the person has no direct access
+     */
+    404: unknown;
+    /**
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
+};
+
+export type UpdateDirectAccessResponses = {
+    /**
+     * Role changed
+     */
+    200: DirectAccessResponse;
+};
+
+export type UpdateDirectAccessResponse = UpdateDirectAccessResponses[keyof UpdateDirectAccessResponses];
+
 export type RevokeProjectAccessData = {
     body?: never;
     path: {
@@ -82186,6 +82579,10 @@ export type RevokeProjectAccessErrors = {
      * Grant not found
      */
     404: unknown;
+    /**
+     * Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type RevokeProjectAccessResponses = {
@@ -82246,6 +82643,10 @@ export type UpdateProjectAccessErrors = {
      * Project not found, or the team has no grant on it
      */
     404: unknown;
+    /**
+     * The change would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type UpdateProjectAccessResponses = {
@@ -110804,6 +111205,10 @@ export type AddTeamMemberData = {
 
 export type AddTeamMemberErrors = {
     /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
+    /**
      * Insufficient permissions
      */
     403: unknown;
@@ -110837,6 +111242,10 @@ export type RemoveTeamMemberData = {
 };
 
 export type RemoveTeamMemberErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */
@@ -110905,6 +111314,10 @@ export type UpdateTeamMemberRoleData = {
 };
 
 export type UpdateTeamMemberRoleErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */

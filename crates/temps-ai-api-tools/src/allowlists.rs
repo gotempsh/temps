@@ -746,6 +746,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_project_access",
     // One grant of the list above: team, role and timestamps, no secrets.
     "get_project_access",
+    // Who can reach a project: names (never emails), roles and teams.
+    "list_project_people",
+    // The caller's own role and permissions on a project.
+    "get_my_project_access",
     // ── Agent secrets + AI provider status ──
     // Agent secrets always return value masked as "***" in responses.
     "list_secrets",
