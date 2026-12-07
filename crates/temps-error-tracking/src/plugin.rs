@@ -204,6 +204,12 @@ impl ErrorTrackingPlugin {
         context.register_service(Arc::new(ForwardWorkerSlot {
             worker: std::sync::Mutex::new(Some((forward_queue, forward_inflight))),
         }));
+        // Shared by the ingest routes, which count their refusals in them,
+        // and the ingest status route, which reports the counts.
+        context.register_service(Arc::new(
+            crate::sentry::rate_limiter::IngestRateLimiter::new(),
+        ));
+        context.register_service(Arc::new(crate::sentry::parse_budget::ParseBudget::default()));
         Ok(())
     }
 
@@ -754,6 +760,16 @@ impl TempsPlugin for ErrorTrackingPlugin {
                     .require_service::<crate::services::ingest_spool::ErrorSpool>()
                     .as_ref()
                     .clone(),
+                rate_limiter: context
+                    .require_service::<crate::sentry::rate_limiter::IngestRateLimiter>()
+                    .as_ref()
+                    .clone(),
+                parse_budget: context
+                    .require_service::<crate::sentry::parse_budget::ParseBudget>()
+                    .as_ref()
+                    .clone(),
+                forwarder: context
+                    .require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
             }),
         );
 
@@ -798,11 +814,17 @@ impl TempsPlugin for ErrorTrackingPlugin {
             telemetry,
             route_table,
             dsn_service: tunnel_dsn_service,
-            rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
+            rate_limiter: context
+                .require_service::<crate::sentry::rate_limiter::IngestRateLimiter>()
+                .as_ref()
+                .clone(),
             cookieless_identity: context
                 .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
             forwarder: context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
-            parse_budget: crate::sentry::parse_budget::ParseBudget::default(),
+            parse_budget: context
+                .require_service::<crate::sentry::parse_budget::ParseBudget>()
+                .as_ref()
+                .clone(),
         });
         let sentry_routes = crate::sentry::handlers::configure_routes().with_state(sentry_state);
 

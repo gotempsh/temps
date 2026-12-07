@@ -11,6 +11,7 @@
 //! it runs at the same order of magnitude as `temps-auth`'s per-IP limiter.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -58,6 +59,17 @@ pub enum Admission {
 #[derive(Debug, Clone)]
 pub struct IngestRateLimiter {
     entries: Arc<Mutex<HashMap<i32, Vec<Instant>>>>,
+    refusals: Arc<RateLimitRefusals>,
+}
+
+/// Requests this limiter refused since the server started; each was
+/// answered 429.
+#[derive(Debug, Default)]
+struct RateLimitRefusals {
+    /// Over a project's per-minute limit.
+    project: AtomicU64,
+    /// Refused because the global unresolved-credential budget was spent.
+    unknown_key: AtomicU64,
 }
 
 impl Default for IngestRateLimiter {
@@ -70,7 +82,20 @@ impl IngestRateLimiter {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
+            refusals: Arc::default(),
         }
+    }
+
+    /// Requests refused for being over their project's per-minute limit,
+    /// since the server started.
+    pub fn refused_over_project_limit(&self) -> u64 {
+        self.refusals.project.load(Ordering::Relaxed)
+    }
+
+    /// Requests refused because the unresolved-credential budget was spent,
+    /// since the server started.
+    pub fn refused_unknown_key_budget(&self) -> u64 {
+        self.refusals.unknown_key.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if a request for `project_id` is allowed under
@@ -91,6 +116,7 @@ impl IngestRateLimiter {
         timestamps.retain(|t| *t > window_start);
 
         if timestamps.len() >= limit {
+            self.refusals.project.fetch_add(1, Ordering::Relaxed);
             return false;
         }
 
@@ -127,6 +153,7 @@ impl IngestRateLimiter {
         timestamps.retain(|t| *t > window_start);
 
         if timestamps.len() >= limit {
+            self.refusals.project.fetch_add(1, Ordering::Relaxed);
             return Admission::Denied;
         }
 
@@ -172,17 +199,22 @@ impl IngestRateLimiter {
         timestamps.len() < limit
     }
 
-    /// Read-only: `true` if the global unresolved-credential bucket is already
+    /// `true` if the global unresolved-credential bucket is already
     /// saturated. Checked *before* paying for a DB lookup (and before any
     /// decompression), so a flood of distinct forged keys stops costing
-    /// queries and CPU once it trips.
+    /// queries and CPU once it trips. Consumes no slot; a `true` answer is
+    /// counted as a refusal, since every caller answers it with 429.
     pub async fn unresolved_budget_exhausted(&self) -> bool {
         let now = Instant::now();
         let window_start = now - WINDOW;
         let mut entries = self.entries.lock().await;
         let timestamps = entries.entry(UNRESOLVED_CREDENTIAL_BUCKET).or_default();
         timestamps.retain(|t| *t > window_start);
-        timestamps.len() >= UNRESOLVED_CREDENTIAL_LIMIT_PER_MINUTE as usize
+        let exhausted = timestamps.len() >= UNRESOLVED_CREDENTIAL_LIMIT_PER_MINUTE as usize;
+        if exhausted {
+            self.refusals.unknown_key.fetch_add(1, Ordering::Relaxed);
+        }
+        exhausted
     }
 
     /// Record one *confirmed* unresolved-credential attempt.
@@ -204,6 +236,24 @@ impl IngestRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn every_refusal_is_counted_by_its_reason() {
+        let limiter = IngestRateLimiter::new();
+        assert!(limiter.check(7, Some(1)).await);
+        assert!(!limiter.check(7, Some(1)).await);
+        assert_eq!(limiter.check_reserving(7, Some(1)).await, Admission::Denied);
+        assert!(limiter.check(8, None).await, "unlimited is never refused");
+        assert_eq!(limiter.refused_over_project_limit(), 2);
+        assert_eq!(limiter.refused_unknown_key_budget(), 0);
+
+        for _ in 0..UNRESOLVED_CREDENTIAL_LIMIT_PER_MINUTE {
+            limiter.record_unresolved_attempt().await;
+        }
+        assert!(limiter.unresolved_budget_exhausted().await);
+        assert_eq!(limiter.refused_unknown_key_budget(), 1);
+        assert_eq!(limiter.refused_over_project_limit(), 2);
+    }
 
     #[tokio::test]
     async fn allows_requests_within_limit() {

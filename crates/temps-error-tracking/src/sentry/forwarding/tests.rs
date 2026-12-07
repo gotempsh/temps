@@ -156,6 +156,34 @@ fn over_the_byte_budget_or_queue_an_envelope_is_dropped_and_counted() {
     assert_eq!(forwarder.status(3), ForwardStatus::default());
 }
 
+#[test]
+fn reset_starts_one_dsn_over_and_totals_add_up_the_rest() {
+    let (forwarder, _rx, _inflight) = EnvelopeForwarder::with_limits(100, 1);
+    let target: Arc<str> = Arc::from("ciphertext");
+    let body = |n: usize| Bytes::from(vec![b'x'; n]);
+    forwarder.offer(1, target.clone(), body(10));
+    // The queue holds one: these two are dropped and counted.
+    forwarder.offer(1, target.clone(), body(10));
+    forwarder.offer(2, target.clone(), body(10));
+    let totals = forwarder.totals();
+    assert_eq!(totals.dsns, 2);
+    assert_eq!(totals.dropped, 2);
+    assert_eq!(totals.inflight_bytes, 10);
+    assert_eq!(totals.budget_bytes, 100);
+
+    forwarder.reset(1);
+    assert_eq!(forwarder.status(1), ForwardStatus::default());
+    assert_eq!(forwarder.status(2).dropped, 1, "another DSN is untouched");
+    let totals = forwarder.totals();
+    assert_eq!((totals.dsns, totals.dropped), (1, 1));
+    forwarder.reset(3);
+    assert_eq!(
+        forwarder.totals().dsns,
+        1,
+        "resetting an unknown DSN is a no-op"
+    );
+}
+
 #[tokio::test]
 async fn the_worker_sends_with_the_target_dsn_and_records_the_outcome() {
     let encryption = encryption();
@@ -325,10 +353,43 @@ mod settings {
             "{missing:?}"
         );
 
+        // The counters belong to the target: saving the same one again
+        // keeps them, a different one starts them over, and so does clearing.
+        let counted = |forwarder: &EnvelopeForwarder| {
+            forwarder.offer(dsn.id, Arc::from("ciphertext"), Bytes::from_static(b"x"));
+        };
+        counted(&forwarder);
+        accepting
+            .set(project_id, dsn.id, Some(TARGET))
+            .await
+            .expect("same target");
+        assert!(
+            forwarder.stats.load().contains_key(&dsn.id),
+            "the same target keeps its counters"
+        );
+        let moved = accepting
+            .set(
+                project_id,
+                dsn.id,
+                Some("https://fedcba9876543210fedcba9876543210@other.example.com/7"),
+            )
+            .await
+            .expect("another target");
+        assert_eq!(moved.status, ForwardStatus::default());
+        assert!(
+            !forwarder.stats.load().contains_key(&dsn.id),
+            "a new target starts its counters over"
+        );
+        counted(&forwarder);
+
         let cleared = accepting
             .set(project_id, dsn.id, None)
             .await
             .expect("clear");
+        assert!(
+            !forwarder.stats.load().contains_key(&dsn.id),
+            "clearing the target starts its counters over"
+        );
         assert_eq!(cleared.target, None);
         let cached = dsn_service
             .get_project_by_public_key(&dsn.public_key)

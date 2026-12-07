@@ -17,6 +17,7 @@
 //! answered 503 with `Retry-After: 1`, and the SDK keeps the event.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -80,6 +81,9 @@ pub enum ReadBodyError {
 pub struct ParseBudget {
     semaphore: Arc<Semaphore>,
     budget_bytes: usize,
+    /// Requests refused since the server started, each answered 503. A
+    /// request ends at its first refusal, so each is counted once.
+    refused: Arc<AtomicU64>,
 }
 
 impl Default for ParseBudget {
@@ -93,6 +97,7 @@ impl ParseBudget {
         Self {
             semaphore: Arc::new(Semaphore::new(budget_bytes.div_ceil(UNIT))),
             budget_bytes,
+            refused: Arc::default(),
         }
     }
 
@@ -120,10 +125,24 @@ impl ParseBudget {
         self.semaphore
             .clone()
             .try_acquire_many_owned(units)
-            .map_err(|_| ParseBudgetExhausted {
-                budget_bytes: self.budget_bytes,
-                requested_bytes: bytes,
+            .map_err(|_| {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                ParseBudgetExhausted {
+                    budget_bytes: self.budget_bytes,
+                    requested_bytes: bytes,
+                }
             })
+    }
+
+    /// Requests refused because the budget was spent, since the server
+    /// started.
+    pub fn refused_requests(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// The budget's size in bytes.
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
     }
 
     /// Bytes not charged to any request.
@@ -234,8 +253,10 @@ mod tests {
             .map(|_| budget.try_admit(2 * 1024).expect("a small envelope fits"))
             .collect();
         assert_eq!(budget.available_bytes(), 0);
+        assert_eq!(budget.refused_requests(), 0);
         let refused = budget.try_admit(2 * 1024).unwrap_err();
         assert_eq!(refused.budget_bytes, SENTRY_PARSE_BUDGET_BYTES);
+        assert_eq!(budget.refused_requests(), 1, "a refusal is counted");
         drop(held);
         assert_eq!(budget.available_bytes(), SENTRY_PARSE_BUDGET_BYTES);
     }
@@ -272,6 +293,7 @@ mod tests {
         let mut permit = budget.try_admit(body.len()).unwrap();
         let error = permit.inflate_gzip(&body, 10 * 1024 * 1024).unwrap_err();
         assert!(matches!(error, InflateError::Budget(_)), "{error}");
+        assert_eq!(budget.refused_requests(), 1, "a clone shares the count");
         drop(permit);
         assert_eq!(budget.available_bytes(), 1024 * 1024);
     }

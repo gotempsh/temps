@@ -436,6 +436,57 @@ impl EnvelopeForwarder {
     pub fn inflight_bytes(&self) -> usize {
         self.inflight.load(Ordering::Acquire)
     }
+
+    /// Start the DSN's counters over, for a new target: what was forwarded
+    /// to, dropped for or failed against the previous target is not the new
+    /// target's. Sends still in flight to the previous target count against
+    /// the counters they started with, which are no longer shown.
+    pub fn reset(&self, dsn_id: i32) {
+        if !self.stats.load().contains_key(&dsn_id) {
+            return;
+        }
+        self.stats.rcu(|current| {
+            let mut next = HashMap::clone(current);
+            next.remove(&dsn_id);
+            next
+        });
+    }
+
+    /// Every forwarding DSN's counters added up, with the shared queue's
+    /// bytes in flight and budget.
+    pub fn totals(&self) -> ForwardTotals {
+        let stats = self.stats.load();
+        let mut totals = ForwardTotals {
+            dsns: stats.len() as u64,
+            inflight_bytes: self.inflight_bytes() as u64,
+            budget_bytes: self.budget as u64,
+            ..ForwardTotals::default()
+        };
+        for dsn in stats.values() {
+            totals.forwarded += dsn.forwarded.load(Ordering::Relaxed);
+            totals.dropped += dsn.dropped.load(Ordering::Relaxed);
+            totals.failed += dsn.failed.load(Ordering::Relaxed);
+        }
+        totals
+    }
+}
+
+/// Forwarding across every DSN of the instance, since the server started
+/// (a DSN's counters start over when its target changes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct ForwardTotals {
+    /// DSNs that forwarded or tried to since their target was set.
+    pub dsns: u64,
+    /// Envelopes the targets accepted.
+    pub forwarded: u64,
+    /// Envelopes not forwarded because the queue or byte budget was full.
+    pub dropped: u64,
+    /// Sends that failed or that the target refused.
+    pub failed: u64,
+    /// Bytes queued or being sent now.
+    pub inflight_bytes: u64,
+    /// Bytes the queue may hold before envelopes are dropped.
+    pub budget_bytes: u64,
 }
 
 /// A transport that accepts every target and every envelope; for tests.

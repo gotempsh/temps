@@ -127,10 +127,12 @@ impl DsnForwardingService {
         dsn_id: i32,
         forward_dsn: Option<&str>,
     ) -> Result<ForwardingSetting, DsnForwardingError> {
+        let mut new_target_dsn = None;
         let encrypted = match forward_dsn.map(str::trim).filter(|dsn| !dsn.is_empty()) {
             Some(dsn) => {
                 let target = parse_forward_dsn(dsn)
                     .map_err(|source| DsnForwardingError::InvalidTarget { dsn_id, source })?;
+                new_target_dsn = Some(target.dsn.clone());
                 self.transport
                     .check_target(&target)
                     .await
@@ -151,7 +153,8 @@ impl DsnForwardingService {
             .db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT public_key FROM project_dsns WHERE id = $1 AND project_id = $2",
+                "SELECT public_key, forward_dsn_encrypted FROM project_dsns \
+                 WHERE id = $1 AND project_id = $2",
                 [dsn_id.into(), project_id.into()],
             ))
             .await
@@ -160,6 +163,15 @@ impl DsnForwardingService {
         let public_key: String = row
             .try_get("", "public_key")
             .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        let previous_encrypted: Option<String> = row
+            .try_get("", "forward_dsn_encrypted")
+            .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        // A target that cannot be decrypted any more is treated as different.
+        let previous_target_dsn = previous_encrypted
+            .and_then(|encrypted| self.encryption.decrypt_string(&encrypted).ok())
+            .and_then(|dsn| parse_forward_dsn(&dsn).ok())
+            .map(|target| target.dsn);
+        let target_changed = previous_target_dsn != new_target_dsn;
         if encrypted
             .as_ref()
             .is_some_and(|(_, target_key)| *target_key == public_key)
@@ -179,6 +191,9 @@ impl DsnForwardingService {
             ))
             .await
             .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
+        if target_changed {
+            self.forwarder.reset(dsn_id);
+        }
         // Ingest reads the target from the cached DSN row.
         self.dsn_service.invalidate_public_key(&public_key).await;
         self.get(project_id, dsn_id).await
