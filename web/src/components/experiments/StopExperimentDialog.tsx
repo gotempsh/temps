@@ -80,7 +80,7 @@ export function StopExperimentDialog({
             <DialogDescription>
               {retrying
                 ? 'The stop resumes as it was started.'
-                : 'Exposure recording returns to what it was before the experiment.'}
+                : 'Exposure recording returns to what it was before the experiment. A stopped experiment cannot be restarted, but it can run again as a new draft.'}
             </DialogDescription>
           </DialogHeader>
           <Field label="Reason" error={form.formState.errors.reason?.message}>

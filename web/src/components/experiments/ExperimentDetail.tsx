@@ -33,7 +33,11 @@ import { RefreshButton } from '@/components/ui/refresh-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { experimentStatus } from '@/components/insights/verdict'
 import { settingsSectionHref } from '@/lib/project-settings-sections'
-import { ExperimentActions, RetryStopButton } from './ExperimentActions'
+import {
+  ExperimentActions,
+  RetryStopButton,
+  RunAgainButton,
+} from './ExperimentActions'
 import { ExperimentResults } from './ExperimentResults'
 import {
   endFact,
@@ -251,7 +255,14 @@ export function ExperimentView({
               }
               title={stopped}
             >
-              {experiment.stop_reason ?? 'No reason was given.'}
+              <div className="flex flex-wrap items-center gap-3">
+                <span>{experiment.stop_reason ?? 'No reason was given.'}</span>
+                <RunAgainButton
+                  project={project}
+                  experiment={experiment}
+                  variant="link"
+                />
+              </div>
             </Callout>
           ) : null}
           {experiment.status === 'draft' ? (

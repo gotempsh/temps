@@ -16,6 +16,7 @@ import type {
 } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -24,7 +25,37 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { StopExperimentDialog } from './StopExperimentDialog'
 import { useInvalidateExperiment } from './use-invalidate-experiment'
-import { experimentHref } from './experiment-data'
+import { canRunAgain, experimentHref } from './experiment-data'
+import { useRunAgain } from './use-run-again'
+
+/** "Run again" for a stopped or completed experiment. */
+export function RunAgainButton({
+  project,
+  experiment,
+  variant = 'default',
+}: {
+  project: ProjectResponse
+  experiment: ExperimentResponse
+  variant?: 'default' | 'link'
+}) {
+  const runAgain = useRunAgain(project, experiment)
+  return (
+    <Button
+      size="sm"
+      variant={variant}
+      className={variant === 'link' ? 'h-auto p-0' : undefined}
+      title="Copy into a new draft to review and start"
+      disabled={runAgain.isPending}
+      onClick={() =>
+        runAgain.mutate({
+          path: { project_id: project.id, experiment_id: experiment.id },
+        })
+      }
+    >
+      {runAgain.isPending ? 'Copying…' : 'Run again'}
+    </Button>
+  )
+}
 
 /** The header actions an experiment's status allows. */
 export function ExperimentActions({
@@ -35,6 +66,7 @@ export function ExperimentActions({
   experiment: ExperimentResponse
 }) {
   const [stopping, setStopping] = useState(false)
+  const [starting, setStarting] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const menuButton = useRef<HTMLButtonElement>(null)
   const navigate = useNavigate()
@@ -66,7 +98,7 @@ export function ExperimentActions({
         <>
           <Button
             size="sm"
-            onClick={() => start.mutate({ path })}
+            onClick={() => setStarting(true)}
             disabled={start.isPending}
           >
             {start.isPending ? 'Starting…' : 'Start'}
@@ -82,6 +114,9 @@ export function ExperimentActions({
         <Button size="sm" variant="outline" onClick={() => setStopping(true)}>
           Stop
         </Button>
+      ) : null}
+      {canRunAgain(experiment) ? (
+        <RunAgainButton project={project} experiment={experiment} />
       ) : null}
       {deletable ? (
         <DropdownMenu>
@@ -105,6 +140,15 @@ export function ExperimentActions({
           </DropdownMenuContent>
         </DropdownMenu>
       ) : null}
+      <ConfirmDialog
+        open={starting}
+        onOpenChange={setStarting}
+        title={`Start ${experiment.name}?`}
+        description={`Every visitor who sees the ${experiment.flag_key} flag from now on is recorded for ${experiment.planned_days} days, at the experiment's exposure rate. The flag's previous rate comes back when it ends.`}
+        confirmLabel="Start"
+        destructive={false}
+        onConfirm={() => start.mutate({ path })}
+      />
       <StopExperimentDialog
         open={stopping}
         onOpenChange={setStopping}

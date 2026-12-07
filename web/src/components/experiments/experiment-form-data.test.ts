@@ -104,7 +104,14 @@ describe('the experiment form', () => {
 describe('experiment facts', () => {
   test('the exposure says what it returns to while running', () => {
     expect(exposureFact(experiment())).toBe('100%, back to 10% when it ends')
-    expect(exposureFact(experiment({ status: 'stopped' }))).toBe('100%')
+    expect(exposureFact(experiment({ status: 'stopped' }))).toBe(
+      '100% while it ran, now 10%'
+    )
+    expect(
+      exposureFact(
+        experiment({ status: 'draft', previous_exposure_sample_rate: null })
+      )
+    ).toBe('100%')
   })
 
   test('the end, and who ended it', () => {

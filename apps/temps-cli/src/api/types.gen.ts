@@ -14868,6 +14868,23 @@ export type DropSkippedPath = {
 };
 
 /**
+ * A stopped or completed experiment copied into a new draft ("Run
+ * again").
+ */
+export type DuplicateExperimentResponse = {
+    /**
+     * The new draft.
+     */
+    experiment: ExperimentResponse;
+    /**
+     * What could not be copied as it was and must be fixed before the
+     * draft can start (a goal since deleted, a variant the flag no longer
+     * declares). Empty when the copy is ready to start.
+     */
+    needs_fixing: Array<string>;
+};
+
+/**
  * What a matching rule does.
  */
 export type EdgeRuleAction = {
@@ -17554,11 +17571,10 @@ export type ExperimentResultsResponse = {
      */
     exposed_total: number;
     /**
-     * Exposures this server lost because the recording queue was full, a
-     * batch failed to insert, or the exposure was stored without a visitor
-     * (so it could not be attributed), for every experiment since it
-     * started.
-     * Non-zero means exposure counts are low.
+     * Exposures of this experiment that this server lost since it started,
+     * because the recording queue was full, a batch failed to insert, or
+     * the exposure was stored without a visitor (so it could not be
+     * attributed). Non-zero means exposure counts are low.
      */
     exposures_dropped: number;
     /**
@@ -97836,6 +97852,10 @@ export type CreateExperimentErrors = {
      */
     409: unknown;
     /**
+     * The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -97994,6 +98014,62 @@ export type UpdateExperimentResponses = {
 
 export type UpdateExperimentResponse = UpdateExperimentResponses[keyof UpdateExperimentResponses];
 
+export type DuplicateExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/duplicate';
+};
+
+export type DuplicateExperimentErrors = {
+    /**
+     * The flag declares fewer than two variants now
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is a draft, running or stopping; or its flag is archived
+     */
+    409: unknown;
+    /**
+     * The project tracks visitors in cookieless mode
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DuplicateExperimentResponses = {
+    /**
+     * The new draft, and what to fix before it can start
+     */
+    201: DuplicateExperimentResponse;
+};
+
+export type DuplicateExperimentResponse2 = DuplicateExperimentResponses[keyof DuplicateExperimentResponses];
+
 export type GetExperimentResultsData = {
     body?: never;
     path: {
@@ -98075,6 +98151,10 @@ export type StartExperimentErrors = {
      * Not a draft, or the flag already runs an experiment
      */
     409: unknown;
+    /**
+     * The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw
+     */
+    422: unknown;
     /**
      * Internal server error
      */
@@ -98261,7 +98341,7 @@ export type ExportEventsCsvErrors = {
      */
     404: unknown;
     /**
-     * Two event exports are already running on this server; a stalled one frees its slot within a minute
+     * Two event exports are already running on this server; a stalled one frees its slot within a minute. `Retry-After` says how many seconds to wait
      */
     429: unknown;
     /**
@@ -98786,7 +98866,7 @@ export type ArchiveFlagErrors = {
      */
     404: unknown;
     /**
-     * `purge=true` on a flag that is not archived, or one restored concurrently
+     * `purge=true` on a flag that is not archived, or one restored concurrently; or an experiment on the flag is running (stop it first; the problem carries `experiment_id`)
      */
     409: unknown;
     /**
@@ -100581,6 +100661,10 @@ export type ListAiCostByCustomerErrors = {
      */
     403: unknown;
     /**
+     * Project not found
+     */
+    404: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100796,6 +100880,10 @@ export type RankErrorsByImpactErrors = {
      */
     403: unknown;
     /**
+     * Project not found
+     */
+    404: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100928,7 +101016,7 @@ export type GetChangeImpactErrors = {
      */
     403: unknown;
     /**
-     * Deployment, flag change or alarm not found in the project
+     * Project not found, or the deployment, flag change or alarm is not in it
      */
     404: unknown;
     /**

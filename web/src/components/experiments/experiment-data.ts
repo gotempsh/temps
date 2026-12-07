@@ -52,6 +52,12 @@ export function exposureFact(experiment: ExperimentResponse): string {
     before !== undefined
   )
     return `${now}, back to ${percent(before)} when it ends`
+  if (
+    (experiment.status === 'stopped' || experiment.status === 'completed') &&
+    before !== null &&
+    before !== undefined
+  )
+    return `${now} while it ran, now ${percent(before)}`
   return now
 }
 
@@ -109,4 +115,20 @@ export function experimentRefetchMs(
   if (status === 'stopping') return 5_000
   if (status === 'running') return 60_000
   return false
+}
+
+/** A stopped or completed experiment can run again, as a new draft. */
+export function canRunAgain(experiment: ExperimentResponse): boolean {
+  return experiment.status === 'stopped' || experiment.status === 'completed'
+}
+
+/** The toast after a copy: what happened, then what did not carry over. */
+export function runAgainToast(
+  from: string,
+  needsFixing: readonly string[]
+): { message: string; description?: string } {
+  const message = `Draft copied from ${from}; review and start it`
+  return needsFixing.length === 0
+    ? { message }
+    : { message, description: `To fix: ${needsFixing.join('; ')}` }
 }

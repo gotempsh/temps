@@ -30934,6 +30934,27 @@
         ],
         "type": "object"
       },
+      "DuplicateExperimentResponse": {
+        "description": "A stopped or completed experiment copied into a new draft (\"Run\nagain\").",
+        "properties": {
+          "experiment": {
+            "$ref": "#/components/schemas/ExperimentResponse",
+            "description": "The new draft."
+          },
+          "needs_fixing": {
+            "description": "What could not be copied as it was and must be fixed before the\ndraft can start (a goal since deleted, a variant the flag no longer\ndeclares). Empty when the copy is ready to start.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "experiment",
+          "needs_fixing"
+        ],
+        "type": "object"
+      },
       "EdgeRuleAction": {
         "description": "What a matching rule does.",
         "oneOf": [
@@ -37063,7 +37084,7 @@
             "type": "integer"
           },
           "exposures_dropped": {
-            "description": "Exposures this server lost because the recording queue was full, a\nbatch failed to insert, or the exposure was stored without a visitor\n(so it could not be attributed), for every experiment since it\nstarted.\nNon-zero means exposure counts are low.",
+            "description": "Exposures of this experiment that this server lost since it started,\nbecause the recording queue was full, a batch failed to insert, or\nthe exposure was stored without a visitor (so it could not be\nattributed). Non-zero means exposure counts are low.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -184873,6 +184894,9 @@
           "409": {
             "description": "The flag is archived"
           },
+          "422": {
+            "description": "The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -185086,6 +185110,76 @@
         ]
       }
     },
+    "/projects/{project_id}/experiments/{experiment_id}/duplicate": {
+      "post": {
+        "description": "A stop is final: running again is a new experiment with its own\nexposure window. The definition (flag, control, variants, metrics,\nsample rate, planned days, hypothesis) is copied into a draft named\n\"<name> (2)\". What no longer holds (a deleted goal, a variant the flag\ndropped) is left out and listed in `needs_fixing`; edit the draft, then\nstart it. Example: `POST /projects/12/experiments/5/duplicate`.",
+        "operationId": "duplicate_experiment",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Experiment ID",
+            "in": "path",
+            "name": "experiment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DuplicateExperimentResponse"
+                }
+              }
+            },
+            "description": "The new draft, and what to fix before it can start"
+          },
+          "400": {
+            "description": "The flag declares fewer than two variants now"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions (requires flags:write)"
+          },
+          "404": {
+            "description": "Experiment not found in the project"
+          },
+          "409": {
+            "description": "The experiment is a draft, running or stopping; or its flag is archived"
+          },
+          "422": {
+            "description": "The project tracks visitors in cookieless mode"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Run a stopped or completed experiment again, as a new draft.",
+        "tags": [
+          "Experiments"
+        ]
+      }
+    },
     "/projects/{project_id}/experiments/{experiment_id}/results": {
       "get": {
         "description": "Per metric and variant: exposed visitors, conversions after exposure,\nthe rate with a 95% Wilson interval, lift over control and the\nprobability of being best (Beta(1, 1) prior). Safety checks compare each\nvariant's error rate and p95 latency with control against the project's\nthresholds. `findings` says it in sentences. Example:\n`GET /projects/12/experiments/5/results`.",
@@ -185198,6 +185292,9 @@
           },
           "409": {
             "description": "Not a draft, or the flag already runs an experiment"
+          },
+          "422": {
+            "description": "The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw"
           },
           "500": {
             "description": "Internal server error"
@@ -185517,7 +185614,7 @@
             "description": "Project not found"
           },
           "429": {
-            "description": "Two event exports are already running on this server; a stalled one frees its slot within a minute"
+            "description": "Two event exports are already running on this server; a stalled one frees its slot within a minute. `Retry-After` says how many seconds to wait"
           },
           "500": {
             "description": "Internal server error"
@@ -186321,7 +186418,7 @@
             "description": "Flag not found"
           },
           "409": {
-            "description": "`purge=true` on a flag that is not archived, or one restored concurrently"
+            "description": "`purge=true` on a flag that is not archived, or one restored concurrently; or an experiment on the flag is running (stop it first; the problem carries `experiment_id`)"
           },
           "500": {
             "description": "Internal server error"
@@ -188931,6 +189028,9 @@
           "403": {
             "description": "Insufficient permissions (requires analytics:read; deployment tokens are refused)"
           },
+          "404": {
+            "description": "Project not found"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189286,6 +189386,9 @@
           "403": {
             "description": "Insufficient permissions (requires analytics:read)"
           },
+          "404": {
+            "description": "Project not found"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189502,7 +189605,7 @@
             "description": "Insufficient permissions (requires analytics:read)"
           },
           "404": {
-            "description": "Deployment, flag change or alarm not found in the project"
+            "description": "Project not found, or the deployment, flag change or alarm is not in it"
           },
           "500": {
             "description": "Every metric failed to load"
