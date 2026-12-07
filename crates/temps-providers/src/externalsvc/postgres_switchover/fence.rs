@@ -111,9 +111,13 @@ fence_lift() {
 }
 fence_hba_on() {
   if [ "$(fence_hba_set)" = t ]; then fence_keep=$(fence_prior); else fence_keep=$1; fi
+  # Under the lock, compare and set: a fence that runs late (its caller
+  # stopped waiting) after a later switchover fenced the member keeps that
+  # switchover's token, so its lift still matches and an older lift does not.
+  if fence_newer_than "${2%.*}" "${2##*.}"; then fence_by=$(fence_token); else fence_by=$2; fi
   fence_saved=$(mktemp "$hba.temps-fence-prev.XXXXXX") || return 1
   cat "$hba" > "$fence_saved" || { rm -f "$fence_saved"; return 1; }
-  { printf '%s\n' "# temps-fence begin prior-read-only=$fence_keep fenced-by=$2: Temps fenced this member for a switchover and removes these lines" 'host all "/^(?!pgautofailover_)" all reject' '# temps-fence end'; sed '/^# temps-fence begin/,/^# temps-fence end/d' "$fence_saved"; } | fence_hba_replace || { rm -f "$fence_saved"; return 1; }
+  { printf '%s\n' "# temps-fence begin prior-read-only=$fence_keep fenced-by=$fence_by: Temps fenced this member for a switchover and removes these lines" 'host all "/^(?!pgautofailover_)" all reject' '# temps-fence end'; sed '/^# temps-fence begin/,/^# temps-fence end/d' "$fence_saved"; } | fence_hba_replace || { rm -f "$fence_saved"; return 1; }
   # A file PostgreSQL cannot parse would be ignored on reload: never leave one.
   bad=$(q -c "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL") || bad=1
   if [ "$bad" != 0 ]; then
