@@ -47,8 +47,7 @@ mod stats_poll;
 mod unwritable_primary;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
-#[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use unwritable_primary::request_promotion;
+mod switchover;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
@@ -91,6 +90,7 @@ pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
 };
+pub use switchover::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use unwritable_primary::{
     decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
     UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,

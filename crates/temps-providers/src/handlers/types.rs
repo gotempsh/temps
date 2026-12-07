@@ -1093,6 +1093,15 @@ pub struct ClusterHealthReportResponse {
     /// cluster accepts SQL before its first standby is `secondary`; until
     /// then this is `not_protected`.
     pub protection: ClusterProtectionResponse,
+    /// The cluster's last planned switchover (Promote), while this process
+    /// remembers it: its phase and what it left the old primary as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switchover: Option<crate::services::SwitchoverStatus>,
+    /// Members Temps made read-only because the failover monitor is demoting
+    /// them while they still reported a writable state, so they could take
+    /// no write the new primary would lose.
+    #[serde(default)]
+    pub fenced_members: Vec<crate::services::FencedMemberStatus>,
 }
 
 /// Failover protection of a cluster, part of [`ClusterHealthReportResponse`].
@@ -1122,6 +1131,8 @@ impl From<crate::services::ClusterHealthReport> for ClusterHealthReportResponse 
                 state: protection.state,
                 detail: protection.detail,
             },
+            switchover: None,
+            fenced_members: Vec::new(),
         }
     }
 }

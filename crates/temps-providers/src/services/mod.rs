@@ -16,7 +16,7 @@ use temps_entities::{external_services, nodes};
 // use crate::routes::types::external_services::EnvironmentVariableInfo;
 use temps_core::EncryptionService;
 
-mod cluster_state;
+pub(crate) mod cluster_state;
 pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
@@ -60,8 +60,7 @@ pub use manager::{
 };
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use manager::{
-    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, request_promotion,
-    MONITOR_NODES_QUERY,
+    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
 };
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
@@ -78,6 +77,7 @@ pub use manager::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
@@ -205,6 +205,9 @@ pub struct ExternalServiceManager {
     /// the plugin replaces it with the process's shared one, which the
     /// control plane's forwarder and the node API read.
     primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
+    /// for the cluster health report. Shared by every clone.
+    switchovers: Arc<SwitchoverRegistry>,
 }
 
 impl ExternalServiceManager {
@@ -244,6 +247,7 @@ impl ExternalServiceManager {
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 
@@ -272,6 +276,7 @@ impl ExternalServiceManager {
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 
