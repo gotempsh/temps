@@ -831,20 +831,19 @@ fn seal_pending(dir: &Path, sealed: &Notify, pending: &mut PendingSeals) {
     }
 }
 
-/// Seal one segment. A rename that went through but whose directory sync
-/// failed leaves only the sealed file; that segment counts as sealed.
+/// Seal one segment. Once the open file is gone the rename went through:
+/// its directory sync may have failed, and the digester may already have
+/// stored and removed the sealed file, so the segment counts as sealed
+/// either way and never holds back the ones after it.
 fn seal_segment(dir: &Path, seq: u64) -> std::io::Result<()> {
     match segment::seal(dir, seq) {
         Ok(()) => Ok(()),
-        Err(error)
-            if !segment::segment_path(dir, seq, segment::OPEN_SUFFIX).exists()
-                && segment::segment_path(dir, seq, segment::SEALED_SUFFIX).is_file() =>
-        {
+        Err(error) if !segment::segment_path(dir, seq, segment::OPEN_SUFFIX).exists() => {
             tracing::warn!(
                 spool_dir = %dir.display(),
                 segment = seq,
                 %error,
-                "Sealed an error spool segment, but syncing its directory failed"
+                "An error spool segment was renamed already (its directory sync failed, or it has been stored since); counting it as sealed"
             );
             Ok(())
         }

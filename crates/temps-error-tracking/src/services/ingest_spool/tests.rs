@@ -901,3 +901,24 @@ fn a_segment_that_could_not_be_sealed_is_sealed_once_the_cause_clears() {
         ]
     );
 }
+
+#[test]
+fn a_segment_stored_before_its_seal_was_retried_does_not_hold_back_later_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    // Segment 1 was renamed, its directory sync failed, and the digester
+    // has stored and removed it since; segment 2 is waiting to be sealed.
+    let mut file = segment::open_for_append(dir.path(), 2).unwrap();
+    segment::write_frame(&mut file, b"accepted").unwrap();
+    let sealed = Notify::new();
+    let mut pending = PendingSeals::default();
+    pending.seqs.extend([1, 2]);
+
+    seal_pending(dir.path(), &sealed, &mut pending);
+    assert!(pending.is_empty(), "{:?}", pending.seqs);
+    let segments: Vec<(u64, String)> = segment::list_segments(dir.path())
+        .unwrap()
+        .into_iter()
+        .map(|(seq, suffix, _)| (seq, suffix))
+        .collect();
+    assert_eq!(segments, vec![(2, segment::SEALED_SUFFIX.to_string())]);
+}
