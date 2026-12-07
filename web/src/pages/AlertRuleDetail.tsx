@@ -51,36 +51,36 @@ export function AlertRuleDetail({
 }) {
   const { ruleId = '' } = useParams<{ ruleId: string }>()
   const id = Number(ruleId)
+  // A link with no rule number in it reads nothing, so it is not found
+  // here rather than left loading.
+  const validId = /^\d+$/.test(ruleId) && Number.isSafeInteger(id) && id > 0
   const [page, setPage] = useState(1)
   const rule = useQuery({
     ...getAlertRuleOptions({
       path: { project_id: projectId, rule_id: id },
     }),
-    enabled: Number.isSafeInteger(id) && id > 0,
+    enabled: validId,
   })
   const fires = useQuery({
     ...listAlertRuleFiresOptions({
       path: { project_id: projectId, rule_id: id },
       query: { page, page_size: PAGE_SIZE },
     }),
-    enabled: Number.isSafeInteger(id) && id > 0,
+    enabled: validId,
     placeholderData: (previous) => previous,
   })
   usePageTitle(rule.data ? `Alert rule: ${rule.data.name}` : 'Alert rule')
   const rulesHref = `/projects/${projectSlug}/errors/alert-rules`
 
+  if (!validId) {
+    return <RuleNotFound title={`No alert rule ${ruleId}`} href={rulesHref} />
+  }
   if (rule.isError) {
     if (isVerifiedNotFound(rule.error)) {
       return (
-        <PageState
-          variant="empty"
-          icon={SearchX}
+        <RuleNotFound
           title="This alert rule no longer exists"
-          action={
-            <Button asChild variant="outline">
-              <Link to={rulesHref}>All rules</Link>
-            </Button>
-          }
+          href={rulesHref}
         />
       )
     }
@@ -173,6 +173,21 @@ function FireRowsSkeleton() {
         <Skeleton key={key} className="h-10 w-full" />
       ))}
     </div>
+  )
+}
+
+function RuleNotFound({ title, href }: { title: string; href: string }) {
+  return (
+    <PageState
+      variant="empty"
+      icon={SearchX}
+      title={title}
+      action={
+        <Button asChild variant="outline">
+          <Link to={href}>All rules</Link>
+        </Button>
+      }
+    />
   )
 }
 

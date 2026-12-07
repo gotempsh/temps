@@ -52,11 +52,14 @@ const fire = (id: number): AlertRuleFireResponse => ({
 function renderRule(
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  })
+  }),
+  ruleSegment = '4'
 ) {
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={['/projects/shop/errors/alert-rules/4']}>
+      <MemoryRouter
+        initialEntries={[`/projects/shop/errors/alert-rules/${ruleSegment}`]}
+      >
         <Routes>
           <Route
             path="/projects/shop/errors/alert-rules/:ruleId"
@@ -170,5 +173,16 @@ describe('AlertRuleDetail', () => {
     expect(
       view.getByRole('link', { name: 'All rules' }).getAttribute('href')
     ).toBe('/projects/shop/errors/alert-rules')
+  })
+
+  test('a link with no rule number says so instead of loading', async () => {
+    const api = mockApi({})
+    const view = renderRule(undefined, 'abc')
+    expect(await view.findByText('No alert rule abc')).toBeTruthy()
+    expect(
+      view.getByRole('link', { name: 'All rules' }).getAttribute('href')
+    ).toBe('/projects/shop/errors/alert-rules')
+    expect(view.queryByRole('status')).toBeNull()
+    expect(api.calls).toEqual([])
   })
 })
