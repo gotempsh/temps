@@ -12682,3 +12682,138 @@ async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow
     assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// m20261207_000003 — database_backups, database_backup_schedules, database_restores
+// ---------------------------------------------------------------------------
+
+/// Per-database backups: the three tables are created, only one backup per
+/// database (and one restore per target database) may be active at a time,
+/// a project's rows go with it, and `down` removes the tables.
+#[tokio::test]
+async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_create_database_backups_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000003_create_database_backups";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} before up");
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(table_exists(&db, table).await?, "{table} after up");
+    }
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Shop','repo','owner','/','main','nodejs',\
+         'shop',now(),now());
+         INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+         updated_at) VALUES (9701, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());
+         INSERT INTO database_backup_schedules (id, project_id, service_id, database_name, \
+         cron_expression, retention_days) VALUES (9701, 9701, 9701, 'shop', '0 0 3 * * *', 14);
+         INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger, schedule_id) VALUES \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'running', 'scheduled', 9701), \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'completed', 'manual', NULL);",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger) VALUES (9701, 9701, 'shop', 'postgres', 'pg_custom', 'pending', \
+             'manual')",
+        )
+        .await
+        .is_err(),
+        "a second active backup of the same database is refused"
+    );
+    db.execute_unprepared(
+        "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger) VALUES (9701, 9701, 'other', 'postgres', 'pg_custom', 'pending', \
+         'manual');
+         INSERT INTO database_restores (project_id, service_id, source_database, \
+         target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'running');",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_restores (project_id, service_id, source_database, \
+             target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'pending')",
+        )
+        .await
+        .is_err(),
+        "a second active restore into the same database is refused"
+    );
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backup_schedules (project_id, service_id, database_name, \
+             cron_expression, retention_days) VALUES (9701, 9701, 'shop', '0 0 4 * * *', 7)",
+        )
+        .await
+        .is_err(),
+        "one schedule per project and database"
+    );
+
+    db.execute_unprepared("DELETE FROM database_backup_schedules WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM database_backups WHERE schedule_id IS NULL".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        3,
+        "deleting a schedule keeps its backups"
+    );
+
+    db.execute_unprepared("DELETE FROM projects WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT (SELECT count(*) FROM database_backups) + \
+             (SELECT count(*) FROM database_restores) AS n"
+                .to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        0,
+        "a project's rows go with it"
+    );
+
+    roll_back_through(&db, target).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} after down");
+    }
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists(&db, "database_backups").await?);
+    Ok(())
+}

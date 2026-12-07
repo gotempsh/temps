@@ -1,0 +1,1187 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Back up, restore and download **one** project's database on a shared
+//! PostgreSQL or MariaDB server.
+//!
+//! Several projects can each have their own database on one server: a link
+//! gives a project the database named after it (or its environment, or a
+//! custom name; see `ExternalServiceManager::linked_databases`). A
+//! whole-server backup holds all of them, so it cannot be handed to one
+//! project's members. This module dumps a single database instead
+//! (`pg_dump -Fc`, or `mariadb-dump | gzip`), keeps the dump in the
+//! instance's default backup storage, and loads it back into a database on
+//! the same server: a new one unless the caller explicitly asks to replace
+//! one of their own project's databases.
+//!
+//! Every operation is keyed by the project: a dump belongs to the project
+//! whose database it is, and the handlers authorize the caller against that
+//! project's role (viewer sees, deployer backs up now, admin and owner
+//! schedule, restore and download).
+//!
+//! Runs execute in background tasks, at most [`MAX_CONCURRENT_OPERATIONS`]
+//! at a time, each recorded in a row whose status the API reports. Runs a
+//! restart interrupted are marked failed at startup ([`DatabaseBackupService::fail_interrupted`]).
+
+pub mod engine;
+mod error;
+mod scheduler;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use cron::Schedule;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, Set,
+};
+use temps_entities::{
+    database_backup_schedules, database_backups, database_restores, external_services,
+    project_services, s3_sources,
+};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+pub use engine::{
+    is_reserved_database, is_safe_database_name, DatabaseDumpError, DatabaseEngine, ServerAccess,
+};
+pub use error::DatabaseBackupError;
+
+/// Dumps and restores that run at once, across every project. Each holds a
+/// `docker exec` and one upload part (at most a few MiB) in memory.
+pub const MAX_CONCURRENT_OPERATIONS: usize = 2;
+/// The longest a schedule may keep its dumps.
+pub const MAX_RETENTION_DAYS: i32 = 3650;
+/// Where an administrator configures the backup storage.
+pub const STORAGE_SETUP_PATH: &str = "/backups";
+
+pub const STATUS_PENDING: &str = "pending";
+pub const STATUS_RUNNING: &str = "running";
+pub const STATUS_COMPLETED: &str = "completed";
+pub const STATUS_FAILED: &str = "failed";
+pub const TRIGGER_MANUAL: &str = "manual";
+pub const TRIGGER_SCHEDULED: &str = "scheduled";
+
+type Result<T> = std::result::Result<T, DatabaseBackupError>;
+
+/// One database a project reads from a server it is linked to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectDatabase {
+    pub project_id: i32,
+    pub service_id: i32,
+    pub service_name: String,
+    pub service_type: String,
+    pub engine: DatabaseEngine,
+    pub database: String,
+    /// Set when the link gives each environment its own database.
+    pub environment_id: Option<i32>,
+    pub environment_name: Option<String>,
+    /// Other projects whose link gives them this same database.
+    pub shared_with_project_ids: Vec<i32>,
+    /// Why this database cannot be backed up on its own here, if it cannot.
+    pub unsupported_reason: Option<String>,
+}
+
+/// Whether dumps can be kept, for callers who may not see the storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageStatus {
+    pub configured: bool,
+    pub reason: Option<String>,
+    pub setup_path: Option<String>,
+}
+
+/// A dump to stream to the caller.
+pub struct DumpDownload {
+    pub body: aws_sdk_s3::primitives::ByteStream,
+    pub content_length: Option<i64>,
+    pub content_type: &'static str,
+    pub file_name: String,
+}
+
+/// A page of rows and the total across pages.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+}
+
+/// Changes to a schedule; `None` keeps the current value.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleChanges {
+    pub cron_expression: Option<String>,
+    pub retention_days: Option<i32>,
+    pub enabled: Option<bool>,
+}
+
+/// A schedule to create.
+#[derive(Debug, Clone)]
+pub struct NewSchedule {
+    pub service_id: i32,
+    pub database: String,
+    pub cron_expression: String,
+    pub retention_days: i32,
+    pub enabled: bool,
+}
+
+#[derive(Clone)]
+pub struct DatabaseBackupService {
+    db: Arc<DatabaseConnection>,
+    manager: Arc<temps_providers::ExternalServiceManager>,
+    encryption: Arc<temps_core::EncryptionService>,
+    docker: Arc<temps_core::DockerHandle>,
+    permits: Arc<Semaphore>,
+}
+
+impl DatabaseBackupService {
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        manager: Arc<temps_providers::ExternalServiceManager>,
+        encryption: Arc<temps_core::EncryptionService>,
+        docker: Arc<temps_core::DockerHandle>,
+    ) -> Self {
+        Self {
+            db,
+            manager,
+            encryption,
+            docker,
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_OPERATIONS)),
+        }
+    }
+
+    // ── Which databases a project has ─────────────────────────────────────
+
+    /// Every PostgreSQL and MariaDB database `project_id`'s links give it,
+    /// ordered by service, then environment. Four queries whatever the
+    /// number of links.
+    pub async fn project_databases(&self, project_id: i32) -> Result<Vec<ProjectDatabase>> {
+        let links = project_services::Entity::find()
+            .filter(project_services::Column::ProjectId.eq(project_id))
+            .all(self.db.as_ref())
+            .await?;
+        if links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let services = external_services::Entity::find()
+            .filter(external_services::Column::Id.is_in(links.iter().map(|link| link.service_id)))
+            .order_by_asc(external_services::Column::Id)
+            .all(self.db.as_ref())
+            .await?;
+        let services: Vec<(external_services::Model, DatabaseEngine)> = services
+            .into_iter()
+            .filter_map(|service| {
+                DatabaseEngine::from_service_type(&service.service_type)
+                    .map(|engine| (service, engine))
+            })
+            .collect();
+        let service_ids: Vec<i32> = services.iter().map(|(service, _)| service.id).collect();
+        let linked = self
+            .manager
+            .linked_databases_on_services(&service_ids)
+            .await
+            .map_err(|error| DatabaseBackupError::Links {
+                service_ids: service_ids.clone(),
+                reason: error.to_string(),
+            })?;
+        Ok(databases_of_project(project_id, &services, linked))
+    }
+
+    /// The database `database` on `service_id` if it is one of
+    /// `project_id`'s and can be backed up on its own.
+    pub async fn resolve_target(
+        &self,
+        project_id: i32,
+        service_id: i32,
+        database: &str,
+    ) -> Result<ProjectDatabase> {
+        let target = self
+            .project_databases(project_id)
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.service_id == service_id && candidate.database == database)
+            .ok_or_else(|| DatabaseBackupError::DatabaseNotLinked {
+                project_id,
+                service_id,
+                database: database.to_string(),
+            })?;
+        if let Some(reason) = &target.unsupported_reason {
+            return Err(DatabaseBackupError::Unsupported {
+                service_id,
+                service_name: target.service_name.clone(),
+                database: database.to_string(),
+                reason: reason.clone(),
+            });
+        }
+        Ok(target)
+    }
+
+    pub async fn storage_status(&self) -> Result<StorageStatus> {
+        Ok(match self.default_source().await? {
+            Some(_) => StorageStatus {
+                configured: true,
+                reason: None,
+                setup_path: None,
+            },
+            None => StorageStatus {
+                configured: false,
+                reason: Some(DatabaseBackupError::StorageNotConfigured.to_string()),
+                setup_path: Some(STORAGE_SETUP_PATH.to_string()),
+            },
+        })
+    }
+
+    async fn default_source(&self) -> Result<Option<s3_sources::Model>> {
+        Ok(s3_sources::Entity::find()
+            .filter(s3_sources::Column::IsDefault.eq(true))
+            .one(self.db.as_ref())
+            .await?)
+    }
+
+    // ── Backups ───────────────────────────────────────────────────────────
+
+    /// Record a pending dump of `target` and start it in the background.
+    pub async fn start_backup(
+        &self,
+        target: &ProjectDatabase,
+        trigger: &'static str,
+        schedule: Option<&database_backup_schedules::Model>,
+        user_id: Option<i32>,
+    ) -> Result<database_backups::Model> {
+        let source = self
+            .default_source()
+            .await?
+            .ok_or(DatabaseBackupError::StorageNotConfigured)?;
+        let now = Utc::now();
+        let row = database_backups::ActiveModel {
+            project_id: Set(target.project_id),
+            service_id: Set(target.service_id),
+            database_name: Set(target.database.clone()),
+            engine: Set(target.engine.as_str().to_string()),
+            format: Set(target.engine.format().to_string()),
+            status: Set(STATUS_PENDING.to_string()),
+            trigger: Set(trigger.to_string()),
+            schedule_id: Set(schedule.map(|schedule| schedule.id)),
+            s3_source_id: Set(Some(source.id)),
+            expires_at: Set(schedule
+                .map(|schedule| now + chrono::Duration::days(i64::from(schedule.retention_days)))),
+            created_by: Set(user_id),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(|error| {
+            if DatabaseBackupError::is_unique_violation(&error) {
+                DatabaseBackupError::BackupAlreadyActive {
+                    service_id: target.service_id,
+                    database: target.database.clone(),
+                }
+            } else {
+                DatabaseBackupError::Database(error)
+            }
+        })?;
+        info!(
+            backup_id = row.id,
+            project_id = row.project_id,
+            service_id = row.service_id,
+            database = %row.database_name,
+            trigger,
+            "database backup queued"
+        );
+        let this = self.clone();
+        let backup_id = row.id;
+        tokio::spawn(async move { this.run_backup(backup_id).await });
+        Ok(row)
+    }
+
+    async fn run_backup(&self, backup_id: i32) {
+        let Ok(_permit) = Arc::clone(&self.permits).acquire_owned().await else {
+            return;
+        };
+        let row = match database_backups::Entity::find_by_id(backup_id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(row)) if row.status == STATUS_PENDING => row,
+            Ok(_) => return,
+            Err(error) => {
+                error!(backup_id, error = %error, "could not load database backup to run it");
+                return;
+            }
+        };
+        let mut running = row.clone().into_active_model();
+        running.status = Set(STATUS_RUNNING.to_string());
+        running.started_at = Set(Some(Utc::now()));
+        if let Err(error) = running.update(self.db.as_ref()).await {
+            error!(backup_id, error = %error, "could not mark database backup running");
+            return;
+        }
+
+        let outcome = self.execute_backup(&row).await;
+        let mut finished = row.clone().into_active_model();
+        finished.finished_at = Set(Some(Utc::now()));
+        match &outcome {
+            Ok((key, size)) => {
+                finished.status = Set(STATUS_COMPLETED.to_string());
+                finished.s3_key = Set(Some(key.clone()));
+                finished.size_bytes = Set(Some(i64::try_from(*size).unwrap_or(i64::MAX)));
+                info!(
+                    backup_id,
+                    service_id = row.service_id,
+                    database = %row.database_name,
+                    size_bytes = size,
+                    "database backup completed"
+                );
+            }
+            Err(failure) => {
+                finished.status = Set(STATUS_FAILED.to_string());
+                finished.error_message = Set(Some(failure.to_string()));
+                error!(
+                    backup_id,
+                    service_id = row.service_id,
+                    database = %row.database_name,
+                    error = %failure,
+                    "database backup failed"
+                );
+            }
+        }
+        if let Err(error) = finished.update(self.db.as_ref()).await {
+            error!(backup_id, error = %error, "could not record the database backup's outcome");
+        }
+    }
+
+    async fn execute_backup(&self, row: &database_backups::Model) -> Result<(String, u64)> {
+        let service = self.service(row.service_id).await?;
+        let engine = DatabaseEngine::from_stored(&row.engine).ok_or_else(|| {
+            DatabaseBackupError::Unsupported {
+                service_id: service.id,
+                service_name: service.name.clone(),
+                database: row.database_name.clone(),
+                reason: format!("unknown engine '{}'", row.engine),
+            }
+        })?;
+        let s3_source_id = row
+            .s3_source_id
+            .ok_or(DatabaseBackupError::StorageNotConfigured)?;
+        let (source, client) = self.storage(s3_source_id, "upload the dump").await?;
+        let docker = self.docker("dump a database")?;
+        let access = self.server_access(&service, engine, &docker).await?;
+        let key = engine::dump_key(
+            &source.bucket_path,
+            engine,
+            &service.name,
+            &row.database_name,
+            row.id,
+            row.created_at,
+        );
+        let size = access
+            .dump_to_s3(
+                &docker,
+                client,
+                &source.bucket_name,
+                &key,
+                &row.database_name,
+                &CancellationToken::new(),
+            )
+            .await?;
+        Ok((key, size))
+    }
+
+    pub async fn list_backups(
+        &self,
+        project_id: i32,
+        service_id: Option<i32>,
+        database: Option<&str>,
+        page: u64,
+        page_size: u64,
+    ) -> Result<Page<database_backups::Model>> {
+        let mut query = database_backups::Entity::find()
+            .filter(database_backups::Column::ProjectId.eq(project_id));
+        if let Some(service_id) = service_id {
+            query = query.filter(database_backups::Column::ServiceId.eq(service_id));
+        }
+        if let Some(database) = database {
+            query = query.filter(database_backups::Column::DatabaseName.eq(database));
+        }
+        let paginator = query
+            .order_by_desc(database_backups::Column::CreatedAt)
+            .order_by_desc(database_backups::Column::Id)
+            .paginate(self.db.as_ref(), page_size);
+        let total = paginator.num_items().await?;
+        let items = paginator.fetch_page(page.saturating_sub(1)).await?;
+        Ok(Page {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    pub async fn get_backup(
+        &self,
+        project_id: i32,
+        backup_id: i32,
+    ) -> Result<database_backups::Model> {
+        database_backups::Entity::find_by_id(backup_id)
+            .filter(database_backups::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(DatabaseBackupError::BackupNotFound {
+                project_id,
+                backup_id,
+            })
+    }
+
+    /// Delete a finished dump: its object first, then its row, so a failed
+    /// object delete never leaves an object Temps no longer knows about.
+    pub async fn delete_backup(
+        &self,
+        project_id: i32,
+        backup_id: i32,
+    ) -> Result<database_backups::Model> {
+        let backup = self.get_backup(project_id, backup_id).await?;
+        if backup.status == STATUS_PENDING || backup.status == STATUS_RUNNING {
+            return Err(DatabaseBackupError::BackupActive {
+                backup_id,
+                status: backup.status,
+            });
+        }
+        self.delete_backup_row(&backup).await?;
+        Ok(backup)
+    }
+
+    async fn delete_backup_row(&self, backup: &database_backups::Model) -> Result<()> {
+        if let (Some(s3_source_id), Some(key)) = (backup.s3_source_id, backup.s3_key.as_deref()) {
+            let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
+            client
+                .delete_object()
+                .bucket(&source.bucket_name)
+                .key(key)
+                .send()
+                .await
+                .map_err(|error| DatabaseBackupError::Storage {
+                    s3_source_id,
+                    operation: "delete the dump",
+                    reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+                })?;
+        }
+        database_backups::Entity::delete_by_id(backup.id)
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// Open a completed dump for streaming to the caller.
+    pub async fn open_download(&self, project_id: i32, backup_id: i32) -> Result<DumpDownload> {
+        let backup = self.get_backup(project_id, backup_id).await?;
+        let (s3_source_id, key) = completed_location(&backup, "downloaded")?;
+        let engine =
+            DatabaseEngine::from_stored(&backup.engine).unwrap_or(DatabaseEngine::Postgres);
+        let (source, client) = self.storage(s3_source_id, "download the dump").await?;
+        let object = client
+            .get_object()
+            .bucket(&source.bucket_name)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|error| DatabaseBackupError::Storage {
+                s3_source_id,
+                operation: "download the dump",
+                reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            })?;
+        Ok(DumpDownload {
+            content_length: object.content_length,
+            body: object.body,
+            content_type: engine.content_type(),
+            file_name: download_file_name(&backup, engine),
+        })
+    }
+
+    // ── Restores ──────────────────────────────────────────────────────────
+
+    /// Restore `backup_id` into `target_database` (by default a new database
+    /// named after the source and the time) on the server it was taken from.
+    /// An existing database is replaced only when `overwrite` is set and it
+    /// is one of `project_id`'s own databases that no other project shares.
+    pub async fn start_restore(
+        &self,
+        project_id: i32,
+        backup_id: i32,
+        target_database: Option<String>,
+        overwrite: bool,
+        user_id: Option<i32>,
+    ) -> Result<database_restores::Model> {
+        let backup = self.get_backup(project_id, backup_id).await?;
+        completed_location(&backup, "restored")?;
+        let service = self.service(backup.service_id).await?;
+        let engine = DatabaseEngine::from_service_type(&service.service_type)
+            .filter(|engine| engine.as_str() == backup.engine)
+            .ok_or_else(|| DatabaseBackupError::Unsupported {
+                service_id: service.id,
+                service_name: service.name.clone(),
+                database: backup.database_name.clone(),
+                reason: format!(
+                    "the service is now '{}', and the backup is a {} dump",
+                    service.service_type, backup.engine
+                ),
+            })?;
+        if let Some(reason) = unsupported_reason(&service, &backup.database_name) {
+            return Err(DatabaseBackupError::Unsupported {
+                service_id: service.id,
+                service_name: service.name.clone(),
+                database: backup.database_name.clone(),
+                reason,
+            });
+        }
+        let target = match target_database {
+            Some(name) => validate_target_name(engine, &name)?,
+            None => default_restore_name(&backup.database_name, Utc::now()),
+        };
+
+        let docker = self.docker("restore a database")?;
+        let access = self.server_access(&service, engine, &docker).await?;
+        let exists = access.database_exists(&docker, &target).await?;
+        if exists && !overwrite {
+            return Err(DatabaseBackupError::TargetExists {
+                service_id: service.id,
+                database: target,
+            });
+        }
+        if exists {
+            let own = self
+                .project_databases(project_id)
+                .await?
+                .into_iter()
+                .find(|candidate| {
+                    candidate.service_id == service.id && candidate.database == target
+                });
+            match own {
+                Some(own) if own.shared_with_project_ids.is_empty() => {}
+                _ => {
+                    return Err(DatabaseBackupError::OverwriteNotOwned {
+                        project_id,
+                        service_id: service.id,
+                        database: target,
+                    })
+                }
+            }
+        }
+
+        let row = database_restores::ActiveModel {
+            project_id: Set(project_id),
+            service_id: Set(service.id),
+            backup_id: Set(Some(backup.id)),
+            source_database: Set(backup.database_name.clone()),
+            target_database: Set(target.clone()),
+            overwrite: Set(exists),
+            status: Set(STATUS_PENDING.to_string()),
+            created_by: Set(user_id),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(|error| {
+            if DatabaseBackupError::is_unique_violation(&error) {
+                DatabaseBackupError::RestoreAlreadyActive {
+                    service_id: service.id,
+                    database: target.clone(),
+                }
+            } else {
+                DatabaseBackupError::Database(error)
+            }
+        })?;
+        info!(
+            restore_id = row.id,
+            backup_id,
+            project_id,
+            service_id = service.id,
+            target = %target,
+            overwrite = exists,
+            "database restore queued"
+        );
+        let this = self.clone();
+        let restore_id = row.id;
+        tokio::spawn(async move { this.run_restore(restore_id).await });
+        Ok(row)
+    }
+
+    async fn run_restore(&self, restore_id: i32) {
+        let Ok(_permit) = Arc::clone(&self.permits).acquire_owned().await else {
+            return;
+        };
+        let row = match database_restores::Entity::find_by_id(restore_id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(row)) if row.status == STATUS_PENDING => row,
+            Ok(_) => return,
+            Err(error) => {
+                error!(restore_id, error = %error, "could not load database restore to run it");
+                return;
+            }
+        };
+        let mut running = row.clone().into_active_model();
+        running.status = Set(STATUS_RUNNING.to_string());
+        running.started_at = Set(Some(Utc::now()));
+        if let Err(error) = running.update(self.db.as_ref()).await {
+            error!(restore_id, error = %error, "could not mark database restore running");
+            return;
+        }
+
+        let outcome = self.execute_restore(&row).await;
+        let mut finished = row.clone().into_active_model();
+        finished.finished_at = Set(Some(Utc::now()));
+        match &outcome {
+            Ok(()) => {
+                finished.status = Set(STATUS_COMPLETED.to_string());
+                info!(
+                    restore_id,
+                    service_id = row.service_id,
+                    target = %row.target_database,
+                    "database restore completed"
+                );
+            }
+            Err(failure) => {
+                finished.status = Set(STATUS_FAILED.to_string());
+                finished.error_message = Set(Some(failure.to_string()));
+                error!(
+                    restore_id,
+                    service_id = row.service_id,
+                    target = %row.target_database,
+                    error = %failure,
+                    "database restore failed"
+                );
+            }
+        }
+        if let Err(error) = finished.update(self.db.as_ref()).await {
+            error!(restore_id, error = %error, "could not record the database restore's outcome");
+        }
+    }
+
+    async fn execute_restore(&self, row: &database_restores::Model) -> Result<()> {
+        let backup_id = row.backup_id.ok_or(DatabaseBackupError::BackupNotFound {
+            project_id: row.project_id,
+            backup_id: 0,
+        })?;
+        let backup = self.get_backup(row.project_id, backup_id).await?;
+        let (s3_source_id, key) = completed_location(&backup, "restored")?;
+        let service = self.service(row.service_id).await?;
+        let engine = DatabaseEngine::from_stored(&backup.engine).ok_or_else(|| {
+            DatabaseBackupError::Unsupported {
+                service_id: service.id,
+                service_name: service.name.clone(),
+                database: backup.database_name.clone(),
+                reason: format!("unknown engine '{}'", backup.engine),
+            }
+        })?;
+        let (source, client) = self.storage(s3_source_id, "read the dump").await?;
+        let docker = self.docker("restore a database")?;
+        let access = self.server_access(&service, engine, &docker).await?;
+        restore_into(
+            &access,
+            &docker,
+            &client,
+            &source.bucket_name,
+            &key,
+            &row.target_database,
+            row.overwrite,
+        )
+        .await
+    }
+
+    pub async fn list_restores(
+        &self,
+        project_id: i32,
+        page: u64,
+        page_size: u64,
+    ) -> Result<Page<database_restores::Model>> {
+        let paginator = database_restores::Entity::find()
+            .filter(database_restores::Column::ProjectId.eq(project_id))
+            .order_by_desc(database_restores::Column::CreatedAt)
+            .order_by_desc(database_restores::Column::Id)
+            .paginate(self.db.as_ref(), page_size);
+        let total = paginator.num_items().await?;
+        let items = paginator.fetch_page(page.saturating_sub(1)).await?;
+        Ok(Page {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    pub async fn get_restore(
+        &self,
+        project_id: i32,
+        restore_id: i32,
+    ) -> Result<database_restores::Model> {
+        database_restores::Entity::find_by_id(restore_id)
+            .filter(database_restores::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(DatabaseBackupError::RestoreNotFound {
+                project_id,
+                restore_id,
+            })
+    }
+
+    // ── Schedules ─────────────────────────────────────────────────────────
+
+    pub async fn list_schedules(
+        &self,
+        project_id: i32,
+        page: u64,
+        page_size: u64,
+    ) -> Result<Page<database_backup_schedules::Model>> {
+        let paginator = database_backup_schedules::Entity::find()
+            .filter(database_backup_schedules::Column::ProjectId.eq(project_id))
+            .order_by_desc(database_backup_schedules::Column::CreatedAt)
+            .order_by_desc(database_backup_schedules::Column::Id)
+            .paginate(self.db.as_ref(), page_size);
+        let total = paginator.num_items().await?;
+        let items = paginator.fetch_page(page.saturating_sub(1)).await?;
+        Ok(Page {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    pub async fn get_schedule(
+        &self,
+        project_id: i32,
+        schedule_id: i32,
+    ) -> Result<database_backup_schedules::Model> {
+        database_backup_schedules::Entity::find_by_id(schedule_id)
+            .filter(database_backup_schedules::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(DatabaseBackupError::ScheduleNotFound {
+                project_id,
+                schedule_id,
+            })
+    }
+
+    /// Create a schedule for `target`, which the caller resolved (and was
+    /// authorized for) through [`Self::resolve_target`].
+    pub async fn create_schedule(
+        &self,
+        target: &ProjectDatabase,
+        schedule: &NewSchedule,
+        user_id: Option<i32>,
+    ) -> Result<database_backup_schedules::Model> {
+        let next_run = next_run_after(&schedule.cron_expression, Utc::now())?;
+        validate_retention(schedule.retention_days)?;
+        if self.default_source().await?.is_none() {
+            return Err(DatabaseBackupError::StorageNotConfigured);
+        }
+        database_backup_schedules::ActiveModel {
+            project_id: Set(target.project_id),
+            service_id: Set(target.service_id),
+            database_name: Set(target.database.clone()),
+            cron_expression: Set(schedule.cron_expression.clone()),
+            retention_days: Set(schedule.retention_days),
+            enabled: Set(schedule.enabled),
+            next_run_at: Set(next_run),
+            created_by: Set(user_id),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(|error| {
+            if DatabaseBackupError::is_unique_violation(&error) {
+                DatabaseBackupError::ScheduleExists {
+                    project_id: target.project_id,
+                    service_id: target.service_id,
+                    database: target.database.clone(),
+                }
+            } else {
+                DatabaseBackupError::Database(error)
+            }
+        })
+    }
+
+    pub async fn update_schedule(
+        &self,
+        project_id: i32,
+        schedule_id: i32,
+        changes: ScheduleChanges,
+    ) -> Result<database_backup_schedules::Model> {
+        let current = self.get_schedule(project_id, schedule_id).await?;
+        let cron_expression = changes
+            .cron_expression
+            .unwrap_or_else(|| current.cron_expression.clone());
+        let next_run = next_run_after(&cron_expression, Utc::now())?;
+        if let Some(retention_days) = changes.retention_days {
+            validate_retention(retention_days)?;
+        }
+        let mut active = current.into_active_model();
+        active.cron_expression = Set(cron_expression);
+        active.next_run_at = Set(next_run);
+        if let Some(retention_days) = changes.retention_days {
+            active.retention_days = Set(retention_days);
+        }
+        if let Some(enabled) = changes.enabled {
+            active.enabled = Set(enabled);
+        }
+        Ok(active.update(self.db.as_ref()).await?)
+    }
+
+    pub async fn delete_schedule(
+        &self,
+        project_id: i32,
+        schedule_id: i32,
+    ) -> Result<database_backup_schedules::Model> {
+        let schedule = self.get_schedule(project_id, schedule_id).await?;
+        database_backup_schedules::Entity::delete_by_id(schedule.id)
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(schedule)
+    }
+
+    // ── Shared helpers ────────────────────────────────────────────────────
+
+    async fn service(&self, service_id: i32) -> Result<external_services::Model> {
+        external_services::Entity::find_by_id(service_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(DatabaseBackupError::ServiceNotFound { service_id })
+    }
+
+    async fn storage(
+        &self,
+        s3_source_id: i32,
+        operation: &'static str,
+    ) -> Result<(s3_sources::Model, aws_sdk_s3::Client)> {
+        crate::engines::v2_common::load_and_build_s3_client(
+            self.db.as_ref(),
+            &self.encryption,
+            s3_source_id,
+            "temps-database-backup",
+        )
+        .await
+        .map_err(|error| DatabaseBackupError::Storage {
+            s3_source_id,
+            operation,
+            reason: error.to_string(),
+        })
+    }
+
+    fn docker(&self, operation: &'static str) -> Result<Arc<bollard::Docker>> {
+        self.docker
+            .require()
+            .map_err(|error| DatabaseBackupError::DockerUnavailable {
+                operation,
+                reason: error.reason,
+            })
+    }
+
+    /// The container and admin credentials of `service`, with the way to
+    /// reach PostgreSQL inside it already chosen.
+    async fn server_access(
+        &self,
+        service: &external_services::Model,
+        engine: DatabaseEngine,
+        docker: &bollard::Docker,
+    ) -> Result<ServerAccess> {
+        let config = match service.config.as_deref() {
+            Some(encrypted) => self.encryption.decrypt_string(encrypted).map_err(|error| {
+                DatabaseBackupError::ServiceConfig {
+                    service_id: service.id,
+                    reason: format!("decrypting it failed: {error}"),
+                }
+            })?,
+            None => "{}".to_string(),
+        };
+        let mut access = server_access_from_config(service, engine, &config)?;
+        access.probe(docker).await?;
+        Ok(access)
+    }
+}
+
+/// Load the dump at `key` into `target`: drop and recreate it when
+/// `replace` is set, create it otherwise. A database this call created is
+/// dropped again when the load fails, so a failed restore leaves nothing
+/// behind.
+pub(crate) async fn restore_into(
+    access: &ServerAccess,
+    docker: &bollard::Docker,
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    target: &str,
+    replace: bool,
+) -> Result<()> {
+    if replace {
+        access.drop_database(docker, target).await?;
+    }
+    access.create_database(docker, target).await?;
+    let loaded = access
+        .restore_from_s3(
+            docker,
+            client,
+            bucket,
+            key,
+            target,
+            &CancellationToken::new(),
+        )
+        .await;
+    if let Err(failure) = loaded {
+        if let Err(cleanup) = access.drop_database(docker, target).await {
+            warn!(
+                service_id = access.service_id,
+                target,
+                error = %cleanup,
+                "could not drop the database a failed restore created"
+            );
+        }
+        return Err(failure.into());
+    }
+    Ok(())
+}
+
+/// The admin credentials stored in a service's decrypted configuration.
+pub(crate) fn server_access_from_config(
+    service: &external_services::Model,
+    engine: DatabaseEngine,
+    config_json: &str,
+) -> Result<ServerAccess> {
+    let params: serde_json::Value =
+        serde_json::from_str(config_json).map_err(|error| DatabaseBackupError::ServiceConfig {
+            service_id: service.id,
+            reason: format!("it is not JSON: {error}"),
+        })?;
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let (user, password) = match engine {
+        DatabaseEngine::Postgres => (
+            text("username").unwrap_or_else(|| "postgres".to_string()),
+            text("password").unwrap_or_default(),
+        ),
+        DatabaseEngine::Mariadb => (
+            "root".to_string(),
+            text("root_password").ok_or_else(|| DatabaseBackupError::ServiceConfig {
+                service_id: service.id,
+                reason: "it has no root password".to_string(),
+            })?,
+        ),
+    };
+    Ok(ServerAccess {
+        engine,
+        service_id: service.id,
+        container: crate::engines::dispatch::service_container_name(service),
+        user,
+        password,
+        over_tcp: false,
+    })
+}
+
+/// Why one database of `service` cannot be dumped from this server, if so.
+pub(crate) fn unsupported_reason(
+    service: &external_services::Model,
+    database: &str,
+) -> Option<String> {
+    if let Some(node_id) = service.node_id {
+        return Some(format!(
+            "it runs on worker node {node_id}; per-database backups run only for servers on the \
+             Temps host so far, so back up the whole server instead"
+        ));
+    }
+    if service.topology == "cluster" {
+        return Some(
+            "it is a cluster; per-database backups run only for single servers so far".to_string(),
+        );
+    }
+    if !is_safe_database_name(database) {
+        return Some(format!(
+            "its name '{database}' has characters other than letters, digits and '_'"
+        ));
+    }
+    None
+}
+
+/// Turn every link-resolved database into the project's own list, noting
+/// which other projects read the same database.
+pub(crate) fn databases_of_project(
+    project_id: i32,
+    services: &[(external_services::Model, DatabaseEngine)],
+    linked: Vec<(i32, temps_providers::services::LinkedDatabase)>,
+) -> Vec<ProjectDatabase> {
+    let name_on = |engine: DatabaseEngine, name: &str| match engine {
+        DatabaseEngine::Postgres => name.to_string(),
+        // The MariaDB provider normalizes the same scoped name with its own
+        // rule; for Temps' slugs and custom names the two agree.
+        DatabaseEngine::Mariadb => {
+            temps_providers::externalsvc::MariaDbService::normalize_database_name(name)
+        }
+    };
+    let mut databases: Vec<ProjectDatabase> = Vec::new();
+    for (service, engine) in services {
+        let on_service: Vec<(i32, String, &temps_providers::services::LinkedDatabase)> = linked
+            .iter()
+            .filter(|(service_id, _)| *service_id == service.id)
+            .map(|(_, linked)| {
+                (
+                    linked.project_id,
+                    name_on(*engine, &linked.database),
+                    linked,
+                )
+            })
+            .collect();
+        for (owner, name, linked) in &on_service {
+            if *owner != project_id
+                || databases
+                    .iter()
+                    .any(|known| known.service_id == service.id && &known.database == name)
+            {
+                continue;
+            }
+            let shared_with_project_ids: BTreeSet<i32> = on_service
+                .iter()
+                .filter(|(other, other_name, _)| *other != project_id && other_name == name)
+                .map(|(other, _, _)| *other)
+                .collect();
+            databases.push(ProjectDatabase {
+                project_id,
+                service_id: service.id,
+                service_name: service.name.clone(),
+                service_type: service.service_type.clone(),
+                engine: *engine,
+                database: name.clone(),
+                environment_id: linked
+                    .environment
+                    .as_ref()
+                    .map(|environment| environment.id),
+                environment_name: linked
+                    .environment
+                    .as_ref()
+                    .map(|environment| environment.name.clone()),
+                shared_with_project_ids: shared_with_project_ids.into_iter().collect(),
+                unsupported_reason: unsupported_reason(service, name),
+            });
+        }
+    }
+    databases
+}
+
+/// The location of a completed dump, or why it has none.
+fn completed_location(
+    backup: &database_backups::Model,
+    operation: &'static str,
+) -> Result<(i32, String)> {
+    match (
+        backup.status.as_str(),
+        backup.s3_source_id,
+        backup.s3_key.clone(),
+    ) {
+        (STATUS_COMPLETED, Some(source), Some(key)) => Ok((source, key)),
+        (STATUS_COMPLETED, None, _) => Err(DatabaseBackupError::Storage {
+            s3_source_id: 0,
+            operation: "find the dump",
+            reason: format!(
+                "the backup storage database backup {} was kept in has been removed",
+                backup.id
+            ),
+        }),
+        (status, _, _) => Err(DatabaseBackupError::BackupNotCompleted {
+            backup_id: backup.id,
+            status: status.to_string(),
+            operation,
+        }),
+    }
+}
+
+/// `<database>-<when>.<ext>`: the name a downloaded dump is saved as.
+pub(crate) fn download_file_name(
+    backup: &database_backups::Model,
+    engine: DatabaseEngine,
+) -> String {
+    format!(
+        "{}-{}.{}",
+        backup.database_name,
+        backup.created_at.format("%Y%m%dT%H%M%SZ"),
+        engine.file_extension()
+    )
+}
+
+/// `<source>_restored_<YYYYMMDDHHMMSS>`, cut so it fits 63 bytes.
+pub(crate) fn default_restore_name(source: &str, at: DateTime<Utc>) -> String {
+    let suffix = format!("_restored_{}", at.format("%Y%m%d%H%M%S"));
+    let mut end = source.len().min(63 - suffix.len());
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &source[..end])
+}
+
+fn validate_target_name(engine: DatabaseEngine, name: &str) -> Result<String> {
+    if !is_safe_database_name(name) {
+        return Err(DatabaseBackupError::Validation {
+            field: "target_database",
+            message: format!(
+                "'{name}' must be 1 to 63 bytes of letters, digits and '_', not starting with a \
+                 digit"
+            ),
+        });
+    }
+    if is_reserved_database(engine, name) {
+        return Err(DatabaseBackupError::Validation {
+            field: "target_database",
+            message: format!("'{name}' is one of the server's own databases"),
+        });
+    }
+    Ok(name.to_string())
+}
+
+fn validate_retention(retention_days: i32) -> Result<()> {
+    if (1..=MAX_RETENTION_DAYS).contains(&retention_days) {
+        Ok(())
+    } else {
+        Err(DatabaseBackupError::Validation {
+            field: "retention_days",
+            message: format!("{retention_days} must be between 1 and {MAX_RETENTION_DAYS}"),
+        })
+    }
+}
+
+/// The next time `cron_expression` fires after `now`. The expression must
+/// parse and fire at most once an hour.
+pub(crate) fn next_run_after(
+    cron_expression: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    let schedule =
+        Schedule::from_str(cron_expression).map_err(|error| DatabaseBackupError::Validation {
+            field: "cron_expression",
+            message: format!(
+                "'{cron_expression}' is not a cron expression (six fields, seconds first, in \
+                 UTC, e.g. '0 0 3 * * *' for daily at 03:00): {error}"
+            ),
+        })?;
+    let mut upcoming = schedule.after(&now);
+    let first = upcoming.next();
+    if let (Some(first), Some(second)) = (first, upcoming.next()) {
+        if second - first < chrono::Duration::hours(1) {
+            return Err(DatabaseBackupError::Validation {
+                field: "cron_expression",
+                message: format!(
+                    "'{cron_expression}' fires more than once an hour; back up at most hourly"
+                ),
+            });
+        }
+    }
+    Ok(first)
+}

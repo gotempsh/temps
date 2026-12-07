@@ -13,7 +13,7 @@ use crate::handlers::authz::{
     require_backup_access, require_backup_collection_access,
     require_backup_collection_scope_access, require_global_backup_admin,
     require_instance_wide_schedule_admin, require_schedule_access, require_schedule_attach_access,
-    require_service_access, schedule_authority,
+    require_service_access, require_whole_services_access, schedule_authority,
 };
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
@@ -3531,10 +3531,12 @@ async fn run_external_service_backup(
     Json(request): Json<RunExternalServiceBackupRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsCreate);
-    require_service_access(
+    // A whole-server backup covers (and its first WAL-G run may restart)
+    // every project's database on the server.
+    require_whole_services_access(
         &app_state,
         &auth,
-        id,
+        &[id],
         Permission::BackupsCreate,
         "external service",
         "backup",

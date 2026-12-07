@@ -88,6 +88,9 @@ temps-workload-docker = { path = "../temps-workload-docker" }
 tracing-subscriber = { workspace = true }
 # `ServiceExt::oneshot` for the route tests that drive the real router.
 tower = { workspace = true }
+# The fixed team roles' permission sets, for the per-database authorization
+# matrix (viewer, deployer, admin, owner).
+temps-teams = { path = "../temps-teams" }
 
 [lints]
 workspace = true

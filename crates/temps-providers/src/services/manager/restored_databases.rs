@@ -507,6 +507,61 @@ impl ExternalServiceManager {
         })
     }
 
+    /// The database every project linked to any of `service_ids` reads, as
+    /// `(service_id, database)` pairs ordered by service, project and
+    /// environment. What [`Self::linked_databases`] answers for one service,
+    /// for many at once in two queries, so a project's databases and the
+    /// other projects sharing each of them are resolved without a query per
+    /// link. Soft-deleted projects and environments are left out.
+    pub async fn linked_databases_on_services(
+        &self,
+        service_ids: &[i32],
+    ) -> Result<Vec<(i32, LinkedDatabase)>, ExternalServiceError> {
+        if service_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let linked = project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.is_in(service_ids.iter().copied()))
+            .find_also_related(projects::Entity)
+            .order_by_asc(project_services::Column::ServiceId)
+            .order_by_asc(project_services::Column::ProjectId)
+            .all(self.db.as_ref())
+            .await?;
+        let mut project_ids: Vec<i32> = linked.iter().map(|(link, _)| link.project_id).collect();
+        project_ids.sort_unstable();
+        project_ids.dedup();
+        let environments: Vec<environments::Model> = if project_ids.is_empty() {
+            Vec::new()
+        } else {
+            environments::Entity::find()
+                .filter(environments::Column::ProjectId.is_in(project_ids))
+                .filter(environments::Column::DeletedAt.is_null())
+                .order_by_asc(environments::Column::Id)
+                .all(self.db.as_ref())
+                .await?
+        };
+        let mut by_project: HashMap<i32, Vec<environments::Model>> = HashMap::new();
+        for environment in environments {
+            by_project
+                .entry(environment.project_id)
+                .or_default()
+                .push(environment);
+        }
+        let mut databases = Vec::new();
+        for (link, project) in &linked {
+            let Some(project) = project.as_ref().filter(|p| p.deleted_at.is_none()) else {
+                continue;
+            };
+            let project_environments = by_project.get(&project.id).map(Vec::as_slice);
+            databases.extend(
+                link_databases(link, project, project_environments.unwrap_or(&[]))?
+                    .into_iter()
+                    .map(|database| (link.service_id, database)),
+            );
+        }
+        Ok(databases)
+    }
+
     /// Change which database the link between `service_id` and `project_id`
     /// gives the project's apps. Running apps keep the database they were
     /// deployed with until their next deployment.
