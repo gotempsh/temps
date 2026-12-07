@@ -11,7 +11,6 @@ import {
   createExperimentMutation,
   getExperimentOptions,
   listAnalyticsGoalsOptions,
-  listFlagsOptions,
   listFunnelsOptions,
   startExperimentMutation,
   updateExperimentMutation,
@@ -32,6 +31,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { settingsSectionHref } from '@/lib/project-settings-sections'
 import { problemDetail } from './problem-detail'
+import { useExperimentFlags } from './use-experiment-flags'
 import { useInvalidateExperiment } from './use-invalidate-experiment'
 import { experimentHref } from './experiment-data'
 import {
@@ -83,6 +83,14 @@ function ExperimentFormBody({
   const variants = useWatch({ control: form.control, name: 'variants' })
   const exposure = useWatch({ control: form.control, name: 'exposurePercent' })
   const flag = flags.find((f) => f.key === flagKey)
+  // A draft keeps its flag even once it no longer qualifies (archived, or
+  // down to one variant), so the picker still names it.
+  const flagOptions = flags.map((f) => ({ value: f.key, label: f.key }))
+  if (experiment && !flag)
+    flagOptions.unshift({
+      value: experiment.flag_key,
+      label: experiment.flag_key,
+    })
   const flagVariants =
     flag?.variants.map((v) => v.key) ?? experiment?.variants ?? []
 
@@ -147,7 +155,7 @@ function ExperimentFormBody({
   return (
     <form
       onSubmit={form.handleSubmit((values) => save(values, true))}
-      className="max-w-2xl space-y-6"
+      className="space-y-6"
     >
       <Field label="Name" error={errors.name?.message}>
         {(props) => (
@@ -193,7 +201,7 @@ function ExperimentFormBody({
                   form.setValue('variants', keys)
                   form.setValue('control', keys[0] ?? '')
                 }}
-                options={flags.map((f) => ({ value: f.key, label: f.key }))}
+                options={flagOptions}
                 placeholder="Pick a flag"
                 searchPlaceholder="Search flags"
                 emptyText="No flag matches"
@@ -414,12 +422,7 @@ function ExperimentFormBody({
 export function ExperimentForm({ project }: { project: ProjectResponse }) {
   const { experimentId } = useParams<{ experimentId?: string }>()
   const editing = experimentId !== undefined
-  const flags = useQuery(
-    listFlagsOptions({
-      path: { project_id: project.id },
-      query: { page_size: 100 },
-    })
-  )
+  const flags = useExperimentFlags(project.id)
   const experiment = useQuery({
     ...getExperimentOptions({
       path: { project_id: project.id, experiment_id: Number(experimentId) },
@@ -441,7 +444,7 @@ export function ExperimentForm({ project }: { project: ProjectResponse }) {
     )
   } else if (!flags.data || (editing && !experiment.data)) {
     body = (
-      <div className="max-w-2xl space-y-4" aria-busy>
+      <div className="space-y-4" aria-busy>
         <Skeleton className="h-10 w-full" />
         <Skeleton className="h-10 w-full" />
         <Skeleton className="h-32 w-full" />
@@ -459,7 +462,7 @@ export function ExperimentForm({ project }: { project: ProjectResponse }) {
       </Callout>
     )
   } else {
-    const usable = experimentFlags(flags.data.flags)
+    const usable = experimentFlags(flags.data)
     body =
       usable.length === 0 && !editing ? (
         <Callout tone="info" title="No flag has variants yet.">

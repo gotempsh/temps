@@ -182,7 +182,7 @@ export function ExperimentSafetySettings({
     )
   if (!settings.data)
     return (
-      <div className="max-w-2xl space-y-4" aria-busy>
+      <div className="space-y-4" aria-busy>
         <Skeleton className="h-8 w-48" />
         <Skeleton className="h-10 w-full" />
         <Skeleton className="h-10 w-full" />
