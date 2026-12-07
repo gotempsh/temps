@@ -46,6 +46,21 @@ test('a comparison shows before, after, change, interval and verdict', () => {
   expect(html).toContain('outside chance')
 })
 
+test('on a narrow table the change folds under the metric', () => {
+  const html = renderToStaticMarkup(
+    <MemoryRouter>
+      <ImpactComparisonTable
+        comparisons={[errorRate]}
+        unavailable={[]}
+        projectSlug="shop"
+      />
+    </MemoryRouter>
+  )
+  // The Change column hides below @md; the metric cell repeats it there.
+  expect(html).toMatch(/class="[^"]*@md:hidden[^"]*">\+1\.5 pts/)
+  expect(html).toMatch(/class="[^"]*hidden @md:table-cell/)
+})
+
 test('an unavailable metric stays as a row that links to its setup', () => {
   const html = renderToStaticMarkup(
     <MemoryRouter>

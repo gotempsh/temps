@@ -76,7 +76,10 @@ export function ErrorImpact({
       render: (e) => (
         <div className="min-w-0">
           <RecordLink to={`${errorsBase}/${e.error_group_id}`}>
-            <span className="block max-w-80 truncate" title={e.title}>
+            <span
+              className="line-clamp-2 [overflow-wrap:anywhere] [word-break:normal]"
+              title={e.title}
+            >
               {e.title}
             </span>
           </RecordLink>

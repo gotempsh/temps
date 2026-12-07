@@ -98,6 +98,9 @@ test('errors are ranked with the customers and revenue they reach', () => {
   const html = render(c)
   expect(html).toContain('TypeError: plan is undefined')
   expect(html).toContain('/projects/shop/errors/12')
+  // A long title wraps (two lines at most) instead of forcing a wide column.
+  expect(html).toContain('line-clamp-2')
+  expect(html).not.toContain('max-w-80')
   expect(html).toContain('$147.00')
   expect(html).toContain('$120.00')
   expect(html).toContain('7 error events had no visitor and are not ranked.')

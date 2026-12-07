@@ -108,6 +108,10 @@ export function ImpactComparisonTable({
               {fmtMetricValue(c.before.value, c.unit, c.currency)} →{' '}
               {fmtMetricValue(c.after.value, c.unit, c.currency)}
             </p>
+            {/* Below @md the Change column hides too: fold it here. */}
+            <p className="text-xs tabular-nums @md:hidden">
+              {fmtMetricChange(c.absolute_change, c.relative_change, c.unit)}
+            </p>
             <p className="text-xs text-muted-foreground">{c.verdict_reason}</p>
           </div>
         )
@@ -142,6 +146,7 @@ export function ImpactComparisonTable({
     {
       key: 'change',
       header: 'Change',
+      className: 'hidden @md:table-cell',
       render: (row) => {
         if (row.kind === 'unavailable') return '—'
         const c = row.comparison
