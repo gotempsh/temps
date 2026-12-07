@@ -59,10 +59,30 @@ export function previewLinkBlockedReason(options: {
   hasPassword: boolean
   destroyed: boolean
   running: boolean
+  /**
+   * The caller may change this sandbox. A link lets an outsider past the
+   * preview password, so minting one needs write access; a project viewer
+   * can open the preview but not hand it out.
+   */
+  canWrite: boolean
+  /**
+   * The caller reaches this workspace through a project grant. The preview
+   * password stays the creator's to set, so a collaborator cannot fix a
+   * missing one themselves.
+   */
+  shared: boolean
 }): string | null {
   if (options.destroyed) return 'This sandbox has been destroyed.'
   if (!options.configured) {
     return 'Preview URLs are not configured on this install, so there is nothing to link to. Configure a preview domain in the platform settings first.'
+  }
+  if (!options.canWrite) {
+    return 'Your project role lets you open this preview but not share it. Creating a link needs write access (Deployer or above); ask the workspace creator or a project admin.'
+  }
+  if (!options.hasPassword && options.shared) {
+    // A collaborator never sees the hint, so all they can know is whether the
+    // preview is behind a password now; a stored one may just be switched off.
+    return "This workspace's preview is not behind a password, and share links only work while it is. Ask its creator to turn on password access."
   }
   if (!options.hasPassword) {
     return 'Set a preview password first. Share links are minted against it, and without one the preview has nothing to gate.'

@@ -90,7 +90,9 @@ import { jobStatus } from '@/api/client/sdk.gen'
 import type { ExecResponse, SandboxEvent } from '@/api/client/types.gen'
 import {
   canViewNodes,
+  canWriteSandbox,
   isSandboxExpired,
+  hasPreviewPassword,
   isWorkspace,
   jobLogsUrl,
   toSandboxView,
@@ -1067,9 +1069,11 @@ export default function SandboxDetail() {
           controls since mutating a dead row is never useful. */}
                     <SandboxPreviewLinksCard
                       sandboxId={sandbox.id}
-                      hasPassword={Boolean(sandbox.preview_password_hint)}
+                      hasPassword={hasPreviewPassword(sandbox)}
                       running={running}
                       destroyed={destroyed}
+                      canWrite={canWriteSandbox(sandbox)}
+                      shared={Boolean(sandbox.shared)}
                       configured={Boolean(sandbox.preview_url_template)}
                     />
                     {Boolean(sandbox.preview_url_template) && (
@@ -1081,13 +1085,15 @@ export default function SandboxDetail() {
                           sandboxId={sandbox.id}
                           access={sandbox.preview_access}
                           allowedCidrs={sandbox.preview_allowed_cidrs}
-                          hasPassword={Boolean(sandbox.preview_password_hint)}
-                          disabled={destroyed}
+                          hasPassword={hasPreviewPassword(sandbox)}
+                          disabled={destroyed || Boolean(sandbox.shared)}
                         />
                         <SandboxPreviewPasswordCard
                           sandboxId={sandbox.id}
                           hint={sandbox.preview_password_hint ?? undefined}
-                          disabled={destroyed}
+                          shared={Boolean(sandbox.shared)}
+                          hasPassword={hasPreviewPassword(sandbox)}
+                          disabled={destroyed || Boolean(sandbox.shared)}
                         />
                       </div>
                     )}
