@@ -810,22 +810,34 @@ pub(super) fn not_root_controlled(dir: &Path) -> anyhow::Result<Option<String>> 
     use std::os::unix::fs::MetadataExt;
     let lookup =
         |path: &Path| std::fs::metadata(path).map(|meta| (meta.uid(), meta.gid(), meta.mode()));
-    Ok(
-        first_unsafe_component(dir, lookup, edit_ownership_problem)?.map(|(path, problem)| {
-            let why = match problem {
-                UnsafeOwnership::NotOwnedByRoot { uid } => {
-                    format!("is owned by uid {uid}, not root")
-                }
-                UnsafeOwnership::WritableByGroup { gid, mode } => {
-                    format!("is writable by group {gid} (mode {mode:04o})")
-                }
-                UnsafeOwnership::WritableByOthers { mode } => {
-                    format!("is writable by everyone (mode {mode:04o})")
-                }
-            };
-            format!("{} {why}", path.display())
-        }),
-    )
+    Ok(first_unsafe_component(dir, lookup, edit_ownership_problem)?
+        .map(|(path, problem)| format!("{} {}", path.display(), describe_ownership(problem))))
+}
+
+/// [`not_root_controlled`] for `path` alone, from its own owner, group and
+/// mode: a caller walking a path checks each directory once, as it reaches
+/// it.
+pub(super) fn entry_not_root_controlled(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Option<String> {
+    edit_ownership_problem(uid, gid, mode)
+        .map(|problem| format!("{} {}", path.display(), describe_ownership(problem)))
+}
+
+/// Why an entry is not root's alone, for [`not_root_controlled`].
+fn describe_ownership(problem: UnsafeOwnership) -> String {
+    match problem {
+        UnsafeOwnership::NotOwnedByRoot { uid } => format!("is owned by uid {uid}, not root"),
+        UnsafeOwnership::WritableByGroup { gid, mode } => {
+            format!("is writable by group {gid} (mode {mode:04o})")
+        }
+        UnsafeOwnership::WritableByOthers { mode } => {
+            format!("is writable by everyone (mode {mode:04o})")
+        }
+    }
 }
 
 /// [`ownership_problem`] for a root command that renames files into a

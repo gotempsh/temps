@@ -165,9 +165,92 @@ impl Related<super::users::Entity> for Entity {
 
 impl ActiveModelBehavior for ActiveModel {}
 
+/// Name prefix of the sandbox behind an AI application's workspace
+/// (`ai-application:<application public id>`). Those sandboxes are managed
+/// by the application, which authorizes access to them itself.
+pub const APPLICATION_WORKSPACE_NAME_PREFIX: &str = "ai-application:";
+
+impl Model {
+    /// The project whose explicit team grants may open this sandbox to users
+    /// other than its creator, or `None` when only its creator may reach it.
+    ///
+    /// Only a durable workspace (`lifecycle = "workspace"`) attached to a
+    /// project qualifies. An ephemeral sandbox, an agent run's sandbox and an
+    /// AI application's workspace stay with their creator whatever the
+    /// project's grants say: their lifetime and access belong to whatever
+    /// created them. Whether a given user is granted access is the project's
+    /// team grants' answer, asked by the caller; a project with no grants
+    /// shares nothing.
+    pub fn project_shared_workspace(&self) -> Option<i32> {
+        if self.lifecycle != "workspace"
+            || self.agent_run_id.is_some()
+            || self.name.starts_with(APPLICATION_WORKSPACE_NAME_PREFIX)
+        {
+            return None;
+        }
+        self.project_id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_project_workspace_can_be_shared_through_its_project() {
+        let now = chrono::Utc::now();
+        let workspace = Model {
+            id: 1,
+            node_id: None,
+            public_id: "sbx_0123456789abcdef".into(),
+            user_id: Some(1),
+            agent_run_id: None,
+            name: "my-app".into(),
+            status: "running".into(),
+            image: None,
+            work_dir: "/workspace".into(),
+            timeout_secs: 3600,
+            metadata: None,
+            backend: None,
+            created_at: now,
+            last_activity_at: now,
+            expires_at: now,
+            preview_password_hash: None,
+            preview_password_hint: None,
+            preview_access: Default::default(),
+            preview_allowed_cidrs: Vec::new(),
+            egress_policy: Default::default(),
+            egress_recording: false,
+            lifecycle: "workspace".into(),
+            project_id: Some(5),
+            source_repo_url: None,
+        };
+        assert_eq!(workspace.project_shared_workspace(), Some(5));
+        for not_shared in [
+            Model {
+                lifecycle: "ephemeral".into(),
+                ..workspace.clone()
+            },
+            Model {
+                project_id: None,
+                ..workspace.clone()
+            },
+            Model {
+                agent_run_id: Some(9),
+                ..workspace.clone()
+            },
+            Model {
+                name: format!("{APPLICATION_WORKSPACE_NAME_PREFIX}app_1"),
+                ..workspace.clone()
+            },
+        ] {
+            assert_eq!(
+                not_shared.project_shared_workspace(),
+                None,
+                "{not_shared:?}"
+            );
+        }
+    }
 
     #[test]
     fn serializing_a_sandbox_leaves_out_its_preview_password_hash() {

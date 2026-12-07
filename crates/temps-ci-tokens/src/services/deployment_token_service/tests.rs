@@ -1679,6 +1679,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         created_at: now,
         updated_at: now,
         created_by: None,
+        sandbox_id: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
@@ -1718,4 +1719,311 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     let set = update.split(" WHERE ").next().unwrap_or_default();
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
+}
+
+// ---- workspace sandbox tokens ---------------------------------------------
+
+/// A workspace sandbox of `project_id`, as `POST /sandboxes` records one.
+async fn workspace_sandbox(db: &TestDatabase, project_id: i32) -> temps_entities::sandboxes::Model {
+    let now = Utc::now();
+    temps_entities::sandboxes::ActiveModel {
+        public_id: Set(format!(
+            "sbx_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..16]
+        )),
+        name: Set("workspace".to_string()),
+        status: Set("running".to_string()),
+        lifecycle: Set("workspace".to_string()),
+        project_id: Set(Some(project_id)),
+        work_dir: Set("/workspace".to_string()),
+        timeout_secs: Set(3600),
+        created_at: Set(now),
+        last_activity_at: Set(now),
+        expires_at: Set(now + Duration::hours(1)),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap()
+}
+
+fn sandbox_scope(
+    sandbox: &temps_entities::sandboxes::Model,
+    project_id: i32,
+    environment_id: Option<i32>,
+) -> temps_core::SandboxApiTokenScope {
+    temps_core::SandboxApiTokenScope {
+        sandbox_id: sandbox.id,
+        sandbox_public_id: sandbox.public_id.clone(),
+        project_id,
+        environment_id,
+        created_by: None,
+        permissions: vec!["*".to_string()],
+    }
+}
+
+async fn mark_destroyed(db: &TestDatabase, sandbox: &temps_entities::sandboxes::Model) {
+    temps_entities::sandboxes::ActiveModel {
+        id: Set(sandbox.id),
+        status: Set("destroyed".to_string()),
+        ..Default::default()
+    }
+    .update(db.db.as_ref())
+    .await
+    .unwrap();
+}
+
+/// The workspace's token is its own: labelled with the sandbox, bound to it,
+/// scoped to the project and environment, with the permissions of a
+/// deployed container's token, never expiring on its own. The request-path
+/// validation accepts it as the project's, AI gateway included, and the
+/// project scope refuses it for any other project.
+#[tokio::test]
+async fn a_workspace_token_is_scoped_to_its_project_with_a_deployed_containers_permissions() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let (other_project, _, _) = other_project_scope(&db).await;
+    let sandbox = workspace_sandbox(&db, project.id).await;
+
+    let issued = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, Some(environment.id)))
+        .await
+        .unwrap();
+    assert!(issued.token.starts_with("dt_"));
+
+    let row = DeploymentTokenEntity::find_by_id(issued.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.sandbox_id, Some(sandbox.id));
+    assert_eq!(row.project_id, project.id);
+    assert_eq!(row.environment_id, Some(environment.id));
+    assert_eq!(row.deployment_id, None);
+    assert_eq!(row.name, format!("Workspace {}", sandbox.public_id));
+    assert_eq!(row.permissions, Some(serde_json::json!(["*"])));
+    assert_eq!(row.expires_at, None);
+    assert!(row.is_active);
+    // The plaintext is stored only encrypted.
+    assert_ne!(row.encrypted_token.as_deref(), Some(issued.token.as_str()));
+
+    let validated = temps_auth::DeploymentTokenValidationService::new(db.db.clone())
+        .validate_token(&issued.token)
+        .await
+        .unwrap();
+    assert_eq!(validated.token_id, issued.token_id);
+    assert_eq!(validated.project_id, project.id);
+    assert_eq!(validated.environment_id, Some(environment.id));
+    let auth = temps_auth::AuthContext::new_deployment_token(
+        validated.project_id,
+        validated.environment_id,
+        validated.deployment_id,
+        validated.token_id,
+        validated.name,
+        validated.permissions,
+    );
+    assert!(auth.has_permission(&temps_auth::permissions::Permission::AiGatewayExecute));
+    assert!(auth.has_deployment_permission(&DeploymentTokenPermission::AiGatewayExecute));
+    assert!(auth.is_scoped_to_project(project.id));
+    assert!(!auth.is_scoped_to_project(other_project.id));
+    let info = auth.deployment_token_info().unwrap();
+    assert_eq!(
+        (info.project_id, info.token_id),
+        (project.id, issued.token_id),
+        "gateway usage is attributed to the project and this token"
+    );
+}
+
+/// Marking the sandbox destroyed revokes its token in the same statement,
+/// whatever path destroyed it, and leaves every other token alone.
+#[tokio::test]
+async fn destroying_a_workspace_revokes_its_token_and_no_other() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    let neighbour = workspace_sandbox(&db, project.id).await;
+    let workspace = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, Some(environment.id)))
+        .await
+        .unwrap();
+    let other_workspace = service
+        .issue_for_sandbox(&sandbox_scope(&neighbour, project.id, Some(environment.id)))
+        .await
+        .unwrap();
+    let deployed = service
+        .get_or_create_deployment_token(project.id, Some(environment.id), None)
+        .await
+        .unwrap();
+    assert!(service.validate_token(&workspace.token).await.is_ok());
+
+    mark_destroyed(&db, &sandbox).await;
+
+    assert!(matches!(
+        service.validate_token(&workspace.token).await,
+        Err(DeploymentTokenServiceError::Unauthorized(_))
+    ));
+    assert!(
+        temps_auth::DeploymentTokenValidationService::new(db.db.clone())
+            .validate_token(&workspace.token)
+            .await
+            .is_err()
+    );
+    let revoked = DeploymentTokenEntity::find_by_id(workspace.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!revoked.is_active);
+    // Expired by the database's clock, so even a binary that ignores
+    // `is_active` refuses it.
+    assert!(revoked.expires_at.is_some());
+    assert!(service.validate_token(&other_workspace.token).await.is_ok());
+    assert!(service.validate_token(&deployed).await.is_ok());
+
+    // A row destroyed outright takes its token with it.
+    temps_entities::sandboxes::Entity::delete_by_id(neighbour.id)
+        .exec(db.db.as_ref())
+        .await
+        .unwrap();
+    assert!(DeploymentTokenEntity::find_by_id(other_workspace.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// The deploy path never hands a deployment a workspace's token, which the
+/// workspace's destruction would revoke under the running app.
+#[tokio::test]
+async fn the_deploy_path_never_reuses_a_workspace_token() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    let workspace = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, Some(environment.id)))
+        .await
+        .unwrap();
+
+    let deployed = service
+        .get_or_create_deployment_token(project.id, Some(environment.id), None)
+        .await
+        .unwrap();
+    assert_ne!(deployed, workspace.token);
+    let project_wide = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_ne!(project_wide, workspace.token);
+    assert_eq!(token_count(&db).await, 3);
+}
+
+/// A workspace token names its own project's environment, or none.
+#[tokio::test]
+async fn a_workspace_token_for_another_projects_environment_is_refused() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (_, other_environment, _) = other_project_scope(&db).await;
+    let sandbox = workspace_sandbox(&db, project.id).await;
+
+    let error = service
+        .issue_for_sandbox(&sandbox_scope(
+            &sandbox,
+            project.id,
+            Some(other_environment.id),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            temps_core::SandboxApiTokenError::InvalidScope { project_id, environment_id, .. }
+                if *project_id == project.id && *environment_id == Some(other_environment.id)
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains(&sandbox.public_id), "{error}");
+    assert_eq!(token_count(&db).await, 0);
+
+    // A project with no environment yet gets a project-wide token.
+    let project_wide = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, None))
+        .await
+        .unwrap();
+    let (project_id, environment_id, _) =
+        service.validate_token(&project_wide.token).await.unwrap();
+    assert_eq!((project_id, environment_id), (project.id, None));
+}
+
+/// A destroyed sandbox gets no token: the trigger that revokes its tokens
+/// has already run, so one minted now would outlive it.
+#[tokio::test]
+async fn a_destroyed_workspace_gets_no_token() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    mark_destroyed(&db, &sandbox).await;
+
+    let error = service
+        .issue_for_sandbox(&sandbox_scope(&sandbox, project.id, None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            temps_core::SandboxApiTokenError::InvalidScope { .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("destroyed"), "{error}");
+    assert!(error.to_string().contains(&sandbox.public_id), "{error}");
+    assert_eq!(token_count(&db).await, 0);
+}
+
+/// A workspace whose creator could not grant full access gets the part it
+/// could: the gateway works, what the creator lacks does not.
+#[tokio::test]
+async fn a_workspace_token_holds_only_the_permissions_it_was_given() {
+    use temps_core::SandboxApiTokenIssuer;
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let sandbox = workspace_sandbox(&db, project.id).await;
+    let mut scope = sandbox_scope(&sandbox, project.id, None);
+    scope.permissions = vec!["ai_gateway:execute".to_string(), "kv:read".to_string()];
+
+    let issued = service.issue_for_sandbox(&scope).await.unwrap();
+    let row = DeploymentTokenEntity::find_by_id(issued.token_id)
+        .one(db.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.permissions,
+        Some(serde_json::json!(["ai_gateway:execute", "kv:read"]))
+    );
+
+    // Nothing, or a permission that does not exist, mints nothing.
+    for permissions in [vec![], vec!["kv:everything".to_string()]] {
+        scope.permissions = permissions.clone();
+        let error = service.issue_for_sandbox(&scope).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&sandbox.public_id)
+                || matches!(error, temps_core::SandboxApiTokenError::InvalidScope { .. }),
+            "{permissions:?}: {error}"
+        );
+    }
+    assert_eq!(token_count(&db).await, 1);
 }

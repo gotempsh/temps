@@ -467,9 +467,14 @@ pub async fn terminal(
     // WebSocket that opens and immediately dies. This also wakes a suspended
     // workspace (ADR-036), which is exactly what should happen when someone
     // opens a terminal on it.
+    let caller = crate::handlers::sandboxes::sandbox_caller(&auth);
     let (row, internal_id) = state
         .sandbox_service
-        .resolve_id(&id, auth.user_id())
+        .resolve_for(
+            &id,
+            caller,
+            crate::services::sandbox_service::SandboxAction::Exec,
+        )
         .await?;
 
     // A VM that is down surfaces as a 409 naming the sandbox, its backend and
@@ -522,6 +527,7 @@ pub async fn terminal(
                 socket,
                 attachment,
                 service,
+                caller,
                 sandbox_id: id,
                 internal_id,
                 timeout_secs,
@@ -539,6 +545,7 @@ struct TerminalSession {
     socket: WebSocket,
     attachment: temps_sandbox_providers::PtyAttachment,
     service: Arc<crate::services::sandbox_service::SandboxService>,
+    caller: crate::services::sandbox_service::SandboxCaller,
     sandbox_id: String,
     internal_id: i32,
     timeout_secs: i32,
@@ -555,6 +562,7 @@ impl TerminalSession {
             socket,
             attachment,
             service,
+            caller,
             sandbox_id,
             internal_id,
             timeout_secs,
@@ -622,6 +630,15 @@ impl TerminalSession {
         let mut unanswered_pings: u32 = 0;
         let deadline = tokio::time::sleep(MAX_SESSION_DURATION);
         tokio::pin!(deadline);
+        // A project member's terminal on a workspace shared with them closes
+        // when their grant no longer lets them run commands there.
+        let access_ended = service.access_ended(
+            &sandbox_id,
+            caller,
+            crate::services::sandbox_service::SandboxAction::Exec,
+            crate::handlers::shared_streams::SHARED_STREAM_RECHECK,
+        );
+        tokio::pin!(access_ended);
 
         loop {
             tokio::select! {
@@ -630,6 +647,16 @@ impl TerminalSession {
                     send_error(
                         &mut ws_tx,
                         "terminal session reached its maximum duration; reconnect to continue"
+                            .to_string(),
+                    )
+                    .await;
+                    break;
+                }
+
+                _ = &mut access_ended => {
+                    send_error(
+                        &mut ws_tx,
+                        "your access to this workspace ended; the terminal was detached"
                             .to_string(),
                     )
                     .await;

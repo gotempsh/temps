@@ -123,6 +123,11 @@ pub enum AlarmType {
     /// itself, or a connection tried from inside a container's network does
     /// not open. Instance-wide: no project owns it.
     ControlPlaneUnreachable,
+    /// A managed service's container held another overlay address than the
+    /// one its records and stored address named. The records were moved to
+    /// it; until then the service's name sent traffic to whatever held the
+    /// old address, possibly another service.
+    ServiceAddressDrift,
     /// An address of an environment that visitors could reach is no longer
     /// reachable (DNS, a tunnel, a certificate, the route in front of Temps).
     /// The app may well be answering: that is the uptime monitor's `Outage`.
@@ -167,6 +172,7 @@ impl AlarmType {
             Self::DnsQueryFailures => "dns_query_failures",
             Self::DnsInternalProxyDown => "dns_internal_proxy_down",
             Self::ControlPlaneUnreachable => "control_plane_unreachable",
+            Self::ServiceAddressDrift => "service_address_drift",
             Self::AddressUnreachable => "address_unreachable",
         }
     }
@@ -222,6 +228,7 @@ impl AlarmType {
             "dns_query_failures" => Some(Self::DnsQueryFailures),
             "dns_internal_proxy_down" => Some(Self::DnsInternalProxyDown),
             "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
+            "service_address_drift" => Some(Self::ServiceAddressDrift),
             "address_unreachable" => Some(Self::AddressUnreachable),
             _ => None,
         }
@@ -2469,6 +2476,7 @@ mod tests {
             AlarmType::DnsQueryFailures,
             AlarmType::DnsInternalProxyDown,
             AlarmType::ControlPlaneUnreachable,
+            AlarmType::ServiceAddressDrift,
             AlarmType::AddressUnreachable,
         ];
 

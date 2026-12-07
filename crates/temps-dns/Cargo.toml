@@ -16,6 +16,7 @@ temps-authz = { path = "../temps-authz" }
 temps-core = { path = "../temps-core" }
 temps-config = { path = "../temps-config" }
 temps-entities = { path = "../temps-entities" }
+temps-service-protocol = { path = "../temps-service-protocol" }
 # ADR-024: the control plane runs the same per-node Hickory resolver as workers,
 # fed directly from the local service_endpoints DB.
 temps-node-dns = { path = "../temps-node-dns" }

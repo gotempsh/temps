@@ -491,6 +491,7 @@ fn start_external_service_health_monitor(
             ExternalServiceHealthConfig::default(),
             docker_handle.clone(),
             service_context.require_service::<temps_core::EncryptionService>(),
+            service_context.require_service::<dyn temps_core::AuditLogger>(),
         );
 
         health_monitor = health_monitor.with_telemetry(

@@ -98,6 +98,74 @@ fn connect_retry_allowed(tries: usize, address_already_failed: bool) -> bool {
     tries == 0 || (tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed)
 }
 
+/// Records that `address` stopped answering on an established connection,
+/// and says whether to retry on another replica: once per request
+/// (`replayed` records it), and only while it has not already failed on this
+/// address (the request then has no other replica left to go to).
+fn dead_peer_retries(
+    failed: &mut Vec<String>,
+    replayed: &mut bool,
+    tries: usize,
+    address: String,
+) -> bool {
+    let address_already_failed = failed.contains(&address);
+    failed.push(address);
+    let retry = !*replayed && tries < MAX_UPSTREAM_CONNECT_RETRIES && !address_already_failed;
+    *replayed |= retry;
+    retry
+}
+
+/// TCP keep-alive on connections to replicas, so one whose host died
+/// without a reset fails within seconds instead of when the node is marked
+/// offline: probes start after 5 s idle, every 2 s, and the connection is
+/// closed after 3 unanswered (about 11 s). A live host answers the probes
+/// however slow its application is, so they never cut a slow response or a
+/// long-lived stream.
+///
+/// On Linux, data a dead host never acknowledges fails the connection after
+/// 30 s (`TCP_USER_TIMEOUT`): a request written on a pooled connection to it
+/// errors out instead of hanging for the kernel's ~15 minutes of
+/// retransmissions. With a user timeout set, Linux also uses it in place of
+/// the probe count to close an idle connection whose probes go unanswered,
+/// so there an idle connection to a dead host is closed about 30 s after it
+/// last heard from it. The kernel applies the same limit to a live replica
+/// that keeps its receive window closed, an application that stops reading
+/// an upload, so it is long enough for such a pause and still bounded. One
+/// small probe per idle pooled connection every few seconds; nothing per
+/// request.
+fn upstream_tcp_keepalive() -> pingora_core::protocols::l4::ext::TcpKeepalive {
+    pingora_core::protocols::l4::ext::TcpKeepalive {
+        idle: std::time::Duration::from_secs(5),
+        interval: std::time::Duration::from_secs(2),
+        count: 3,
+        #[cfg(target_os = "linux")]
+        user_timeout: std::time::Duration::from_secs(30),
+    }
+}
+
+/// How long an idle pooled connection to a host that died stays open before
+/// the kernel closes it, as [`upstream_tcp_keepalive`] states it. On Linux a set `TCP_USER_TIMEOUT` decides when
+/// unanswered keep-alive probes close the connection, not their count.
+#[cfg(test)]
+fn idle_dead_peer_bound(
+    keepalive: &pingora_core::protocols::l4::ext::TcpKeepalive,
+) -> std::time::Duration {
+    let probes = keepalive.idle + keepalive.interval * keepalive.count as u32;
+    #[cfg(target_os = "linux")]
+    if !keepalive.user_timeout.is_zero() {
+        return keepalive.user_timeout.max(keepalive.idle);
+    }
+    probes
+}
+
+/// Whether a response has started downstream that a replay could not
+/// replace. An informational one does not count (`103 Early Hints` is
+/// followed by the final response), except `101 Switching Protocols`,
+/// after which the connection is no longer HTTP.
+fn final_response_started(written: Option<&ResponseHeader>) -> bool {
+    written.is_some_and(|header| !header.status.is_informational() || header.status.as_u16() == 101)
+}
+
 /// Records that `address` refused a connection, and says whether to try again.
 fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: String) -> bool {
     let address_already_failed = failed.contains(&address);
@@ -404,6 +472,9 @@ pub struct ProxyContext {
     /// Backends this request failed to connect to, so a retry goes elsewhere.
     /// Empty, and unallocated, unless a connect fails.
     pub failed_upstreams: Vec<String>,
+    /// Whether this request was already replayed on another replica after
+    /// its replica's host stopped answering: that happens at most once.
+    pub dead_peer_replayed: bool,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3851,6 +3922,7 @@ impl ProxyHttp for LoadBalancer {
             markdown_fallback_accept_encoding: None,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
+            dead_peer_replayed: false,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -4723,6 +4795,13 @@ impl ProxyHttp for LoadBalancer {
         // Close idle pooled connections after the same window to avoid stale
         // keep-alive reuse.
         peer.options.idle_timeout = io_timeout;
+        // A replica's node that dies sends no reset: without this a pooled
+        // connection to it, and a request written on one, waits until the
+        // node is marked offline. Keep-alive and the user timeout find the
+        // dead host within seconds; `error_while_proxy` then takes the
+        // replica out of rotation and retries an idempotent request on
+        // another one.
+        peer.options.tcp_keepalive = Some(upstream_tcp_keepalive());
 
         // Populate context with upstream information
         let addr = peer.address();
@@ -4737,6 +4816,53 @@ impl ProxyHttp for LoadBalancer {
         }
 
         Ok(peer)
+    }
+
+    /// Pingora's default retry policy, except that an error showing the
+    /// replica's host is gone (a pooled connection reused after its node
+    /// died, see [`upstream_tcp_keepalive`]) takes the replica out of
+    /// rotation and, for an idempotent request whose body can be replayed,
+    /// retries once on another replica.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut PingoraSession,
+        e: Box<Error>,
+        ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> Box<Error> {
+        let dead_peer =
+            outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
+        let mut e = e.more_context(format!("Peer: {}", peer));
+        let replayable = session.req_header().method.is_idempotent()
+            && !session.as_ref().retry_buffer_truncated();
+        if !replayable {
+            e.set_retry(false);
+        } else if dead_peer {
+            ctx.replica_in_flight.take();
+            // A response already started downstream cannot be replaced: the
+            // replay's would be appended to it. The replica still leaves
+            // rotation.
+            let response_started = final_response_started(session.as_ref().response_written());
+            let retry = !response_started
+                && dead_peer_retries(
+                    &mut ctx.failed_upstreams,
+                    &mut ctx.dead_peer_replayed,
+                    ctx.upstream_connect_tries,
+                    peer.address().to_string(),
+                );
+            if retry {
+                ctx.upstream_connect_tries += 1;
+                debug!(
+                    "Upstream host stopped answering (try {}), retrying on another replica: {:?}",
+                    ctx.upstream_connect_tries, e
+                );
+            }
+            e.set_retry(retry);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        e
     }
 
     fn fail_to_connect(

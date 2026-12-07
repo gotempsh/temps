@@ -666,6 +666,64 @@ pub enum NodeError {
     DnsRegistry(#[from] temps_dns::DnsRegistryError),
 }
 
+/// The `(container name, address)` pairs of a heartbeat's overlay report
+/// that are addresses, at most [`MAX_REPORTED_OVERLAY_ADDRESSES`] of them.
+pub fn parse_observed_addresses(observed: &[(String, String)]) -> Vec<(String, std::net::IpAddr)> {
+    observed
+        .iter()
+        .take(MAX_REPORTED_OVERLAY_ADDRESSES)
+        .filter_map(|(name, ip)| {
+            let ip = ip.trim().parse().ok()?;
+            (!name.is_empty()).then(|| (name.clone(), ip))
+        })
+        .collect()
+}
+
+/// The pairs of `observed` whose address is inside `compute_cidr`, the
+/// overlay subnet the control plane allocated node `node_id`. A worker's
+/// report is its own word: an address outside its subnet (or any, when it
+/// has none allocated) is dropped and logged, so a report can never move a
+/// service's stored address or DNS record somewhere its containers cannot
+/// be.
+pub fn addresses_within_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> Vec<(String, std::net::IpAddr)> {
+    partition_by_compute_cidr(node_id, compute_cidr, observed).0
+}
+
+/// [`addresses_within_compute_cidr`], with the names of the containers
+/// whose address was dropped: they were reported running, so a caller that
+/// withdraws the records of absent containers must not take them for
+/// stopped ones.
+pub fn partition_by_compute_cidr(
+    node_id: i32,
+    compute_cidr: Option<&str>,
+    observed: Vec<(String, std::net::IpAddr)>,
+) -> (Vec<(String, std::net::IpAddr)>, Vec<String>) {
+    if observed.is_empty() {
+        return (observed, Vec::new());
+    }
+    let (inside, outside): (Vec<_>, Vec<_>) = observed
+        .into_iter()
+        .partition(|(_, ip)| temps_core::node_address::in_node_overlay_subnet(compute_cidr, *ip));
+    if let Some((container, address)) = outside.first() {
+        tracing::warn!(
+            node_id,
+            compute_cidr = ?compute_cidr,
+            rejected = outside.len(),
+            container = %container,
+            address = %address,
+            "ignoring reported container overlay addresses outside the node's overlay subnet \
+             (or all of them, when it has none allocated); their services' stored addresses and \
+             DNS records are left as they are"
+        );
+    }
+    let rejected = outside.into_iter().map(|(name, _)| name).collect();
+    (inside, rejected)
+}
+
 /// A managed service that blocks a node's removal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeServiceReference {
@@ -850,6 +908,11 @@ pub struct HeartbeatChanges {
     pub labels_pending: bool,
     /// Why the labels the node reports are not kept for approval.
     pub labels_refused: Option<String>,
+    /// The overlay subnet the control plane allocated the node, as this
+    /// heartbeat read it: the only addresses its containers can hold, so
+    /// the only ones a report of them may move a record to
+    /// ([`addresses_within_compute_cidr`]).
+    pub compute_cidr: Option<String>,
 }
 
 /// A node whose label request was approved, and what that changed.
@@ -2059,6 +2122,7 @@ impl NodeService {
             .one(self.db.as_ref())
             .await?
             .ok_or(NodeError::NotFoundById { node_id })?;
+        let compute_cidr = node.compute_cidr.clone();
 
         let mut active: nodes::ActiveModel = node.clone().into();
         active.last_heartbeat = Set(Some(chrono::Utc::now()));
@@ -2312,6 +2376,7 @@ impl NodeService {
             label_request,
             labels_pending,
             labels_refused,
+            compute_cidr,
         })
     }
 
@@ -2654,22 +2719,24 @@ impl NodeService {
     /// republish them once they run again (see
     /// `temps_dns::DnsRegistry::follow_member_addresses`). `observed` comes
     /// from the node's heartbeat; entries that are not addresses are dropped.
+    ///
+    /// Only addresses inside `compute_cidr`, the node's allocated overlay
+    /// subnet, are followed ([`partition_by_compute_cidr`]), as for
+    /// standalone services. A container reported with an address outside
+    /// it is still running: its member keeps its record, neither moved nor
+    /// withdrawn. A report with no address inside the subnet changes
+    /// nothing.
     pub async fn follow_member_addresses(
         &self,
         node_id: i32,
+        compute_cidr: Option<&str>,
         observed: Vec<(String, String)>,
     ) -> Result<temps_dns::MemberFollow, NodeError> {
-        let observed: Vec<(String, std::net::IpAddr)> = observed
-            .into_iter()
-            .take(MAX_REPORTED_OVERLAY_ADDRESSES)
-            .filter_map(|(name, ip)| {
-                let ip = ip.trim().parse().ok()?;
-                (!name.is_empty()).then_some((name, ip))
-            })
-            .collect();
+        let (observed, unverified) =
+            partition_by_compute_cidr(node_id, compute_cidr, parse_observed_addresses(&observed));
         let dns_registry = temps_dns::DnsRegistry::new(self.db.clone());
         Ok(dns_registry
-            .follow_member_addresses(Some(node_id), &observed)
+            .follow_member_addresses_with_unverified(Some(node_id), &observed, &unverified)
             .await?)
     }
 
@@ -4555,6 +4622,62 @@ impl AffectedDeployment {
 
 #[cfg(test)]
 mod tests {
+    /// A worker can only move its services' records to addresses inside the
+    /// overlay subnet allocated to it: anything else it reports is dropped
+    /// before it reaches a stored address or a DNS record.
+    #[test]
+    fn reported_addresses_outside_the_nodes_overlay_subnet_are_dropped() {
+        let report = || {
+            super::parse_observed_addresses(&[
+                ("postgres-appdb".to_string(), "10.0.4.12".to_string()),
+                ("postgres-otherdb".to_string(), "10.0.5.7".to_string()),
+                ("postgres-public".to_string(), "203.0.113.10".to_string()),
+                ("postgres-v6".to_string(), "fd00::4".to_string()),
+            ])
+        };
+        let kept = super::addresses_within_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            kept,
+            vec![(
+                "postgres-appdb".to_string(),
+                "10.0.4.12".parse::<std::net::IpAddr>().unwrap()
+            )]
+        );
+        // The dropped containers are still named: they were running.
+        let (_, rejected) = super::partition_by_compute_cidr(4, Some("10.0.4.0/24"), report());
+        assert_eq!(
+            rejected,
+            ["postgres-otherdb", "postgres-public", "postgres-v6"]
+        );
+        // No subnet allocated (or an unreadable one): nothing is trusted.
+        assert!(super::addresses_within_compute_cidr(4, None, report()).is_empty());
+        assert!(super::addresses_within_compute_cidr(4, Some("not a cidr"), report()).is_empty());
+    }
+
+    /// A cluster member's report goes through the same subnet check: an
+    /// address outside the node's subnet never reaches the member's
+    /// stored address or records (nothing is even read).
+    #[tokio::test]
+    async fn member_addresses_outside_the_nodes_overlay_subnet_are_not_followed() {
+        let db =
+            std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = NodeService::new(db.clone());
+        let followed = service
+            .follow_member_addresses(
+                4,
+                Some("10.0.4.0/24"),
+                vec![("pgcluster-0".to_string(), "10.0.9.5".to_string())],
+            )
+            .await
+            .expect("an empty report changes nothing");
+        assert_eq!(followed, temps_dns::MemberFollow::default());
+        drop(service);
+        let log = std::sync::Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:#?}");
+    }
+
     #[tokio::test]
     async fn removing_node_placements_locks_project_configs_before_reading() {
         for lock_projects in [false, true] {

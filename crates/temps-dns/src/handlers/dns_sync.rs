@@ -360,6 +360,11 @@ impl From<DnsRegistryError> for Problem {
             DnsRegistryError::AckTooHigh { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("ACK Generation Out Of Range")
                 .with_detail(error.to_string()),
+            DnsRegistryError::TooManyNamedAddresses { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Too Many Named Addresses")
+                    .with_detail(error.to_string())
+            }
             DnsRegistryError::Database(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(error.to_string()),

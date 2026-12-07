@@ -3671,11 +3671,103 @@ mod client_fingerprint_tests {
 #[cfg(test)]
 mod upstream_retry_tests {
     use super::{
-        connect_failure_retries, connect_retry_allowed, enable_http1_pipelining,
+        connect_failure_retries, connect_retry_allowed, dead_peer_retries, enable_http1_pipelining,
+        final_response_started, idle_dead_peer_bound, upstream_tcp_keepalive,
         MAX_UPSTREAM_CONNECT_RETRIES,
     };
     use pingora_proxy::Session;
     use tokio::io::AsyncWriteExt;
+
+    /// The reported failure: a request on a pooled connection to a replica
+    /// whose node had died failed instead of going to another replica. It
+    /// is retried on another one, never twice on the same address, and the
+    /// failed address is remembered so selection avoids it.
+    #[test]
+    fn a_dead_replica_on_a_pooled_connection_is_retried_elsewhere_once() {
+        let mut failed = Vec::new();
+        let mut replayed = false;
+        assert!(dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            0,
+            "10.0.0.1:80".into()
+        ));
+        assert_eq!(failed, vec!["10.0.0.1:80".to_string()]);
+        assert!(replayed);
+        assert!(!dead_peer_retries(
+            &mut failed,
+            &mut false,
+            1,
+            "10.0.0.1:80".into()
+        ));
+        assert!(!dead_peer_retries(
+            &mut Vec::new(),
+            &mut false,
+            MAX_UPSTREAM_CONNECT_RETRIES,
+            "10.0.0.2:80".into()
+        ));
+    }
+
+    /// `103 Early Hints` sent before the replica died is not a response a
+    /// replay would corrupt; a final one, or `101`, is.
+    #[test]
+    fn only_a_final_response_stops_a_replay() {
+        let header = |status: u16| pingora_http::ResponseHeader::build(status, None).unwrap();
+        assert!(!final_response_started(None));
+        assert!(!final_response_started(Some(&header(103))));
+        assert!(!final_response_started(Some(&header(100))));
+        assert!(final_response_started(Some(&header(101))));
+        assert!(final_response_started(Some(&header(200))));
+        assert!(final_response_started(Some(&header(502))));
+    }
+
+    /// Replicas A, B and C all on dead hosts: the request is replayed once,
+    /// on B, and fails there rather than going on to C.
+    #[test]
+    fn a_request_is_replayed_after_a_dead_host_only_once() {
+        let mut failed = Vec::new();
+        let mut replayed = false;
+        assert!(dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            0,
+            "10.0.0.1:80".into()
+        ));
+        assert!(!dead_peer_retries(
+            &mut failed,
+            &mut replayed,
+            1,
+            "10.0.0.2:80".into()
+        ));
+        assert_eq!(failed.len(), 2, "both are still avoided: {failed:?}");
+    }
+
+    /// A dead host is noticed in seconds, not when its node is marked
+    /// offline 90 s later.
+    #[test]
+    fn upstream_keepalive_finds_a_dead_host_within_seconds() {
+        let keepalive = upstream_tcp_keepalive();
+        let idle_failure = idle_dead_peer_bound(&keepalive);
+        // About 11 s from the probes alone; on Linux the user timeout
+        // decides it, so about 30 s.
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(idle_failure, std::time::Duration::from_secs(11));
+        #[cfg(target_os = "linux")]
+        assert_eq!(idle_failure, keepalive.user_timeout);
+        assert!(
+            idle_failure <= std::time::Duration::from_secs(30),
+            "{idle_failure:?}"
+        );
+        // Bounded, and long enough for a live replica that pauses reading
+        // an upload: the kernel counts a closed receive window against it.
+        #[cfg(target_os = "linux")]
+        assert!(
+            keepalive.user_timeout >= std::time::Duration::from_secs(30)
+                && keepalive.user_timeout <= std::time::Duration::from_secs(60),
+            "{:?}",
+            keepalive.user_timeout
+        );
+    }
 
     #[test]
     fn the_first_retry_always_runs_for_a_stale_pooled_connection() {

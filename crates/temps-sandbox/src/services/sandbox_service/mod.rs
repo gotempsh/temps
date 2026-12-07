@@ -6,7 +6,8 @@
 //! Responsibilities:
 //! - Lifecycle (create/get/list/stop/extend_timeout) against the
 //!   `sandboxes` DB table + the in-memory `StandaloneSandboxRegistry`.
-//! - Ownership check (every operation validates `user_id` matches).
+//! - Access check: the creator, or a member of the workspace's project
+//!   through an explicit team grant (see [`access`]).
 //! - Translating between the public opaque ID and the internal `i32`
 //!   used by the underlying `SandboxProvider`.
 //!
@@ -49,6 +50,7 @@ use crate::services::registry::{StandaloneSandboxRegistry, VmProbe};
 use crate::services::row_status::{self, Expect};
 use crate::services::snapshot_service::SnapshotService;
 
+mod access;
 mod agent_run;
 mod application_resources;
 mod application_workspace;
@@ -64,7 +66,9 @@ mod reconcile;
 mod records;
 mod retention;
 mod source_import;
+mod temps_api;
 
+pub use access::{AccessibleSandbox, SandboxAccess, SandboxAction, SandboxCaller};
 use agent_run::{ensure_not_agent_run, run_status_is_terminal};
 pub use application_workspace::{
     is_managed_application_workspace_image, managed_application_workspace_image,
@@ -232,6 +236,12 @@ pub struct CreateSandboxRequest {
     /// Project to derive the repo from when `source` is absent, and to
     /// attribute the sandbox to. `None` → unattached sandbox.
     pub project_id: Option<i32>,
+    /// The deployment-token permissions (as stored: `"*"`,
+    /// `"ai_gateway:execute"`, ...) of the `TEMPS_API_TOKEN` a workspace
+    /// attached to `project_id` gets. Set by the HTTP create handler to what
+    /// the caller could grant a token directly; empty (internal callers, or
+    /// a caller that may not create deployment tokens) mints none.
+    pub temps_api_token_permissions: Vec<String>,
     /// Pre-resolved snapshot artifact (ADR-037). When `Some`, the sandbox
     /// is created via `provider.create_from_snapshot` instead of
     /// `provider.create`. Mutually exclusive with `image`; validated in the
@@ -327,6 +337,11 @@ pub struct SandboxSummary {
     /// or when the setting or the retention clock could not be read. Filled
     /// by the service with the stored setting.
     pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The user who created the sandbox.
+    pub owner_user_id: Option<i32>,
+    /// How the caller reaches the sandbox, when the service resolved it for a
+    /// caller (listing, get). `None` on responses built without one.
+    pub access: Option<SandboxAccess>,
 }
 
 impl From<&sandboxes::Model> for SandboxSummary {
@@ -368,6 +383,8 @@ impl From<&sandboxes::Model> for SandboxSummary {
             egress_recording: m.egress_recording,
             retention_counted_from: retention::retention_counted_from(m),
             retention_destroys_at: None,
+            owner_user_id: m.user_id,
+            access: None,
         }
     }
 }
@@ -500,6 +517,16 @@ pub struct SandboxService {
     /// Who may reach which project, when a plugin restricts that. Set once,
     /// after every plugin has registered its services.
     project_access: Arc<std::sync::OnceLock<Arc<dyn temps_core::ProjectAccessChecker>>>,
+    /// Mints the `TEMPS_API_TOKEN` of a workspace attached to a project. Set
+    /// once, after every plugin has registered its services; while unset a
+    /// workspace is created without one and its timeline says why.
+    api_tokens: Arc<std::sync::OnceLock<Arc<dyn temps_core::SandboxApiTokenIssuer>>>,
+    /// Records changes made to a workspace by a project member who did not
+    /// create it. Set once, after every plugin has registered its services.
+    audit: Arc<std::sync::OnceLock<Arc<dyn temps_core::AuditLogger>>>,
+    /// When each shared workspace change was last audited, so a busy
+    /// collaborator is recorded without one audit row per file write.
+    shared_change_audits: Arc<access::SharedChangeAudits>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -631,6 +658,9 @@ impl SandboxService {
             control_plane_runs_no_workloads: false,
             egress_observer: Arc::new(std::sync::OnceLock::new()),
             project_access: Arc::new(std::sync::OnceLock::new()),
+            api_tokens: Arc::new(std::sync::OnceLock::new()),
+            audit: Arc::new(std::sync::OnceLock::new()),
+            shared_change_audits: Arc::default(),
         }
     }
 
@@ -639,8 +669,10 @@ impl SandboxService {
         let _ = self.egress_observer.set(observer);
     }
 
-    /// Wires the check that a sandbox's owner may still reach a project before
-    /// its data network is given that project's services. Set once.
+    /// Wires the project access checker. It decides whether a sandbox's owner
+    /// may still reach a project before its data network is given that
+    /// project's services, and which project members may reach a workspace
+    /// shared through its project. Set once.
     pub fn set_project_access(&self, checker: Arc<dyn temps_core::ProjectAccessChecker>) {
         let _ = self.project_access.set(checker);
     }
@@ -682,53 +714,29 @@ impl SandboxService {
 
     // ── Lookups ──────────────────────────────────────────────────────────
 
-    /// Load a sandbox row by public ID, enforcing ownership. The typical
-    /// entrypoint for every op that takes an ID from the URL.
+    /// Load a sandbox row by public ID for its **creator** only. Internal
+    /// callers use this; the HTTP handlers that open a workspace to its
+    /// project's members use [`Self::find_accessible`] instead.
     pub async fn find_by_public_id(
         &self,
         public_id_value: &str,
         user_id: i32,
     ) -> Result<sandboxes::Model, SandboxError> {
-        let row = self.find_owned(public_id_value, user_id).await?;
-        if row.status == "destroyed" {
-            return Err(SandboxError::NotFound {
-                sandbox_id: public_id_value.to_string(),
-            });
-        }
-        Ok(row)
-    }
-
-    /// [`Self::find_by_public_id`] without refusing a destroyed sandbox, for
-    /// reading its history only (the events timeline says why it is gone).
-    /// Ownership is enforced the same way; nothing that acts on a sandbox
-    /// may use this.
-    pub(crate) async fn find_owned(
-        &self,
-        public_id_value: &str,
-        user_id: i32,
-    ) -> Result<sandboxes::Model, SandboxError> {
-        if !public_id::is_valid(public_id_value) {
-            return Err(SandboxError::NotFound {
-                sandbox_id: public_id_value.to_string(),
-            });
-        }
-        let row = sandboxes::Entity::find()
-            .filter(sandboxes::Column::PublicId.eq(public_id_value))
-            .one(self.db.as_ref())
+        Ok(self
+            .find_accessible(
+                public_id_value,
+                SandboxCaller::Creator(user_id),
+                SandboxAction::Read,
+            )
             .await?
-            .ok_or_else(|| SandboxError::NotFound {
-                sandbox_id: public_id_value.to_string(),
-            })?;
-        if row.user_id != Some(user_id) {
-            // Don't leak existence to non-owners.
-            return Err(SandboxError::NotFound {
-                sandbox_id: public_id_value.to_string(),
-            });
-        }
-        Ok(row)
+            .row)
     }
 
-    /// List all of the caller's non-destroyed sandboxes, newest first.
+    /// List the non-destroyed sandboxes `caller` can reach, newest first:
+    /// their own, plus, for a [`SandboxCaller::User`], the workspaces shared
+    /// with them through an explicit grant on the workspace's project. Each
+    /// summary carries `owner_user_id` and the caller's `access`, so a client
+    /// can tell someone else's workspace from its own.
     /// Creation source is presentation metadata, never a capability boundary.
     ///
     /// `lifecycle` and `project_id` are optional filters, both backed by
@@ -741,16 +749,45 @@ impl SandboxService {
     /// would cost writes on every row for no gain.
     pub async fn list_for_user(
         &self,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         page: Option<u64>,
         page_size: Option<u64>,
         lifecycle: Option<SandboxLifecycle>,
         project_id: Option<i32>,
     ) -> Result<(Vec<SandboxSummary>, u64), SandboxError> {
+        let caller = caller.into();
         let page = page.unwrap_or(1).clamp(1, MAX_PAGE);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
+        let Some(user_id) = caller.user_id() else {
+            return Ok((Vec::new(), 0));
+        };
+        let shared = match caller {
+            SandboxCaller::User {
+                credential_project, ..
+            } if lifecycle != Some(SandboxLifecycle::Ephemeral) => {
+                match (project_id, credential_project) {
+                    // A credential confined to one project, asked about
+                    // another: nothing of that project is shared with it.
+                    (Some(filter), Some(scoped)) if filter != scoped => HashMap::new(),
+                    (filter, scoped) => {
+                        let candidates = self
+                            .shared_workspace_projects(user_id, filter.or(scoped))
+                            .await?;
+                        self.shared_actions_by_project(user_id, &candidates).await?
+                    }
+                }
+            }
+            _ => HashMap::new(),
+        };
+        let mut reachable = sea_orm::Condition::any().add(sandboxes::Column::UserId.eq(user_id));
+        if !shared.is_empty() {
+            reachable = reachable.add(
+                Self::shared_workspace_condition(user_id)
+                    .add(sandboxes::Column::ProjectId.is_in(shared.keys().copied())),
+            );
+        }
         let mut query = sandboxes::Entity::find()
-            .filter(sandboxes::Column::UserId.eq(user_id))
+            .filter(reachable)
             .filter(sandboxes::Column::Status.ne("destroyed"))
             .filter(
                 sandboxes::Column::Name.not_like(format!("{APPLICATION_WORKSPACE_NAME_PREFIX}%")),
@@ -768,8 +805,73 @@ impl SandboxService {
         let rows = paginator
             .fetch_page(temps_core::config::page_index(page))
             .await?;
-        let items = rows.iter().map(SandboxSummary::from).collect();
+        let items = rows
+            .iter()
+            .map(|row| {
+                let mut summary = SandboxSummary::from(row);
+                summary.access = Some(if row.user_id == Some(user_id) {
+                    SandboxAccess {
+                        acting_user_id: user_id,
+                        shared: false,
+                        allowed: SandboxAction::ALL.to_vec(),
+                    }
+                } else {
+                    SandboxAccess {
+                        acting_user_id: user_id,
+                        shared: true,
+                        allowed: row
+                            .project_id
+                            .and_then(|project_id| shared.get(&project_id))
+                            .cloned()
+                            .unwrap_or_default(),
+                    }
+                });
+                summary
+            })
+            .collect();
         Ok((items, total))
+    }
+
+    /// Rows another user could reach through their project: live,
+    /// project-attached workspaces of someone else that are not an agent
+    /// run's. The same rule as
+    /// [`sandboxes::Model::project_shared_workspace`], as a query; the name
+    /// prefix of AI application workspaces is excluded by every listing.
+    fn shared_workspace_condition(user_id: i32) -> sea_orm::Condition {
+        sea_orm::Condition::all()
+            .add(sandboxes::Column::Lifecycle.eq(SandboxLifecycle::Workspace.as_str()))
+            .add(sandboxes::Column::ProjectId.is_not_null())
+            .add(sandboxes::Column::AgentRunId.is_null())
+            .add(sandboxes::Column::Name.not_like(format!("{APPLICATION_WORKSPACE_NAME_PREFIX}%")))
+            .add(
+                sea_orm::Condition::any()
+                    .add(sandboxes::Column::UserId.ne(user_id))
+                    .add(sandboxes::Column::UserId.is_null()),
+            )
+    }
+
+    /// The projects that hold at least one live workspace of another user,
+    /// limited to `scope` when given. Bounded by the number of projects with
+    /// workspaces, which is what the permission batch is then asked about.
+    async fn shared_workspace_projects(
+        &self,
+        user_id: i32,
+        scope: Option<i32>,
+    ) -> Result<Vec<i32>, SandboxError> {
+        if self.project_access.get().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut query = sandboxes::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::ProjectId)
+            .distinct()
+            .filter(Self::shared_workspace_condition(user_id))
+            .filter(sandboxes::Column::Status.ne("destroyed"));
+        if let Some(project_id) = scope {
+            query = query.filter(sandboxes::Column::ProjectId.eq(project_id));
+        }
+        let projects: Vec<Option<i32>> = query.into_tuple().all(self.db.as_ref()).await?;
+        Ok(projects.into_iter().flatten().collect())
     }
 
     /// Rootfs storage inventory across backends (Firecracker cache + per-VM

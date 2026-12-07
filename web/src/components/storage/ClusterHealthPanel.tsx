@@ -40,6 +40,7 @@ import {
   type MemberHealthBucket,
 } from '@/lib/cluster-health'
 import { ScrollRegion } from '@/components/ui/scroll-region'
+import { SwitchoverBanner } from '@/components/storage/SwitchoverBanner'
 
 interface Props {
   serviceId: number
@@ -216,6 +217,10 @@ export function ClusterHealthPanel({
         {report.protection && (
           <ProtectionBanner protection={report.protection} />
         )}
+        <SwitchoverBanner
+          switchover={report.switchover}
+          fencedMembers={report.fenced_members}
+        />
         {report.monitor_error ? (
           <Alert variant="destructive">
             <AlertDescription>
@@ -284,7 +289,7 @@ function ProtectionBanner({
     )
   }
   return (
-    <Alert variant="warning">
+    <Alert variant={tone === 'no-writes' ? 'destructive' : 'warning'}>
       <ShieldAlert className="h-4 w-4" aria-hidden="true" />
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription>{body}</AlertDescription>
