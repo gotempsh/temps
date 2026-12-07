@@ -270,9 +270,12 @@ pub fn was_forwarded(headers: &HeaderMap) -> bool {
     headers.contains_key(FORWARDED_HEADER)
 }
 
-/// What forwarding did for one DSN since the server started.
-#[derive(Debug, Default)]
+/// What forwarding did for one DSN since the server started or its target
+/// last changed.
+#[derive(Debug)]
 pub struct DsnForwardStats {
+    /// When these counters began.
+    since: DateTime<Utc>,
     forwarded: AtomicU64,
     dropped: AtomicU64,
     failed: AtomicU64,
@@ -282,7 +285,24 @@ pub struct DsnForwardStats {
     last_error: Mutex<Option<(DateTime<Utc>, String)>>,
 }
 
+impl Default for DsnForwardStats {
+    fn default() -> Self {
+        Self::starting(Utc::now())
+    }
+}
+
 impl DsnForwardStats {
+    fn starting(since: DateTime<Utc>) -> Self {
+        Self {
+            since,
+            forwarded: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            last_success_ms: AtomicI64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn record_success(&self, at: DateTime<Utc>) {
         self.forwarded.fetch_add(1, Ordering::Relaxed);
         self.last_success_ms
@@ -300,6 +320,7 @@ impl DsnForwardStats {
         let last_success_ms = self.last_success_ms.load(Ordering::Relaxed);
         let last_error = self.last_error.lock().ok().and_then(|last| last.clone());
         ForwardStatus {
+            since: self.since,
             forwarded: self.forwarded.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
@@ -312,9 +333,13 @@ impl DsnForwardStats {
     }
 }
 
-/// A DSN's forwarding counters, since the server started.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A DSN's forwarding counters, since the server started or its target last
+/// changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardStatus {
+    /// When the counters began: the server's start, or the last time the
+    /// DSN's target was set or changed.
+    pub since: DateTime<Utc>,
     /// Envelopes the target accepted.
     pub forwarded: u64,
     /// Envelopes not forwarded because the queue or byte budget was full.
@@ -324,6 +349,21 @@ pub struct ForwardStatus {
     pub last_success_at: Option<DateTime<Utc>>,
     pub last_error_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+}
+
+impl ForwardStatus {
+    /// Counters that have seen nothing since `since`.
+    pub fn empty(since: DateTime<Utc>) -> Self {
+        Self {
+            since,
+            forwarded: 0,
+            dropped: 0,
+            failed: 0,
+            last_success_at: None,
+            last_error_at: None,
+            last_error: None,
+        }
+    }
 }
 
 /// One envelope waiting to be forwarded.
@@ -350,6 +390,8 @@ pub struct EnvelopeForwarder {
     inflight: Arc<AtomicUsize>,
     budget: usize,
     stats: ArcSwap<HashMap<i32, Arc<DsnForwardStats>>>,
+    /// When this forwarder, and so every DSN's counters, began.
+    started_at: DateTime<Utc>,
 }
 
 impl EnvelopeForwarder {
@@ -371,6 +413,7 @@ impl EnvelopeForwarder {
                 inflight: inflight.clone(),
                 budget,
                 stats: ArcSwap::from_pointee(HashMap::new()),
+                started_at: Utc::now(),
             },
             rx,
             inflight,
@@ -385,11 +428,14 @@ impl EnvelopeForwarder {
         let mut created = None;
         self.stats.rcu(|current| {
             let mut next = HashMap::clone(current);
-            let stats = next.entry(dsn_id).or_default().clone();
+            let stats = next
+                .entry(dsn_id)
+                .or_insert_with(|| Arc::new(DsnForwardStats::starting(self.started_at)))
+                .clone();
             created = Some(stats);
             next
         });
-        created.unwrap_or_default()
+        created.unwrap_or_else(|| Arc::new(DsnForwardStats::starting(self.started_at)))
     }
 
     /// Queue `body` for the DSN's target without waiting. Never fails the
@@ -423,13 +469,14 @@ impl EnvelopeForwarder {
         }
     }
 
-    /// The DSN's counters since the server started.
+    /// The DSN's counters since the server started or its target last
+    /// changed.
     pub fn status(&self, dsn_id: i32) -> ForwardStatus {
         self.stats
             .load()
             .get(&dsn_id)
             .map(|stats| stats.snapshot())
-            .unwrap_or_default()
+            .unwrap_or_else(|| ForwardStatus::empty(self.started_at))
     }
 
     /// Bytes queued or being sent.
@@ -437,17 +484,24 @@ impl EnvelopeForwarder {
         self.inflight.load(Ordering::Acquire)
     }
 
-    /// Start the DSN's counters over, for a new target: what was forwarded
-    /// to, dropped for or failed against the previous target is not the new
-    /// target's. Sends still in flight to the previous target count against
-    /// the counters they started with, which are no longer shown.
-    pub fn reset(&self, dsn_id: i32) {
-        if !self.stats.load().contains_key(&dsn_id) {
+    /// Start the DSN's counters over, for a new target (`forwarding`) or
+    /// none: what was forwarded to, dropped for or failed against the
+    /// previous target is not the new target's. A new target's counters
+    /// begin now; a DSN that stopped forwarding has none. Sends still in
+    /// flight to the previous target count against the counters they
+    /// started with, which are no longer shown.
+    pub fn reset(&self, dsn_id: i32, forwarding: bool) {
+        if !forwarding && !self.stats.load().contains_key(&dsn_id) {
             return;
         }
+        let fresh = Arc::new(DsnForwardStats::default());
         self.stats.rcu(|current| {
             let mut next = HashMap::clone(current);
-            next.remove(&dsn_id);
+            if forwarding {
+                next.insert(dsn_id, fresh.clone());
+            } else {
+                next.remove(&dsn_id);
+            }
             next
         });
     }
@@ -475,7 +529,8 @@ impl EnvelopeForwarder {
 /// (a DSN's counters start over when its target changes).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 pub struct ForwardTotals {
-    /// DSNs that forwarded or tried to since their target was set.
+    /// DSNs whose target was set, or that forwarded or tried to, since the
+    /// server started.
     pub dsns: u64,
     /// Envelopes the targets accepted.
     pub forwarded: u64,

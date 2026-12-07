@@ -48,6 +48,10 @@ pub struct ForwardingSetting {
     pub target: Option<String>,
     pub host: Option<String>,
     pub status: ForwardStatus,
+    /// Whether session replays are forwarded with the rest. A cookieless
+    /// project keeps no replay (ADR 109 D3), so it forwards none; when the
+    /// project's mode cannot be read, ingest forwards none either.
+    pub replay_forwarded: bool,
 }
 
 pub struct DsnForwardingService {
@@ -56,6 +60,7 @@ pub struct DsnForwardingService {
     dsn_service: Arc<DSNService>,
     forwarder: Arc<EnvelopeForwarder>,
     transport: Arc<dyn ForwardTransport>,
+    cookieless: Arc<temps_analytics::cookieless::CookielessIdentity>,
 }
 
 impl DsnForwardingService {
@@ -65,6 +70,7 @@ impl DsnForwardingService {
         dsn_service: Arc<DSNService>,
         forwarder: Arc<EnvelopeForwarder>,
         transport: Arc<dyn ForwardTransport>,
+        cookieless: Arc<temps_analytics::cookieless::CookielessIdentity>,
     ) -> Self {
         Self {
             db,
@@ -72,6 +78,7 @@ impl DsnForwardingService {
             dsn_service,
             forwarder,
             transport,
+            cookieless,
         }
     }
 
@@ -110,9 +117,22 @@ impl DsnForwardingService {
             }
             None => None,
         };
+        // The same decision ingest makes before forwarding an envelope.
+        let replay_forwarded = match self.cookieless.identity_mode(project_id).await {
+            Ok(mode) => !mode.is_cookieless(),
+            Err(error) => {
+                tracing::warn!(
+                    project_id,
+                    dsn_id,
+                    "visitor identity mode unavailable; reporting replays as not forwarded: {error}"
+                );
+                false
+            }
+        };
         Ok(ForwardingSetting {
             project_id,
             dsn_id,
+            replay_forwarded,
             host: target.as_ref().map(|target| target.host.clone()),
             target: target.as_ref().map(|target| target.masked()),
             status: self.forwarder.status(dsn_id),
@@ -192,7 +212,7 @@ impl DsnForwardingService {
             .await
             .map_err(|source| DsnForwardingError::Database { dsn_id, source })?;
         if target_changed {
-            self.forwarder.reset(dsn_id);
+            self.forwarder.reset(dsn_id, new_target_dsn.is_some());
         }
         // Ingest reads the target from the cached DSN row.
         self.dsn_service.invalidate_public_key(&public_key).await;

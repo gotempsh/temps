@@ -741,6 +741,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
             dsn_service.clone(),
             context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
             context.require_service::<crate::sentry::forwarding::ReqwestForwardTransport>(),
+            context.require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         ));
         let dsn_state = Arc::new(crate::sentry::dsn_handlers::DSNAppState {
             forwarding,

@@ -153,7 +153,10 @@ fn over_the_byte_budget_or_queue_an_envelope_is_dropped_and_counted() {
     assert_eq!(forwarder.inflight_bytes(), 90);
     assert_eq!(forwarder.status(1).dropped, 1);
     assert_eq!(forwarder.status(2).dropped, 1);
-    assert_eq!(forwarder.status(3), ForwardStatus::default());
+    assert_eq!(
+        forwarder.status(3),
+        ForwardStatus::empty(forwarder.started_at)
+    );
 }
 
 #[test]
@@ -171,16 +174,56 @@ fn reset_starts_one_dsn_over_and_totals_add_up_the_rest() {
     assert_eq!(totals.inflight_bytes, 10);
     assert_eq!(totals.budget_bytes, 100);
 
-    forwarder.reset(1);
-    assert_eq!(forwarder.status(1), ForwardStatus::default());
+    forwarder.reset(1, false);
+    assert_eq!(
+        forwarder.status(1),
+        ForwardStatus::empty(forwarder.started_at),
+        "a DSN that stopped forwarding has no counters of its own"
+    );
     assert_eq!(forwarder.status(2).dropped, 1, "another DSN is untouched");
     let totals = forwarder.totals();
     assert_eq!((totals.dsns, totals.dropped), (1, 1));
-    forwarder.reset(3);
+    forwarder.reset(3, false);
     assert_eq!(
         forwarder.totals().dsns,
         1,
-        "resetting an unknown DSN is a no-op"
+        "stopping an unknown DSN is a no-op"
+    );
+}
+
+#[test]
+fn counters_say_when_they_began() {
+    let (forwarder, _rx, _inflight) = EnvelopeForwarder::with_limits(100, 1);
+    let target: Arc<str> = Arc::from("ciphertext");
+    assert_eq!(
+        forwarder.status(1).since,
+        forwarder.started_at,
+        "before any traffic, counting began with the server"
+    );
+    forwarder.offer(1, target.clone(), Bytes::from_static(b"x"));
+    assert_eq!(
+        forwarder.status(1).since,
+        forwarder.started_at,
+        "the first envelope does not move the start"
+    );
+
+    let before = Utc::now();
+    forwarder.reset(1, true);
+    let status = forwarder.status(1);
+    assert!(status.since >= before, "a new target counts from now");
+    assert!(status.since >= forwarder.started_at);
+    assert_eq!((status.forwarded, status.dropped), (0, 0));
+    assert_eq!(
+        forwarder.totals().dsns,
+        1,
+        "a new target is a forwarding DSN"
+    );
+
+    forwarder.offer(1, target, Bytes::from_static(b"y"));
+    assert_eq!(
+        forwarder.status(1).since,
+        status.since,
+        "traffic after the change keeps the new start"
     );
 }
 
@@ -267,6 +310,10 @@ mod settings {
             .expect("dsn");
         let (forwarder, _rx, _inflight) = EnvelopeForwarder::new();
         let forwarder = Arc::new(forwarder);
+        let cookieless = Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+            db.clone(),
+            encryption(),
+        ));
         let service = |transport: RecordingTransport| {
             DsnForwardingService::new(
                 db.clone(),
@@ -274,12 +321,17 @@ mod settings {
                 dsn_service.clone(),
                 forwarder.clone(),
                 Arc::new(transport),
+                cookieless.clone(),
             )
         };
         let accepting = service(RecordingTransport::default());
 
         let off = accepting.get(project_id, dsn.id).await.expect("read");
         assert_eq!(off.target, None);
+        assert!(
+            off.replay_forwarded,
+            "a project with cookies forwards replays"
+        );
 
         let saved = accepting
             .set(project_id, dsn.id, Some(TARGET))
@@ -367,6 +419,7 @@ mod settings {
             forwarder.stats.load().contains_key(&dsn.id),
             "the same target keeps its counters"
         );
+        let changed_at = Utc::now();
         let moved = accepting
             .set(
                 project_id,
@@ -375,10 +428,14 @@ mod settings {
             )
             .await
             .expect("another target");
-        assert_eq!(moved.status, ForwardStatus::default());
-        assert!(
-            !forwarder.stats.load().contains_key(&dsn.id),
+        assert_eq!(
+            moved.status,
+            ForwardStatus::empty(moved.status.since),
             "a new target starts its counters over"
+        );
+        assert!(
+            moved.status.since >= changed_at,
+            "and counts from the change"
         );
         counted(&forwarder);
 
@@ -391,6 +448,35 @@ mod settings {
             "clearing the target starts its counters over"
         );
         assert_eq!(cleared.target, None);
+
+        // A cookieless project keeps no replay, so it forwards none. A
+        // second service reads the mode without the first one's cache.
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.as_ref(),
+            &format!(
+                "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = {project_id}"
+            ),
+        )
+        .await
+        .expect("cookieless");
+        let cookieless_service = DsnForwardingService::new(
+            db.clone(),
+            encryption(),
+            dsn_service.clone(),
+            forwarder.clone(),
+            Arc::new(RecordingTransport::default()),
+            Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+                db.clone(),
+                encryption(),
+            )),
+        );
+        assert!(
+            !cookieless_service
+                .get(project_id, dsn.id)
+                .await
+                .expect("read")
+                .replay_forwarded
+        );
         let cached = dsn_service
             .get_project_by_public_key(&dsn.public_key)
             .await

@@ -91,7 +91,11 @@ pub struct DsnForwardingResponse {
     /// The target with its key masked: `https://***@host/<project id>`.
     pub target: Option<String>,
     pub target_host: Option<String>,
-    /// Envelopes the target accepted since the server started.
+    /// When the counters below began: the server's start, or the last time
+    /// the target was set or changed.
+    #[schema(value_type = String, format = DateTime)]
+    pub stats_since: chrono::DateTime<chrono::Utc>,
+    /// Envelopes the target accepted since `stats_since`.
     pub forwarded: u64,
     /// Envelopes not forwarded because the forwarding queue was full.
     pub dropped: u64,
@@ -102,6 +106,9 @@ pub struct DsnForwardingResponse {
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_error_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_error: Option<String>,
+    /// Whether session replays are forwarded with the rest: false for a
+    /// project that tracks visitors without cookies, which keeps no replay.
+    pub replay_forwarded: bool,
 }
 
 impl From<ForwardingSetting> for DsnForwardingResponse {
@@ -111,6 +118,8 @@ impl From<ForwardingSetting> for DsnForwardingResponse {
             enabled: setting.target.is_some(),
             target: setting.target,
             target_host: setting.host,
+            stats_since: setting.status.since,
+            replay_forwarded: setting.replay_forwarded,
             forwarded: setting.status.forwarded,
             dropped: setting.status.dropped,
             failed: setting.status.failed,
@@ -658,7 +667,7 @@ mod tests {
         dsn_service: Arc<DSNService>,
     ) -> Arc<DsnForwardingService> {
         Arc::new(DsnForwardingService::new(
-            db,
+            db.clone(),
             Arc::new(
                 temps_core::EncryptionService::new(
                     "0000000000000000000000000000000000000000000000000000000000000000",
@@ -668,6 +677,15 @@ mod tests {
             dsn_service,
             Arc::new(crate::sentry::forwarding::EnvelopeForwarder::new().0),
             Arc::new(crate::sentry::forwarding::AcceptingTransport),
+            Arc::new(temps_analytics::cookieless::CookielessIdentity::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(
+                        "0000000000000000000000000000000000000000000000000000000000000000",
+                    )
+                    .expect("encryption"),
+                ),
+            )),
         ))
     }
 
@@ -855,8 +873,17 @@ mod tests {
             Some("https://***@errors.example.com/42")
         );
         assert_eq!(saved.target_host.as_deref(), Some("errors.example.com"));
+        assert!(saved.replay_forwarded);
         let body = serde_json::to_string(&saved).expect("json");
         assert!(!body.contains(key), "{body}");
+        let shape: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(
+            shape["stats_since"]
+                .as_str()
+                .is_some_and(|since| since.ends_with('Z')),
+            "{body}"
+        );
+        assert_eq!(shape["replay_forwarded"], true);
 
         let Json(read) = get_dsn_forwarding(
             user_auth(Role::Reader),
