@@ -1080,6 +1080,61 @@ async fn a_confirming_report_outranks_an_older_delayed_answer() {
     assert_eq!(stored_observation(&parameters), Some(stamp(3)));
 }
 
+/// A heartbeat that confirms the stored address while the record still
+/// names another one repairs the record and records its later order: an
+/// agent answer it made before (a delayed status reply naming the record's
+/// old address) does not move the service back afterwards.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_record_repair_records_the_confirming_reports_order() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "record-repair-node").await;
+    let service = worker_service(&manager, node_id, "repaireddb", "standalone", "10.0.4.252")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+    // .254 is stored (seq 1), but its record was never written: the record
+    // is left on .252.
+    manager
+        .store_compute_ip_if(service.id, None, "10.0.4.254", &stamp(1))
+        .await
+        .unwrap();
+
+    // The heartbeat (seq 3) confirms .254: the record is repaired.
+    let observed = [(
+        "postgres-repaireddb".to_string(),
+        "10.0.4.254".parse().unwrap(),
+    )];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &stamp(3), &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].actual, "10.0.4.254".parse::<IpAddr>().unwrap());
+    let parameters = manager.get_service_parameters(service.id).await.unwrap();
+    assert_eq!(stored_observation(&parameters), Some(stamp(3)));
+
+    // The status answer the agent gave before it (seq 2, .252) arrives now.
+    let kept = manager
+        .store_compute_ip_if(
+            service.id,
+            Some(Some("10.0.4.254")),
+            "10.0.4.252",
+            &stamp(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("10.0.4.254"));
+}
+
 /// A stamp is stored beside the address, the same observation again
 /// writes nothing, and an unstamped observation (an agent that does not
 /// stamp) never replaces it.

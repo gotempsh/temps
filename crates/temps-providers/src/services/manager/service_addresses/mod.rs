@@ -557,9 +557,9 @@ impl ExternalServiceManager {
     /// the node's services (their parameters are decrypted from the rows
     /// read) and the records of those whose container is on the report.
     /// A stamped report that confirms a stored address it observed later
-    /// than the stored order adds one short row write for that service (no
-    /// DNS write); the agent sends addresses when they change and every 20
-    /// beats otherwise.
+    /// than the stored order adds one short row write for that service (and
+    /// no DNS write unless the record names another address); the agent
+    /// sends addresses when they change and every 20 beats otherwise.
     /// It never calls the node's agent: a record is published on the
     /// reported address, so an agent API that does not answer cannot hold
     /// it up. The caller checks the addresses are inside the node's overlay
@@ -718,36 +718,38 @@ impl ExternalServiceManager {
             address: stored,
             order: stored_order,
         } = stored;
+        // Whether this report is a stamped observation later than the order
+        // stored with the address: one that confirms the stored address
+        // records it (below), so an answer the agent gave before it (a
+        // status call whose reply is still on its way, naming another
+        // address) does not move the service afterwards. Nothing is written
+        // when the row read shows nothing later to record, nor for an
+        // unstamped report: an answer received after it is newer anyway.
+        let later = report.order.stamp().is_some()
+            && report.order.may_replace(stored_order.as_ref())
+            && stored_order.as_ref() != Some(report.order);
+        let held = report.addresses.get(container_name.as_str()).copied();
+        if let Some(stored_ip) = stored.as_deref().filter(|_| later) {
+            if held.is_some_and(|held| stored_ip.parse::<IpAddr>().ok() == Some(held)) {
+                // The same checks as a move (not older than the stored
+                // order, inside the node's subnet, still the stored address,
+                // all under the row lock), then the record is repaired below
+                // if it names another address, or left as it is.
+                self.store_compute_ip_if(
+                    service.id,
+                    Some(Some(stored_ip)),
+                    stored_ip,
+                    report.order,
+                )
+                .await?;
+            }
+        }
         let Some(actual) = drifted_address(
             &container_name,
             stored.as_deref(),
             published,
             report.addresses,
         ) else {
-            // Stored and held agree: record a stamped report as the latest
-            // observation of the address, so an answer the agent gave
-            // before it (a status call whose reply is still on its way,
-            // naming another address) does not move the service afterwards.
-            // The same checks as a move (not older than the stored order,
-            // inside the node's subnet, still the stored address, all under
-            // the row lock); the record is not rewritten. Nothing is written
-            // when the row read shows nothing later to record, nor for an
-            // unstamped report: an answer received after it is newer anyway.
-            let later = report.order.stamp().is_some()
-                && report.order.may_replace(stored_order.as_ref())
-                && stored_order.as_ref() != Some(report.order);
-            if let Some(stored_ip) = stored.as_deref().filter(|_| later) {
-                let held = report.addresses.get(container_name.as_str());
-                if held.is_some_and(|held| stored_ip.parse::<IpAddr>().ok() == Some(*held)) {
-                    self.store_compute_ip_if(
-                        service.id,
-                        Some(Some(stored_ip)),
-                        stored_ip,
-                        report.order,
-                    )
-                    .await?;
-                }
-            }
             // Stored and held agree, but no record was ever written (its
             // publish failed after the address was stored): publish it now.
             // Not a move, so no drift is reported.
