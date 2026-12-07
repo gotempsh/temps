@@ -28,6 +28,7 @@ import {
   getServiceClusterDnsQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
+  promoteClusterMemberMutation,
   listServiceProjectsOptions,
   startServiceMutation,
   stopServiceMutation,
@@ -607,37 +608,21 @@ export function ServiceDetail() {
     },
   })
 
-  // Promote a replica to primary by triggering a pg_auto_failover
-  // failover. The backend runs `pg_autoctl perform promotion` inside
-  // the chosen container; the monitor demotes the current primary and
-  // the role reconciler refreshes role-aliased VIPs on its next tick.
+  // Switch the primary over to a replica. The server refuses unless the
+  // primary replicates synchronously and the replica has caught up, makes
+  // the old primary read-only, waits for the replica to flush its last
+  // write, then asks the failover monitor to promote; it answers with the
+  // switchover's status, which the cluster panel keeps showing.
   const promoteMember = useMutation({
-    mutationFn: async (options: { serviceId: number; memberId: number }) => {
-      const response = await fetch(
-        `/api/external-services/${options.serviceId}/members/${options.memberId}/promote`,
-        {
-          method: 'POST',
-          credentials: 'include',
-        }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to promote member')
-      }
-    },
-    onSuccess: () => {
-      toast.success('Promotion initiated', {
-        description:
-          'pg_auto_failover is demoting the current primary; the table will update as roles flip.',
-      })
+    ...promoteClusterMemberMutation(),
+    meta: { errorTitle: 'Failed to promote cluster member' },
+    onSuccess: (status) => {
+      toast.success('Switchover started', { description: status.detail })
       setMemberToPromote(null)
 
-      // Refetch immediately so the dialog closes onto fresh data,
-      // then poll a few more times because pg_auto_failover's FSM
-      // takes a beat to transition (wait_primary → primary) and the
-      // reconciler runs every 5s. After ~10s either the table reflects
-      // reality or the promotion failed silently and the existing 5s
-      // poll will catch the next steady state.
+      // Refetch immediately so the dialog closes onto fresh data, then a
+      // few more times while the monitor finishes the promotion and the
+      // role reconciler (5s tick) moves the role-aliased addresses.
       const ping = () => {
         refetch()
         queryClient.invalidateQueries({
@@ -648,9 +633,11 @@ export function ServiceDetail() {
       const delays = [1500, 3500, 6500, 10000]
       delays.forEach((ms) => setTimeout(ping, ms))
     },
-    onError: (error: Error) => {
-      toast.error('Failed to promote cluster member', {
-        description: error.message,
+    // The app-wide handler toasts the refusal; the cluster panel shows it
+    // too, with what state the primary was left in.
+    onError: () => {
+      queryClient.invalidateQueries({
+        queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
     },
   })
@@ -2136,15 +2123,15 @@ export function ServiceDetail() {
           <DialogHeader>
             <DialogTitle>Promote to primary</DialogTitle>
             <DialogDescription>
-              Trigger a pg_auto_failover failover so{' '}
+              Make{' '}
               <span className="font-mono text-foreground">
                 {memberToPromote?.container_name}
               </span>{' '}
-              becomes the new primary. The current primary will be demoted to a
-              replica. Brief write unavailability is expected during the
-              transition (typically a few seconds). The role reconciler
-              refreshes the role-aliased VIP DNS records on its next tick (≤30s)
-              so app connections that use the FQDN follow without restart.
+              the primary without losing a committed write. The current primary
+              becomes read-only and its sessions end, so writes fail for a few
+              seconds until this member takes over; applications should
+              reconnect and retry. Refused while the primary does not replicate
+              synchronously or this member has not caught up.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -2159,8 +2146,10 @@ export function ServiceDetail() {
               onClick={() =>
                 memberToPromote &&
                 promoteMember.mutate({
-                  serviceId: parseInt(id!),
-                  memberId: memberToPromote.id,
+                  path: {
+                    id: parseInt(id!),
+                    member_id: memberToPromote.id,
+                  },
                 })
               }
               busy={promoteMember.isPending}

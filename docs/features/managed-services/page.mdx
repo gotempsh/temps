@@ -663,6 +663,25 @@ of these holds, until it no longer does and the app is redeployed:
 - the cluster has members on the control plane that workers cannot reach,
   because its members address each other by overlay name.
 
+- **Promote (a planned switchover) loses no committed write.** Temps first
+  checks the monitor: the primary must replicate synchronously, the replica must
+  be a healthy standby that has caught up, and no member may be changing state;
+  otherwise it refuses and says why. It then makes the old primary read-only
+  (`default_transaction_read_only`) and ends its client sessions, waits until the
+  replica has flushed the primary's last write, and only then asks the monitor
+  to promote. Writes fail for those few seconds, so no address, the endpoint or a
+  member in `POSTGRES_URL`, can reach a primary that is being replaced. If a step
+  fails, the old primary is made writable again unless the promotion went ahead,
+  and the cluster panel and its health API show where the switchover stopped.
+  The Promote request answers in a few seconds with that status (`202`, or
+  `409` with the reason); each step has its own time limit, so a member that
+  stops answering cannot hold it longer than about a minute and a half. The
+  promotion itself finishes in the background.
+- **A member the monitor is demoting is made read-only if it keeps taking
+  writes.** Whatever started the failover, when the monitor has told the old
+  primary to step down and it still reports itself writable, Temps makes it
+  read-only within one monitor read (about 5 seconds) and shows it under
+  read-only members until the member is a standby again.
 - **A switchover or failover reaches a running app without a redeploy.** The
   control plane reads the monitor every 5 seconds and workers pick the change up
   within about 2 more.
