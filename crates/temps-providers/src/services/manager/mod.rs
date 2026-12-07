@@ -47,11 +47,14 @@ mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
 pub(crate) use lost_members::monitor_lost_member;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use lost_members::{members_to_drop, monitor_has_live_writer};
 pub use lost_members::{LostClusterMember, LostMemberSweep};
 pub use lost_node_members::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};

@@ -128,6 +128,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }

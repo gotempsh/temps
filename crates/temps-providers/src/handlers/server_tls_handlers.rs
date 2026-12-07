@@ -1041,6 +1041,7 @@ mod tests {
             config: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
