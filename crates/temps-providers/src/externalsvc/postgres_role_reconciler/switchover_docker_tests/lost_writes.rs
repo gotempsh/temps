@@ -475,6 +475,14 @@ impl super::super::MemberFence for RecordingFence<'_> {
         .map(Some)
     }
 
+    async fn repair_rejoin(
+        &self,
+        _service_id: i32,
+        _node: &MonitorNode,
+    ) -> Result<u64, MemberScriptError> {
+        Ok(0)
+    }
+
     fn switchover_epoch(
         &self,
         _service_id: i32,

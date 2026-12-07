@@ -701,8 +701,19 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         script: &str,
     ) -> Result<ScriptOutput, CommandError> {
+        self.run_script_in_member_as(member, "postgres", script)
+            .await
+    }
+
+    /// [`Self::run_script_in_member`] as `user`.
+    pub(super) async fn run_script_in_member_as(
+        &self,
+        member: &service_members::Model,
+        user: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, CommandError> {
         let (exit_code, stdout, stderr) = self
-            .exec_script_in_member(member, script)
+            .exec_script_in_member(member, user, script)
             .await
             .map_err(member_command_error)?;
         script_output(exit_code, stdout, stderr)
@@ -711,6 +722,7 @@ impl ExternalServiceManager {
     async fn exec_script_in_member(
         &self,
         member: &service_members::Model,
+        user: &str,
         script: &str,
     ) -> Result<(i64, String, String), ExternalServiceError> {
         let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
@@ -720,7 +732,7 @@ impl ExternalServiceManager {
                 container_name: member.container_name.clone(),
                 command: cmd,
                 environment: HashMap::new(),
-                user: Some("postgres".to_string()),
+                user: Some(user.to_string()),
                 detach: false,
             };
             let result = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, || {
@@ -729,7 +741,7 @@ impl ExternalServiceManager {
             .await?;
             (result.exit_code, result.stdout, result.stderr)
         } else {
-            self.exec_in_local_container(&member.container_name, &cmd, Some("postgres"))
+            self.exec_in_local_container(&member.container_name, &cmd, Some(user))
                 .await?
         })
     }
@@ -1194,6 +1206,44 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             .unless_switchover_began(service_id, seen, restore)
             .await
             .transpose()
+    }
+
+    async fn repair_rejoin(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<u64, MemberScriptError> {
+        use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
+        use crate::externalsvc::postgres_walg_backup::{
+            ownership_repair_command, parse_ownership_repair,
+        };
+        const WHAT: &str = "the data directory's ownership repair";
+        let member = self
+            .member_by_monitor_name(service_id, &node.nodename)
+            .await
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
+        // As root: only root can give back what root owns.
+        let output = self
+            .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
+            .await
+            .map_err(|source| MemberScriptError::Command {
+                what: WHAT.to_string(),
+                member: node.nodename.clone(),
+                source,
+            })?;
+        if output.exit_code != 0 {
+            return Err(MemberScriptError::Exited {
+                what: WHAT.to_string(),
+                member: node.nodename.clone(),
+                exit_code: output.exit_code,
+                detail: output.stderr.trim().to_string(),
+            });
+        }
+        parse_ownership_repair(&output.stdout).ok_or_else(|| MemberScriptError::Unparsed {
+            what: WHAT.to_string(),
+            member: node.nodename.clone(),
+            reason: format!("no repaired count in {:?}", output.stdout.trim()),
+        })
     }
 
     fn switchover_epoch(&self, service_id: i32) -> SwitchoverEpoch {

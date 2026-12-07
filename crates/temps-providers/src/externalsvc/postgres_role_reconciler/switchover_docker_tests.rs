@@ -1386,3 +1386,4 @@ async fn a_partitioned_primary_left_registered_rejoins_as_a_standby_when_its_hos
     }
 }
 mod lost_writes;
+mod rejoin;
