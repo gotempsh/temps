@@ -134,7 +134,7 @@ function FunnelView({
             : performanceColor
 
           return (
-            <div key={step.step_id} className="relative">
+            <div key={step.step_order} className="relative">
               {/* Connector with drop-off - only show after first step */}
               {!isFirstStep && (
                 <div className="relative h-8 flex items-center justify-center">
@@ -318,7 +318,7 @@ function HorizontalView({ totalEntries, cumulativeData }: ViewProps) {
 
           {/* Steps */}
           {cumulativeData.map((step, _index) => (
-            <React.Fragment key={step.step_id}>
+            <React.Fragment key={step.step_order}>
               {/* Connector */}
               <div className="flex-shrink-0 flex flex-col items-center">
                 <ChevronRight className="h-6 w-6 text-muted-foreground" />

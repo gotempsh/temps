@@ -89,8 +89,8 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex min-w-0 items-center gap-4">
           <Button
             aria-label="Back"
             variant="ghost"
@@ -99,8 +99,8 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
           >
             <ArrowLeft className="h-4 w-4" />
           </Button>
-          <div>
-            <h2 className="text-2xl font-semibold">
+          <div className="min-w-0">
+            <h2 className="break-words text-2xl font-semibold">
               {metrics?.funnel_name || 'Funnel Details'}
             </h2>
             <p className="text-muted-foreground">
