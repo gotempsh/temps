@@ -15,7 +15,7 @@ use futures::{FutureExt, StreamExt};
 
 use super::fence::{
     fence_script, now_ms, parse_fence, parse_restore, parse_unfence, restore_if_fenced_script,
-    FenceReport, RestoreOutcome, UNFENCE_SCRIPT,
+    FenceReport, RestoreOutcome, LIFT_CUT_SHORT_BEFORE_THE_RELOAD, UNFENCE_SCRIPT,
 };
 
 const IMAGE: &str = "postgres:18-alpine";
@@ -538,6 +538,61 @@ async fn a_restore_decided_before_a_fence_leaves_it_alone() {
         assert_eq!(code, 0, "{out}");
         assert_eq!(parse_restore(&out), Ok(RestoreOutcome::Restored));
         assert_eq!(read_only(&docker, &name).await, "off");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A lift cut short (its command killed between removing the fence's rule
+/// and reloading) leaves the server still enforcing the fence. The fence's
+/// record is still there, so the next lift finds it and finishes: the app
+/// can log in and write again, and nothing of the fence is left.
+#[tokio::test]
+async fn a_lift_cut_short_is_finished_by_the_next() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let write = "psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U appuser -d postgres \
+                     -c 'INSERT INTO writes VALUES (1)'";
+        let (code, out) = exec(&docker, &name, "postgres", &fence_script(now_ms())).await;
+        assert_eq!(code, 0, "{out}");
+        parse_fence(&out).expect("a fence report");
+
+        let (code, out) = exec(&docker, &name, "postgres", LIFT_CUT_SHORT_BEFORE_THE_RELOAD).await;
+        assert_eq!(code, 9, "{out}");
+        let (code, _) = exec(&docker, &name, "postgres", write).await;
+        assert_ne!(
+            code, 0,
+            "the server still enforces the fence until it reloads"
+        );
+
+        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        parse_unfence(&out).expect("unfenced");
+        let (code, out) = exec(&docker, &name, "postgres", write).await;
+        assert_eq!(
+            code, 0,
+            "the second lift did not let the app back in: {out}"
+        );
+        assert_eq!(read_only(&docker, &name).await, "off");
+        let (_, hba) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "grep -c temps-fence \"$(psql -X -At -d postgres -c 'SHOW hba_file')\" || true",
+        )
+        .await;
+        assert_eq!(
+            hba.trim(),
+            "0",
+            "the fence's record was left in pg_hba.conf"
+        );
     })
     .catch_unwind()
     .await;

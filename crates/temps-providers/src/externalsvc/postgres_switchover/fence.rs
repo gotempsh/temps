@@ -52,8 +52,11 @@ q() { psql -X -At -v ON_ERROR_STOP=1 -p "${NODE_PORT:-5432}" -d postgres "$@"; }
 /// `fence_prior` prints the recorded prior value and `fence_token` the
 /// recorded time; `fence_hba_on <prior> <token>` writes the block (keeping
 /// the prior value of a block already there), checked by PostgreSQL's
-/// parser before anything loads it; `fence_hba_off` removes it;
-/// `fence_settings_back` puts the prior read-only mode back.
+/// parser before anything loads it; `fence_settings_back` puts the prior
+/// read-only mode back; `fence_lift` lifts the fence in an order a retry
+/// can resume from any point: the prior mode back and the rule removed
+/// (its record kept), reloaded, confirmed from a new session, and only then
+/// the record removed.
 macro_rules! hba_functions {
     () => {
         r##"exec 9>>/tmp/temps-fence.lock || exit 2
@@ -67,9 +70,26 @@ fence_hba_replace() {
   if cat > "$fence_tmp" && mv -f "$fence_tmp" "$hba"; then return 0; fi
   rm -f "$fence_tmp"; return 1
 }
-fence_hba_off() {
+fence_rule_off() {
+  grep -q '^host all "/^(?!pgautofailover_)" all reject$' "$hba" || return 0
+  sed '/^# temps-fence begin/,/^# temps-fence end/{/^host all "\/^(?!pgautofailover_)" all reject$/d;}' "$hba" | fence_hba_replace
+}
+fence_record_off() {
   [ "$(fence_hba_set)" = t ] || return 0
   sed '/^# temps-fence begin/,/^# temps-fence end/d' "$hba" | fence_hba_replace
+}
+fence_lift() {
+  # Resumable: the record (the block's comment lines) goes last, once the
+  # server runs without the rule and with the prior read-only mode, so a
+  # lift cut short anywhere is still found, and finished, by the next one.
+  fence_lift_expected=$(fence_expected_read_only)
+  fence_settings_back || return 2
+  fence_rule_off || return 2
+  q -c "SELECT pg_reload_conf()" >/dev/null || return 2
+  # A new session seeing the setting means the server processed the reload,
+  # which reloads pg_hba.conf with it.
+  fence_wait_read_only "$fence_lift_expected" || return 3
+  fence_record_off || return 2
 }
 fence_hba_on() {
   if [ "$(fence_hba_set)" = t ]; then fence_keep=$(fence_prior); else fence_keep=$1; fi
@@ -170,14 +190,24 @@ pub fn fence_script(token_ms: u64) -> String {
     .concat()
 }
 
+/// A lift cut short after removing the fence's rule, before the reload:
+/// what a lift whose command was killed part way leaves.
+#[cfg(test)]
+pub(super) const LIFT_CUT_SHORT_BEFORE_THE_RELOAD: &str = concat!(
+    prelude!(),
+    hba_functions!(),
+    "fence_settings_back || exit 2\nfence_rule_off || exit 2\nexit 9\n"
+);
+
 /// Whether `script` is a [`fence_script`].
 pub fn is_fence_script(script: &str) -> bool {
     script.contains(FENCE_BODY)
 }
 
-/// Lift the fence: the member's own read-only mode back, the fence's
-/// `pg_hba.conf` block removed, reloaded, and the setting confirmed from a
-/// new session; then print `temps-unfenced`. Does nothing to a member
+/// Lift the fence: the member's own read-only mode back, the fence's rule
+/// removed, reloaded, the setting confirmed from a new session, and only
+/// then the fence's record removed (so a lift cut short is resumed by the
+/// next); then print `temps-unfenced`. Does nothing to a member
 /// without the fence's block (`temps-unfenced` too): Temps lifts only what
 /// it set. Run only by the switchover that holds the cluster's switchover
 /// lock, which owns any fence on it.
@@ -185,11 +215,7 @@ pub const UNFENCE_SCRIPT: &str = concat!(
     prelude!(),
     hba_functions!(),
     r#"if [ "$(fence_hba_set)" = t ]; then
-  expected=$(fence_expected_read_only)
-  fence_settings_back || exit 2
-  fence_hba_off || exit 2
-  q -c "SELECT pg_reload_conf()" >/dev/null || exit 2
-  fence_wait_read_only "$expected" || exit 3
+  fence_lift || exit $?
 fi
 echo "temps-unfenced"
 "#
@@ -202,11 +228,7 @@ if [ "$state" = already ] && [ "$(fence_hba_set)" = t ]; then
   if [ -n "$fenced_at" ] && [ "$fenced_at" -ge "$decided_at" ]; then
     state=newer
   else
-    expected=$(fence_expected_read_only)
-    fence_settings_back || exit 3
-    fence_hba_off || exit 3
-    q -c "SELECT pg_reload_conf()" >/dev/null || exit 3
-    fence_wait_read_only "$expected" || exit 4
+    fence_lift || exit $(($? + 1))
     state=restored
   fi
 fi
