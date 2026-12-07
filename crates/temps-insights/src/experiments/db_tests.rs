@@ -216,7 +216,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         let exposed_at = now - Duration::minutes(90);
         recorder.offer(FlagExposure {
             project_id,
-            visitor_id: visitor,
+            visitor_id: Some(visitor),
             flag_key: "checkout-button",
             variant: side,
             at: exposed_at,
@@ -224,7 +224,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         // A later exposure to the other variant does not move the visitor.
         recorder.offer(FlagExposure {
             project_id,
-            visitor_id: visitor,
+            visitor_id: Some(visitor),
             flag_key: "checkout-button",
             variant: if side == "control" { "test" } else { "control" },
             at: exposed_at + Duration::minutes(5),
@@ -391,7 +391,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
     // Exposures after the stop are ignored; a stopped experiment deletes.
     recorder.offer(FlagExposure {
         project_id,
-        visitor_id: 1,
+        visitor_id: Some(1),
         flag_key: "checkout-button",
         variant: "control",
         at: now,
@@ -906,7 +906,7 @@ async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
     let offered = recorder.accepted() + recorder.dropped();
     recorder.offer(FlagExposure {
         project_id,
-        visitor_id: 1,
+        visitor_id: Some(1),
         flag_key: "checkout-button",
         variant: "test",
         at: Utc::now(),

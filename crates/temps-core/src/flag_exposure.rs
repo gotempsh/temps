@@ -24,8 +24,10 @@ pub const FLAG_EXPOSURE_EVENT: &str = "flag_exposure";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlagExposure<'a> {
     pub project_id: i32,
-    /// The `visitor` row id.
-    pub visitor_id: i32,
+    /// The `visitor` row id. `None` when the event was stored without a
+    /// visitor: such an exposure cannot be attributed, and a running
+    /// experiment counts it as lost.
+    pub visitor_id: Option<i32>,
     pub flag_key: &'a str,
     pub variant: &'a str,
     pub at: DateTime<Utc>,

@@ -9,7 +9,9 @@
 //! without allocating, and otherwise `try_send`s one row into a channel of
 //! [`CHANNEL_CAPACITY`] entries (about 1 MB at most). A full channel drops
 //! the exposure and counts it in [`ExposureRecorder::dropped`], as does a
-//! batch the writer fails to insert; that count is reported in every
+//! batch the writer fails to insert, and an exposure a running experiment
+//! wanted that was stored without a visitor (it cannot be attributed to
+//! anyone); that count is reported in every
 //! experiment's results, so low exposure counts are visible. One writer
 //! drains the channel in batches of at most
 //! [`BATCH_SIZE`] or every [`BATCH_MAX_AGE`], inserting first exposures per
@@ -60,9 +62,9 @@ pub struct ExposureRecorder {
     dropped: ExposureLoss,
 }
 
-/// Exposures lost since the process started: dropped on a full queue, or
-/// in a batch the writer could not insert. Shared by the recorder, which
-/// reports it, and the writer.
+/// Exposures lost since the process started: dropped on a full queue,
+/// stored without a visitor, or in a batch the writer could not insert.
+/// Shared by the recorder, which reports it, and the writer.
 #[derive(Debug, Clone, Default)]
 pub struct ExposureLoss(Arc<AtomicU64>);
 
@@ -105,8 +107,8 @@ impl ExposureRecorder {
         self.accepted.load(Ordering::Relaxed)
     }
 
-    /// Exposures lost since the process started: dropped on a full queue
-    /// or in a batch that failed to insert.
+    /// Exposures lost since the process started: dropped on a full queue,
+    /// stored without a visitor, or in a batch that failed to insert.
     pub fn dropped(&self) -> u64 {
         self.dropped.get()
     }
@@ -164,9 +166,21 @@ impl FlagExposureSink for ExposureRecorder {
         {
             return;
         }
+        let Some(visitor_id) = exposure.visitor_id else {
+            // Wanted by a running experiment but attributable to nobody.
+            let dropped = self.dropped.add(1);
+            if dropped % 1_000 == 1 {
+                warn!(
+                    dropped,
+                    experiment_id = experiment.experiment_id,
+                    "Experiment exposure stored without a visitor; counting it as lost"
+                );
+            }
+            return;
+        };
         let row = ExposureRow {
             experiment_id: experiment.experiment_id,
-            visitor_id: exposure.visitor_id,
+            visitor_id,
             variant: exposure.variant.to_string(),
             at: exposure.at,
         };
@@ -267,7 +281,7 @@ mod tests {
     fn exposure<'a>(project_id: i32, flag_key: &'a str, variant: &'a str) -> FlagExposure<'a> {
         FlagExposure {
             project_id,
-            visitor_id: 7,
+            visitor_id: Some(7),
             flag_key,
             variant,
             at: Utc::now(),
@@ -322,6 +336,22 @@ mod tests {
         drop(recorder);
         run_writer(Arc::new(db), receiver, loss.clone()).await;
         assert_eq!(loss.get(), 3);
+    }
+
+    #[test]
+    fn an_exposure_without_a_visitor_is_counted_as_lost_only_when_wanted() {
+        let (recorder, mut receiver) = ExposureRecorder::new();
+        running(&recorder);
+        let anonymous = |flag_key, variant| FlagExposure {
+            visitor_id: None,
+            ..exposure(1, flag_key, variant)
+        };
+        recorder.offer(anonymous("checkout", "test"));
+        // Not wanted by any running experiment: ignored, not lost.
+        recorder.offer(anonymous("other-flag", "test"));
+        recorder.offer(anonymous("checkout", "unknown"));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!((recorder.accepted(), recorder.dropped()), (0, 1));
     }
 
     #[test]

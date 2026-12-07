@@ -311,7 +311,7 @@ pub fn findings(response: &ExperimentResultsResponse) -> Vec<String> {
     }
     if response.exposures_dropped > 0 {
         out.push(format!(
-            "{} exposures were lost on this server (recording queue full or a failed write); counts are low",
+            "{} exposures were lost on this server (recording queue full, a failed write, or an exposure without a visitor); counts are low",
             response.exposures_dropped
         ));
     }

@@ -120,15 +120,18 @@ impl AnalyticsEventsService {
         if event.is_crawler {
             return;
         }
-        let (Some(visitor_id), Some(name)) = (event.visitor_id, event.event_name.as_deref()) else {
+        let Some(name) = event.event_name.as_deref() else {
             return;
         };
+        // An exposure stored without a visitor is still offered: the sink
+        // cannot record it, but counts it as lost when an experiment wanted
+        // it, so its results say their exposure counts are low.
         if let Some((flag_key, variant)) =
             temps_core::flag_exposure::exposure_fields(name, event.props.as_ref())
         {
             sink.offer(temps_core::flag_exposure::FlagExposure {
                 project_id: event.project_id,
-                visitor_id,
+                visitor_id: event.visitor_id,
                 flag_key,
                 variant,
                 at: event.timestamp,
@@ -8215,9 +8218,12 @@ pub(crate) mod tests {
             .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
     }
 
+    /// One offered exposure: project, visitor, flag key, variant.
+    type Offered = (i32, Option<i32>, String, String);
+
     /// Collects what ingest offers, as owned values.
     #[derive(Default)]
-    struct CollectingSink(std::sync::Mutex<Vec<(i32, i32, String, String)>>);
+    struct CollectingSink(std::sync::Mutex<Vec<Offered>>);
 
     impl temps_core::flag_exposure::FlagExposureSink for CollectingSink {
         fn offer(&self, exposure: temps_core::flag_exposure::FlagExposure<'_>) {
@@ -8232,6 +8238,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn only_a_persons_flag_exposure_reaches_the_exposure_sink() {
+        // A human's exposure with both fields reaches the sink, with or
+        // without a visitor (the sink counts the latter as lost); a bot's,
+        // an incomplete one or another event does not.
         use sea_orm::{ActiveModelTrait, Set};
         use temps_entities::{projects, source_type::SourceType};
         use temps_test_utils::TestDatabase;
@@ -8271,22 +8280,36 @@ pub(crate) mod tests {
         let bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
         let visitor = uuid::Uuid::new_v4().to_string();
         let mut recorded = Vec::new();
-        for (name, data, agent) in [
+        for (name, data, agent, visitor) in [
             (
                 "flag_exposure",
                 serde_json::json!({"flag_key": "checkout", "variant": "test"}),
                 human,
+                Some(visitor.clone()),
             ),
-            ("page_view", serde_json::json!({}), human),
+            (
+                "page_view",
+                serde_json::json!({}),
+                human,
+                Some(visitor.clone()),
+            ),
             (
                 "flag_exposure",
                 serde_json::json!({"flag_key": "checkout"}),
                 human,
+                Some(visitor.clone()),
             ),
             (
                 "flag_exposure",
                 serde_json::json!({"flag_key": "checkout", "variant": "test"}),
                 bot,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "control"}),
+                human,
+                None,
             ),
         ] {
             let event = service
@@ -8295,7 +8318,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     Some("exposure-session".to_string()),
-                    Some(visitor.clone()),
+                    visitor,
                     name,
                     data,
                     "/",
@@ -8323,14 +8346,27 @@ pub(crate) mod tests {
             recorded.push(event);
         }
         let visitor_id = recorded[0].visitor_id.expect("visitor resolved");
+        let anonymous = recorded[4].visitor_id;
+        assert_eq!(
+            anonymous, None,
+            "an event sent without a visitor is stored without one"
+        );
         assert_eq!(
             sink.0.lock().unwrap().clone(),
-            vec![(
-                project.id,
-                visitor_id,
-                "checkout".to_string(),
-                "test".to_string()
-            )]
+            vec![
+                (
+                    project.id,
+                    Some(visitor_id),
+                    "checkout".to_string(),
+                    "test".to_string()
+                ),
+                (
+                    project.id,
+                    anonymous,
+                    "checkout".to_string(),
+                    "control".to_string()
+                ),
+            ]
         );
     }
 }
