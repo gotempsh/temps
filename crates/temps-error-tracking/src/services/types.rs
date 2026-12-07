@@ -266,6 +266,20 @@ pub enum ErrorTrackingError {
         environment_id: i32,
     },
 
+    /// An alert rule asks to open an issue when it fires, but the project
+    /// has no repository issues can be opened in, so the rule would alert
+    /// and never open one. Maps to HTTP 400 with the settings page that
+    /// connects a repository.
+    #[error(
+        "Alert rule of project {project_id} cannot open issues: {reason}. Connect the \
+         project's repository first, or save the rule without open_issue"
+    )]
+    AlertRuleIssueRepositoryMissing {
+        project_id: i32,
+        reason: String,
+        setup_path: Option<String>,
+    },
+
     /// Another rule of the project already has this name. Maps to HTTP 409.
     #[error("Project {project_id} already has an alert rule named '{name}' (rule {rule_id})")]
     AlertRuleNameTaken {

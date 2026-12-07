@@ -30,7 +30,7 @@ pub mod ownership;
 pub mod template;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Most issues linked to one group.
 pub const MAX_LINKS_PER_GROUP: usize = 10;
@@ -418,6 +418,26 @@ impl SourceControlService {
                 setup_path: Some(settings_path().await?),
             }),
         }
+    }
+
+    /// Refuses, with the reason and the page that fixes it, when issues
+    /// cannot be opened in the project's repository: for an alert rule that
+    /// would open one when it fires.
+    pub async fn ensure_issues_can_be_opened(
+        &self,
+        project_id: i32,
+    ) -> Result<(), ErrorTrackingError> {
+        let status = self.status(project_id).await?;
+        if status.configured {
+            return Ok(());
+        }
+        Err(ErrorTrackingError::AlertRuleIssueRepositoryMissing {
+            project_id,
+            reason: status
+                .reason
+                .unwrap_or_else(|| format!("project {project_id} has no repository connected")),
+            setup_path: status.setup_path,
+        })
     }
 
     async fn require_group<C: ConnectionTrait>(

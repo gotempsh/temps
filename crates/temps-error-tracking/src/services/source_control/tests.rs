@@ -12,7 +12,7 @@ use super::*;
 use async_trait::async_trait;
 use temps_core::source_control::{IssueState, RepositoryIssue};
 
-fn github() -> ProjectRepository {
+pub(crate) fn github() -> ProjectRepository {
     ProjectRepository {
         provider: "github".into(),
         repository: "acme/shop".into(),

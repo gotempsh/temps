@@ -501,6 +501,40 @@ pub struct AlertNotification {
 }
 
 /// Service for evaluating error alert rules and firing notifications
+/// One time a rule fired, with the group it fired for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertRuleFire {
+    pub id: i32,
+    pub fired_at: chrono::DateTime<Utc>,
+    pub notification_sent: bool,
+    pub group_id: i32,
+    /// `SLUG-12`; `None` only for a group an older binary inserted.
+    pub group_short_id: Option<String>,
+    pub group_title: String,
+    pub group_status: String,
+}
+
+/// A page of a rule's fires, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertRuleFirePage {
+    pub fires: Vec<AlertRuleFire>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct AlertRuleFireRow {
+    id: i32,
+    fired_at: chrono::DateTime<Utc>,
+    notification_sent: bool,
+    group_id: i32,
+    group_title: String,
+    group_status: String,
+    short_id_number: Option<i32>,
+    project_slug: String,
+}
+
 pub struct ErrorAlertService {
     db: Arc<DatabaseConnection>,
 }
@@ -905,6 +939,66 @@ impl ErrorAlertService {
                 project_id,
                 rule_id,
             })
+    }
+
+    /// The rule's fires, newest first: when it fired, for which group, and
+    /// whether its notification was sent. Fires older than the retention
+    /// period are cleaned up ([`Self::cleanup_old_fires`]), except a
+    /// `new_issue` rule's, which are kept for good.
+    pub async fn list_rule_fires(
+        &self,
+        project_id: i32,
+        rule_id: i32,
+        page: u64,
+        page_size: u64,
+    ) -> Result<AlertRuleFirePage, ErrorTrackingError> {
+        // The rule must be the project's: another project's rule is a 404.
+        self.get_rule(rule_id, project_id).await?;
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let total = error_alert_fires::Entity::find()
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .count(self.db.as_ref())
+            .await?;
+        let rows = AlertRuleFireRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT f.id, f.fired_at, f.notification_sent, g.id AS group_id,
+                      g.title AS group_title, g.status AS group_status,
+                      g.short_id_number, p.slug AS project_slug
+                 FROM error_alert_fires f
+                 JOIN error_groups g ON g.id = f.error_group_id AND g.project_id = $1
+                 JOIN projects p ON p.id = g.project_id
+                WHERE f.rule_id = $2
+                ORDER BY f.fired_at DESC, f.id DESC
+                LIMIT $3 OFFSET $4"#,
+            [
+                project_id.into(),
+                rule_id.into(),
+                (page_size as i64).into(),
+                ((page - 1).saturating_mul(page_size) as i64).into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(AlertRuleFirePage {
+            fires: rows
+                .into_iter()
+                .map(|row| AlertRuleFire {
+                    id: row.id,
+                    fired_at: row.fired_at,
+                    notification_sent: row.notification_sent,
+                    group_id: row.group_id,
+                    group_short_id: row.short_id_number.map(|number| {
+                        super::group_workflow::short_id::format_short_id(&row.project_slug, number)
+                    }),
+                    group_title: row.group_title,
+                    group_status: row.group_status,
+                })
+                .collect(),
+            page,
+            page_size,
+            total,
+        })
     }
 
     /// Refuses an environment filter naming an environment the project does

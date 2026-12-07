@@ -615,6 +615,7 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
             ErrorTrackingError::AlertRuleLimitReached { .. }
             | ErrorTrackingError::AlertRuleNotFound { .. }
             | ErrorTrackingError::AlertRuleEnvironmentNotFound { .. }
+            | ErrorTrackingError::AlertRuleIssueRepositoryMissing { .. }
             | ErrorTrackingError::AlertRuleNameTaken { .. }
             | ErrorTrackingError::InvalidAlertRule { .. } => alert_rule_problem(err),
             ErrorTrackingError::PayloadTooLarge { .. } => {
@@ -665,6 +666,22 @@ fn alert_rule_problem(err: ErrorTrackingError) -> temps_core::problemdetails::Pr
             .value("environment_id", environment_id)
             .value("field", "environment_filter")
             .build(),
+        ErrorTrackingError::AlertRuleIssueRepositoryMissing {
+            project_id,
+            ref setup_path,
+            ..
+        } => {
+            let mut problem = temps_core::error_builder::ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/alert-rule-repository-missing")
+                .title("No Repository To Open Issues In")
+                .detail(err.to_string())
+                .value("project_id", project_id)
+                .value("field", "open_issue");
+            if let Some(setup_path) = setup_path {
+                problem = problem.value("setup_path", setup_path.as_str());
+            }
+            problem.build()
+        }
         ErrorTrackingError::AlertRuleNameTaken {
             project_id,
             rule_id,
@@ -852,6 +869,7 @@ impl axum::response::IntoResponse for ErrorTrackingError {
                 (StatusCode::NOT_FOUND, self.to_string())
             }
             ErrorTrackingError::AlertRuleEnvironmentNotFound { .. }
+            | ErrorTrackingError::AlertRuleIssueRepositoryMissing { .. }
             | ErrorTrackingError::InvalidAlertRule { .. } => {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
