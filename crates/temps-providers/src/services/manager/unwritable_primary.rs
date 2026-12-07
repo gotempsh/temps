@@ -54,6 +54,25 @@ pub const UNWRITABLE_PRIMARY_RETRY_AFTER: Duration = Duration::from_secs(5 * 60)
 /// standby takes writes on its own.
 pub const UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The longest one step with the monitor may take: connecting, or one
+/// statement (the monitor also cancels a statement past it, so an
+/// abandoned promotion request rolls back there rather than landing late).
+pub const MONITOR_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest Temps holds a cluster's row lock for a failover request:
+/// the monitor read again and the request, one [`MONITOR_STEP_TIMEOUT`]
+/// each. Connecting to the monitor happens before the lock is taken.
+pub const FAILOVER_LOCK_HELD_AT_MOST: Duration = Duration::from_secs(10);
+
+/// The longest a failover request waits for a cluster's row lock, held by
+/// a lifecycle action, before giving up until the next attempt.
+const FAILOVER_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// How many failover requests run at once across all clusters, each
+/// holding one control-plane database connection, so clusters stalling
+/// together cannot drain the pool.
+pub const MAX_CONCURRENT_FAILOVER_REQUESTS: usize = 2;
+
 /// The pg_auto_failover formation Temps registers every cluster in.
 const FORMATION: &str = "default";
 
@@ -287,9 +306,21 @@ struct Episode {
 /// services checked concurrently in a health cycle. Bounded by the number
 /// of clusters: entries of clusters that write again or are no longer
 /// checked are dropped. The lock is never held across an `await`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UnwritablePrimaryEpisodes {
     episodes: Mutex<HashMap<i32, Episode>>,
+    /// Bounds the failover requests in flight to
+    /// [`MAX_CONCURRENT_FAILOVER_REQUESTS`].
+    requests: tokio::sync::Semaphore,
+}
+
+impl Default for UnwritablePrimaryEpisodes {
+    fn default() -> Self {
+        Self {
+            episodes: Mutex::default(),
+            requests: tokio::sync::Semaphore::new(MAX_CONCURRENT_FAILOVER_REQUESTS),
+        }
+    }
 }
 
 impl UnwritablePrimaryEpisodes {
@@ -403,6 +434,11 @@ pub enum UnwritablePrimaryFailoverError {
         standby: String,
         timeout_secs: u64,
     },
+    #[error(
+        "the failover request for cluster service {service_id} held its row lock for {limit_secs}s \
+         without the monitor answering; the lock was released and nothing was asked"
+    )]
+    LockHeldTooLong { service_id: i32, limit_secs: u64 },
     #[error("database error while failing over cluster service {service_id}: {source}")]
     Database {
         service_id: i32,
@@ -515,29 +551,74 @@ pub(crate) fn lifecycle_allows_failover(service: &external_services::Model) -> R
 }
 
 impl ExternalServiceManager {
-    /// Lock cluster `service_id`'s row, as every lifecycle action does
-    /// before changing its status, and return the transaction holding the
-    /// lock while it is still a running Postgres cluster
-    /// ([`lifecycle_allows_failover`]); `Ok(Err(reason))` when it is not.
-    /// A Stop that begins meanwhile waits for the lock to be released.
-    pub(crate) async fn hold_running_cluster(
+    /// Run `step` while holding cluster `service_id`'s row lock, the one
+    /// every lifecycle action takes before changing its status, and only
+    /// while it is still a running Postgres cluster
+    /// ([`lifecycle_allows_failover`], else [`UnwritablePrimaryFailoverError::NotEligible`]
+    /// via `not_eligible`). A Stop that begins meanwhile waits for the lock.
+    ///
+    /// Bounded so a stalled monitor cannot tie up a control-plane
+    /// connection: the lock is waited for at most [`FAILOVER_LOCK_WAIT`]
+    /// and held at most [`FAILOVER_LOCK_HELD_AT_MOST`]; past that `step` is
+    /// abandoned and the transaction rolled back, releasing the lock.
+    pub(crate) async fn with_running_cluster_held<T, Fut>(
         &self,
         service_id: i32,
-    ) -> Result<Result<sea_orm::DatabaseTransaction, String>, UnwritablePrimaryFailoverError> {
+        not_eligible: impl Fn(String) -> UnwritablePrimaryFailoverError,
+        step: impl FnOnce() -> Fut,
+    ) -> Result<T, UnwritablePrimaryFailoverError>
+    where
+        Fut: std::future::Future<Output = Result<T, UnwritablePrimaryFailoverError>>,
+    {
         let database = |source: sea_orm::DbErr| UnwritablePrimaryFailoverError::Database {
             service_id,
             source,
         };
         let lock = self.db.begin().await.map_err(database)?;
-        let Some(service) = external_services::Entity::find_by_id(service_id)
-            .lock_exclusive()
-            .one(&lock)
+        let held: Result<T, UnwritablePrimaryFailoverError> = async {
+            sea_orm::ConnectionTrait::execute_unprepared(
+                &lock,
+                &format!(
+                    "SET LOCAL lock_timeout = '{}ms'",
+                    FAILOVER_LOCK_WAIT.as_millis()
+                ),
+            )
             .await
-            .map_err(database)?
-        else {
-            return Ok(Err("the service was deleted".to_string()));
-        };
-        Ok(lifecycle_allows_failover(&service).map(|()| lock))
+            .map_err(database)?;
+            let Some(service) = external_services::Entity::find_by_id(service_id)
+                .lock_exclusive()
+                .one(&lock)
+                .await
+                .map_err(database)?
+            else {
+                return Err(not_eligible("the service was deleted".to_string()));
+            };
+            lifecycle_allows_failover(&service).map_err(&not_eligible)?;
+            tokio::time::timeout(FAILOVER_LOCK_HELD_AT_MOST, step())
+                .await
+                .map_err(|_| UnwritablePrimaryFailoverError::LockHeldTooLong {
+                    service_id,
+                    limit_secs: FAILOVER_LOCK_HELD_AT_MOST.as_secs(),
+                })?
+        }
+        .await;
+        match held {
+            Ok(value) => {
+                lock.commit().await.map_err(database)?;
+                Ok(value)
+            }
+            Err(error) => {
+                if let Err(rollback) = lock.rollback().await {
+                    warn!(
+                        service_id,
+                        error = %rollback,
+                        "Could not roll back the failover request's row lock; the connection \
+                         drops it"
+                    );
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Check running Postgres cluster `service` for a primary that takes no
@@ -609,6 +690,9 @@ impl ExternalServiceManager {
             "Cluster primary has taken no writes while its keeper keeps reporting; asking the \
              monitor to fail over to the in-sync standby"
         );
+        // At most MAX_CONCURRENT_FAILOVER_REQUESTS at once; the others wait
+        // here, holding no connection. A closed semaphore never happens.
+        let _permit = episodes.requests.acquire().await.ok();
         let outcome = match tokio::time::timeout(
             UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT,
             self.request_promotion_from_monitor(service.id, &members, &decided, &formation),
@@ -664,8 +748,8 @@ impl ExternalServiceManager {
     /// lock (the one every lifecycle action takes before changing its
     /// status, so a Stop cannot begin in between), checks the cluster is
     /// still running, reads the monitor's nodes again, and asks only if the
-    /// decision [still holds](decision_still_holds). The lock is released
-    /// when this returns, or rolled back if it is dropped on timeout.
+    /// decision [still holds](decision_still_holds). Every step is bounded
+    /// (see [`MONITOR_STEP_TIMEOUT`], [`Self::with_running_cluster_held`]).
     async fn request_promotion_from_monitor(
         &self,
         service_id: i32,
@@ -699,10 +783,6 @@ impl ExternalServiceManager {
             service_id,
             reason,
         };
-        let database = |source: sea_orm::DbErr| UnwritablePrimaryFailoverError::Database {
-            service_id,
-            source,
-        };
         let monitor = members
             .iter()
             .find(|m| is_role_monitor(&m.role))
@@ -716,43 +796,58 @@ impl ExternalServiceManager {
         .map_err(unreachable)?;
         let port = monitor.port.unwrap_or(5432);
         let conn_str = self.monitor_conn_string(service_id, &host, port).await;
-        let client = temps_providers_postgres::query::connect_with_self_signed_tls(&conn_str)
-            .await
-            .map_err(|e| {
-                unreachable(format!(
-                    "connecting to {host}:{port} failed: {}",
-                    super::health::format_pg_error(&e)
+        // Connected, and the monitor told to cancel any statement past
+        // the step bound, before the row lock is taken.
+        let client = tokio::time::timeout(MONITOR_STEP_TIMEOUT, async {
+            let client =
+                temps_providers_postgres::query::connect_with_self_signed_tls(&conn_str).await?;
+            client
+                .batch_execute(&format!(
+                    "SET statement_timeout = '{}ms'",
+                    MONITOR_STEP_TIMEOUT.as_millis()
                 ))
-            })?;
-
-        let lock = self
-            .hold_running_cluster(service_id)
-            .await?
-            .map_err(not_eligible)?;
-        let rows = client
-            .query(super::health::MONITOR_NODES_QUERY, &[])
-            .await
-            .map_err(|e| {
-                unreachable(format!(
-                    "reading its nodes again failed: {}",
-                    super::health::format_pg_error(&e)
-                ))
-            })?;
-        let now = super::health::monitor_report_from_rows(&rows);
-        decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
+                .await?;
+            Ok::<_, tokio_postgres::Error>(client)
+        })
+        .await
+        .map_err(|_| {
+            unreachable(format!(
+                "connecting to {host}:{port} took over {}s",
+                MONITOR_STEP_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            unreachable(format!(
+                "connecting to {host}:{port} failed: {}",
+                super::health::format_pg_error(&e)
+            ))
+        })?;
         let rejected = |reason: String| UnwritablePrimaryFailoverError::PromotionRejected {
             service_id,
             primary: primary.clone(),
             standby: standby.clone(),
             reason,
         };
-        match request_promotion(&client, standby).await {
-            Ok(true) => {}
-            Ok(false) => return Err(rejected(format!("{standby} is already the primary"))),
-            Err(e) => return Err(rejected(super::health::format_pg_error(&e))),
-        }
-        lock.commit().await.map_err(database)?;
-        Ok(())
+
+        self.with_running_cluster_held(service_id, &not_eligible, || async {
+            let rows = client
+                .query(super::health::MONITOR_NODES_QUERY, &[])
+                .await
+                .map_err(|e| {
+                    unreachable(format!(
+                        "reading its nodes again failed: {}",
+                        super::health::format_pg_error(&e)
+                    ))
+                })?;
+            let now = super::health::monitor_report_from_rows(&rows);
+            decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
+            match request_promotion(&client, standby).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(rejected(format!("{standby} is already the primary"))),
+                Err(e) => Err(rejected(super::health::format_pg_error(&e))),
+            }
+        })
+        .await
     }
 }
 

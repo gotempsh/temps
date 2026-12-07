@@ -447,49 +447,134 @@ fn failover_errors_name_the_cluster_and_members() {
     assert!(timed_out.to_string().contains("app-ha-2"));
 }
 
-/// Greptile on #2323: the cluster is checked under the row lock lifecycle
-/// actions take (`FOR UPDATE`), so a Stop that began first is seen, and
-/// one that begins later waits until the request is made.
-#[tokio::test]
-async fn the_request_holds_the_lifecycle_row_lock_and_skips_a_stopping_cluster() {
-    use sea_orm::{DatabaseBackend, MockDatabase};
-    use std::sync::Arc;
+fn cluster_row(status: &str) -> external_services::Model {
+    let mut service = encrypted_service_model(7, serde_json::json!({}));
+    service.topology = "cluster".to_string();
+    service.service_type = "postgres".to_string();
+    service.status = status.to_string();
+    service
+}
 
-    let mut stopping = encrypted_service_model(7, serde_json::json!({}));
-    stopping.topology = "cluster".to_string();
-    stopping.service_type = "postgres".to_string();
-    stopping.status = "stopping".to_string();
-    let mut running = stopping.clone();
-    running.status = "running".to_string();
-    let db = Arc::new(
+fn not_eligible(reason: String) -> UnwritablePrimaryFailoverError {
+    UnwritablePrimaryFailoverError::NotEligible {
+        service_id: 7,
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-2".to_string(),
+        reason,
+    }
+}
+
+/// A manager over a mock database that answers `SET LOCAL lock_timeout`
+/// and then returns `row` for the locked read.
+fn manager_reading(
+    row: external_services::Model,
+) -> Option<(
+    std::sync::Arc<ExternalServiceManager>,
+    std::sync::Arc<sea_orm::DatabaseConnection>,
+)> {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let db = std::sync::Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![stopping], vec![running]])
+            .append_exec_results([MockExecResult::default()])
+            .append_query_results([vec![row]])
             .into_connection(),
     );
-    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+    let manager = crate::services::test_support::mock_manager(db.clone())?;
+    Some((manager, db))
+}
+
+fn transaction_log(
+    manager: std::sync::Arc<ExternalServiceManager>,
+    db: std::sync::Arc<sea_orm::DatabaseConnection>,
+) -> String {
+    drop(manager);
+    format!(
+        "{:?}",
+        std::sync::Arc::try_unwrap(db)
+            .ok()
+            .map(|db| db.into_transaction_log())
+    )
+}
+
+/// Greptile on #2323: the cluster is checked under the row lock lifecycle
+/// actions take (`FOR UPDATE`), waiting for it a bounded time, so a Stop
+/// that began first is seen and nothing runs under the lock.
+#[tokio::test]
+async fn a_stopping_cluster_is_seen_under_the_lifecycle_row_lock() {
+    let Some((manager, db)) = manager_reading(cluster_row("stopping")) else {
         eprintln!("Docker not available, skipping");
         return;
     };
-
-    let skipped = manager
-        .hold_running_cluster(7)
-        .await
-        .expect("no database error");
-    assert_eq!(
-        skipped.err().as_deref(),
-        Some("its status is now 'stopping', not running")
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let result = manager
+        .with_running_cluster_held(7, not_eligible, || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(UnwritablePrimaryFailoverError::NotEligible { reason, .. })
+            if reason == "its status is now 'stopping', not running"),
+        "{result:?}"
     );
-    let held = manager
-        .hold_running_cluster(7)
-        .await
-        .expect("no database error");
-    assert!(held.is_ok(), "a running cluster is held");
-    drop(held);
-    drop(manager);
-
-    let log = format!(
-        "{:?}",
-        Arc::try_unwrap(db).ok().map(|db| db.into_transaction_log())
-    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    let log = transaction_log(manager, db);
+    assert!(log.contains("SET LOCAL lock_timeout = '5000ms'"), "{log}");
     assert!(log.contains("FOR UPDATE"), "{log}");
+}
+
+/// Greptile on #2323: a monitor that does not answer cannot hold the row
+/// lock or its connection: past the bound the step is abandoned, the
+/// transaction rolled back, and nothing was asked.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_monitor_releases_the_row_lock_within_the_bound() {
+    let Some((manager, db)) = manager_reading(cluster_row("running")) else {
+        eprintln!("Docker not available, skipping");
+        return;
+    };
+    let started = tokio::time::Instant::now();
+    let result: Result<(), _> = manager
+        .with_running_cluster_held(7, not_eligible, std::future::pending)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(UnwritablePrimaryFailoverError::LockHeldTooLong {
+                service_id: 7,
+                limit_secs: 10
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(started.elapsed(), FAILOVER_LOCK_HELD_AT_MOST);
+    let log = transaction_log(manager, db);
+    assert!(log.contains("FOR UPDATE"), "{log}");
+    assert!(log.contains("ROLLBACK"), "the lock is released: {log}");
+}
+
+/// A step that finishes in time commits, releasing the lock.
+#[tokio::test]
+async fn a_request_made_in_time_commits_and_releases_the_lock() {
+    let Some((manager, db)) = manager_reading(cluster_row("running")) else {
+        eprintln!("Docker not available, skipping");
+        return;
+    };
+    let value = manager
+        .with_running_cluster_held(7, not_eligible, || async { Ok(42) })
+        .await
+        .expect("held and run");
+    assert_eq!(value, 42);
+    let log = transaction_log(manager, db);
+    assert!(log.contains("COMMIT"), "{log}");
+}
+
+/// At most two requests are in flight across all clusters.
+#[test]
+fn failover_requests_are_bounded_across_clusters() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    assert_eq!(
+        episodes.requests.available_permits(),
+        MAX_CONCURRENT_FAILOVER_REQUESTS
+    );
+    assert_eq!(MAX_CONCURRENT_FAILOVER_REQUESTS, 2);
 }
