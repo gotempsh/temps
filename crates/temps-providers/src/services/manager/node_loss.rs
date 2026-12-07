@@ -1436,11 +1436,15 @@ mod tests {
         };
         assert_eq!(read(restored_first.id).await.status, "running");
         manager
-            .record_monitor_drop(cluster.id, restored_first.id)
+            .record_monitor_drop(
+                cluster.id,
+                restored_first.id,
+                &restored_first.container_name,
+            )
             .await
             .expect("record the drop");
         manager
-            .record_monitor_drop(cluster.id, removing.id)
+            .record_monitor_drop(cluster.id, removing.id, &removing.container_name)
             .await
             .expect("record the drop");
         let dropped = read(restored_first.id).await;

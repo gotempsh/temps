@@ -305,7 +305,7 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
     R: FnMut(LostClusterMember) -> RF,
     RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
     M: FnMut(LostClusterMember) -> MF,
-    MF: std::future::Future<Output = Result<(), String>>,
+    MF: std::future::Future<Output = Result<(), ExternalServiceError>>,
     D: FnMut(LostClusterMember) -> DF,
     DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
 {
@@ -346,7 +346,7 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
             continue;
         };
         let marked = match tokio::time::timeout(MARK_TIMEOUT, mark(lost.clone())).await {
-            Ok(marked) => marked,
+            Ok(marked) => marked.map_err(|error| error.to_string()),
             Err(_) => Err(format!(
                 "recording the drop did not finish within {}s",
                 MARK_TIMEOUT.as_secs()
@@ -572,7 +572,8 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         member_id: i32,
-    ) -> Result<(), String> {
+        member: &str,
+    ) -> Result<(), ExternalServiceError> {
         let now = chrono::Utc::now();
         let recorded = service_members::Entity::update_many()
             .col_expr(
@@ -596,12 +597,14 @@ impl ExternalServiceManager {
             .filter(service_members::Column::Id.eq(member_id))
             .exec(self.db.as_ref())
             .await;
-        recorded.map(|_| ()).map_err(|error| {
-            format!(
-                "could not record the drop of member {member_id} of service {service_id}: \
-                 {error}"
-            )
-        })
+        recorded
+            .map(|_| ())
+            .map_err(|source| ExternalServiceError::MonitorDropNotRecorded {
+                service_id,
+                member_id,
+                member: member.to_string(),
+                source,
+            })
     }
 
     /// Drop from the monitor, with `--force`, every data member of running
@@ -664,7 +667,10 @@ impl ExternalServiceManager {
             deadline,
             budget,
             move |lost| async move { self.recheck_lost_member(service, lost).await },
-            move |lost| async move { self.record_monitor_drop(service_id, lost.member_id).await },
+            move |lost| async move {
+                self.record_monitor_drop(service_id, lost.member_id, &lost.container_name)
+                    .await
+            },
             move |lost| async move {
                 self.drop_node_from_monitor(service_id, &lost.monitor_name, MonitorDrop::Force)
                     .await
@@ -1016,7 +1022,14 @@ mod tests {
             tokio::time::Instant::now() + Duration::from_secs(30),
             Duration::from_secs(30),
             |lost| async move { Ok(Some(lost)) },
-            |_| async { Err("connection reset".to_string()) },
+            |lost: LostClusterMember| async move {
+                Err(ExternalServiceError::MonitorDropNotRecorded {
+                    service_id: 31,
+                    member_id: lost.member_id,
+                    member: lost.container_name,
+                    source: sea_orm::DbErr::Custom("connection reset".to_string()),
+                })
+            },
             move |_| {
                 let ran = ran.clone();
                 async move {
@@ -1307,13 +1320,28 @@ mod tests {
             println!("Docker client configuration unavailable, skipping");
             return;
         };
-        assert_eq!(manager.record_monitor_drop(31, 7).await, Ok(()));
-        let failed = manager.record_monitor_drop(31, 8).await;
+        assert!(manager
+            .record_monitor_drop(31, 7, "postgres-ha-7")
+            .await
+            .is_ok());
+        let failed = manager.record_monitor_drop(31, 8, "postgres-ha-8").await;
+        match &failed {
+            Err(ExternalServiceError::MonitorDropNotRecorded {
+                service_id: 31,
+                member_id: 8,
+                member,
+                source: sea_orm::DbErr::Custom(cause),
+            }) => {
+                assert_eq!(member, "postgres-ha-8");
+                assert_eq!(cause, "connection reset");
+            }
+            other => panic!("a typed error naming the member and its cause: {other:?}"),
+        }
+        let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(
-            failed.as_ref().is_err_and(
-                |e| e.contains("member 8 of service 31") && e.contains("connection reset")
-            ),
-            "{failed:?}"
+            message.contains("member 8 ('postgres-ha-8') of cluster service 31")
+                && message.contains("connection reset"),
+            "{message}"
         );
         drop(manager);
         let log = std::sync::Arc::try_unwrap(db)
