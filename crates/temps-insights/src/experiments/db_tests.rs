@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set};
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
 use temps_analytics_funnels::services::FunnelService;
 use temps_core::flag_exposure::{FlagExposure, FlagExposureSink};
@@ -23,7 +23,7 @@ use temps_flags::{FlagRule, FlagService, FlagValueType, FlagVariant, RuleServe, 
 use tokio::sync::mpsc;
 
 use super::exposure::{write_batch, ExposureRecorder, ExposureRow, RunningIndex};
-use super::safety::SafetyChecker;
+use super::safety::{SafetyChecker, TickOutcome};
 use super::service::{EndedBy, ExperimentService, StopIntent};
 use super::types::*;
 use crate::common::StorageProfile;
@@ -316,8 +316,32 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         )
         .await
         .expect("settings");
+    // Two servers checking it at once (one batch ran past its claim) read
+    // the same unsent warning; it is sent once.
+    let stale = temps_entities::experiments::Entity::find_by_id(draft.id)
+        .one(db.as_ref())
+        .await
+        .expect("read")
+        .expect("experiment");
+    let other = SafetyChecker::new(
+        service.clone(),
+        notifications.clone(),
+        Arc::new(NoopAuditLogger),
+    );
+    let (mut first, mut second) = (TickOutcome::default(), TickOutcome::default());
+    checker
+        .check_one(&stale, now, &mut first)
+        .await
+        .expect("check");
+    other
+        .check_one(&stale, now, &mut second)
+        .await
+        .expect("check");
+    assert_eq!(first.notified, vec![draft.id]);
+    assert!(second.notified.is_empty());
+    assert_eq!(notifications.0.lock().unwrap().len(), 1);
     let outcome = checker.tick(now).await.expect("tick");
-    assert_eq!(outcome.notified, vec![draft.id]);
+    assert!(outcome.notified.is_empty());
     // Checked again on the next tick, but notified only the once.
     let again = checker
         .tick(now + Duration::minutes(5))

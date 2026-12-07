@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, Set};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter};
 use serde::Serialize;
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
@@ -506,7 +506,37 @@ impl SafetyChecker {
         Ok(())
     }
 
-    async fn check_one(
+    /// Record that a breach is being notified, unless another server already
+    /// did: a check whose batch ran past its claim can overlap the next
+    /// server's check of the same experiment, and both read the warning as
+    /// unsent. The conditional write lets one of them send it.
+    async fn claim_breach_notice(
+        &self,
+        model: &experiments::Model,
+        now: DateTime<Utc>,
+    ) -> Result<bool, InsightsError> {
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET breach_notified_at = {now} \
+             WHERE id = {id} AND project_id = {p} AND status = 'running' \
+               AND breach_notified_at IS NULL",
+            now = b.push(now),
+            id = b.push(model.id),
+            p = b.push(model.project_id),
+        );
+        let result =
+            self.service
+                .db
+                .execute(statement(sql, b))
+                .await
+                .map_err(InsightsError::db(
+                    model.project_id,
+                    format!("mark experiment {} notified", model.id),
+                ))?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn check_one(
         &self,
         model: &experiments::Model,
         now: DateTime<Utc>,
@@ -581,7 +611,8 @@ impl SafetyChecker {
                 experiment_id, "Experiment stopped automatically on a safety breach"
             );
             outcome.stopped.push(experiment_id);
-        } else if model.breach_notified_at.is_none() {
+        } else if model.breach_notified_at.is_none() && self.claim_breach_notice(model, now).await?
+        {
             metadata.insert("action".into(), "notified".into());
             self.notify(
                 format!("Experiment '{}' failed a safety check", model.name),
@@ -591,15 +622,6 @@ impl SafetyChecker {
                 metadata,
             )
             .await;
-            let mut active: experiments::ActiveModel = model.clone().into();
-            active.breach_notified_at = Set(Some(now));
-            active
-                .update(self.service.db.as_ref())
-                .await
-                .map_err(InsightsError::db(
-                    project_id,
-                    format!("mark experiment {experiment_id} notified"),
-                ))?;
             outcome.notified.push(experiment_id);
         }
         Ok(())
