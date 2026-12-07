@@ -110,6 +110,18 @@ describe('errors/<SDK event ID>', () => {
     ).toBeTruthy()
   })
 
+  test('an event ID of only digits is looked up, not read as a group number', async () => {
+    const digits = '01234567890123456789012345678901'
+    mockApi({
+      [`GET /projects/3/errors/events/by-sentry-id/${digits}`]: () =>
+        jsonResponse({ event: { id: 77 }, group: { id: 12 } }),
+    })
+    const view = renderAt(`/projects/shop/errors/${digits}`)
+    expect(
+      await view.findByText('landed /projects/shop/errors/12/event/77')
+    ).toBeTruthy()
+  })
+
   test('an unknown event ID says so', async () => {
     mockApi({
       [`GET ${LOOKUP}`]: () =>

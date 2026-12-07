@@ -28,12 +28,14 @@ import { ErrorGroupDetail } from './ErrorGroupDetail'
  */
 export function ErrorGroupRoute({ project }: { project: ProjectResponse }) {
   const { errorGroupId = '' } = useParams<{ errorGroupId: string }>()
-  if (/^\d+$/.test(errorGroupId)) {
-    return <ErrorGroupDetail project={project} />
-  }
+  // An SDK event ID first: 32 hex digits can all be decimal digits, and no
+  // group number is that long.
   const shortcut = parseSearchShortcut(decodeURIComponent(errorGroupId))
   if (shortcut?.kind === 'event') {
     return <EventIdRedirect project={project} eventId={shortcut.eventId} />
+  }
+  if (/^\d+$/.test(errorGroupId)) {
+    return <ErrorGroupDetail project={project} />
   }
   return <ShortIdRedirect project={project} param={errorGroupId} />
 }
